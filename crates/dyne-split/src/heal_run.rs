@@ -84,6 +84,23 @@ pub trait Stepper {
     /// The state after step `step` (from 0) from the state before it, computed split as `table` says. In the
     /// exact mode the result must not depend on the table.
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError>;
+    /// `value` in the format the devices compute in. Everything that enters the state from outside a step goes
+    /// through it: external inputs, values made up after a loss, injected faults.
+    fn round(&self, value: f64) -> f64 {
+        value
+    }
+    /// The bits of a value in that format.
+    fn bits(&self) -> u32 {
+        64
+    }
+    /// `value` with one of its [`Stepper::bits`] turned over (0: the lowest).
+    fn flip(&self, value: f64, bit: u32) -> f64 {
+        f64::from_bits(value.to_bits() ^ (1u64 << (bit % 64)))
+    }
+    /// `value` with `amount` added, as a device adds it.
+    fn plus(&self, value: f64, amount: f64) -> f64 {
+        self.round(value + self.round(amount))
+    }
     /// The values held fixed just outside the domain next to `unit` (one per such boundary face); empty for a
     /// unit inside, or at an insulated edge. Used when lost values are made up.
     fn fixed_boundary(&self, _unit: usize) -> Vec<f64> {
@@ -281,6 +298,21 @@ impl Stepper for BuiltinStepper {
             "wave" | "vibration" => 2,
             "lbm" => 19,
             _ => 1,
+        }
+    }
+    fn round(&self, value: f64) -> f64 {
+        self.arithmetic.round(value)
+    }
+    fn bits(&self) -> u32 {
+        match self.arithmetic {
+            Arithmetic::F64 => 64,
+            Arithmetic::F32 => 32,
+        }
+    }
+    fn flip(&self, value: f64, bit: u32) -> f64 {
+        match self.arithmetic {
+            Arithmetic::F64 => f64::from_bits(value.to_bits() ^ (1u64 << (bit % 64))),
+            Arithmetic::F32 => f64::from(f32::from_bits((value as f32).to_bits() ^ (1u32 << (bit % 32)))),
         }
     }
     fn initial(&self) -> Vec<f64> {
@@ -863,7 +895,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             let sum: f64 = x.iter().sum();
             let shift = (self.sums[part][k] - sum) / x.len().max(1) as f64;
             for (i, &u) in units.iter().enumerate() {
-                self.state[u * w + k] = x[i] + shift;
+                self.state[u * w + k] = self.stepper.round(x[i] + shift);
             }
         }
         let made_up = units.iter().map(|&u| (u, self.state[u * w..(u + 1) * w].to_vec())).collect();
@@ -901,6 +933,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
             None => return Err(SplitError::no_fallback(device, "the device is a single point of failure of the running plan")),
         };
+        self.stepper.accepts(&fallback.partitioned.plan).map_err(|e| SplitError::no_fallback(device, alloc_format(&e)))?;
         let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device).collect();
         // the fallback plan as the plan to run; its own fallback plans are made after the switch
         let next = Prepared { partitioned: fallback.partitioned.clone(), fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: fallback.checkpoint_on.clone(), suspended: Vec::new(), matcher: None };
@@ -938,6 +971,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 return Ok(());
             }
         };
+        // a plan the computation cannot run (a device of another number format joined) is no plan for this run
+        if let Err(e) = self.stepper.accepts(&next.partitioned.plan) {
+            self.report(e.code.as_str(), std::format!("the new plan after {} is not taken: {}", cause.name(), e.message));
+            return Ok(());
+        }
         let (new, old) = (&next.partitioned.plan, self.plan());
         if new.same_split(old) && same_global(new, old) {
             self.stats.switches.push(Switch { step: self.step, at_ns, cause, to: SwitchTo::Rebuilt, revision: self.keeper.resource().revision, changed: false, moved_units: 0, devices: old.parts.iter().map(|p| p.device.clone()).collect() });
@@ -974,7 +1012,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         if plan.global.as_ref().is_some_and(|g| lost.contains(&g.device)) {
             self.open_degraded("no_global", Vec::new());
         }
-        let next = self.prepare_now().map_err(|e| SplitError::no_fallback(lost.join(", "), alloc_format(&e)))?;
+        let next = self.prepare_now().and_then(|p| self.stepper.accepts(&p.partitioned.plan).map(|()| p)).map_err(|e| SplitError::no_fallback(lost.join(", "), alloc_format(&e)))?;
         let gone: Vec<(Vec<usize>, usize)> = plan
             .parts
             .iter()
@@ -1159,7 +1197,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let mut before = self.state.clone();
         for &(u, v) in &inputs {
             if u < self.stepper.units() {
-                before[u * w] += v;
+                before[u * w] = self.stepper.plus(before[u * w], v);
             }
         }
         let missed = self.count_messages(s)?;
@@ -1197,8 +1235,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
         for &(_, u, fault) in self.faults.iter().filter(|f| f.0 == s) {
             after[u * w] = match fault {
-                Fault::Add(amount) => after[u * w] + amount,
-                Fault::FlipBit(bit) => f64::from_bits(after[u * w].to_bits() ^ (1u64 << (bit % 64))),
+                Fault::Add(amount) => self.stepper.plus(after[u * w], amount),
+                Fault::FlipBit(bit) => self.stepper.flip(after[u * w], bit),
             };
         }
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
@@ -1272,21 +1310,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
             out = Some(match out {
                 None => t,
-                Some(mut sum) => {
-                    let add = |a: &mut crate::plan::TrafficRow, b: &crate::plan::TrafficRow| -> Option<()> {
-                        a.interface = a.interface.checked_add(b.interface)?;
-                        a.summary = a.summary.checked_add(b.summary)?;
-                        Some(())
-                    };
-                    add(&mut sum.total, &t.total)?;
-                    for (id, row) in &t.networks {
-                        match sum.networks.iter_mut().find(|x| &x.0 == id) {
-                            Some((_, r)) => add(r, row)?,
-                            None => sum.networks.push((id.clone(), row.clone())),
-                        }
-                    }
-                    sum
-                }
+                Some(sum) => sum.plus(&t)?,
             });
         }
         out

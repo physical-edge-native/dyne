@@ -215,20 +215,20 @@ pub fn to_text(g: &CouplingGraph) -> String {
     write(g, true)
 }
 
-/// Writes [`to_text`] into `out` piece by piece: the text of a large graph is several times the graph.
-#[cfg(feature = "std")]
-pub fn write_text(g: &CouplingGraph, out: &mut impl std::io::Write) -> std::io::Result<()> {
-    let mut result = Ok(());
-    let rest = write_in_pieces(g, true, &mut |o| {
+/// [`to_text`] piece by piece, for a graph whose text is not to be held in memory: it is several times the graph.
+pub fn text_in_pieces(g: &CouplingGraph, out: &mut dyn FnMut(&str)) {
+    pieces(g, true, out);
+}
+
+/// Hands the text over in pieces of about 64 KiB.
+fn pieces(g: &CouplingGraph, labels: bool, out: &mut dyn FnMut(&str)) {
+    let rest = write_in_pieces(g, labels, &mut |o| {
         if o.len() >= 1 << 16 {
-            if result.is_ok() {
-                result = out.write_all(o.as_bytes());
-            }
+            out(o);
             o.clear();
         }
     });
-    result?;
-    out.write_all(rest.as_bytes())
+    out(&rest);
 }
 
 /// The canonical bytes of a graph's content: [`to_text`] without labels.
@@ -238,15 +238,8 @@ pub fn canonical(g: &CouplingGraph) -> String {
 
 /// The content hash: SHA-256 of [`canonical`], as 64 hexadecimal digits.
 pub fn sha256_hex(g: &CouplingGraph) -> String {
-    // piece by piece: the text of a large graph is several times the graph
     let mut hash = crate::sha256::Sha256::new();
-    let rest = write_in_pieces(g, false, &mut |o| {
-        if o.len() >= 1 << 16 {
-            hash.update(o.as_bytes());
-            o.clear();
-        }
-    });
-    hash.update(rest.as_bytes());
+    pieces(g, false, &mut |text| hash.update(text.as_bytes()));
     hash.finish_hex()
 }
 
@@ -426,7 +419,7 @@ fn coupling_of(v: &Value, i: usize) -> Result<Coupling, GraphError> {
 fn block_of(v: &Value, i: usize) -> Result<crate::blocks::Block, GraphError> {
     use crate::blocks::{Block, WeightRef};
     let place = format!("blocks[{i}]");
-    members(v, &place, &["src", "dst", "kind", "bytes", "timescale_s", "weights", "row_abs_sum", "conv"])?;
+    members(v, &place, &["src", "dst", "kind", "bytes", "timescale_s", "weights", "row_abs_sum", "conv", "nonzero"])?;
     let pair = |key: &str| -> Result<(u64, u64), GraphError> {
         match need(v, &place, key)?.as_arr() {
             Some([a, b]) => match (a.as_u64(), b.as_u64()) {
@@ -492,7 +485,20 @@ fn block_of(v: &Value, i: usize) -> Result<crate::blocks::Block, GraphError> {
             })
         }
     };
-    Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes: int(v, &place, "bytes")?, timescale_s, weights: WeightRef { file, offset, shape, dtype, sha256 }, row_abs_sum, conv })
+    // which weights are not zero, when the others have no coupling
+    let nonzero = match v.get("nonzero") {
+        None => None,
+        Some(m) => {
+            let mplace = format!("{place}.nonzero");
+            members(m, &mplace, &["count", "marks"])?;
+            let marks = need(m, &mplace, "marks")?.as_str().and_then(|t| crate::blocks::WeightMarks::parse(shape[0], shape[1], t));
+            match marks {
+                Some(marks) if marks.count() == int(m, &mplace, "count")? => Some(marks),
+                _ => return bad(&mplace, "\"marks\" must be 16 hexadecimal digits per 64 columns, row by row, for the weights' shape, with \"count\" bits set"),
+            }
+        }
+    };
+    Ok(Block { src_first, src_count, dst_first, dst_count, kind, bytes: int(v, &place, "bytes")?, timescale_s, weights: WeightRef { file, offset, shape, dtype, sha256 }, row_abs_sum, conv, nonzero })
 }
 
 fn ranges_in(v: &Value, place: &str, key: &str) -> Result<Vec<(u64, u64)>, GraphError> {
@@ -792,11 +798,10 @@ mod tests {
         let g = CouplingGraph::new(vec![crate::coupling::Field::new(0, crate::coupling::Reach::Finite { hops: 1 })], units, links).unwrap();
         assert!(canonical(&g).len() > 5 << 16);
         assert_eq!(sha256_hex(&g), crate::sha256::sha256_hex(canonical(&g).as_bytes()));
-        #[cfg(feature = "std")]
         {
-            let mut written = Vec::new();
-            write_text(&g, &mut written).unwrap();
-            assert_eq!(written, to_text(&g).as_bytes());
+            let mut written = String::new();
+            text_in_pieces(&g, &mut |t| written.push_str(t));
+            assert_eq!(written, to_text(&g));
         }
     }
 }

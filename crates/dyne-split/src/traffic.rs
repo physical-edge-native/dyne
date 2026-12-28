@@ -116,6 +116,35 @@ pub fn training_traffic(plan: &PartitionPlan, steps_per_second: Ratio) -> Result
     measured_traffic_at(plan, &RunCounts { steps: 1, measured: &measured, summaries: 0, corrections: 0 }, steps_per_second)
 }
 
+impl Traffic {
+    /// The sum with another run's traffic, network by network; `None` if a figure leaves exact 128-bit fractions.
+    pub fn plus(mut self, other: &Traffic) -> Option<Traffic> {
+        let add = |a: &mut TrafficRow, b: &TrafficRow| -> Option<()> {
+            a.raw_sensor = a.raw_sensor.checked_add(b.raw_sensor)?;
+            a.interface = a.interface.checked_add(b.interface)?;
+            a.summary = a.summary.checked_add(b.summary)?;
+            Some(())
+        };
+        add(&mut self.total, &other.total)?;
+        for (id, row) in &other.networks {
+            match self.networks.iter_mut().find(|x| &x.0 == id) {
+                Some((_, r)) => add(r, row)?,
+                None => self.networks.push((id.clone(), row.clone())),
+            }
+        }
+        Some(self)
+    }
+
+    /// The mean over `steps` steps of a sum over them (the baseline is no sum and stays).
+    pub fn per(&self, steps: u64) -> Option<Traffic> {
+        let share = Ratio::new(1, steps as u128)?;
+        let row = |r: &TrafficRow| -> Option<TrafficRow> {
+            Some(TrafficRow { raw_sensor: r.raw_sensor.checked_mul(share)?, interface: r.interface.checked_mul(share)?, summary: r.summary.checked_mul(share)?, centralized_baseline: r.centralized_baseline })
+        };
+        Some(Traffic { per_inference: self.per_inference, networks: self.networks.iter().map(|(id, r)| Some((id.clone(), row(r)?))).collect::<Option<_>>()?, total: row(&self.total)? })
+    }
+}
+
 /// [`measured_traffic_at`] for the run of a graph given directly ([`crate::realtime_run::GraphRun`]), with what the
 /// parts exchanged with the plan's global component as `summary`: every message's bytes, on every network of the
 /// path between the part's device and the component's (`supply`: the devices and paths the plan was made for). A part

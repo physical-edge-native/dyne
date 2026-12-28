@@ -81,6 +81,14 @@ fn stops(args: &[&str], device: &str, format: &str) {
     assert!(error.contains("E_MODE_UNSUPPORTED") && error.contains(device) && error.contains(format), "{args:?}: {error}");
 }
 
+/// The run stops at a plan that was edited to name another format than its inputs give.
+fn stops_at_the_plan(args: &[&str]) {
+    let o = dyne(args);
+    let error = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{args:?} ran: {}", text(&o.stdout));
+    assert!(error.contains("E_PLAN_INVALID") && error.contains("f32"), "{args:?}: {error}");
+}
+
 const KINDS: [&str; 6] = ["heat", "wave", "vibration", "lbm", "poisson", "advection_upwind"];
 
 #[test]
@@ -99,13 +107,20 @@ fn different_floating_point_formats_have_no_exact_run() {
     for kind in KINDS {
         let dir = scratch(&format!("mixed-{kind}"));
         let out = split_mixed(&dir, kind, None, "f32");
-        stops(&["run", s(&out), "--verify-single"], "right", "f32");
+        // no split makes such a plan, and the command does not take it from a file
+        stops_at_the_plan(&["run", s(&out), "--verify-single"]);
+        // the check of the formats itself, for a caller that has such a plan
+        let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+        let e = dyne_split::formats::problem_run(&plan, kind).err().unwrap_or_else(|| panic!("{kind}: a run over two formats"));
+        assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("`right`") && e.message.contains("f32"), "{kind}: {}", e.message);
         std::fs::remove_dir_all(&dir).unwrap();
     }
     // fixed point goes with 64-bit floating point in the heat step, not with 32-bit
     let dir = scratch("mixed-fixed");
     let out = split_mixed(&dir, "heat", Some("q15.16"), "f32");
-    stops(&["run", s(&out)], "right", "f32");
+    stops_at_the_plan(&["run", s(&out)]);
+    let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    assert!(dyne_split::formats::problem_run(&plan, "heat").is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -118,7 +133,12 @@ fn a_self_healing_run_checks_the_formats_too() {
         let out = if wide { split(&dir, kind, &devices("cpu", [Some("f32"), Some("f32")]), &[]) } else { split_mixed(&dir, kind, None, "f32") };
         let runtime = dir.join("runtime.yaml");
         std::fs::write(&runtime, "version: 1\nclock: mock\n").unwrap();
-        stops(&["run", s(&out), "--runtime", s(&runtime)], if wide { "left" } else { "right" }, "f32");
+        let run = ["run", s(&out), "--runtime", s(&runtime)];
+        if wide {
+            stops(&run, "left", "f32");
+        } else {
+            stops_at_the_plan(&run);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -299,6 +319,9 @@ fn fixed_point_in_the_realtime_mode_shows_the_conversions_error() {
         // the plan's tolerance is the one of a converted run, 1e-3; the coarse format is outside it, and says so
         assert_eq!(number(&ran, "within the tolerance "), 1e-3, "{ran}");
         assert!(ran.contains(if error <= 1e-3 { "1e-3: yes" } else { "1e-3: NO" }), "{ran}");
+        // the bound of the conversion is stated, and that it proves nothing for the coarse format
+        assert!(number(&ran, "after 20 steps: ") > 0.0, "{ran}");
+        assert_eq!(ran.contains("says nothing about how good the result is"), format == "q12.3", "{ran}");
         errors.push(error);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -362,4 +385,59 @@ fn a_plan_with_a_fixed_point_part_counts_the_values_it_sends() {
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
+}
+
+/// The split says at once that its plan has no run here, and what to state for one; a plan with a run says nothing.
+#[test]
+fn the_split_says_when_its_plan_has_no_run() {
+    let dir = scratch("note");
+    let printed = |kind: &str, map: &str, more: &[&str]| {
+        let (model, path, out) = (dir.join("problem.toml"), dir.join("device.yaml"), dir.join("out"));
+        std::fs::write(&model, problem(kind)).unwrap();
+        std::fs::write(&path, map).unwrap();
+        let o = dyne(&[&["partition", s(&model), "--devices", s(&path), "-o", s(&out)][..], more].concat());
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        let ran = dyne(&["run", s(&out)]);
+        (text(&o.stdout), ran.status.success(), text(&ran.stderr))
+    };
+    let half = devices("cpu", [Some("f16"), None]);
+    let both_half = devices("cpu", [Some("f16"), Some("f16")]);
+    let cases = [
+        // (in exact mode the device that computes in 64 bits is taken alone where there is one)
+        ("heat", both_half.as_str(), &[][..], false),
+        ("heat", half.as_str(), &[], true),
+        ("heat", half.as_str(), &["--mode", "realtime"][..], false),
+        ("wave", &devices("mcu", [Some("q15.16"), None]), &[], false),
+        ("heat", &devices("mcu", [Some("q15.16"), None]), &[], true),
+        ("wave", &devices("gpu", [Some("f64"), Some("f64")]), &[], true),
+    ];
+    for (kind, map, more, runs) in cases {
+        let (out, ran, error) = printed(kind, map, more);
+        assert_eq!((out.contains("note: `dyne run` cannot run this plan: the device `left`"), ran), (!runs, runs), "{kind} {more:?}: {out}{error}");
+        assert_eq!(out.contains("state `numeric: f64`") && error.contains("state `numeric: f64`"), !runs, "{kind} {more:?}: {out}{error}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The bound a realtime run states: against the same run in 64 bits, with the same late and lost messages.
+#[test]
+fn the_conversions_bound_holds_with_late_and_lost_messages() {
+    use dyne_split::{commands::{self, Input, PartitionSettings}, device_map::DeviceMapInput, fixed::Q, fixed_run::MixedDiffusion, realtime_run::{run_heat_realtime_fixed, RealtimeOptions}};
+    let dir = scratch("late");
+    let model = dir.join("problem.toml");
+    std::fs::write(&model, problem("heat")).unwrap();
+    let file = dyne_split::problem_file::read_file(&model).unwrap();
+    let made = commands::partition(&Input::read(&model).unwrap(), &DeviceMapInput::from_yaml(&devices("cpu", [Some("q7.12"), None])).unwrap(), &PartitionSettings::default()).unwrap();
+    let table = made.plan.exchange_table(&made.demand).unwrap();
+    let start = file.initial_state().unwrap();
+    let q = Q { int_bits: 7, frac_bits: 12 };
+    let mixed = MixedDiffusion::new(&file, table.part.iter().map(|&p| (p == 0).then_some(q)).collect()).unwrap();
+    // every message three steps late, and every fourth one lost
+    let arrival = |_: usize, s: u64| (s % 4 != 1).then_some(s + 3);
+    let options = RealtimeOptions { tolerance: 1.0, arrival: &arrival };
+    let [a, b] = [mixed.clone(), mixed.floating()].map(|m| run_heat_realtime_fixed(&m, &file.instance, &start, &table, 20, &options).unwrap());
+    let largest = a.states.last().unwrap().iter().zip(b.states.last().unwrap()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+    assert!(largest > 0.0 && largest <= mixed.error_bound(20).unwrap(), "{largest:e} {:e}", mixed.error_bound(20).unwrap());
+    assert!(b.final_error > 0.0 && a.deliveries.iter().all(|d| d.lost == 5 && d.late == 15), "{:?}", a.deliveries);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

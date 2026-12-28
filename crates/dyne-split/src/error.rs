@@ -774,13 +774,20 @@ mod output {
             fs::write(&path, bytes).map_err(|e| SplitError::io(&path, &e))
         }
 
-        /// [`StagedDir::write`] for a file that is better written piece by piece than held in memory.
-        pub fn write_with(&self, relative: impl AsRef<Path>, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> SplitResult<()> {
+        /// [`StagedDir::write`] of a text that `pieces` hands over piece by piece.
+        pub fn write_pieces(&self, relative: impl AsRef<Path>, pieces: impl FnOnce(&mut dyn FnMut(&str))) -> SplitResult<()> {
+            use std::io::Write;
+            self.write(&relative, &[])?;
             let path = self.tmp.join(relative);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| SplitError::io(parent, &e))?;
-            }
-            fs::File::create(&path).and_then(|mut f| write(&mut f)).map_err(|e| SplitError::io(&path, &e))
+            let io = |e: &std::io::Error| SplitError::io(&path, e);
+            let mut file = fs::File::create(&path).map_err(|e| io(&e))?;
+            let mut written = Ok(());
+            pieces(&mut |text| {
+                if written.is_ok() {
+                    written = file.write_all(text.as_bytes());
+                }
+            });
+            written.map_err(|e| io(&e))
         }
 
         /// Moves the outputs to the destination. If the destination does not exist, the temporary directory is

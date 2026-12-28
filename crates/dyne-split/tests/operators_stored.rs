@@ -3,7 +3,7 @@
 //! `OpGraph::from_onnx_file` leaves large stored tensors where they are. Read with every tensor left there, a model
 //! must give the same bits as in memory: results on one device and split, what the devices send and keep, the
 //! coupling graph, and a training step. A stored weight that is reshaped, transposed, sliced and split is followed by
-//! a rule instead of a list; it is compared with the same tensor given as an input, which is followed by a list.
+//! a rule instead of a list; it is compared with the same tensor given as an input and followed by a list.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -96,7 +96,7 @@ fn an_encoder() {
 
 /// The weight goes through Reshape, Transpose, Slice (with a step of -2), Split and Unsqueeze before it is used.
 fn moved(stored: bool) -> Vec<u8> {
-    let nodes = [
+    let mut nodes = vec![
         node("Reshape", &["w", "s1"], "r", &[]),
         node("Transpose", &["r"], "t", &[ints_attr("perm", &[2, 0, 1])]),
         node("Slice", &["t", "from", "to", "axes", "steps"], "c", &[]),
@@ -127,7 +127,10 @@ fn moved(stored: bool) -> Vec<u8> {
     if stored {
         constants.push(tensor("w", &[8, 15], &numbers(5, 120), false));
     } else {
-        inputs.push(Input { name: "w", int: false, dims: &[Some(8), Some(15)] });
+        // every row chosen once, in order: the same tensor, followed by a list of its elements
+        nodes.insert(0, node("Gather", &["given", "rows"], "w", &[]));
+        constants.push(int_tensor("rows", &[8], &[0, 1, 2, 3, 4, 5, 6, 7]));
+        inputs.push(Input { name: "given", int: false, dims: &[Some(8), Some(15)] });
     }
     model_with(&nodes, &constants, &inputs, &["a", "b", "d", "e"], false, 17)
 }
@@ -139,6 +142,7 @@ fn a_weight_that_is_moved_about_is_the_same_as_an_input_that_is() {
     let mut inputs: Vec<_> = [vec![3, 2, 2], vec![1, 2, 10], vec![2, 15]].iter().enumerate().map(|(k, d)| input(d, 7 + k as u64, false)).collect();
     let rest = inputs.clone();
     inputs.push(dyne_split::onnx_run::Tensor::new(dyne_split::onnx_run::Dtype::F32, vec![8, 15], numbers(5, 120).iter().map(|&v| f64::from(v as f32)).collect()).unwrap());
+    assert!(as_input.values.iter().filter(|v| matches!(v.kind, Kind::View(Elements::List(_)))).count() >= 6);
     let want = infer(&as_input, &inputs).unwrap();
     for g in [OpGraph::from_onnx(&moved(true), &[]).unwrap(), OpGraph::from_onnx_file_leaving(&path, &[], Some(100)).unwrap()] {
         // at least the plainly moved ones have no list
@@ -162,4 +166,81 @@ fn a_file_is_read_without_its_weights_and_a_cut_file_stops_the_run() {
     infer(&g, &x).unwrap();
     std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
     assert_eq!(infer(&g, &x).unwrap_err().code, ErrorCode::BadInput);
+}
+
+/// Long `Gather`s and `Concat`s are kept by rows and parts, short ones as lists: the same elements either way, also
+/// through a second `Gather`, a `Transpose` and a `Reshape`, and the same run and split.
+#[test]
+fn chosen_rows_and_joined_parts_are_the_elements_they_name() {
+    // x is [n, 3, 4] and k (stored) [n, 2, 4]; long: 40 rows of 5 * 4 = 800 elements a copy, 8 copies
+    let picks = |count: usize, of: usize| (0..count).map(|k| ((k * k * 7 + k) % of) as i64 - if k % 5 == 0 { of as i64 } else { 0 }).collect::<Vec<i64>>();
+    let build = |n: usize, copies: usize| {
+        let nodes = [
+            node("Concat", &["x", "k", "x"], "c", &[int_attr("axis", 1)]),
+            node("Gather", &["c", "rows"], "g", &[int_attr("axis", 0)]),
+            node("Gather", &["x", "rows"], "gx", &[int_attr("axis", 0)]),
+            node("Gather", &["gx", "inner"], "gg", &[int_attr("axis", 1)]),
+            node("Concat", &["g", "gg"], "j", &[int_attr("axis", 1)]),
+            node("Transpose", &["j"], "t", &[ints_attr("perm", &[0, 2, 1])]),
+            node("Reshape", &["t", "shape"], "r", &[]),
+            node("MatMul", &["r", "w"], "y", &[]),
+        ];
+        let constants = [
+            tensor("k", &[n, 2, 4], &numbers(5, n * 8), true),
+            int_tensor("rows", &[n * copies], &picks(n * copies, n)),
+            int_tensor("inner", &[2], &[2, -3]),
+            int_tensor("shape", &[2], &[(n * copies * 4) as i64, 10]),
+            tensor("w", &[10, 2], &numbers(6, 20), true),
+        ];
+        model(&nodes, &constants, &[n, 3, 4], true)
+    };
+    for (n, copies, kept) in [(2usize, 2usize, false), (40, 8, true)] {
+        let g = OpGraph::from_onnx(&build(n, copies), &[]).unwrap();
+        let forms = g.values.iter().filter(|v| matches!(v.kind, Kind::View(Elements::Rows { .. } | Elements::Parts { .. }))).count();
+        assert_eq!(forms > 0, kept, "{forms} views by rows or parts");
+        let x = input(&[n, 3, 4], 9, true);
+        let (k, w) = (numbers(5, n * 8), numbers(6, 20));
+        // by hand: element (row, position 0..10, channel 0..4) of the joined tensor
+        let rows: Vec<usize> = picks(n * copies, n).iter().map(|&p| p.rem_euclid(n as i64) as usize).collect();
+        let at = |r: usize, p: usize, c: usize| {
+            let from = rows[r];
+            match p {
+                0..3 => x.data[(from * 3 + p) * 4 + c],
+                3..5 => k[(from * 2 + p - 3) * 4 + c],
+                5..8 => x.data[(from * 3 + p - 5) * 4 + c],
+                8 => x.data[(from * 3 + 2) * 4 + c],
+                _ => x.data[from * 3 * 4 + c],
+            }
+        };
+        let mut want = Vec::new();
+        for r in 0..rows.len() {
+            for c in 0..4 {
+                for col in 0..2 {
+                    want.push((0..10).fold(0.0, |sum, p| sum + at(r, p, c) * w[p * 2 + col]));
+                }
+            }
+        }
+        let got = infer(&g, &[x.clone()]).unwrap();
+        assert!(got[0].data.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+        let devices: Vec<usize> = (0..g.points()).map(|p| p % 3).collect();
+        assert!(same_bits(&infer_split(&g, &devices, &[x]).unwrap().outputs, &got));
+    }
+}
+
+/// `Max` and `Min` of stored whole numbers are computed when the model is read, exactly (GraphCast's export tests this
+/// way that its edges' ends are in range); whole numbers with floating-point numbers are refused.
+#[test]
+fn largest_and_smallest_of_stored_whole_numbers() {
+    let nodes = [
+        node("Max", &["low", "i"], "a", &[]),
+        node("Min", &["high", "a"], "b", &[]),
+        node("Equal", &["b", "i"], "inside", &[]),
+        node("Where", &["inside", "x", "zero"], "y", &[]),
+    ];
+    let constants = [int_tensor("low", &[], &[0]), int_tensor("high", &[1], &[4]), int_tensor("i", &[4], &[-1, 0, 4, 5]), tensor("zero", &[1], &[0.0], true)];
+    let g = OpGraph::from_onnx(&model(&nodes, &constants, &[4], true), &[]).unwrap();
+    let x = input(&[4], 2, true);
+    assert_eq!(infer(&g, &[x.clone()]).unwrap()[0].data, [0.0, x.data[1], x.data[2], 0.0]);
+    let mixed = OpGraph::from_onnx(&model(&[node("Max", &["i", "x"], "y", &[])], &constants, &[4], true), &[]);
+    assert_eq!(mixed.unwrap_err().code, dyne_split::error::ErrorCode::BadInput);
 }

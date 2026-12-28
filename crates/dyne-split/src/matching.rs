@@ -3455,8 +3455,10 @@ pub fn match_one_format(demand: &Demand, supply: &Supply, settings: &Settings) -
         let Ok(mut m) = match_split(demand, &only, settings) else { continue };
         m.other_format_devices = groups.iter().filter(|o| *o != g).flatten().copied().collect();
         m.other_format_devices.sort_unstable();
-        // (the time before the balance: a group of one device is always in balance)
-        let key = |m: &Matching| (m.objective.weighted, m.objective.t_exact.clone(), m.objective.clone());
+        // A format that no run of Dyne computes in comes last. (The time before the balance: a group of one device
+        // is always in balance.)
+        let no_run = |m: &Matching| m.parts.iter().any(|p| supply.devices[p.device].numeric == crate::device_map::Numeric::F16);
+        let key = |m: &Matching| (no_run(m), m.objective.weighted, m.objective.t_exact.clone(), m.objective.clone());
         if best.as_ref().is_none_or(|b| key(&m) < key(b)) {
             best = Some(m);
         }

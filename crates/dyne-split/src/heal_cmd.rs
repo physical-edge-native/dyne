@@ -98,6 +98,15 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn goes_on_without_all(&self) -> bool {
         (**self).goes_on_without_all()
     }
+    fn round(&self, value: f64) -> f64 {
+        (**self).round(value)
+    }
+    fn bits(&self) -> u32 {
+        (**self).bits()
+    }
+    fn flip(&self, value: f64, bit: u32) -> f64 {
+        (**self).flip(value, bit)
+    }
     fn corrects(&self, step: u64) -> bool {
         (**self).corrects(step)
     }
@@ -241,8 +250,12 @@ pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: 
     let mut more: Vec<(String, Vec<u8>)> = prepared.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
     more.extend(prepared.fallback_modules());
     more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags).into_bytes()));
+    if settings.task == "train" {
+        // the options its split was counted with, by which `dyne run` also knows a directory for training
+        more.push((crate::commands::TASK_FILE.to_string(), crate::sn::kept::options_text(options, flags).into_bytes()));
+    }
     more.extend(crate::verify_rules::settings_file(settings).map(|(name, text)| (name, text.into_bytes())));
-    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, &crate::commands::graph_of(input, settings, &prepared.partitioned)?)?;
+    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, crate::commands::graph_of(input, settings, &prepared.partitioned)?.as_ref())?;
     Ok(prepared.partitioned)
 }
 
@@ -350,6 +363,10 @@ pub struct RunArgs {
     pub stats: Option<PathBuf>,
     pub record: Option<PathBuf>,
     pub verify_single: bool,
+    /// For a directory of the task `train`: the rate, the batch. `training_option`: the first of these options that
+    /// was given, which another directory refuses.
+    pub training: crate::commands::TrainSettings,
+    pub training_option: Option<String>,
 }
 
 enum Action {
@@ -540,17 +557,21 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
 }
 
 /// Whether an output directory's self-healing makes lost state up from the neighbours' values.
-pub(crate) fn reconstructs(dir: &Path, mode: &str) -> Result<bool, SplitError> {
-    Ok(healing_of(dir, mode)?.0.recovery_in(mode) == Recovery::Reconstruct)
+pub(crate) fn reconstructs(dir: &Path, plan: &PartitionPlan) -> Result<bool, SplitError> {
+    Ok(healing_of(dir, plan)?.0.recovery_in(&plan.mode) == Recovery::Reconstruct)
 }
 
-/// What `healing.yaml` of an output directory says; the defaults (nothing saved, no error for a device without a
-/// fallback plan) for a directory made without self-healing.
-fn healing_of(dir: &Path, mode: &str) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {
+/// What `healing.yaml` of an output directory says. A directory made without self-healing: nothing saved, no error for
+/// a device without a fallback plan, and the settings its `plan` was split with.
+fn healing_of(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {
     let path = dir.join("healing.yaml");
     if !path.exists() {
-        let mut settings = PartitionSettings::default();
-        settings.mode = mode.to_string();
+        // the settings of the split, kept beside the plan when they are not the defaults
+        let kept = dir.join(crate::verify_rules::SETTINGS_FILE);
+        let text = if kept.exists() { Some(read(&kept)?) } else { None };
+        let settings = crate::verify_rules::split_settings(plan, text.as_deref())?.ok_or_else(|| {
+            SplitError::plan_invalid("REQ-HEAL-5", "input.config_sha256", std::format!("the plan was made with other settings than the defaults, and the directory does not say which ({} is missing); make it again with `dyne partition`", crate::verify_rules::SETTINGS_FILE))
+        })?;
         return Ok((HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, ..HealSettings::default() }, settings, false));
     }
     let place = path.display().to_string();
@@ -706,6 +727,12 @@ fn fire<S: Stepper>(run: &mut HealRun<AnyClock, S>, events: &mut [Event], finish
 pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let plan_text = read(&dir.join("plan.json"))?;
     let plan = PartitionPlan::from_json(&plan_text)?;
+    if plan.task == "train" {
+        return train_under_healing(dir, args);
+    }
+    if let Some(name) = &args.training_option {
+        return Err(bad(name, "it is for a plan of the task `train`"));
+    }
     let problem = dir.join("problem.toml");
     if problem.exists() {
         let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
@@ -714,7 +741,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         }
     }
     let (input, stepper, model, file_steps) = model_of(dir)?;
-    let (mut heal, settings, prepared_with_healing) = healing_of(dir, &plan.mode)?;
+    let (mut heal, settings, prepared_with_healing) = healing_of(dir, &plan)?;
     let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
     let steps = args.steps.or(file_steps).ok_or_else(|| bad("--steps", "the number of steps is required for an input without one"))?;
     let device_yaml = dir.join("device.yaml");
@@ -736,6 +763,9 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let expect = stepper.initial();
+    if let Some((_, _, _, Fault::FlipBit(bit), place)) = rt.faults.iter().find(|f| matches!(f.3, Fault::FlipBit(b) if b >= stepper.bits())) {
+        return Err(bad(place, std::format!("the devices compute in {} bits: a value has the bits 0 to {}, not {bit}", stepper.bits(), stepper.bits() - 1)));
+    }
     check_names(&rt, &devices, stepper.units(), matches!(&input, Input::Problem { file, .. } if file.kind == "advection_upwind"))?;
     let settings_ref = &settings;
     // the input the plan is made again from: the directory's, and for a flow the one with the velocity of the
@@ -851,7 +881,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         let alone = ExchangeTable { part: std::vec![0; units], parts: 1, flows: Vec::new(), interval: std::vec![1; units] };
         for s in 0..steps {
             for &(u, v) in &rt.inputs {
-                reference[u * w] += v;
+                reference[u * w] = b.plus(reference[u * w], v);
             }
             reference = b.step(s, &reference, &alone)?;
         }
@@ -865,6 +895,115 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     Ok(text)
 }
 
+/// A directory of the task `train` under `dyne run --runtime`: its training steps with the events of the file
+/// ([`crate::heal_train`]). With `--verify-single` and the guarantee `bit_exact`, the parameters and the optimizer's
+/// state at the end are compared with as many steps on one device, whatever was lost on the way.
+fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
+    let (plan, input, devices, settings) = crate::commands::training_of(dir)?;
+    let (heal, _, prepared_with_healing) = healing_of(dir, &plan)?;
+    let mut heal = heal.for_split(&settings)?;
+    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    let refuse = |what: &str| Err(SplitError::mode_unsupported("training under --runtime", std::format!("{what} is not possible")));
+    if rt.given.iter().any(|k| k == "inputs") {
+        return refuse("the setting inputs (a batch is given with --inputs)");
+    }
+    if let Some(f) = rt.faults.first() {
+        return refuse(&std::format!("the event {}", f.4));
+    }
+    if args.record.is_some() {
+        return refuse("--record");
+    }
+    let bit_exact = settings.train_guarantee.as_deref().unwrap_or("bit_exact") == "bit_exact";
+    if args.verify_single && !bit_exact {
+        return refuse("--verify-single with the guarantee deterministic (its sums depend on the split, which changes when a device is lost)");
+    }
+    let steps = args.steps.unwrap_or(1);
+    if steps == 0 {
+        return Err(bad("--steps", "at least one step"));
+    }
+    let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?;
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
+    let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| crate::plan::PlanPart { checkpoint_on: Vec::new(), ..x.clone() }).collect::<Vec<_>>();
+    let made = &prepared.partitioned.plan;
+    if split_only(made) != split_only(&plan) || made.input != plan.input || (prepared_with_healing && made.fallbacks != plan.fallbacks) {
+        return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's model again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
+    }
+    check_names(&rt, &devices, prepared.partitioned.demand.units.len(), false)?;
+    let (stepper, header) = crate::heal_train::TrainStepper::new(&input, &prepared.partitioned, &settings, &args.training, heal.checkpoint_interval)?;
+    let stepper = Rc::new(stepper);
+    let mock = MockClock::new();
+    let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
+    let (input_ref, settings_ref) = (&input, &settings);
+    let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?;
+    let source = Rc::new(RefCell::new(dir.join("device.yaml")));
+    let reads = source.clone();
+    run.keeper().set_source(std::boxed::Box::new(move || {
+        let path = reads.borrow().clone();
+        std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))
+    }));
+    run.keeper().set_output(dir.join("resource.yaml"))?;
+    run.set_drops(rt.drops.clone());
+    let mut events = rt.events;
+    let mut idle = 0u64;
+    while run.next_step() < steps {
+        let (finished, now) = (run.next_step(), clock.now_ns());
+        fire(&mut run, &mut events, finished, now, &source)?;
+        idle = if matches!(run.step()?, Progress::Computed(_)) { 0 } else { idle + 1 };
+        if idle > 1_000_000 {
+            return Err(SplitError::mode_unsupported("self-healing run", "the run waited a million rounds for a device and nothing changed"));
+        }
+        if rt.mock {
+            mock.advance_ns(rt.step_ns);
+        } else if idle > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let mut plans: Vec<(usize, String)> = Vec::new();
+    for (k, p) in run.installed() {
+        let name = std::format!("replans/{:04}-step-{}.json", plans.len() + 1, run.stats().switches[*k].step);
+        let path = dir.join(&name);
+        std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| SplitError::io(&path, &e))?;
+        crate::error::write_file_atomic(&path, p.to_json().as_bytes())?;
+        plans.push((*k, name));
+    }
+    let partitioned = run.prepared().partitioned.clone();
+    let (mut stats, record, _) = run.finish();
+    stats.traffic = stepper.traffic();
+    let end = stepper.before(steps).expect("the newest parameters are kept");
+    let sha = end.sha256()?;
+    let (losses, finite) = stepper.losses(steps);
+    let mut text = header;
+    for (k, loss) in losses.iter().enumerate() {
+        text += &std::format!("step {}: loss before the step {loss:e}\n", k + 1);
+    }
+    text += &std::format!("sha256 of the parameters after the last step {sha}\n");
+    text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml, {} steps computed\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len(), stats.steps_computed);
+    for w in &stats.warnings {
+        std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
+    }
+    for e in events.iter().filter(|e| !e.done) {
+        text += &std::format!("did not happen, the run ended before it: {}\n", e.place);
+        std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"step\":{steps}}}}}", Json::Str(std::format!("the run ended before the event {}", e.place)).to_json());
+    }
+    text += &std::format!("{} parts ran {steps} steps; sha256 of the final values {sha}\n", partitioned.plan.parts.len());
+    if !finite {
+        text += "a loss, a gradient or a parameter was not finite: the training blew up, so no comparison of it counts\n";
+    }
+    let verified = if args.verify_single { Some(finite && end.same(&stepper.on_one_device(steps)?)?) } else { None };
+    if let Some(v) = verified {
+        text += &std::format!("equal to one device bit for bit: {}\n", if v { "yes" } else { "NO" });
+    }
+    if let Some(path) = &args.stats {
+        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: None, text: String::new() };
+        // the statistics of any run under self-healing, with those of the training in front; it has no unit values
+        let rest = stats_json(&stats, &record, &[], &plans);
+        let rest = rest.replacen(&std::format!("\"values_sha256\":\"{}\"", crate::sha256::sha256_hex(&[])), &std::format!("\"values_sha256\":\"{sha}\""), 1);
+        let out = std::format!("{{\"training\":{},{}", report.to_json(&settings).trim_end(), rest.strip_prefix('{').expect("an object"));
+        crate::error::write_file_atomic(path, out.as_bytes())?;
+    }
+    Ok(text)
+}
+
 /// A problem solved by iteration (`poisson`) under `dyne run --runtime`: the plan's iteration, in which the
 /// global component's actor can stop after a number of iterations (`{after_iteration: K, stop_global_actor:
 /// true}`). The parts then go on with their exchange and sweeps alone, without the correction, and the run
@@ -874,6 +1013,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
 /// largest residual magnitude at every check), `parts[] = {id, sweeps}`, `global_lost_after`, and `status[]`
 /// and `degraded[]` as the other runs have them, counted in iterations.
 fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::ProblemFile, args: &RunArgs) -> Result<String, SplitError> {
+    crate::formats::problem_run(plan, &file.kind)?;
     if file.instance.boundary != crate::template::Boundary::Fixed {
         return Err(SplitError::mode_unsupported("exact", "a poisson problem is solved with the boundary \"fixed\" only (the value outside the grid is 0)"));
     }
@@ -966,7 +1106,7 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
 /// not taken as finished then. The fallback plan ends that. If the state goes back to a save, those iterations are
 /// done again and count again.
 fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::ProblemFile, args: &RunArgs, rt: Runtime, mut heal: HealSettings) -> Result<String, SplitError> {
-    let (made_with, settings, prepared_with_healing) = healing_of(dir, &plan.mode)?;
+    let (made_with, settings, prepared_with_healing) = healing_of(dir, plan)?;
     // how the directory was made says what was prepared, the runtime file the times
     heal.recovery = made_with.recovery;
     heal.checkpoint_interval = made_with.checkpoint_interval;

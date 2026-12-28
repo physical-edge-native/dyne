@@ -1087,6 +1087,9 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         stability::require(&record, settings.allow_unverified)?;
         part.plan.guarantees.stability = record;
     }
+    if settings.allow_unverified {
+        stability::allow(&mut part.plan.guarantees.stability);
+    }
     let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, steps };
     model.neighbors = decided.place.clone();
     let mut out = Converted {
@@ -1438,6 +1441,12 @@ impl Converted {
             let record = stability::record(&stability::model_gain(&out.model));
             stability::require(&record, self.settings.allow_unverified)?;
             out.plan.guarantees.stability = record;
+        } else {
+            // what was known of the model before says nothing about this one
+            out.plan.guarantees.stability = Default::default();
+        }
+        if self.settings.allow_unverified {
+            stability::allow(&mut out.plan.guarantees.stability);
         }
         let resource = Resource::parse(&self.resource_yaml)?;
         let supply = crate::matching::Supply::from_device_graph(&resource.graph());

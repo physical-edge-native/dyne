@@ -3,3 +3,17 @@ resolver = "2"
 members = ["crates/flow3d-core", "crates/dyne-host", "crates/dyne-proto", "crates/dyne-sim", "crates/dyne-swarm", "crates/dyne-core", "crates/dyne-wire", "crates/dyne-swarm-sim", "crates/dyne-sim2d", "crates/dyne-native", "crates/dyne-export", "crates/field-source", "crates/dyne-split"]
 exclude = ["crates/vib-core", "crates/mlp-core"]
 # heat1d-actor is built separately for wasm32 (excluded from the native workspace build)
+
+# The program `dyne` is large, and the pages of it that a run touches count in the run's memory. One codegen unit
+# keeps the compiler from making the same generic function several times; the check of a WebAssembly module, which runs
+# once per module, is compiled for size. Neither changes the result of a computation: Rust does not reorder or fuse
+# floating-point operations at any level, and the bit tests run on these builds.
+[profile.release.package.dyne-split]
+codegen-units = 1
+
+[profile.release.package.wasmi]
+codegen-units = 1
+
+[profile.release.package.wasmparser]
+codegen-units = 1
+opt-level = "s"

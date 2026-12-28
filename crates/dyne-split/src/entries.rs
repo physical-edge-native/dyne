@@ -239,6 +239,9 @@ pub fn dense_network_with(widths: &[usize], weight: &dyn Fn(usize, usize, usize)
     CouplingGraph::new(fields, units, couplings)
 }
 
+/// The note by which a plan says that zero weights have no coupling and that its run leaves their terms out.
+pub const PRUNED_NOTE: &str = "weights of exactly zero have no coupling and are not read (prune_zero_weights)";
+
 /// How a dense network's strengths were found, for a plan's `analysis` (REQ-AN-1): the strength is the weight's
 /// magnitude, which is the Jacobian of the row's sum; the activation's slope depends on the input and is not
 /// included, so no representative point is used.
@@ -248,7 +251,7 @@ pub fn dense_network_analysis(options: &DenseOptions) -> Analysis {
         "the activation's slope depends on the state and is not included; no representative point is used".to_string(),
     ];
     notes.push(if options.prune_zero_weights {
-        "weights of exactly zero have no coupling and are not read (prune_zero_weights)".to_string()
+        PRUNED_NOTE.to_string()
     } else {
         "weights of exactly zero keep a coupling of strength 0: the model reads the value".to_string()
     });
