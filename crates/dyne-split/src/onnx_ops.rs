@@ -444,6 +444,14 @@ impl<R: Read + Seek> Reader<R> {
         Ok(buf)
     }
 
+    /// The next `len` bytes. The caller has checked the length against what contains it ([`Reader::len`]).
+    pub(crate) fn bytes(&mut self, len: u64) -> SplitResult<Vec<u8>> {
+        let mut buf = std::vec![0u8; len as usize];
+        self.r.read_exact(&mut buf).map_err(|_| bad(self.pos, "the file ends inside a field"))?;
+        self.pos += len;
+        Ok(buf)
+    }
+
     /// The next field's number and wire type, or `None` at `end`.
     pub(crate) fn tag(&mut self, end: u64) -> SplitResult<Option<(u64, u8)>> {
         if self.pos >= end {
