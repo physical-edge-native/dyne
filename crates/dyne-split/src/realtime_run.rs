@@ -791,6 +791,99 @@ pub fn run_builtin_resending(
     Ok((run, out))
 }
 
+/// The result of [`run_model_realtime`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelRun {
+    /// Every unit's value after the last step.
+    pub values: Vec<f64>,
+    /// The relative L2 difference from the single-device run after the last step, over all units, and the largest
+    /// over the steps.
+    pub final_error: f64,
+    pub worst_error: f64,
+    /// The final values are within the tolerance of the single-device run's.
+    pub within: bool,
+    /// One entry per flow of the table, in the table's order.
+    pub deliveries: Vec<Delivery>,
+}
+
+/// Runs a solver given unit by unit ([`crate::exec::VertexModel`], for one a dense network) in the real-time mode,
+/// split as `table` says: at every step each part computes its units from its own values and the latest values that
+/// have arrived, before anything has arrived from the senders' values at the start (exchanged at set-up). The
+/// single-device run it is compared with takes the same steps with nothing late.
+///
+/// When every message arrives in time this is [`crate::exec::run_table`], bit for bit.
+///
+/// `E_PLAN_INVALID` when a unit reads one of another part that no flow sends; `E_BAD_INPUT` for an arrival before
+/// the send step.
+pub fn run_model_realtime<M: crate::exec::VertexModel>(problem: &crate::Problem, table: &ExchangeTable, model: &M, steps: u64, options: &RealtimeOptions) -> Result<ModelRun, SplitError> {
+    let n = problem.len();
+    let start: Vec<M::State> = (0..n).map(|v| model.init(v)).collect();
+    // what each part holds of the other parts' units
+    let mut held: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
+    for f in &table.flows {
+        for &u in &f.units {
+            held[f.to].insert(u, model.value(u, &start[u]));
+        }
+    }
+    for (v, inputs) in problem.inputs.iter().enumerate() {
+        if let Some(u) = inputs.iter().find(|&&u| table.part[u] != table.part[v] && !held[table.part[v]].contains_key(&u)) {
+            return Err(SplitError::plan_invalid("REQ-EXC-2", "interfaces", format!("unit {v} of part {} reads unit {u} of part {}, which no exchange sends", table.part[v], table.part[*u])));
+        }
+    }
+    let mut deliveries: Vec<Delivery> = table.flows.iter().map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 }).collect();
+    let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
+    let mut stale_run = vec![0u64; table.flows.len()];
+    let (mut split, mut single) = (start.clone(), start);
+    let (mut final_error, mut worst_error) = (0.0, 0.0);
+    let values = |state: &[M::State]| -> Vec<f64> { state.iter().enumerate().map(|(v, s)| model.value(v, s)).collect() };
+    for step in 0..steps {
+        for (i, f) in table.flows.iter().enumerate() {
+            let period = f.period_steps.max(1);
+            if step % period == f.phase_steps {
+                deliveries[i].sent += 1;
+                match (options.arrival)(i, step) {
+                    None => deliveries[i].lost += 1,
+                    Some(at) if at < step => return Err(SplitError::bad_input("arrival", format!("a message sent for step {step} cannot arrive at step {at}"))),
+                    Some(at) => {
+                        deliveries[i].late += u64::from(at > step);
+                        channels[i].pending.push((at, step, f.units.iter().map(|&u| model.value(u, &split[u])).collect()));
+                    }
+                }
+            }
+            channels[i].deliver(step);
+            if let Some((_, payload)) = &channels[i].latest {
+                for (&u, &x) in f.units.iter().zip(payload) {
+                    held[f.to].insert(u, x);
+                }
+            }
+            // the newest message that was due by now, against the newest that is there
+            if step >= f.phase_steps {
+                let due = step - (step - f.phase_steps) % period;
+                if channels[i].latest.as_ref().is_some_and(|(sent, _)| *sent == due) {
+                    stale_run[i] = 0;
+                } else {
+                    deliveries[i].stale_steps += 1;
+                    stale_run[i] += 1;
+                    deliveries[i].longest_stale_run = deliveries[i].longest_stale_run.max(stale_run[i]);
+                }
+            }
+        }
+        let advance = |state: &[M::State], read: &dyn Fn(usize, usize) -> f64| -> Vec<M::State> {
+            (0..n)
+                .map(|v| if (step + 1) % table.interval[v].max(1) == 0 { model.update(v, step, &state[v], &|u| read(v, u)) } else { state[v].clone() })
+                .collect()
+        };
+        let next = advance(&split, &|v, u| if table.part[u] == table.part[v] { model.value(u, &split[u]) } else { held[table.part[v]].get(&u).copied().unwrap_or(f64::NAN) });
+        single = advance(&single, &|_, u| model.value(u, &single[u]));
+        split = next;
+        final_error = relative_l2(&values(&split), &values(&single));
+        if final_error > worst_error || final_error.is_nan() {
+            worst_error = final_error;
+        }
+    }
+    Ok(ModelRun { values: values(&split), final_error, worst_error, within: final_error <= options.tolerance, deliveries })
+}
+
 /// The realtime run of a plan whose graph was given directly, without the model it describes ([`run_graph_realtime`]).
 #[cfg(feature = "std")]
 #[derive(Clone, Debug, PartialEq)]

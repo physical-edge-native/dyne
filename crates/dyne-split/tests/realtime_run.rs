@@ -361,3 +361,42 @@ fn in_time_it_is_the_exact_run_for_every_setting() {
         }
     }
 }
+
+/// A solver given unit by unit in the realtime mode: a message in time gives the exact run's bits at every length, a
+/// lost one leaves the receiver on the value before it, and a table that leaves out a value that is read is refused.
+#[test]
+fn a_model_given_unit_by_unit_runs_in_real_time() {
+    use dyne_split::exec::{run_table, ExchangeTable, VertexModel};
+    use dyne_split::realtime_run::run_model_realtime;
+    // a ring of eight units, each taking half of itself and half of the one before
+    struct Ring;
+    impl VertexModel for Ring {
+        type State = f64;
+        fn init(&self, v: usize) -> f64 {
+            1.0 / (v as f64 + 1.0)
+        }
+        fn value(&self, _: usize, s: &f64) -> f64 {
+            *s
+        }
+        fn update(&self, v: usize, _: u64, own: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
+            0.5 * own + 0.5 * input((v + 7) % 8)
+        }
+    }
+    let problem = dyne_split::Problem { vertices: vec![dyne_split::Vertex { ops: 2.0, memory: 8, out_bytes: 8, raw_owner: None }; 8], inputs: (0..8).map(|v| vec![(v + 7) % 8]).collect(), couplings: Vec::new() };
+    let split = dyne_split::Split { device: (0..8).map(|v| v / 4).collect() };
+    let table = ExchangeTable::from_split(&problem, &split).unwrap();
+    let run = |steps: u64, arrival: &dyn Fn(usize, u64) -> Option<u64>| run_model_realtime(&problem, &table, &Ring, steps, &RealtimeOptions { tolerance: 1e-5, arrival }).unwrap();
+    for steps in [0, 1, 5, 40] {
+        let exact = run_table(&problem, &table, &Ring, steps).unwrap().run.values;
+        let r = run(steps, &|_, s| Some(s));
+        assert!(r.within && r.worst_error == 0.0 && r.values.iter().zip(&exact).all(|(a, b)| a.to_bits() == b.to_bits()), "{steps}");
+    }
+    let r = run(5, &|_, s| (s != 3).then_some(s));
+    assert!(!r.within && r.final_error > 0.0 && r.deliveries.iter().all(|d| (d.sent, d.lost, d.stale_steps) == (5, 1, 1)), "{r:?}");
+    let mut short = table.clone();
+    short.flows.pop();
+    let e = run_model_realtime(&problem, &short, &Ring, 1, &RealtimeOptions { tolerance: 1e-5, arrival: &|_, s| Some(s) }).unwrap_err();
+    assert_eq!(e.code, dyne_split::error::ErrorCode::PlanInvalid);
+    let e = run_model_realtime(&problem, &table, &Ring, 3, &RealtimeOptions { tolerance: 1e-5, arrival: &|_, s| Some(s.saturating_sub(1)) }).unwrap_err();
+    assert_eq!(e.code, dyne_split::error::ErrorCode::BadInput);
+}
