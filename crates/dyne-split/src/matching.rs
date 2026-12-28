@@ -923,6 +923,8 @@ struct Ctx<'a> {
     /// ([`memory::spans`]); one more than the last position. Empty and 0 when nothing is held for a time.
     held_start: Vec<usize>,
     held_span: Vec<Option<(u32, u32)>>,
+    /// `sends_start[u]..sends_start[u + 1]`: unit `u`'s entries in `Demand::sends`; empty without any
+    sends_start: Vec<usize>,
     positions: usize,
     /// a block's memory with all the shared weights it uses: what a device needs that holds only this block
     block_alone: Vec<u64>,
@@ -1196,7 +1198,7 @@ impl<'a> Ctx<'a> {
     fn count_sent(&self, src: usize, ds: usize, dev_of_block: &[usize], seen: &mut [(usize, u64, u64)], exchanged: &mut Exchanged, mem: &mut memory::Memory) {
         let nd = self.supply.devices.len();
         // a unit with a list of what it sends: every entry once to each device with a reader of it
-        let own = if self.demand.sends.is_empty() || seen.is_empty() { &[][..] } else { self.demand.entries(src) };
+        let own = if self.sends_start.is_empty() || seen.is_empty() { &[][..] } else { &self.demand.sends[self.sends_start[src]..self.sends_start[src + 1]] };
         if !own.is_empty() {
             if self.demand.received_in_units {
                 for (dd, b, _) in seen.iter() {
@@ -1210,6 +1212,16 @@ impl<'a> Ctx<'a> {
             let mut passing: Vec<u64> = vec![0; seen.len()];
             let mut to: Vec<usize> = Vec::new(); // the places in `seen` this entry goes to
             for x in own {
+                // one reader only, as every gradient term has: no list is needed
+                if let [(a, b)] = x.readers[..] {
+                    if a == b {
+                        if let Some(k) = seen.iter().position(|y| y.0 == dev_of_block[self.block_of[a]]) {
+                            seen[k].1 += x.bytes;
+                            passing[k] += x.passing;
+                        }
+                        continue;
+                    }
+                }
                 to.clear();
                 for u in x.readers.iter().flat_map(|&(a, b)| a..=b) {
                     let d = dev_of_block[self.block_of[u]];
@@ -2831,6 +2843,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         block_held,
         held_start,
         held_span: memory::spans(demand),
+        sends_start: if demand.sends.is_empty() { Vec::new() } else { (0..=n).map(|u| demand.sends.partition_point(|x| x.src < u)).collect() },
         positions: demand.held.iter().map(|h| h.last as usize + 1).max().unwrap_or(0),
         shared,
         block_pin,
