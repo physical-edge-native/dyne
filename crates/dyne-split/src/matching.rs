@@ -1994,6 +1994,205 @@ fn ctx_limit(ctx: &Ctx) -> u64 {
     ctx.limit.min(40_000_000 / e).max(1)
 }
 
+/// What the halving reads of a [`Ctx`]: only tables, so that several threads can read it.
+struct Halving<'a> {
+    /// what every block weighs ([`Ctx::size`]): its compute, or with `by_count` its number of units
+    block_compute: &'a [u128],
+    blocks: &'a Lists,
+    by_count: bool,
+    near_start: &'a [usize],
+    near: &'a [u32],
+    near_cost: &'a Costs,
+    hops: &'a [u128],
+    place_in_used: &'a [usize],
+    used: usize,
+}
+
+impl<'a> Halving<'a> {
+    fn of(ctx: &'a Ctx) -> Halving<'a> {
+        Halving { block_compute: &ctx.block_compute, blocks: &ctx.blocks, by_count: ctx.by_count.get(), near_start: &ctx.near_start, near: &ctx.near, near_cost: &ctx.near_cost, hops: &ctx.hops, place_in_used: &ctx.place_in_used, used: ctx.used.len() }
+    }
+
+    fn size(&self, b: usize) -> u128 {
+        if self.by_count {
+            self.blocks[b].len() as u128
+        } else {
+            self.block_compute[b]
+        }
+    }
+
+    fn hop(&self, a: usize, b: usize) -> u128 {
+        self.hops[self.place_in_used[a] * self.used + self.place_in_used[b]]
+    }
+
+    /// The cheapest path between two sets of devices.
+    fn reach(&self, x: &[usize], y: &[usize]) -> u128 {
+        let mut best = u128::MAX;
+        for &a in x {
+            let from_a = &self.hops[self.place_in_used[a] * self.used..][..self.used];
+            for &b in y {
+                best = best.min(if a == b { 0 } else { from_a[self.place_in_used[b]] });
+            }
+        }
+        best.min(u128::MAX >> 40)
+    }
+
+    /// How many threads are worth starting for work on `blocks` blocks: one unless it takes much longer than
+    /// starting them.
+    fn threads(&self, blocks: usize) -> usize {
+        if blocks < 20_000 {
+            return 1;
+        }
+        #[cfg(feature = "std")]
+        return std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        #[cfg(not(feature = "std"))]
+        1
+    }
+}
+
+/// Storage of one thread of the halving, kept between tries.
+#[derive(Default)]
+struct Scratch {
+    /// 0: outside the set being halved, 1: left, 2: right
+    side: Vec<u8>,
+    slots: Vec<usize>,
+    /// the lowest cost this thread has found for the set being halved
+    lowest: Option<u128>,
+}
+
+/// `work(scratch, i)` for every `i` below `n`, on `threads` threads, in the order of `i`. A thread takes every
+/// `threads`-th one, in increasing order; what `work` gives must not depend on the others but through
+/// [`Scratch::lowest`], which starts empty.
+fn in_threads<T: Send>(threads: usize, n: usize, work: &(dyn Fn(&mut Scratch, usize) -> T + Sync), scratch: &mut Scratch) -> Vec<T> {
+    #[cfg(feature = "std")]
+    if threads > 1 && n > 1 {
+        let k = threads.min(n);
+        let mut parts: Vec<alloc::vec::IntoIter<T>> = std::thread::scope(|s| {
+            let started: Vec<_> = (0..k)
+                .map(|t| {
+                    s.spawn(move || {
+                        let mut own = Scratch::default();
+                        (t..n).step_by(k).map(|i| work(&mut own, i)).collect::<Vec<T>>()
+                    })
+                })
+                .collect();
+            started.into_iter().map(|h| h.join().expect("the halving does not panic").into_iter()).collect()
+        });
+        return (0..n).map(|i| parts[i % k].next().expect("one for every i")).collect();
+    }
+    let _ = threads;
+    scratch.lowest = None;
+    (0..n).map(|i| work(scratch, i)).collect()
+}
+
+/// A set of blocks to be halved, with the two halves of its devices.
+struct Halved<'a> {
+    set: &'a [usize],
+    left: &'a [usize],
+    right: &'a [usize],
+    /// the halves' shares, the set's weight, and the cheapest path between the halves
+    sl: u128,
+    sr: u128,
+    total: u128,
+    between: u128,
+    /// the devices of every group of blocks, and every block's group
+    groups: &'a [Vec<usize>],
+    group_of: &'a [usize],
+}
+
+impl Halved<'_> {
+    /// The cheaper way round of cutting the set along the order in which block `b` has place `p[b]`: what then has to
+    /// travel, and the two halves. `None` when no way is cheaper than what this thread found before.
+    fn along(&self, ctx: &Halving, p: &[usize], scratch: &mut Scratch) -> Option<(u128, Vec<usize>, Vec<usize>)> {
+        let nb = ctx.block_compute.len();
+        let (set, left, right) = (self.set, self.left, self.right);
+        let Scratch { side, slots, lowest } = scratch;
+        side.resize(nb, 0);
+        // the cheapest path from each half to every outside group, worked out when first needed
+        let mut to_group: Vec<[Option<u128>; 2]> = vec![[None; 2]; self.groups.len()];
+        let mut best: Option<(u128, Vec<usize>, Vec<usize>)> = None;
+        // the set along this order: by its positions, or for a large part of all groups by going through
+        // the order itself
+        let mut sorted: Vec<usize>;
+        if set.len() * 8 >= nb {
+            slots.clear();
+            slots.resize(nb, usize::MAX);
+            for &b in set {
+                slots[p[b]] = b;
+            }
+            sorted = slots.iter().copied().filter(|&b| b != usize::MAX).collect();
+        } else {
+            sorted = set.to_vec();
+            sorted.sort_unstable_by_key(|&b| p[b]);
+        }
+        for backwards in [false, true] {
+            if backwards {
+                sorted.reverse();
+            }
+            // the prefix whose compute is nearest the left half's share
+            let mut acc = 0u128;
+            let mut cut = 0;
+            while cut < sorted.len() {
+                let c = ctx.size(sorted[cut]);
+                if (2 * acc + c) * (self.sl + self.sr) > 2 * self.total * self.sl {
+                    break;
+                }
+                acc += c;
+                cut += 1;
+            }
+            let cut = cut.clamp(left.len(), sorted.len() - right.len());
+            let (l, r) = sorted.split_at(cut);
+            for &b in l {
+                side[b] = 1;
+            }
+            for &b in r {
+                side[b] = 2;
+            }
+            let mut cost = 0u128;
+            // (counted from both ends when the edges go both ways, which is the same for every choice)
+            for &b in set {
+                let own = side[b];
+                let range = ctx.near_start[b]..ctx.near_start[b + 1];
+                let mut toward = |g: usize| *to_group[g][own as usize - 1].get_or_insert_with(|| ctx.reach(if own == 1 { left } else { right }, &self.groups[g]));
+                if ctx.near_cost.each.is_empty() {
+                    // all alike: count the neighbours on the other side; those outside one by one
+                    let mut across = 0u128;
+                    for &ob in &ctx.near[range] {
+                        let x = side[ob as usize];
+                        if x == 0 {
+                            cost = cost.saturating_add(ctx.near_cost.same.saturating_mul(toward(self.group_of[ob as usize])));
+                        } else {
+                            across += (x != own) as u128;
+                        }
+                    }
+                    cost = cost.saturating_add((across * ctx.near_cost.same).saturating_mul(self.between));
+                } else {
+                    for (&ob, &amount) in ctx.near[range.clone()].iter().zip(&ctx.near_cost.each[range]) {
+                        let per_byte = match side[ob as usize] {
+                            0 => toward(self.group_of[ob as usize]),
+                            x if x != own => self.between,
+                            _ => continue,
+                        };
+                        cost = cost.saturating_add(amount.saturating_mul(per_byte));
+                    }
+                }
+                // no better than the best way so far: the rest cannot make it better
+                if lowest.is_some_and(|c| cost >= c) {
+                    break;
+                }
+            }
+            for &b in set {
+                side[b] = 0;
+            }
+            if lowest.is_none_or(|c| cost < c) {
+                *lowest = Some(cost);
+                best = Some((cost, l.to_vec(), r.to_vec()));
+            }
+        }
+        best
+    }
+}
+
 /// Recursive halving of the device chain and of the blocks (see the module documentation).
 ///
 /// At each level the chain of devices is cut where the path between neighbours is the most expensive (nearest the
@@ -2003,31 +2202,18 @@ fn ctx_limit(ctx: &Ctx) -> u64 {
 /// devices, plus the bytes between each half and the blocks outside times the cheapest path to those blocks'
 /// devices. So a half goes next to the blocks whose devices it reaches cheaply. `only` restricts the choice to
 /// one order.
-fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only: Option<usize>, later: bool, tied: &mut bool) -> Option<Vec<usize>> {
-    let nb = ctx.blocks.len();
+fn bisect(ctx: &Halving, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only: Option<usize>, later: bool, tied: &mut bool) -> Option<Vec<usize>> {
+    let nb = ctx.block_compute.len();
     if chain.len() > nb {
         return None;
     }
     let mut assign = vec![usize::MAX; nb];
-    // the cheapest path between two sets of devices
-    let reach = |x: &[usize], y: &[usize]| -> u128 {
-        let mut best = u128::MAX;
-        for &a in x {
-            let from_a = &ctx.hops[ctx.place_in_used[a] * ctx.used.len()..][..ctx.used.len()];
-            for &b in y {
-                best = best.min(if a == b { 0 } else { from_a[ctx.place_in_used[b]] });
-            }
-        }
-        best.min(u128::MAX >> 40)
-    };
     // the devices every block may still go to: groups[group_of[b]]
     let mut groups: Vec<Vec<usize>> = vec![chain.to_vec()];
     let mut group_of = vec![0usize; nb];
-    // 0: outside the set being halved, 1: left, 2: right
-    let mut side = vec![0u8; nb];
     // every set is kept sorted along the order it was last cut by; the first one along the first order
     let mut stack: Vec<(Vec<usize>, usize)> = vec![((0..nb).collect(), 0)];
-    let mut slots: Vec<usize> = Vec::new();
+    let mut scratch = Scratch::default();
     while let Some((set, gid)) = stack.pop() {
         let devs = groups[gid].clone();
         if devs.len() == 1 {
@@ -2052,92 +2238,12 @@ fn bisect(ctx: &Ctx, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], only:
         let speed = |ds: &[usize]| -> u128 { ds.iter().map(|&d| weight[d]).sum() };
         let (sl, sr) = (speed(left), speed(right));
         let total: u128 = set.iter().map(|&b| ctx.size(b)).sum::<u128>().max(1);
-        let between = reach(left, right);
-        // the cheapest path from each half to every outside group, worked out when first needed
-        let mut to_group: Vec<[Option<u128>; 2]> = vec![[None; 2]; groups.len()];
-        let mut best: Option<(u128, Vec<usize>, Vec<usize>)> = None;
-        for (oi, p) in pos.iter().enumerate() {
-            if only.is_some_and(|o| o != oi) {
-                continue;
-            }
-            // the set along this order: by its positions, or for a large part of all groups by going through
-            // the order itself
-            let mut sorted: Vec<usize>;
-            if set.len() * 8 >= nb {
-                slots.clear();
-                slots.resize(nb, usize::MAX);
-                for &b in &set {
-                    slots[p[b]] = b;
-                }
-                sorted = slots.iter().copied().filter(|&b| b != usize::MAX).collect();
-            } else {
-                sorted = set.clone();
-                sorted.sort_unstable_by_key(|&b| p[b]);
-            }
-            for backwards in [false, true] {
-                if backwards {
-                    sorted.reverse();
-                }
-                // the prefix whose compute is nearest the left half's share
-                let mut acc = 0u128;
-                let mut cut = 0;
-                while cut < sorted.len() {
-                    let c = ctx.size(sorted[cut]);
-                    if (2 * acc + c) * (sl + sr) > 2 * total * sl {
-                        break;
-                    }
-                    acc += c;
-                    cut += 1;
-                }
-                let cut = cut.clamp(left.len(), sorted.len() - right.len());
-                let (l, r) = sorted.split_at(cut);
-                for &b in l {
-                    side[b] = 1;
-                }
-                for &b in r {
-                    side[b] = 2;
-                }
-                let mut cost = 0u128;
-                // (counted from both ends when the edges go both ways, which is the same for every choice)
-                for &b in &set {
-                    let own = side[b];
-                    let range = ctx.near_start[b]..ctx.near_start[b + 1];
-                    let mut toward = |g: usize| *to_group[g][own as usize - 1].get_or_insert_with(|| reach(if own == 1 { left } else { right }, &groups[g]));
-                    if ctx.near_cost.each.is_empty() {
-                        // all alike: count the neighbours on the other side; those outside one by one
-                        let mut across = 0u128;
-                        for &ob in &ctx.near[range] {
-                            let x = side[ob as usize];
-                            if x == 0 {
-                                cost = cost.saturating_add(ctx.near_cost.same.saturating_mul(toward(group_of[ob as usize])));
-                            } else {
-                                across += (x != own) as u128;
-                            }
-                        }
-                        cost = cost.saturating_add((across * ctx.near_cost.same).saturating_mul(between));
-                    } else {
-                        for (&ob, &amount) in ctx.near[range.clone()].iter().zip(&ctx.near_cost.each[range]) {
-                            let per_byte = match side[ob as usize] {
-                                0 => toward(group_of[ob as usize]),
-                                x if x != own => between,
-                                _ => continue,
-                            };
-                            cost = cost.saturating_add(amount.saturating_mul(per_byte));
-                        }
-                    }
-                    // no better than the best way so far: the rest cannot make it better
-                    if best.as_ref().is_some_and(|(c, _, _)| cost >= *c) {
-                        break;
-                    }
-                }
-                for &b in &set {
-                    side[b] = 0;
-                }
-                if best.as_ref().is_none_or(|(c, _, _)| cost < *c) {
-                    best = Some((cost, l.to_vec(), r.to_vec()));
-                }
-            }
-        }
+        let between = ctx.reach(left, right);
+        let halved = Halved { set: &set, left, right, sl, sr, total, between, groups: &groups, group_of: &group_of };
+        let tries: Vec<usize> = (0..pos.len()).filter(|&oi| only.is_none_or(|o| o == oi)).collect();
+        let best = in_threads(ctx.threads(set.len()), tries.len(), &|scratch: &mut Scratch, i| halved.along(ctx, &pos[tries[i]], scratch), &mut scratch);
+        // the first of the cheapest, in the order of the tries
+        let best = best.into_iter().flatten().reduce(|x, y| if y.0 < x.0 { y } else { x });
         let (_, l, r) = best?;
         let (gl, gr) = (groups.len(), groups.len() + 1);
         groups.push(left.to_vec());
@@ -2903,14 +3009,22 @@ fn build_by_orders(ctx: &Ctx, orders: &[(String, Vec<usize>)], first: usize, cha
         }
         for (dname, devs) in &dev_orders {
             // halving along the order with the fewest bytes across at each level, and along each order alone
-            for only in core::iter::once(None).chain((first..orders.len()).map(Some)) {
+            let tables = Halving::of(ctx);
+            let halve = |only: Option<usize>| -> Vec<(bool, Option<Vec<usize>>)> {
                 let mut tied = false;
-                for later in [false, true] {
-                    if later && !tied {
-                        // there were no equal places to choose between: the same halving again
-                        continue;
-                    }
-                    if let Some(mut a) = bisect(ctx, &pos, devs, weight, only, later, &mut tied) {
+                let mut found = vec![(false, bisect(&tables, &pos, devs, weight, only, false, &mut tied))];
+                // without equal places to choose between it would be the same halving again
+                if tied {
+                    found.push((true, bisect(&tables, &pos, devs, weight, only, true, &mut tied)));
+                }
+                found
+            };
+            // the first uses the threads itself, the others are one order each
+            let all = halve(None);
+            let alone = in_threads(tables.threads(nb), orders.len() - first, &|_, i| halve(Some(first + i)), &mut Scratch::default());
+            for (only, found) in core::iter::once(None).chain((first..orders.len()).map(Some)).zip(core::iter::once(all).chain(alone)) {
+                for (later, a) in found {
+                    if let Some(mut a) = a {
                         ctx.repair(&mut a);
                         if pinned_ok(&a) {
                             if let Some(o) = ctx.key_once(&a) {
