@@ -82,3 +82,24 @@ fn a_shared_kernel_is_kept_with_gradient_and_state_by_every_part_that_reads_it()
     assert_eq!(training_memory(&g, Optimizer::Adam).total(), 16 * 4 + 7 * 16);
     assert_eq!(t.part_memory(&[0, 0, 1, 1, 0, 1, 1], 2), [3 * 16 + 64, 4 * 16 + 64]);
 }
+
+#[test]
+fn the_graph_carries_the_shared_kernels_for_inference_and_for_training() {
+    let g = small_network();
+    let c = coupling_graph(&g, &Options::new(hz())).unwrap();
+    // the first kernel (36 numbers of 4 bytes) and its bias are read by units 64..=319, the second by 320..=575
+    let of = |c: &dyne_split::opcoupling::OpCoupling| {
+        let mut v: Vec<(u64, Vec<(u64, u64)>)> = c.graph.shared().iter().map(|w| (w.bytes, w.units.clone())).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(of(&c), [(16, vec![(64, 319)]), (16, vec![(320, 575)]), (144, vec![(64, 319)]), (576, vec![(320, 575)])]);
+    // in training each with its gradient and Adam's two values
+    let t = training_coupling(&g, &Options::new(hz()), Optimizer::Adam).unwrap();
+    assert_eq!(of(&t), [(64, vec![(64, 319)]), (64, vec![(320, 575)]), (576, vec![(64, 319)]), (2304, vec![(320, 575)])]);
+    // the graph with one unit per point carries them too, and they are part of its text and hash
+    let p = dyne_split::opcoupling::point_graph(&g, hz()).unwrap();
+    assert_eq!(p, c.graph);
+    assert_eq!(dyne_split::dcg::from_text(&dyne_split::dcg::to_text(&p)).unwrap(), p);
+    assert_ne!(dyne_split::dcg::sha256_hex(&p), dyne_split::dcg::sha256_hex(&p.clone().with_shared(Vec::new()).unwrap()));
+}
