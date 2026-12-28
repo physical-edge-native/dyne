@@ -249,8 +249,11 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
     assert_eq!(sent, c.planned);
     assert!(sent.between.keys().all(|&(a, b)| c.plan.interfaces.iter().any(|i| (i.a, i.b) == (a.min(b), a.max(b)))));
     let t = c.plan.traffic.per_inference.unwrap();
-    // the 18 vertices' values up and the 18 sums down, in each of the 3 rounds
-    assert_eq!((t.summary, t.correction), (3 * 18 * WIDTH as u64 * 4, 3 * 18 * WIDTH as u64 * 4));
+    // the values up and the sums down of the coarse vertices that are not on the global model's device, in each of
+    // the 3 rounds
+    let away = (0..18).filter(|&v| c.plan.parts[c.part_of_place[v]].device != global.device).count() as u64;
+    assert!(away > 0);
+    assert_eq!((t.summary, t.correction), (3 * away * WIDTH as u64 * 4, 3 * away * WIDTH as u64 * 4));
     assert_eq!(t.interface, 4 * sent.between.values().sum::<u64>());
     // the same division gives the same bits; without the corrections the output is another one
     assert_eq!(c.run(&[block(&x)], Options::default()).unwrap().0, got);
@@ -364,6 +367,13 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     }
     let printed = dyne_split::commands::main(&["run", &s(&out), "--inputs", &s(&dir.join("sets")), "--outputs", &s(&dir.join("res"))].map(str::to_string)).unwrap();
     assert!(printed.contains("2 inferences"), "{printed}");
+    // the traffic of two inferences, per second, is that of one: the plan's, on both device maps
+    for d in [&out, &in_row] {
+        let two = dyne_split::commands::RunSettings { inputs: Some(dir.join("sets")), ..Default::default() };
+        let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(d.join("plan.json")).unwrap()).unwrap();
+        common::assert_traffic_as_planned(&plan, &dyne_split::commands::run(d, &two).unwrap());
+        assert!(!plan.traffic.total.summary.is_zero());
+    }
     assert_eq!(std::fs::read(dir.join("res/10/output_0.pb")).unwrap(), std::fs::read(dir.join("output_0.pb")).unwrap());
     // the parts compute with the model's own weights: there is nothing to put another solver for
     for option in [["--solver", "heat.toml"], ["--solver", "net.dynm"], ["--artifact", "part.json"]] {

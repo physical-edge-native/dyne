@@ -493,7 +493,8 @@ pub struct Traffic {
     pub per_inference: Option<PerInference>,
 }
 
-/// The bytes sent in one inference: between small models, to the global model and back from it.
+/// The bytes sent in one inference: between small models, to the global model and back from it. The part on the global
+/// model's own device exchanges with it without a network and does not count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PerInference {
     pub interface: u64,
