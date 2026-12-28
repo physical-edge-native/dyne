@@ -545,6 +545,9 @@ fn input(dir: &Path, loaded: &Loaded, settings: &RunSettings) -> SplitResult<(Ve
 /// `dyne run out/` for the output of a conversion; `None` for any other directory. The caller fills
 /// [`RunReport::traffic`].
 pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<Option<RunReport>> {
+    if crate::sn::inherit::is_inherited(dir) {
+        return crate::sn::inherit::run_dir(dir, settings).map(Some);
+    }
     if !is_converted(dir) {
         return Ok(None);
     }

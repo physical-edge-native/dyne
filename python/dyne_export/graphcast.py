@@ -23,6 +23,9 @@ positions on the unit sphere and the directed edges of the merged mesh). Outside
 the feature tensor, the normalisation of inputs, undoing it and adding the predicted difference to the last
 state, and the loop over forecast steps (the repetition).
 
+For the whole model `places.txt` holds the positions of all grid points and then of all mesh vertices: what Dyne's
+conversion with inherited weights needs besides the graph (`--places-file`).
+
 `--part processor` exports the message passing on the mesh alone (`_run_mesh_gnn`):
 
     mesh_nodes_in (mesh vertices, 1, latent values) -> mesh_nodes_out (mesh vertices, 1, latent values)
@@ -119,6 +122,24 @@ def write_mesh_places(meshes, path):
         for s, r in zip(senders.tolist(), receivers.tolist()):
             f.write(f'edge {s} {r}\n')
     return len(merged.vertices), len(senders)
+
+
+def grid_positions(latitudes, longitudes):
+    """The grid points on the unit sphere in the axes of the mesh, latitude by latitude as the model numbers them
+    (degrees in, rows of x, y, z out)."""
+    import numpy as np
+
+    lat, lon = np.deg2rad(np.asarray(latitudes, dtype=np.float64)), np.deg2rad(np.asarray(longitudes, dtype=np.float64))
+    lat, lon = (v.ravel() for v in np.meshgrid(lat, lon, indexing='ij'))
+    return np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], axis=1)
+
+
+def write_all_places(grid, mesh, path):
+    """Writes the positions of the grid points and then of the mesh vertices, one line `place <number> <x> <y> <z>`
+    each: the places of the whole model, set after set as its graph names them. No edges: they are in the graph."""
+    with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        for k, (x, y, z) in enumerate([*grid.tolist(), *mesh.tolist()]):
+            f.write(f'place {k} {x!r} {y!r} {z!r}\n')
 
 
 def main():
@@ -220,6 +241,9 @@ def main():
     shutil.rmtree(raw_dir)
     # the mesh the message passing runs on, as places and edges (no weights in it)
     vertices, edges = write_mesh_places(icosahedral_mesh.get_hierarchy_of_triangular_meshes_for_sphere(splits=model_config.mesh_size), os.path.join(a.out, 'mesh_places.txt'))
+    if a.part == 'all':
+        mesh = icosahedral_mesh.get_hierarchy_of_triangular_meshes_for_sphere(splits=model_config.mesh_size)[-1].vertices
+        write_all_places(grid_positions(example.lat.values, example.lon.values), mesh, os.path.join(a.out, 'places.txt'))
     # step 4: the check against JAX and the record
     parameters = int(sum(v.size for m in params.values() for v in m.values()))
     record = common.check_and_record(

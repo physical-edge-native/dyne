@@ -118,6 +118,8 @@ fn the_summaries_of_a_global_component_are_sent_and_counted() {
     let p = made(true);
     let g = p.plan.global.as_ref().expect("the graph names its global component");
     assert_eq!(g.units, [(13, 14)]);
+    // the global units are updated ten times a second, the fastest parts' a hundred times: one round every ten steps
+    assert_eq!(g.period_steps, 10);
     let table = p.plan.exchange_table(&p.demand).unwrap();
     let whole = whole_period_of(&p.plan, &table).unwrap();
     let steps = 6 * whole;
