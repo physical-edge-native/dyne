@@ -930,9 +930,11 @@ fn places_that_need_small_steps_get_them_in_the_run() {
     let values: Vec<f64> = between(&json, "\"values\":[", "]").split(',').map(|x| x.parse().unwrap()).collect();
     assert!((values.iter().sum::<f64>() - 8.0).abs() < 1e-12, "{values:?}");
     assert!(values.iter().all(|v| (0.0..=1.0).contains(v)), "{values:?}");
-    // the runs that take whole steps only refuse the problem instead of running it unstably
+    // the self-healing run takes the small steps too (with a lost device: tests/heal_command.rs)
     std::fs::write(dir.join("runtime.yaml"), "version: 1\n").unwrap();
-    fails(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml"))], "E_MODE_UNSUPPORTED");
+    let healing = ok(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml"))]);
+    let hash = |t: &str| between(t, "sha256 of the final values ", "\n").to_string();
+    assert_eq!(hash(&healing), hash(&printed));
     // without the permission the problem is not split at all
     let plain = dir.join("plain.toml");
     std::fs::write(&plain, text.replace("local_time_steps = true\n", "")).unwrap();

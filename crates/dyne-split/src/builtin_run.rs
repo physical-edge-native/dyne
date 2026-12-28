@@ -219,15 +219,11 @@ pub(crate) fn face_coefficients(kind: &str, inst: &ProblemInstance, grid: &Grid<
 /// with a period other than 1; `E_PLAN_INVALID` when a part needs a value the table does not deliver.
 ///
 /// Heat on an instance with local time steps goes to [`crate::multirate_run`] when places need small steps (then
-/// [`BuiltinRun::flux`] is empty); so does [`run_builtin_single`]. The other equations refuse such an instance, and
-/// so does [`run_builtin_from`]: a run in pieces with small steps has not been checked with saves and changes of plan.
+/// [`BuiltinRun::flux`] is empty); so do [`run_builtin_from`] and [`run_builtin_single`]. The other equations refuse
+/// such an instance.
 pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
-    if kind == "heat" && instance.local_time_steps {
-        // places that need small steps of their own: the run that takes them
-        if crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?.max_substeps > 1 {
-            let run = crate::multirate_run::run_heat_multirate(instance, initial, table, steps)?;
-            return Ok(BuiltinRun { states: run.states, flux: Vec::new(), measured: run.measured });
-        }
+    if let Some(run) = with_small_steps(kind, instance, initial, table, steps)? {
+        return Ok(run);
     }
     run_started(kind, instance, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps)
 }
@@ -264,6 +260,20 @@ impl BuiltinState {
     }
 }
 
+/// The run of a heat problem in which places need small steps of their own ([`crate::multirate_run`]); `None` for a
+/// problem that has none. The small steps begin and end inside one step, so the values after a step are all that a
+/// later step needs, as without them.
+fn with_small_steps(kind: &str, instance: &ProblemInstance, values: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<Option<BuiltinRun>, SplitError> {
+    if kind != "heat" || !instance.local_time_steps {
+        return Ok(None);
+    }
+    if crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?.max_substeps == 1 {
+        return Ok(None);
+    }
+    let run = crate::multirate_run::run_heat_multirate(instance, values, table, steps)?;
+    Ok(Some(BuiltinRun { states: run.states, flux: Vec::new(), measured: run.measured }))
+}
+
 /// [`run_builtin`] continued: runs the steps `state.step .. state.step + steps` from `state`, under `table` (which
 /// may be another table than the one the earlier steps ran under), and returns the run and the state after it.
 /// The steps' numbers in the flux records go on from `state.step`.
@@ -273,7 +283,10 @@ pub fn run_builtin_from(kind: &str, instance: &ProblemInstance, state: &BuiltinS
         return Err(SplitError::bad_input("state.previous", "wave and vibration need the values one step earlier"));
     }
     let start = Start { values: &state.values, previous: if leapfrog { Some(&state.previous) } else { None }, first_step: state.step, populations: kind == "lbm" };
-    let run = run_started(kind, instance, &start, table, steps)?;
+    let run = match with_small_steps(kind, instance, &state.values, table, steps)? {
+        Some(run) => run,
+        None => run_started(kind, instance, &start, table, steps)?,
+    };
     let n = run.states.len();
     let next = BuiltinState {
         step: state.step + steps,

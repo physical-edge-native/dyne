@@ -433,3 +433,53 @@ fn a_runtime_setting_without_effect_is_refused_by_name() {
     assert!(whole.contains("equal to one device bit for bit: yes"), "{whole}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Heat in which some places take small steps of their own: whichever device is lost, the one with those places too,
+/// and given back later, every step has the bits of the undisturbed run.
+#[test]
+fn a_device_lost_and_given_back_under_local_time_steps() {
+    let dir = scratch("small-steps");
+    // six places conduct 15 times better: three small steps there
+    let alpha: Vec<&str> = (0..24).map(|p| if (9..15).contains(&p) { "1.5" } else { "0.1" }).collect();
+    let problem = format!("[problem]\nkind = \"heat\"\ngrid = [24]\nspacing = 1\ndt = 1\nsteps = 60\nlocal_time_steps = true\n\n[coefficients]\nalpha = {{ values = [{}] }}\n", alpha.join(", "));
+    std::fs::write(dir.join("rod.toml"), problem).unwrap();
+    std::fs::write(dir.join("device.yaml"), MAP).unwrap();
+    let field = |json: &str, key: &str| json.split(&format!("\"{key}\":[")).nth(1).unwrap().split(']').next().unwrap().to_string();
+    let part_with_small_steps = |plan: &str| {
+        let at = plan.find("\"substeps\":3").expect("a part takes small steps");
+        let before = &plan[..at];
+        before[before.rfind("\"device\":\"").unwrap() + 10..].chars().next().unwrap()
+    };
+    let mut undisturbed: Option<String> = None;
+    let mut fast_lost = false;
+    for lost in ['a', 'b', 'c'] {
+        let out = dir.join(format!("out-{lost}"));
+        ok(&["partition", s(&dir.join("rod.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&out), "--checkpoint-interval", "8"]);
+        let holder = part_with_small_steps(read(&out.join("plan.json")).split("\"parts\":").nth(1).unwrap());
+        fast_lost |= holder == lost;
+        std::fs::write(dir.join("none.yaml"), "version: 1\n").unwrap();
+        let calm = ok(&["run", s(&out), "--runtime", s(&dir.join("none.yaml")), "--stats", s(&dir.join("calm.json"))]);
+        let calm_steps = field(&read(&dir.join("calm.json")), "step_sha256");
+        assert_eq!(calm_steps.split(',').count(), 60);
+        // the same whatever the output directory, and as the plain run ends
+        assert_eq!(*undisturbed.get_or_insert(calm_steps.clone()), calm_steps);
+        let plain = ok(&["run", s(&out), "--verify-single"]);
+        let hash = |t: &str| t.lines().find(|l| l.contains("sha256 of the final values")).unwrap().rsplit(' ').next().unwrap().to_string();
+        assert_eq!(hash(&plain), hash(&calm));
+        std::fs::write(dir.join("events.yaml"), format!("events:\n  - {{step: 20, stop_device: {lost}}}\n  - {{step: 35, start_device: {lost}}}\n")).unwrap();
+        let ran = ok(&["run", s(&out), "--runtime", s(&dir.join("events.yaml")), "--stats", s(&dir.join("stats.json")), "--record", s(&dir.join("rec")), "--verify-single"]);
+        assert!(ran.contains("equal to one device bit for bit: yes"), "{ran}");
+        let stats = read(&dir.join("stats.json"));
+        assert_eq!(field(&stats, "step_sha256"), calm_steps, "device {lost}");
+        // it did go back to a save and put another plan in place, and the device did return
+        assert!(stats.contains("\"to_step\":16}") && stats.contains("\"cause\":\"device_lost\""), "{stats}");
+        let returned = stats.split("\"cause\":\"device_returned\"").nth(1).unwrap_or_else(|| panic!("{stats}"));
+        assert!(returned.contains("\"changed\":true") && returned.contains("\"devices\":[\"a\",\"b\",\"c\"]"), "{stats}");
+        assert!(read(&out.join(format!("fallback/without-{lost}.json"))).contains("\"substeps\":3"));
+        let largest = field(&stats, "step_max");
+        assert!(largest.split(',').all(|x| (0.0..=1.0).contains(&x.parse::<f64>().unwrap())), "{largest}");
+        assert!(ok(&["replay", s(&dir.join("rec"))]).contains("\"first_difference\":null"));
+    }
+    assert!(fast_lost, "the device with the small steps was lost once");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

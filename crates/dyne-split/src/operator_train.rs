@@ -137,6 +137,21 @@ fn digest(tensors: &[Tensor]) -> String {
     crate::sha256::sha256_hex(&bytes)
 }
 
+/// The batch the input shapes of a model of operators hold: the first length of its first input.
+pub(crate) fn batch_of(graph: &OpGraph) -> u64 {
+    graph.inputs.first().and_then(|&v| graph.values[v].dims.first()).copied().unwrap_or(1) as u64
+}
+
+/// The batch of a model of operators is in its input shapes ([`batch_of`]), so `batch` (the setting; 1 when it is
+/// not given) must be 1 or that length: `E_BAD_INPUT` otherwise.
+pub(crate) fn check_batch(graph: &OpGraph, batch: u64) -> Result<(), SplitError> {
+    let first = batch_of(graph);
+    if batch != 1 && batch != first {
+        return Err(SplitError::bad_input("--batch", format!("the model's input shape holds a batch of {first}, not {batch}; give another shape with --input-shape")));
+    }
+    Ok(())
+}
+
 /// `dyne train` for `input`, a model of operators ([`Input::Operators`]): the split for training and `run.steps`
 /// steps on it. The report is the one of [`crate::commands::train`]; with `run.verify_single` every step is also
 /// taken on one device from the same parameters and state (`bit_exact`: the same bits of loss, gradients,
@@ -157,11 +172,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     if run.steps == 0 {
         return Err(SplitError::bad_input("--steps", "at least one step"));
     }
-    // the shapes of the model fix the batch
-    let first = graph.inputs.first().and_then(|&v| graph.values[v].dims.first()).copied().unwrap_or(1) as u64;
-    if settings.batch != 1 && settings.batch != first {
-        return Err(SplitError::bad_input("--batch", format!("the model's input shape holds a batch of {first}, not {}; give another shape with --input-shape", settings.batch)));
-    }
+    check_batch(graph, settings.batch)?;
     let guarantee = TrainGuarantee::from_name(settings.train_guarantee.as_deref().unwrap_or("bit_exact")).ok_or_else(|| SplitError::bad_input("--train-guarantee", "bit_exact or deterministic"))?;
     let optimizer = [("sgd", Optimizer::Sgd), ("momentum", Optimizer::Momentum), ("adam", Optimizer::Adam)]
         .into_iter()
@@ -173,7 +184,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let part = crate::commands::part_of_points(&partitioned)?;
     let inputs: Vec<Tensor> = graph.inputs.iter().enumerate().map(|(k, &v)| drawn(graph, v, run.input_seed.wrapping_add(k as u64))).collect();
     let targets: Vec<Tensor> = graph.outputs.iter().enumerate().map(|(k, &v)| drawn(graph, v, run.target_seed.wrapping_add(k as u64))).collect();
-    let (rate, hyper) = (run.rate.to_f64(), Hyper::default());
+    let (rate, hyper, first) = (run.rate.to_f64(), Hyper::default(), batch_of(graph));
 
     let mut text = format!(
         "training: {} steps of {} on the batch of {first} the model's input shape holds (inputs of seed {}, targets of seed {}), rate {}, guarantee {}\n",
