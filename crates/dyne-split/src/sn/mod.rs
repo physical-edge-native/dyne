@@ -39,6 +39,7 @@ pub mod check;
 pub mod command;
 pub mod data;
 pub mod direct;
+pub mod expected;
 pub mod inherit;
 pub mod kept;
 pub mod live;
@@ -1142,7 +1143,8 @@ impl Converted {
         let shared = w.get("shared").and_then(|v| v.as_bool()).ok_or_else(|| wrong("weights.shared"))?;
         let coupling = crate::dcg::read_file(&dir.join("graph.dcg"))?;
         let resource_yaml = read("resource.yaml")?;
-        let resource = Resource::parse(&resource_yaml)?;
+        // the devices the neighbours were decided for: resource.yaml may have been changed by observation since
+        let resource = if dir.join("device.yaml").exists() { crate::device_map::DeviceMapInput::from_yaml(&read("device.yaml")?)?.resource()? } else { Resource::parse(&resource_yaml)? };
         // one model again: every place's weights from the part that has them
         let mut model = loaded.parts[0].clone();
         for part in &loaded.parts {
@@ -1185,7 +1187,7 @@ impl Converted {
         }
         let summary_limit = model.summary.dim();
         let settings = Settings {
-            halo: plan.interfaces.first().map_or(1, |i| i.exchange.halo_width),
+            halo: loaded.halo,
             rate_hz: coupling.units().iter().map(|u| u.rate_hz).max().unwrap_or(Rational::ONE),
             summary_dim: summary_limit,
             seed: equivalence.seed,
@@ -1408,7 +1410,7 @@ impl Converted {
         .text();
         neighbors.push('\n');
         self.artifacts.push(("neighbors.json".to_string(), neighbors));
-        self.artifacts.push((run::LAYOUT.to_string(), run::layout_text(&self.model, &self.arrangement)));
+        self.artifacts.push((run::LAYOUT.to_string(), run::layout_text(&self.model, &self.arrangement, halo)));
         // the guarantees
         self.plan.guarantees.equivalence = "task_metric".to_string();
         self.plan.guarantees.equivalence_reference = None;
@@ -1465,7 +1467,7 @@ impl Converted {
         self.model.neighbors = self.decided.place.clone();
         self.resource_yaml = resource.to_yaml();
         let supply = crate::matching::Supply::from_device_graph(&resource.graph());
-        let halo = self.plan.interfaces.first().map_or(1, |i| i.exchange.halo_width);
+        let halo = self.settings.halo;
         let rate = self.settings.rate_hz;
         self.plan.input.devices_sha256 = resource.sha256();
         self.rebuild(resource, &supply, halo, rate, false)?;
