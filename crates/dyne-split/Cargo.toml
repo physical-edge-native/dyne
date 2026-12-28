@@ -9,7 +9,7 @@ description = "Dyne's common form of splitting: a problem graph, the devices at 
 [features]
 # the executor with one thread per device (src/threads.rs); off for microcontrollers
 default = ["std"]
-std = ["dep:mlp-core", "dep:dyne-core", "dep:wasmi"]
+std = ["dep:mlp-core", "dep:dyne-core", "dep:dyne-wire", "dep:wasmi"]
 # running the parts of a model that have no implementation of Dyne's own with ONNX Runtime (src/fallback_ort.rs).
 # Off by default. It links nothing: the runner calls a Python that has the onnx and onnxruntime packages.
 onnxruntime = ["std"]
@@ -20,7 +20,7 @@ libm = "0.2"
 # the lattice Boltzmann collision (no_std, arithmetic only), for running the built-in airflow solver (src/builtin_run.rs)
 flow3d-core = { path = "../flow3d-core" }
 # the configuration keys of split-actor (abi::split), for the boards' configurations (src/board.rs)
-dyne-wire = { path = "../dyne-wire" }
+dyne-wire = { path = "../dyne-wire", optional = true }
 # mlp-core's network, for the boards' network configurations and their expected values (src/board.rs; std only)
 mlp-core = { path = "../mlp-core", optional = true }
 # dyne-core's virtual network (loss, delay, partitions), for running a split over it (src/netrun.rs; std only)

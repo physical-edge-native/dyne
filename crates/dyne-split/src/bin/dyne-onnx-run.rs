@@ -4,7 +4,8 @@
 //!
 //! With `--graph` the model is read as the graph of its points and run on one device by `dyne_split::oprun`: the
 //! computation a split of the model is compared with. It reads more operators than the evaluation node by node,
-//! and it prints the numbers of nodes and points and the seconds taken on standard error.
+//! and it prints the numbers of nodes and points and the seconds taken on standard error. Without `--graph` it is used
+//! for a model that the evaluation node by node refuses, and says so on standard error.
 //!
 //! Each `--input` is a tensor in ONNX's serialised form, in the order of the model's inputs (constants excluded);
 //! each `--expect` is the expected value of an output, in the order of the model's outputs. The files of the ONNX
@@ -50,7 +51,7 @@ fn run() -> SplitResult<bool> {
         }
     }
     let path = model.ok_or_else(|| SplitError::bad_input("command line", USAGE))?;
-    let outputs = if graph {
+    let by_graph = || -> SplitResult<Vec<Tensor>> {
         let start = std::time::Instant::now();
         let g = OpGraph::from_onnx_file(&path, &[])?;
         let read = start.elapsed();
@@ -60,9 +61,20 @@ fn run() -> SplitResult<bool> {
         }
         let outputs = oprun::infer(&g, &inputs)?;
         eprintln!("run in {:.2} s", (start.elapsed() - read).as_secs_f64());
-        outputs
+        Ok(outputs)
+    };
+    let outputs = if graph {
+        by_graph()?
     } else {
-        Model::from_file(&path)?.run(&inputs)?
+        match Model::from_file(&path).and_then(|m| m.run(&inputs)) {
+            Ok(outputs) => outputs,
+            // a form only the graph of operators reads; if it does not either, the first refusal is the answer
+            Err(refused) => {
+                let outputs = by_graph().map_err(|_| refused.clone())?;
+                eprintln!("run as the graph of operators (--graph): node by node, {}", refused.message);
+                outputs
+            }
+        }
     };
     if !expect.is_empty() && expect.len() != outputs.len() {
         return Err(SplitError::bad_input("command line", format!("the model has {} outputs and {} expected values were given", outputs.len(), expect.len())));

@@ -247,3 +247,28 @@ fn rows_summed_once_give_the_couplings_of_every_product() {
     let options = Options { rate_hz: hz(), grain: Grain::Along { axis: 0 }, train: false };
     assert_eq!(coupling_graph(&g, &options).unwrap_err().code, coupling_graph_walked(&g, &options).unwrap_err().code);
 }
+
+/// Any row of an embedding table may be asked for at run time: a part that looks up keeps the table whole, once.
+#[test]
+fn an_embedding_table_is_in_the_memory_of_who_looks_it_up() {
+    let nodes = [node("Gather", &["table", "tokens"], "rows", &[]), node("MatMul", &["rows", "w"], "y", &[])];
+    let constants = [tensor("table", &[10, 4], &numbers(1, 40), false), tensor("w", &[4, 2], &numbers(2, 8), false)];
+    let g = OpGraph::from_onnx(&model_typed(&nodes, &constants, &[("tokens", 7, &[1, 3])], &["y"], false, 13), &[]).unwrap();
+    for grain in [Grain::Element, Grain::Along { axis: 1 }] {
+        let c = coupling_graph(&g, &Options { rate_hz: hz(), grain, train: false }).unwrap();
+        let table = c.shared.iter().find(|s| s.name == "table").expect("a shared tensor");
+        assert_eq!((table.bytes, table.units.len(), table.trainable), (160, 3, true));
+        assert_eq!(c.graph.shared().iter().map(|s| s.bytes).max(), Some(160));
+        // the three tokens on two devices: each holds the table; the products' device does not
+        let parts: Vec<usize> = (0..c.graph.units().len()).map(|u| if u < 3 { u % 2 } else { 2 }).collect();
+        let memory = c.part_memory(&parts, 3);
+        let own = |p: usize| c.graph.units().iter().filter(|u| parts[u.id as usize] == p).map(|u| u.memory).sum::<u64>();
+        assert_eq!((memory[0] - own(0), memory[1] - own(1)), (160, 160));
+        assert!(memory[2] - own(2) <= 32);
+    }
+    // one unit looks up: the table is in its own memory
+    let one = OpGraph::from_onnx(&model_typed(&nodes, &constants, &[("tokens", 7, &[1, 1])], &["y"], false, 13), &[]).unwrap();
+    let c = coupling_graph(&one, &Options::new(hz())).unwrap();
+    assert!(c.shared.iter().all(|s| s.name != "table"));
+    assert!(c.graph.units()[0].memory >= 160 && c.unit_params[0] == 40);
+}

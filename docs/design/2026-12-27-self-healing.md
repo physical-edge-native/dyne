@@ -90,3 +90,14 @@ A cloud device that is up but cannot be reached (the only way to it has the stre
 counts as lost for the plan. A group of cloud devices alone is never the group that goes on, whatever its speed.
 
 This needs a graph given directly. The plans of other inputs cannot leave units out yet.
+
+## Many devices (2026-12-28)
+
+A fallback plan is made for every device, so the work grows with their number. A device that holds nothing in the
+plan, is on one network at most and shares it with no cloud device needs no new split: its fallback plan is the plan
+itself, with a decision that says so. Every other fallback plan is a full split, with all reasons (`explain`), since
+it is an ordinary plan.
+
+All changes seen in one round (a robot that leaves takes many devices with it) lead to one new plan. Several losses
+at once, or a loss while the switch for an earlier one is announced, have no prepared plan; one is made then, and
+every lost part is restored at the one switch.

@@ -493,24 +493,24 @@ pub fn sgd_step_split_with(
 ///
 /// With `b` the bytes of one value of the network's format (8, or 4 for a network computed in 32 bits):
 /// - An input unit: `b * batch`, its value for every sample of the batch.
-/// - A row with `n_in` inputs, below a layer of `n_above` rows (0 for the last layer):
+/// - A row with `n_in` inputs:
 ///   - its weights and bias, `b * (n_in + 1)`;
 ///   - their gradients, `b * (n_in + 1)`;
 ///   - the optimizer's state, `b * (n_in + 1)` times [`Optimizer::state_per_weight`] (0 for stochastic gradient
 ///     descent, 1 for momentum, 2 for Adam);
 ///   - the values kept for the backward pass, its sum and its value for every sample: `2 * b * batch`;
-///   - while one sample's backward pass runs, its delta and the gradient terms it may be sent from the layer
-///     above: `b + b * n_above` (the largest case, every row above on another device).
+///   - while one sample's backward pass runs, the running sum of the gradient terms it is sent from the layer
+///     above, and its delta: `2 * b`. The terms are not kept: the rows above send theirs in increasing row
+///     order, and each is added when it arrives, which is the order one device adds them in.
 ///
 /// Values a device receives from the layer below are not in this figure: the matcher adds them from the graph's
 /// couplings, as for inference.
 pub fn training_unit_memory(net: &Network, batch: u64, optimizer: Optimizer) -> Vec<u64> {
     let b = net.arithmetic.format.bytes();
     let mut out = vec![b * batch; net.layers.first().map_or(0, |l| l.n_in)];
-    for (l, ly) in net.layers.iter().enumerate() {
-        let n_above = net.layers.get(l + 1).map_or(0, |a| a.n_out) as u64;
+    for ly in net.layers.iter() {
         let weights = b * (ly.n_in as u64 + 1);
-        let row = weights * (2 + optimizer.state_per_weight()) + 2 * b * batch + b + b * n_above;
+        let row = weights * (2 + optimizer.state_per_weight()) + 2 * b * batch + 2 * b;
         out.extend(core::iter::repeat_n(row, ly.n_out));
     }
     out
@@ -599,7 +599,7 @@ pub struct TrainingMemory {
     pub optimizer_state: u64,
     /// The values kept for the backward pass, for the whole batch (inputs, sums and values of the rows).
     pub activations: u64,
-    /// What one sample's backward pass needs besides: deltas and the gradient terms received.
+    /// What one sample's backward pass needs besides: every row's delta and the running sum of its gradient terms.
     pub backward_pass: u64,
 }
 
@@ -615,14 +615,13 @@ pub fn training_memory(net: &Network, batch: u64, optimizer: Optimizer) -> Train
     let b = net.arithmetic.format.bytes();
     let mut m = TrainingMemory { weights: 0, gradients: 0, optimizer_state: 0, activations: 0, backward_pass: 0 };
     m.activations += b * batch * net.layers.first().map_or(0, |l| l.n_in) as u64;
-    for (l, ly) in net.layers.iter().enumerate() {
-        let n_above = net.layers.get(l + 1).map_or(0, |a| a.n_out) as u64;
+    for ly in net.layers.iter() {
         let (rows, weights) = (ly.n_out as u64, b * (ly.n_in as u64 + 1));
         m.weights += rows * weights;
         m.gradients += rows * weights;
         m.optimizer_state += rows * weights * optimizer.state_per_weight();
         m.activations += rows * 2 * b * batch;
-        m.backward_pass += rows * (b + b * n_above);
+        m.backward_pass += rows * 2 * b;
     }
     m
 }

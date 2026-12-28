@@ -53,26 +53,10 @@ from . import common
 from .smolvla import cast_boolean_cumsum_inputs
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--checkpoint', required=True, help='directory with config.json and model.safetensors')
-    p.add_argument('--out', required=True)
-    p.add_argument('--opset', type=int, default=17)
-    p.add_argument('--seed', type=int, default=1)
-    p.add_argument('--real-tokens', type=int, default=12)
-    p.add_argument('--max-anon-gib', type=float, default=11.0, help='limit of memory not backed by a file (RLIMIT_DATA); 0: none')
-    p.add_argument('--skip-check', action='store_true', help='do not run the exported model in ONNX Runtime')
-    p.add_argument('--name', default='pi0')
-    p.add_argument('--revision', default='not given', help="the checkpoint's revision, for the record")
-    a = p.parse_args()
-    if a.max_anon_gib > 0:
-        import resource
-
-        limit = int(a.max_anon_gib * 2**30)
-        resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
-
+def one_denoising_step(checkpoint):
+    """The model of a checkpoint directory with its weights mapped from the file, as a module of one denoising
+    step; its configuration, the number of cameras and the number of values in the checkpoint."""
     import numpy as np
-    import onnx
     import torch
     from accelerate import init_empty_weights
     from lerobot.policies.common.vla_utils import make_att_2d_masks, prepare_attention_masks_4d
@@ -80,7 +64,7 @@ def main():
     from lerobot.policies.pi0.modeling_pi0 import PI0Pytorch
 
     # the model with empty parameters
-    with open(os.path.join(a.checkpoint, 'config.json'), encoding='utf-8') as f:
+    with open(os.path.join(checkpoint, 'config.json'), encoding='utf-8') as f:
         raw = json.load(f)
     simple = ('paligemma_variant', 'action_expert_variant', 'chunk_size', 'n_action_steps', 'max_action_dim', 'max_state_dim',
               'num_inference_steps', 'min_period', 'max_period', 'tokenizer_max_length')
@@ -89,7 +73,7 @@ def main():
         model = PI0Pytorch(cfg).eval()
 
     # the checkpoint, mapped (safetensors: 8 bytes of header length, a JSON header, then the tensors)
-    weights_path = os.path.join(a.checkpoint, 'model.safetensors')
+    weights_path = os.path.join(checkpoint, 'model.safetensors')
     with open(weights_path, 'rb') as f:
         header_len = struct.unpack('<Q', f.read(8))[0]
         header = json.loads(f.read(header_len))
@@ -138,7 +122,38 @@ def main():
                 attention_mask=prefix_att_2d_masks_4d, position_ids=prefix_position_ids, past_key_values=None, inputs_embeds=[prefix_embs, None], use_cache=True)
             return m.denoise_step(state=state, prefix_pad_masks=prefix_pad_masks, past_key_values=past_key_values, x_t=x_t, timestep=timestep)
 
-    wrapper = OneDenoisingStep(model).eval()
+    return OneDenoisingStep(model).eval(), cfg, cameras, values
+
+
+def limit_memory(gib):
+    """Limits the memory that is not backed by a file (Linux), if `gib` is above 0."""
+    if gib > 0:
+        import resource
+
+        limit = int(gib * 2**30)
+        resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--checkpoint', required=True, help='directory with config.json and model.safetensors')
+    p.add_argument('--out', required=True)
+    p.add_argument('--opset', type=int, default=17)
+    p.add_argument('--seed', type=int, default=1)
+    p.add_argument('--real-tokens', type=int, default=12)
+    p.add_argument('--max-anon-gib', type=float, default=11.0, help='limit of memory not backed by a file (RLIMIT_DATA); 0: none')
+    p.add_argument('--skip-check', action='store_true', help='do not run the exported model in ONNX Runtime')
+    p.add_argument('--name', default='pi0')
+    p.add_argument('--revision', default='not given', help="the checkpoint's revision, for the record")
+    a = p.parse_args()
+    limit_memory(a.max_anon_gib)
+
+    import numpy as np
+    import onnx
+    import torch
+
+    wrapper, cfg, cameras, values = one_denoising_step(a.checkpoint)
+    height, width = cfg.image_resolution
     # step 1: the fixed input shapes, with one seeded input for the check
     rng = np.random.default_rng(a.seed)
     tokens, real = cfg.tokenizer_max_length, a.real_tokens
@@ -195,7 +210,7 @@ def main():
     del proto.graph.input[:]
     proto.graph.input.extend(kept)
     onnx.save(proto, model_path)
-    del proto, parameters, wrapper, model, state, mapped
+    del proto, parameters, wrapper
 
     # step 4: the check against PyTorch (or its inputs and expected output, for a larger computer) and the record
     record = common.check_and_record(
