@@ -15,7 +15,7 @@
 //! are made again from the directory's files by the code that wrote them ([`crate::sn::expected`],
 //! [`crate::sn::replace::claims_from_files`]).
 //!
-//! Of the decisions only the warnings are compared; the file of every part is compared with what the split gives it.
+//! Of the decisions the warnings are compared, and the bytes and the path given for an interface; the file of every part is compared with what the split gives it.
 //!
 //! The evaluation needs the settings of the split (a deadline, a memory share, a power budget). A plan holds only
 //! their hash. A split with other settings than its mode's defaults therefore writes them next to the plan
@@ -175,6 +175,13 @@ pub type TrainingTraffic<'a> = dyn Fn(&[usize], usize) -> Result<Option<Vec<(usi
 /// Checks the plan against the mandatory rules; the result says what was checked. `E_PLAN_INVALID` with the rule
 /// and the place otherwise.
 pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitError> {
+    let said = split_is_allowed(plan, given)?;
+    // (last: a wrong figure of the plan itself is named first)
+    explained_as_planned(plan)?;
+    Ok(said)
+}
+
+fn split_is_allowed(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitError> {
     let devices = &given.resource.devices;
     // every part on a device of its own that exists
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
@@ -421,6 +428,28 @@ fn every_field(plan: &PartitionPlan, want: &PartitionPlan) -> Result<(), SplitEr
             _ => "REQ-PLAN-1",
         };
         return Err(SplitError::plan_invalid(rule, place, format!("the plan says {said}, its inputs give {is}")));
+    }
+    Ok(())
+}
+
+/// The bytes and the path in the decision on an interface are those of the interface: the reasons explain this plan.
+fn explained_as_planned(plan: &PartitionPlan) -> Result<(), SplitError> {
+    for (k, d) in plan.decisions.iter().enumerate().filter(|(_, d)| d.rule == "REQ-SP-7" || d.rule == "REQ-SN-2") {
+        let Some(id) = d.interface else { continue };
+        let Some(i) = plan.interfaces.iter().find(|i| i.id == id) else {
+            return Err(SplitError::plan_invalid("REQ-SP-7", format!("decisions[{k}].interface"), format!("the plan has no interface {id}")));
+        };
+        for (name, said) in &d.evidence {
+            let is = match name.as_str() {
+                "bytes_a_to_b" => i.exchange.bytes_a_to_b.to_string(),
+                "bytes_b_to_a" => i.exchange.bytes_b_to_a.to_string(),
+                "path" => i.link.join(" > "),
+                _ => continue,
+            };
+            if *said != is {
+                return Err(SplitError::plan_invalid("REQ-SP-7", format!("decisions[{k}].evidence.{name}"), format!("it says {said}, and interface {id} has {is}")));
+            }
+        }
     }
     Ok(())
 }

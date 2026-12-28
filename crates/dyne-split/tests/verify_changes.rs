@@ -331,6 +331,11 @@ fn a_plan_without_its_warnings_is_refused() {
     let file = out.join("plan.json");
     let good = std::fs::read_to_string(&file).unwrap();
     assert!(good.contains("\"W_IMBALANCE\""), "{good}");
+    // a reason that states other bytes than its interface
+    let at = good.find("{\"name\":\"bytes_a_to_b\",\"value\":\"").unwrap();
+    std::fs::write(&file, format!("{}{}", &good[..at], good[at..].replacen("\"value\":\"", "\"value\":\"9", 1))).unwrap();
+    let e = verify(&out).expect_err("a reason was changed");
+    assert!(e.to_json().contains("evidence.bytes_a_to_b"), "{}", e.to_json());
     for bad in [good.replace("\"W_IMBALANCE\"", "\"REQ-SP-6\""), good.replacen("\"REQ-SP-7\"", "\"W_STRONG_CUT\"", 1)] {
         std::fs::write(&file, bad).unwrap();
         let e = verify(&out).expect_err("a warning was changed");
