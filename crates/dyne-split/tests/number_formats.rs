@@ -139,3 +139,32 @@ fn a_realtime_run_checks_the_formats_too() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// The split says at once that its plan has no run here, and what to state for one; a plan with a run says nothing.
+#[test]
+fn the_split_says_when_its_plan_has_no_run() {
+    let dir = scratch("note");
+    let printed = |kind: &str, map: &str, more: &[&str]| {
+        let (model, path, out) = (dir.join("problem.toml"), dir.join("device.yaml"), dir.join("out"));
+        std::fs::write(&model, problem(kind)).unwrap();
+        std::fs::write(&path, map).unwrap();
+        let o = dyne(&[&["partition", s(&model), "--devices", s(&path), "-o", s(&out)][..], more].concat());
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        let ran = dyne(&["run", s(&out)]);
+        (text(&o.stdout), ran.status.success(), text(&ran.stderr))
+    };
+    let half = devices("cpu", [Some("f16"), None]);
+    let cases = [
+        ("heat", half.as_str(), &[][..], false),
+        ("heat", half.as_str(), &["--mode", "realtime"][..], false),
+        ("wave", &devices("mcu", [Some("q15.16"), None]), &[], false),
+        ("heat", &devices("mcu", [Some("q15.16"), None]), &[], true),
+        ("wave", &devices("gpu", [Some("f64"), Some("f64")]), &[], true),
+    ];
+    for (kind, map, more, runs) in cases {
+        let (out, ran, error) = printed(kind, map, more);
+        assert_eq!((out.contains("note: `dyne run` cannot run this plan: the device `left`"), ran), (!runs, runs), "{kind} {more:?}: {out}{error}");
+        assert_eq!(out.contains("state `numeric: f64`") && error.contains("state `numeric: f64`"), !runs, "{kind} {more:?}: {out}{error}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

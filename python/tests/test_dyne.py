@@ -155,6 +155,59 @@ class DyneFromPython(unittest.TestCase):
             dyne.run(plain.directory, inputs=self.dir)
         self.assertEqual(e.exception.code, "E_MODE_UNSUPPORTED")
 
+    def test_every_option_reaches_the_command(self):
+        # an option the command does not know is "unknown option"; anything else is said about the missing input
+        missing = os.path.join(self.dir, "no-such.toml")
+        known = dict({name: "1" for name in dyne.CONVERSION}, uneven_places=True, share_weights=True)
+        plain = {"fallback": "auto", "recovery": "rollback", "checkpoint_interval": 5, "replicas": 1, "allow_no_fallback": True,
+                 "grain": "auto", "recurrent": True, "tolerance": 0.5, "input_shape": {"x": [1, 8]}}
+        for name, value in list(known.items()) + list(plain.items()):
+            with self.assertRaises(dyne.DyneError) as e:
+                dyne.partition(missing, 2, os.path.join(self.dir, "no"), **{name: value})
+            self.assertNotIn("unknown option", e.exception.message, name)
+            self.assertNotIn("is not an option of", e.exception.message, name)
+            self.assertNotIn("needs a value", e.exception.message, name)
+        with self.assertRaises(TypeError):
+            dyne.partition(self.heat, 2, os.path.join(self.dir, "no"), colour="red")
+        with self.assertRaises(TypeError):
+            dyne.partition(self.heat, 2, os.path.join(self.dir, "no"), tolerance=0.5, settings={"tolerance": "0.1"})
+
+    def test_options_give_the_bytes_of_the_command(self):
+        cases = [
+            (dict(mode="realtime", tolerance="1/2", settings={"latency_factor": 1}),
+             ["--mode", "realtime", "--set", "latency_factor=1", "--set", "tolerance=1/2"]),
+            (dict(recovery="rollback", checkpoint_interval=5), ["--recovery", "rollback", "--checkpoint-interval", "5"]),
+            (dict(ai_mode="structure-native", places="4x2", global_model="require", seed=3, share_weights=True, metric_threshold="none"),
+             ["--ai-mode", "structure-native", "--places", "4x2", "--global", "require", "--seed", "3", "--share-weights", "true",
+              "--metric-threshold", "none"]),
+        ]
+        for k, (named, words) in enumerate(cases):
+            by_command = os.path.join(self.dir, "cli%d" % k)
+            done = subprocess.run([dyne.binary(), "partition", self.heat, "--devices", self.map, "-o", by_command] + words,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            by_python = os.path.join(self.dir, "py%d" % k)
+            self.assertEqual(done.returncode, 0, done.stderr.decode())
+            made = dyne.partition(self.heat, self.map, by_python, **named)
+            self.assertEqual(made.plan_json, read(os.path.join(by_command, "plan.json")), words)
+        self.assertEqual(sorted(os.listdir(by_python)), sorted(os.listdir(by_command)))
+
+    def test_outputs_and_inputs_of_a_model(self):
+        model, out = os.path.join(self.dir, "chain.onnx"), os.path.join(self.dir, "out")
+        with open(model, "wb") as f:
+            f.write(onnx_model(["Relu", "Neg"], 4))
+        dyne.partition(model, 2, out, grain="element", input_shape={"v0": [1, 4]})
+        first, second = os.path.join(self.dir, "first"), os.path.join(self.dir, "second")
+        text = dyne.run(out, input_seed=4, outputs=first, verify_single=True)
+        self.assertTrue(text.rstrip().endswith("yes"), text)
+        # the output of the run as the input of the next: every value is 0 or below, so the rectifier gives zeros
+        os.rename(os.path.join(first, "output_0.pb"), os.path.join(first, "input_0.pb"))
+        self.assertIn("largest absolute value: 0.0", dyne.run(out, inputs=first, outputs=second, verify_single=True))
+        self.assertEqual(os.listdir(second), ["output_0.pb"])
+        for named in ({"rate": "1/50"}, {"target_seed": 3}):
+            with self.assertRaises(dyne.DyneError) as e:
+                dyne.run(out, **named)
+            self.assertIn("task `train`", e.exception.message)
+
 
 if __name__ == "__main__":
     unittest.main()

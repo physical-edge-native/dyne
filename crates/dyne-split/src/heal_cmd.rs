@@ -856,6 +856,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
 /// largest residual magnitude at every check), `parts[] = {id, sweeps}`, `global_lost_after`, and `status[]`
 /// and `degraded[]` as the other runs have them, counted in iterations.
 fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::ProblemFile, args: &RunArgs) -> Result<String, SplitError> {
+    crate::formats::problem_run(plan, &file.kind)?;
     if file.instance.boundary != crate::template::Boundary::Fixed {
         return Err(SplitError::mode_unsupported("exact", "a poisson problem is solved with the boundary \"fixed\" only (the value outside the grid is 0)"));
     }

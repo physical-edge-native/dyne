@@ -11,6 +11,7 @@
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
 use std::format;
+use std::string::String;
 
 use crate::device_map::Numeric;
 use crate::error::SplitError;
@@ -25,7 +26,7 @@ pub fn check(plan: &PartitionPlan, what: &str, formats: &str, computes: &dyn Fn(
         if !computes(numeric) {
             return Err(SplitError::mode_unsupported(
                 plan.mode.clone(),
-                format!("the device `{}` (part {}) computes in {name}, and {what} computes in {formats}; a run in another format would not give this device's values", part.device, part.id),
+                format!("the device `{}` (part {}) computes in {name}, and {what} computes in {formats}; a run in another format would not give this device's values. To run this split here, state `numeric: f64` for the device in the device map and split again; the plan itself is valid for the device", part.device, part.id),
             ));
         }
     }
@@ -35,4 +36,30 @@ pub fn check(plan: &PartitionPlan, what: &str, formats: &str, computes: &dyn Fn(
 /// [`check`] for a run that computes in 64-bit floating point only.
 pub fn check_f64(plan: &PartitionPlan, what: &str) -> Result<(), SplitError> {
     check(plan, what, "f64 only", &|n| n == Numeric::F64)
+}
+
+/// Whether `dyne run` has a run for the plan of a built-in problem (`kind`) in the formats of its parts: the one
+/// place that says it, for the run and for the note `dyne partition` prints ([`note`]).
+pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<(), SplitError> {
+    if plan.mode == "realtime" {
+        check_f64(plan, &format!("the realtime run of \"{kind}\""))
+    } else if kind == "heat" {
+        check(plan, "the run of \"heat\"", "f64 or fixed point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))
+    } else {
+        // (fixed point needs a bound of its error, which only the explicit heat step has)
+        check(plan, &format!("the run of \"{kind}\""), "f64 only (just the explicit heat step has a bound of the fixed-point error)", &|n| n == Numeric::F64)
+    }
+}
+
+/// What `dyne partition` says when `dyne run` will not run the plan of a problem of `kind`; empty otherwise.
+pub fn note(plan: &PartitionPlan, kind: &str) -> String {
+    let Err(e) = problem_run(plan, kind) else { return String::new() };
+    let reason = match &e.details {
+        crate::error::Json::Object(o) => match o.get("reason") {
+            Some(crate::error::Json::Str(s)) => s.clone(),
+            _ => e.message.clone(),
+        },
+        _ => e.message.clone(),
+    };
+    format!("note: `dyne run` cannot run this plan: {reason}\n")
 }

@@ -1797,7 +1797,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     crate::builtin_run::check_form(&pf.kind, plan)?;
-    crate::formats::check_f64(plan, &format!("the realtime run of \"{}\"", pf.kind))?;
+    crate::formats::problem_run(plan, &pf.kind)?;
     let table = plan.exchange_table(&out.demand)?;
     let (delay, compute) = lateness(plan, &table, &Ways::of(plan, &devices), pf.instance.dt)?;
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
@@ -1853,7 +1853,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     let (mut solve, mut substeps): (Option<SolveStats>, Option<u32>) = (None, None);
     if let Model::Problem(pf) = model {
         // a problem has no data type of its own: every part computes in its device's format, or nothing runs
-        crate::formats::check(plan, &format!("the run of \"{}\"", pf.kind), "f64 or fixed point", &|n| matches!(n, crate::device_map::Numeric::F64 | crate::device_map::Numeric::Fixed { .. }))?;
+        crate::formats::problem_run(plan, &pf.kind)?;
         let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
         let pattern: Vec<f64> = pf.initial_state()?;
         steps = settings.steps.unwrap_or(pf.steps);
@@ -2604,6 +2604,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             for p in &part.plan.parts {
                 let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
                 text += &format!("part {} on {}: {units} units\n", p.id, p.device);
+            }
+            if let Input::Problem { file, .. } = &input {
+                text += &crate::formats::note(&part.plan, &file.kind);
             }
             Ok(text + &crate::part_module::modules_text(&part))
         }
