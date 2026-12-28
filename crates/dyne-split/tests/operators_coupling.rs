@@ -263,6 +263,19 @@ fn rows_summed_once_give_the_couplings_of_every_product() {
             &[tensor("row", &[4], &numbers(9, 4), false), tensor("column", &[4, 1], &numbers(10, 4), false), int_tensor("some", &[3], &[2, 0, 2])],
             &[2, 3, 4],
         ),
+        // sums over a row, over places that are not next to each other, and over a row that is part stored
+        onnx(
+            &[
+                node("Concat", &["x", "k"], "xk", &[int_attr("axis", 2)]),
+                node("ReduceSum", &["xk", "last"], "a", &[int_attr("keepdims", 1)]),
+                node("ReduceMean", &["xk"], "b", &[ints_attr("axes", &[1]), int_attr("keepdims", 1)]),
+                node("ReduceMean", &["xk"], "c", &[ints_attr("axes", &[0, 2]), int_attr("keepdims", 1)]),
+                node("Add", &["a", "b"], "ab", &[]),
+                node("Mul", &["ab", "c"], "y", &[]),
+            ],
+            &[tensor("k", &[2, 3, 2], &numbers(11, 12), false), int_tensor("last", &[1], &[2])],
+            &[2, 3, 4],
+        ),
     ];
     // a weight of zero still makes a coupling
     graphs.push(onnx(&[node("MatMul", &["x", "w"], "y", &[])], &[tensor("w", &[2, 2], &[0.0, 0.0, 0.0, -1.5], false)], &[3, 2]));

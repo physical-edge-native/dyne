@@ -490,6 +490,17 @@ pub mod split {
     pub const MODEL_UPWIND: u32 = 8;
     /// [`MODEL_UPWIND`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
     pub const MODEL_UPWIND_SINGLE: u32 = 9;
+    /// The lattice Boltzmann method on a 3D grid with nineteen populations per cell (issue #561), in `f64`: the
+    /// operations of `dyne_split::builtin_run` for `lbm`. The solver is `lbm-actor`. Grid and boundary (0 or 2) as for
+    /// [`MODEL_FLUX`], [`CFG_R`] is `omega = 1/tau`, [`CFG_INIT`] a cell's density at rest.
+    pub const MODEL_LBM: u32 = 10;
+    /// [`MODEL_LBM`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_LBM_SINGLE: u32 = 11;
+    /// Configuration key ([`MODEL_LBM`]): calls of `dyne_step` per step of the method, the same on every device. Every
+    /// call carries the next [`LBM_CELLS_PER_MESSAGE`] cells of every link's list, and the last one computes.
+    pub const CFG_SUBSTEPS: u32 = 28;
+    /// Cells in one message ([`MODEL_LBM`]): 152 values, within one datagram of `node-esp32`.
+    pub const LBM_CELLS_PER_MESSAGE: usize = 8;
     /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2).
     pub const CFG_COURANT: u32 = 22;
     /// Configuration key `CFG_FLOW_NEGATIVE + axis` ([`MODEL_UPWIND`]): 1 when the flow runs towards lower indices.

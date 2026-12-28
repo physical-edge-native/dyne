@@ -91,10 +91,11 @@ pub fn problem_run(plan: &PartitionPlan, kind: &str) -> Result<Formats, SplitErr
         check(plan, &what, "f64 or fixed point where a device is in fixed point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))?;
         return Ok(Formats::WithFixed);
     }
-    if realtime && !matches!(kind, "heat" | "wave" | "vibration" | "lbm" | "advection_upwind") {
-        return Err(SplitError::mode_unsupported("realtime", format!("the realtime run is for the built-in heat, wave, vibration, lbm and advection_upwind problems, not \"{kind}\"")));
+    if realtime && !matches!(kind, "heat" | "wave" | "vibration" | "lbm" | "advection_upwind" | "poisson") {
+        return Err(SplitError::mode_unsupported("realtime", format!("the realtime run is for the built-in heat, wave, vibration, lbm, advection_upwind and poisson problems, not \"{kind}\"")));
     }
-    if !realtime {
+    // (the global component of a solve computes with every part's numbers)
+    if !realtime || kind == "poisson" {
         one_float(plan, &what)?;
     }
     floats(plan, &what).map(Formats::Floats)

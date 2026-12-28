@@ -31,12 +31,17 @@
 //! a stack of 8 KiB: a module declares one or two pages of 64 KiB, the least that holds its part
 //! ([`module_memory`], [`memory_for`]). A solver given by the caller is used as it is.
 //!
+//! The lattice Boltzmann method in three dimensions has a solver of its own, `crates/lbm-actor`, in three builds of
+//! one, two and four pages ([`LBM_SIZES`]). Its parts send values, a border cell's nineteen populations, in messages of
+//! eight cells, so one step of the method is several calls of `dyne_step`.
+//!
 //! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no
 //! solid cells; fixed point for heat only. `node-esp32` does not read the section: it takes the same configuration
 //! as a message, of at most 4 KB ([`crate::board::MAX_CONFIG_BYTES`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
@@ -158,8 +163,10 @@ pub fn flux_part_modules_in(actor: &[u8], arithmetic: Arithmetic, file: &Problem
 }
 
 fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
-    if file.kind == "advection_upwind" {
-        return upwind_modules(actor, arithmetic, file, split);
+    match file.kind.as_str() {
+        "advection_upwind" => return upwind_modules(actor, arithmetic, file, split),
+        "lbm" => return lbm_modules(actor, arithmetic, file, split),
+        _ => {}
     }
     use dyne_wire::abi::split::{CFG_LEAPFROG, CFG_MODEL, MODEL_FLUX, MODEL_FLUX_SINGLE};
     let solver = match arithmetic {
@@ -168,7 +175,7 @@ fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
     };
     let inst = &file.instance;
     if !["heat", "wave", "vibration"].contains(&file.kind.as_str()) {
-        return Err(no(format!("the solver \"{}\" is not one of heat, wave, vibration and advection_upwind", file.kind)));
+        return Err(no(format!("the solver \"{}\" is not one of heat, wave, vibration, advection_upwind and lbm", file.kind)));
     }
     if inst.solid.is_some() {
         return Err(no("solid cells".to_string()));
@@ -209,12 +216,87 @@ fn upwind_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile,
     }, &|_| None)
 }
 
+/// The modules of the lattice Boltzmann method (`crates/lbm-actor`): the bits of [`crate::builtin_run`]'s run. A
+/// border cell travels as its nineteen populations, as the plan counts, in several messages per step.
+fn lbm_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    use dyne_wire::abi::split::{CFG_MODEL, CFG_SUBSTEPS, LBM_CELLS_PER_MESSAGE, MODEL_LBM, MODEL_LBM_SINGLE};
+    let inst = &file.instance;
+    if let Some(why) = fluid_not_computed(file) {
+        return Err(no(why.to_string()));
+    }
+    crate::template::check_stability(&file.template(), inst, false)?;
+    crate::template::whole_steps_only(&file.template(), inst)?;
+    let actor = if let Solver::Own = actor { Solver::OwnFluid } else { actor };
+    let problem = file.graph().map_err(SplitError::from)?.graph.to_problem();
+    let (most_cells, most_received) = *LBM_SIZES.last().expect("there are sizes");
+    // the cells each part receives from each other one: they decide the build and how often a step sends
+    let mut received: BTreeMap<(usize, usize), BTreeSet<usize>> = BTreeMap::new();
+    let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
+    let (mut cells, mut ghosts) = (std::vec![0usize; nd], std::vec![0usize; nd]);
+    for (&to, inputs) in split.device.iter().zip(&problem.inputs) {
+        cells[to] += 1;
+        for &w in inputs.iter().filter(|&&w| split.device[w] != to) {
+            if received.entry((to, split.device[w])).or_default().insert(w) {
+                ghosts[to] += 1;
+            }
+        }
+    }
+    if let Some(part) = (0..nd).find(|&d| cells[d] > most_cells || ghosts[d] > most_received) {
+        return Err(no(format!("part {part} has {} cells and receives {}, and the solver holds {most_cells} and {most_received}", cells[part], ghosts[part])));
+    }
+    let substeps = received.values().map(|c| c.len().div_ceil(LBM_CELLS_PER_MESSAGE)).max().unwrap_or(1);
+    // the density `dyne run` starts from
+    let density = file.initial_state()?.iter().map(|x| 1.0 + 0.01 * x).collect();
+    let grid = crate::fixed_run::grid_only(inst, density, arithmetic.omega(inst.coefficients["tau"].reference.to_f64()));
+    let model = if arithmetic == Arithmetic::F64 { MODEL_LBM } else { MODEL_LBM_SINGLE };
+    let made = modules_sized(actor, &problem, split, &|own| {
+        let mut values = grid.actor_values(own);
+        values[0] = (CFG_MODEL, Val::Int(model as u64));
+        values.insert(1, (CFG_SUBSTEPS, Val::Int(substeps as u64)));
+        values
+    }, &|_| None, &|part| (cells[part], ghosts[part]))?;
+    if let Solver::Given(_) = actor {
+        // its sizes are not known here: whether it takes the parts, it says itself
+        for m in &made {
+            crate::boards_sim::start_board(solver_of(&m.bytes)?, &read_part_module(&m.bytes)?).map_err(|e| no(format!("the solver given does not start as part {}: {e:?}", m.part)))?;
+        }
+    }
+    Ok(made)
+}
+
+/// Why the solver for the lattice Boltzmann method does not compute `file`; `None` when it does.
+fn fluid_not_computed(file: &ProblemFile) -> Option<&'static str> {
+    let inst = &file.instance;
+    if inst.grid.len() != 3 {
+        return Some("the lattice Boltzmann solver is the three-dimensional one");
+    }
+    if inst.boundary == crate::template::Boundary::Fixed {
+        return Some("a fixed boundary for the lattice Boltzmann method");
+    }
+    if inst.solid.is_some() {
+        return Some("solid cells");
+    }
+    if inst.coefficients.get("tau").is_none_or(|tau| tau.values.is_some()) {
+        return Some("a coefficient per place");
+    }
+    None
+}
+
 fn no(why: String) -> SplitError {
     SplitError::mode_unsupported("exact", format!("the parts cannot run as WebAssembly modules: {why}"))
 }
 
 fn modules(actor: Solver<'_>, p: &Problem, split: &Split, values: &dyn Fn(&[usize]) -> Vec<(u32, Val)>, format: &dyn Fn(usize) -> Option<Q>) -> Result<Vec<PartModule>, SplitError> {
-    if find_section(actor.for_part(MAX_OWN)?)?.is_some() {
+    let mut units = std::vec![0usize; split.device.iter().copied().max().map_or(0, |m| m + 1)];
+    for &d in &split.device {
+        units[d] += 1;
+    }
+    modules_sized(actor, p, split, values, format, &|part| (units[part], 0))
+}
+
+/// [`modules`], with what a part needs room for: its units, and the units it receives when that decides the build.
+fn modules_sized(actor: Solver<'_>, p: &Problem, split: &Split, values: &dyn Fn(&[usize]) -> Vec<(u32, Val)>, format: &dyn Fn(usize) -> Option<Q>, size: &dyn Fn(usize) -> (usize, usize)) -> Result<Vec<PartModule>, SplitError> {
+    if find_section(actor.for_part((0, 0))?)?.is_some() {
         return Err(bad("actor", "this module is a part already; give the solver as it was built"));
     }
     if split.device.len() != p.len() {
@@ -241,7 +323,7 @@ fn modules(actor: Solver<'_>, p: &Problem, split: &Split, values: &dyn Fn(&[usiz
             leb(SECTION.len(), &mut content);
             content.extend_from_slice(SECTION.as_bytes());
             content.extend_from_slice(text.as_bytes());
-            let mut bytes = actor.for_part(c.own.len())?.to_vec();
+            let mut bytes = actor.for_part(size(c.idx))?.to_vec();
             bytes.push(0);
             leb(content.len(), &mut bytes);
             bytes.extend_from_slice(&content);
@@ -377,7 +459,8 @@ pub fn check_replacement(old: &[u8], new: &[u8]) -> Result<(), SplitError> {
 }
 
 /// Runs the modules of all parts of one plan for `steps` steps, one simulated board per part, their messages over
-/// the virtual network `net`. Returns every unit's value after the last step, in unit order, and what the boards
+/// the virtual network `net`. Returns every unit's value after the last step, in unit order (for `lbm` its nineteen
+/// populations), and what the boards
 /// did (its `all_expected` says nothing here: a part's module carries no expected checksum).
 ///
 /// `E_BAD_INPUT` for modules that are not the parts of one plan, each once; `E_MODE_UNSUPPORTED` when a part stops,
@@ -395,7 +478,13 @@ pub fn run_part_modules(modules: &[&[u8]], steps: u64, net: &NetOptions) -> Resu
     if !whole || parts.is_empty() {
         return Err(bad("modules", "these are not all the parts of one plan, each once"));
     }
-    let run = run_boards_each(&solvers, &parts, steps, net).map_err(|e| {
+    // the calls of `dyne_step` in one step of the problem, the same for every part
+    let calls = |c: &BoardConfig| c.cfg.iter().find(|(k, _)| *k == dyne_wire::abi::split::CFG_SUBSTEPS).map_or(1, |x| x.1 as u64);
+    let substeps = calls(&parts[0]);
+    if parts.iter().any(|c| calls(c) != substeps) {
+        return Err(bad("modules", "the parts do not agree on the messages per step"));
+    }
+    let run = run_boards_each(&solvers, &parts, steps.saturating_mul(substeps), net).map_err(|e| {
         SplitError::mode_unsupported(
             "exact",
             match e {
@@ -404,10 +493,12 @@ pub fn run_part_modules(modules: &[&[u8]], steps: u64, net: &NetOptions) -> Resu
             },
         )
     })?;
-    let mut values = std::vec![0.0; units];
+    // (a cell of the lattice Boltzmann method has nineteen values)
+    let per_unit = run.values[0].len() / parts[0].own.len().max(1);
+    let mut values = std::vec![0.0; units * per_unit];
     for (c, mine) in parts.iter().zip(&run.values) {
-        for (&v, &x) in c.own.iter().zip(mine) {
-            values[v] = x;
+        for (&v, x) in c.own.iter().zip(mine.chunks_exact(per_unit)) {
+            values[v * per_unit..(v + 1) * per_unit].copy_from_slice(x);
         }
     }
     Ok((values, run))
@@ -520,7 +611,8 @@ fn counted_code(solver: u64) -> u64 {
 pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crate::matching::ModuleSizes>, SplitError> {
     let inst = &file.instance;
     let steady_flow = file.kind == "advection_upwind" && file.velocity_schedule.entries.is_empty();
-    let computed = (steady_flow || ["heat", "wave", "vibration"].contains(&file.kind.as_str())) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
+    let fluid = file.kind == "lbm" && fluid_not_computed(file).is_none();
+    let computed = (fluid || steady_flow || ["heat", "wave", "vibration"].contains(&file.kind.as_str())) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
     if !computed {
         return Ok(None);
     }
@@ -529,8 +621,9 @@ pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crat
         Ok((units as u64, m.linear, counted_code(m.code)))
     };
     let builds = match actor {
-        Some(given) => std::vec![build(MAX_OWN, given)?],
+        Some(given) => std::vec![build(if fluid { LBM_SIZES[LBM_SIZES.len() - 1].0 } else { MAX_OWN }, given)?],
         None if built().is_err() => return Ok(None),
+        None if fluid => LBM_SIZES.iter().map(|&(cells, _)| build(cells, lbm_solver_for(cells, 0)?)).collect::<Result<_, _>>()?,
         None => std::vec![build(SMALL_OWN, solver_for(SMALL_OWN)?)?, build(MAX_OWN, solver_for(MAX_OWN)?)?],
     };
     Ok(Some(crate::matching::ModuleSizes { builds }))
@@ -558,11 +651,9 @@ pub(crate) fn sizes_of_plan(plan: &PartitionPlan) -> Option<crate::matching::Mod
 pub(crate) fn given_solver(dir: &std::path::Path, plan: &PartitionPlan) -> Result<Option<Vec<u8>>, SplitError> {
     for part in &plan.parts {
         let (Some(name), Some(m)) = (part.artifact.as_ref().filter(|a| a.ends_with(".wasm")), &part.module) else { continue };
-        let units = part.units.iter().map(|(a, b)| b - a + 1).sum::<u64>() as usize;
-        if let Ok(Some(own)) = memory_for(units) {
-            if (own.linear, counted_code(own.code)) == (m.total() - m.code, m.code) {
-                continue;
-            }
+        let own = [solver_for(SMALL_OWN), solver_for(MAX_OWN)].into_iter().chain(LBM_SIZES.iter().map(|&(cells, _)| lbm_solver_for(cells, 0)));
+        if own.flatten().filter_map(|b| module_memory(b).ok()).any(|own| (own.linear, counted_code(own.code)) == (m.total() - m.code, m.code)) {
+            continue;
         }
         let path = dir.join(name);
         let mut bytes = std::fs::read(&path).map_err(|e| SplitError::io(&path, &e))?;
@@ -590,6 +681,23 @@ pub fn solver_for(units: usize) -> Result<&'static [u8], SplitError> {
     static SMALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/split_actor_small.wasm"));
     let large = built()?;
     Ok(if units <= SMALL_OWN { SMALL } else { large })
+}
+
+/// The builds of the lattice Boltzmann solver (`crates/lbm-actor`), smallest first: the most cells a part has, and the
+/// most it receives.
+pub const LBM_SIZES: [(usize, usize); 3] = [(96, 96), (256, 192), (640, 256)];
+
+/// The build of this library's lattice Boltzmann solver for a part of `cells` cells that receives `received`: the
+/// smallest that holds it.
+pub fn lbm_solver_for(cells: usize, received: usize) -> Result<&'static [u8], SplitError> {
+    static BUILDS: [&[u8]; 3] = [
+        include_bytes!(concat!(env!("OUT_DIR"), "/lbm_actor_small.wasm")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/lbm_actor_medium.wasm")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/lbm_actor.wasm")),
+    ];
+    built()?;
+    let i = LBM_SIZES.iter().position(|&(c, r)| cells <= c && received <= r);
+    i.map(|i| BUILDS[i]).ok_or_else(|| no(format!("a part of {cells} cells that receives {received} is larger than the lattice Boltzmann solver holds")))
 }
 
 /// The solver the modules are made from: `given` (`dyne partition --actor`), or the one built into this library
@@ -621,13 +729,17 @@ fn built() -> Result<&'static [u8], SplitError> {
 enum Solver<'a> {
     Given(&'a [u8]),
     Own,
+    /// This library's lattice Boltzmann solver
+    OwnFluid,
 }
 
 impl<'a> Solver<'a> {
-    fn for_part(self, units: usize) -> Result<&'a [u8], SplitError> {
+    /// `(units, received)`: the units of the part, and those it receives when that decides the build.
+    fn for_part(self, (units, received): (usize, usize)) -> Result<&'a [u8], SplitError> {
         match self {
             Solver::Given(actor) => Ok(actor),
             Solver::Own => solver_for(units),
+            Solver::OwnFluid => lbm_solver_for(units, received),
         }
     }
 }
@@ -790,7 +902,9 @@ pub fn modules_text(made: &crate::plan::Partitioned) -> String {
     for part in &made.plan.parts {
         if let Some((name, bytes)) = made.modules.iter().find(|(name, _)| Some(name) == part.artifact.as_ref()) {
             text += &format!("part {} on {}: {name} ({} bytes)", part.id, part.device, bytes.len());
-            text += &module_memory(bytes).map_or(String::new(), |m| format!(", asks for {} bytes of memory", m.linear));
+            if let Some(m) = &part.module {
+                text += &format!(", asks for {} bytes of memory: {} that it declares and {} for its code", m.total(), m.total() - m.code, m.code);
+            }
             text += "\n";
         }
     }
@@ -801,7 +915,7 @@ pub fn modules_text(made: &crate::plan::Partitioned) -> String {
 }
 
 /// Runs the modules an output directory holds, when all parts of `plan` have one: every unit's value after `steps`
-/// steps, in unit order. `None` when a part has another artifact or none. Each file is checked against the plan's
+/// steps, in unit order (nineteen per unit for `lbm`). `None` when a part has another artifact or none. Each file is checked against the plan's
 /// SHA-256 first (`E_PLAN_INVALID`).
 pub fn run_modules_of(dir: &std::path::Path, plan: &PartitionPlan, steps: u64) -> Result<Option<Vec<f64>>, SplitError> {
     let mut files = Vec::with_capacity(plan.parts.len());

@@ -55,6 +55,11 @@ impl Runs {
         self.insert_run((value, element, element + 1));
     }
 
+    /// `n` elements next to each other.
+    pub fn insert_range(&mut self, value: u32, element: u32, n: u32) {
+        self.insert_run((value, element, element + n));
+    }
+
     fn insert_run(&mut self, run: Run) {
         let (v, mut from, mut to) = run;
         let runs = self.runs();
@@ -87,14 +92,19 @@ impl Runs {
     }
 
     /// Elements in any order, repeated or not.
-    pub fn of(mut elements: Vec<(u32, u32)>) -> Runs {
-        elements.sort_unstable();
+    pub fn of(elements: Vec<(u32, u32)>) -> Runs {
+        Runs::of_runs(elements.into_iter().map(|(v, e)| (v, e, e + 1)).collect())
+    }
+
+    /// Runs in any order, which may overlap.
+    fn of_runs(mut given: Vec<Run>) -> Runs {
+        given.sort_unstable();
         let mut runs: Vec<Run> = Vec::new();
-        for (v, e) in elements {
-            // sorted: an element lies in the last run, continues it, or starts a new one
+        for run in given {
+            // sorted: a run starts in the last one, continues it, or starts a new one
             match runs.last_mut() {
-                Some(r) if r.0 == v && e <= r.2 => r.2 = r.2.max(e + 1),
-                _ => runs.push((v, e, e + 1)),
+                Some(r) if r.0 == run.0 && run.1 <= r.2 => r.2 = r.2.max(run.2),
+                _ => runs.push(run),
             }
         }
         Runs::from_list(runs)
@@ -228,11 +238,15 @@ pub(crate) struct Read {
 /// One operand of a product: its lines (rows of the left operand, columns of the right one), each of `inner`
 /// elements.
 pub(crate) struct Side<'a> {
-    /// Element `q` of line `l`, as (value, element) of a value that is not a view.
-    pub element: &'a dyn Fn(usize, usize) -> (usize, usize),
+    /// Of line `l` the elements `q`, `q + 1`, ... as far as they stand next to each other in one value (that is not a view) and
+    /// belong to one unit: (value, element, how many, the unit and whether it takes gradient terms).
+    pub stretch: &'a dyn Fn(usize, usize) -> Stretch,
     /// The stored number there, if the operand is stored in the model.
     pub stored: Option<&'a dyn Fn(usize, usize) -> f64>,
 }
+
+/// See [`Side::stretch`].
+pub(crate) type Stretch = (usize, usize, usize, Option<(UnitId, bool)>);
 
 /// The unit an element belongs to, if any, and whether it takes gradient terms.
 type UnitOf<'a> = &'a dyn Fn((usize, usize)) -> Option<(UnitId, bool)>;
@@ -268,12 +282,14 @@ impl Outputs {
 
 /// What each unit reads from the operand `side` of a product, `partner` being the other operand. `outputs` holds
 /// every output element once, `line` being that of `side`, and is sorted here. The strength of a reading is the magnitude of the stored number the element is multiplied by, or 1.
-pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut outputs: Vec<Outputs>, unit_of: UnitOf<'_>) -> Result<Vec<(UnitId, Rc<Vec<Read>>)>, Refused> {
+pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut outputs: Vec<Outputs>) -> Result<Vec<(UnitId, Rc<Vec<Read>>)>, Refused> {
     outputs.sort_unstable();
     // per different list of partner lines: the strength of a reading at every position along the line
     let mut weights: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
     // (and how many readings that is)
     let mut strengths: Vec<(Vec<Sum>, u64)> = Vec::new();
+    // per such list and stretch of positions: the sum over them
+    let mut totals: BTreeMap<(usize, usize, usize), Sum> = BTreeMap::new();
     // per different list of (line, its strengths): what is read, by unit
     let mut results: BTreeMap<Vec<(u32, usize)>, Rc<Vec<Read>>> = BTreeMap::new();
     let mut out = Vec::new();
@@ -311,8 +327,21 @@ pub(crate) fn of_products(side: &Side<'_>, partner: &Side<'_>, inner: usize, mut
                 let mut by_unit = ByUnit::default();
                 for &(line, id) in &key {
                     let (sums, readings) = &strengths[id];
-                    for (q, &strength) in sums.iter().enumerate() {
-                        by_unit.add((side.element)(line as usize, q), strength, *readings, unit_of)?;
+                    let mut q = 0;
+                    while q < inner {
+                        let (v, e, n, unit) = (side.stretch)(line as usize, q);
+                        if let Some(unit) = unit {
+                            let total = match totals.get(&(id, q, n)) {
+                                Some(&total) => total,
+                                None => {
+                                    let total = sums[q..q + n].iter().try_fold(Sum::ZERO, |sum, &x| sum.add(x)).ok_or(Refused::Sum)?;
+                                    totals.insert((id, q, n), total);
+                                    total
+                                }
+                            };
+                            by_unit.add_stretch(unit, (v, e, n), total, *readings * n as u64)?;
+                        }
+                        q += n;
                     }
                 }
                 let r = Rc::new(by_unit.finish()?);
@@ -348,14 +377,23 @@ pub(crate) fn of_softmax(offs: &[u32], mut outputs: Vec<(UnitId, u32, u32)>, ele
 
 /// Readings summed by the unit they come from.
 #[derive(Default)]
-struct ByUnit(BTreeMap<UnitId, (Sum, Vec<(u32, u32)>, u64)>);
+struct ByUnit(BTreeMap<UnitId, (Sum, Vec<Run>, u64)>);
 
 impl ByUnit {
     fn add(&mut self, at: (usize, usize), strength: Sum, terms: u64, unit_of: UnitOf<'_>) -> Result<(), Refused> {
-        let Some((unit, graded)) = unit_of(at) else { return Ok(()) };
+        unit_of(at).map_or(Ok(()), |unit| self.add_stretch(unit, (at.0, at.1, 1), strength, terms))
+    }
+
+    /// `n` elements next to each other, `(value, the first, n)`, of one unit; `strength` and `terms` are the sums over
+    /// them.
+    fn add_stretch(&mut self, (unit, graded): (UnitId, bool), (v, e, n): (usize, usize, usize), strength: Sum, terms: u64) -> Result<(), Refused> {
         let entry = self.0.entry(unit).or_insert((Sum::ZERO, Vec::new(), 0));
         entry.0 = entry.0.add(strength).ok_or(Refused::Sum)?;
-        entry.1.push((at.0 as u32, at.1 as u32));
+        let run = (v as u32, e as u32, (e + n) as u32);
+        match entry.1.last_mut() {
+            Some(last) if last.0 == run.0 && last.2 == run.1 => last.2 = run.2,
+            _ => entry.1.push(run),
+        }
         entry.2 += if graded { terms } else { 0 };
         Ok(())
     }
@@ -363,7 +401,7 @@ impl ByUnit {
     fn finish(self) -> Result<Vec<Read>, Refused> {
         self.0
             .into_iter()
-            .map(|(src, (sum, elements, terms))| Ok(Read { src, strength: sum.rational().ok_or(Refused::Sum)?, elements: Runs::of(elements), terms }))
+            .map(|(src, (sum, elements, terms))| Ok(Read { src, strength: sum.rational().ok_or(Refused::Sum)?, elements: Runs::of_runs(elements), terms }))
             .collect()
     }
 }
