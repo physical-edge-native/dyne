@@ -667,7 +667,7 @@ pub fn partition_for_training(
 ) -> SplitResult<crate::plan::Partitioned> {
     use crate::error::ErrorCode;
     let graph = training_graph(net, rate_hz, batch, optimizer)?;
-    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions { task: "train".to_string(), received_in_units: true, ..Default::default() }) {
+    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions { solver: "neural".to_string(), task: "train".to_string(), received_in_units: true, ..Default::default() }) {
         Err(mut e) if e.code == ErrorCode::InfeasibleMemory => {
             training_memory(net, batch, optimizer).add_to(&mut e, batch);
             Err(e)

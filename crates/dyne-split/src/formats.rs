@@ -25,9 +25,10 @@ pub fn check(plan: &PartitionPlan, what: &str, formats: &str, computes: &dyn Fn(
         let numeric = Numeric::from_name(name)
             .ok_or_else(|| SplitError::plan_invalid("REQ-MAP-3", format!("parts[{}].target.numeric", part.id), format!("`{name}` is not a number format")))?;
         if !computes(numeric) {
+            let kind = if matches!(numeric, Numeric::Fixed { .. }) { " (a fixed-point format)" } else { "" };
             return Err(SplitError::mode_unsupported(
                 plan.mode.clone(),
-                format!("the device `{}` (part {}) computes in {name}, and {what} computes in {formats}; a run in another format would not give this device's values", part.device, part.id),
+                format!("the device `{}` (part {}) computes in {name}{kind}, and {what} computes in {formats}; a run in another format would not give this device's values", part.device, part.id),
             ));
         }
     }
@@ -37,6 +38,11 @@ pub fn check(plan: &PartitionPlan, what: &str, formats: &str, computes: &dyn Fn(
 /// [`check`] for a run that computes in 64-bit floating point only.
 pub fn check_f64(plan: &PartitionPlan, what: &str) -> Result<(), SplitError> {
     check(plan, what, "f64 only", &|n| n == Numeric::F64)
+}
+
+/// [`check`] for the heat step, whose fixed-point form goes with parts in 64-bit floating point.
+pub fn check_f64_or_fixed(plan: &PartitionPlan, what: &str) -> Result<(), SplitError> {
+    check(plan, what, "f64 or fixed point where a device is in fixed point", &|n| matches!(n, Numeric::F64 | Numeric::Fixed { .. }))
 }
 
 fn of(numeric: Numeric) -> Option<Arithmetic> {
