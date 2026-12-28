@@ -10,7 +10,6 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::format;
 use std::rc::Rc;
 use std::string::String;
 use std::vec;
@@ -136,8 +135,11 @@ impl Stepper for Rc<InferStepper> {
         vec![0.0; self.units]
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
-        if plan.mode != "exact" || plan.task == "train" {
-            return Err(SplitError::mode_unsupported(plan.mode.clone(), format!("inferences are run under self-healing for a plan of the exact mode and the task `infer`, not `{}`", plan.task)));
+        if plan.mode != "exact" {
+            return Err(SplitError::mode_unsupported(plan.mode.clone(), "inferences under --runtime are for a plan of the exact mode"));
+        }
+        if plan.task == "train" {
+            return Err(SplitError::mode_unsupported(plan.task.clone(), "this directory was split for training, not for inference"));
         }
         Ok(())
     }

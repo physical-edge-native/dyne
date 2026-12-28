@@ -152,7 +152,7 @@ impl Channel {
     }
 }
 
-fn relative_l2(x: &[f64], reference: &[f64]) -> f64 {
+pub(crate) fn relative_l2(x: &[f64], reference: &[f64]) -> f64 {
     let mut d = 0.0;
     let mut r = 0.0;
     for (a, b) in x.iter().zip(reference) {

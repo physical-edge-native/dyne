@@ -77,7 +77,8 @@ pub struct Loaded {
     /// Whether the global model reaches the part.
     pub reached: Vec<bool>,
     /// The parts without a device at present ([`crate::sn::live`]): they compute nothing, and the outputs of their
-    /// places are not-a-number. None in a directory just read.
+    /// places are not-a-number. What others read of them is what the input of the run says there: their last values,
+    /// which every reader holds, so nothing is sent. None in a directory just read.
     pub stopped: Vec<bool>,
 }
 
@@ -393,13 +394,20 @@ impl Loaded {
             }
             free_outputs = g.free_outputs(first.format, &summaries, free);
         }
-        for _ in 0..first.rounds {
+        let start = u.clone();
+        let ci = first.values_in;
+        for round in 0..first.rounds {
             u = (0..first.len())
                 .flat_map(|i| match first.part_of_place[i] {
                     p if self.stopped[p] => vec![f64::NAN; first.values_out],
                     p => self.parts[p].place_output(i, &u, corrections[p]),
                 })
                 .collect();
+            if round + 1 < first.rounds {
+                for i in (0..first.len()).filter(|&i| self.stopped[first.part_of_place[i]]) {
+                    u[i * ci..(i + 1) * ci].copy_from_slice(&start[i * ci..(i + 1) * ci]);
+                }
+            }
         }
         u.extend(free_outputs);
         Ok(self.arrangement.output_back(&u))
@@ -414,10 +422,14 @@ impl Loaded {
         let (placed, free) = all.split_at(n * ci);
         // what part `a` sends part `b`: the places of `a` a place of `b` reads
         let mut reads: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        // the places of stopped parts whose last values a part goes on with
+        let mut held: Vec<Vec<usize>> = vec![Vec::new(); self.parts.len()];
         for i in 0..n {
             for &j in &first.neighbors[i] {
                 let (from, to) = (first.part_of_place[j], first.part_of_place[i]);
-                if from != to {
+                if from != to && self.stopped[from] {
+                    held[to].push(j);
+                } else if from != to {
                     reads.entry((from, to)).or_default().push(j);
                 }
             }
@@ -468,14 +480,14 @@ impl Loaded {
             });
             let mut handles = Vec::new();
             for (p, ((out, inc), link)) in outgoing.into_iter().zip(incoming).zip(down).enumerate() {
-                let model = &self.parts[p];
+                let (model, held) = (&self.parts[p], &held[p]);
                 if self.stopped[p] {
                     continue;
                 }
                 handles.push((p, scope.spawn(move || -> PartResult {
                     let own = model.places_of(p);
                     let mut u = vec![f64::NAN; n * ci];
-                    for &i in &own {
+                    for &i in own.iter().chain(held) {
                         u[i * ci..(i + 1) * ci].copy_from_slice(&placed[i * ci..(i + 1) * ci]);
                     }
                     let g = match &link {
@@ -505,6 +517,9 @@ impl Loaded {
                             u.fill(f64::NAN);
                             for (i, v) in &y {
                                 u[i * ci..(i + 1) * ci].copy_from_slice(v);
+                            }
+                            for &i in held {
+                                u[i * ci..(i + 1) * ci].copy_from_slice(&placed[i * ci..(i + 1) * ci]);
                             }
                         }
                     }

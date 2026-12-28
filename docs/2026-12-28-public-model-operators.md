@@ -220,11 +220,17 @@ The coupling graph of the whole models, with one unit per token or image row (re
 
 | model | units | couplings | time | highest memory |
 |---|---:|---:|---:|---:|
-| ResNet-18, along the image rows | 837 | 2,377 | 3 s | 145 MiB |
-| DistilBERT SST-2, 16 tokens, along the tokens | 1,314 | 6,498 | 2 s | 24 MiB |
-| Depth Anything 3 small, along the image rows | 3,461 | 11,963 | 14 s | 903 MiB |
+| ResNet-18, along the image rows | 837 | 2,377 | 3 s | 125 MiB |
+| DistilBERT SST-2, 16 tokens, along the tokens | 1,314 | 6,498 | 2 s | 19 MiB |
+| Depth Anything 3 small, along the image rows | 3,461 | 11,963 | 14 s | 325 MiB |
 
-`dyne partition` of the whole SmolVLA over four devices of 16 GB: 17,595 units, 366 s, at most 11.4 GB.
+`dyne partition` of the whole SmolVLA over four devices of 16 GB: 17,595 units, 433 s (with other programs running),
+at most 1,142 MiB. The split run of that plan on the exported inputs has the bits of one device and held at most
+747 MiB, in one process for all four devices.
+
+One training step of the whole SmolVLA with stochastic gradient descent needs, by count and without having been run,
+22.8 GB on one device: weights 1.6 GB, their gradients 1.6 GB, the values kept for the backward pass 19.5 GB, and 0.1 GB
+for the error terms held at one time (15.9 GB if every one were kept to the end of the step).
 
 ## Reproducing
 
