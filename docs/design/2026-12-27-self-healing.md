@@ -49,7 +49,10 @@ Choices marked *provisional* wait for the maintainer.
    `device.yaml` at once when an unknown device is heard. If the file does not list it, a heartbeat that says what
    the device is, in the words of `device.yaml`, and which networks it is on, lets it join; one that does not is
    counted and changes nothing. The user's file is never written, and what it says of a device goes before what
-   the device says of itself. *Not taken:* guessing a class for a device that says nothing.
+   the device says of itself; from the first `device.yaml` that lists the device on, only the file decides about it.
+   Such a device must not take a plan away from the others: where none is possible with it (now, or for the next
+   loss), the plan is made without it, and that is reported. *Not taken:* guessing a class for a device that says
+   nothing.
 10. **Fallback plans are made only when a self-healing option is given** (`--recovery`, `--checkpoint-interval`,
     `--replicas`, `--allow-no-fallback`). *Provisional:* made at every split, a split for one device would stop
     with `E_NO_FALLBACK`.
@@ -163,3 +166,10 @@ memory, the part's number format and a way to the neighbours (`heal::moves_of_pa
 neighbours use its last values, and `W_DEGRADED` is reported. *Not taken:* two parts on one device (a plan has one part
 per device), and one conversion per device that can be lost (the training time times the number of devices, and other
 answers after a loss). The run that uses this is not there yet: `dyne run --runtime` refuses a converted directory.
+
+## What a run can go back to (corrected 2026-12-28)
+
+Whether a rollback is possible was read from the running plan. A plan made between a save and a loss names other
+devices for the saves, so a run could go back to a save that no device left held, and call the result right (the
+simulator has every value). The holders are now kept with the save, and a lost device is struck off them. When a part
+of the last save is held by no device that is left, the run stops with `E_NO_FALLBACK`.
