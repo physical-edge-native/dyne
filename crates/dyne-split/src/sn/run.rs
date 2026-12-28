@@ -582,6 +582,15 @@ fn input(dir: &Path, loaded: &Loaded, settings: &RunSettings) -> SplitResult<(Ve
     Ok(((0..n).map(|_| rng.symmetric()).collect(), settings.steps.unwrap_or(1), format!("input from the seed {}", settings.input_seed)))
 }
 
+/// The devices the plan of the directory `dir` was made for: those of `device.yaml`. `resource.yaml` may say what a run
+/// observed since (a lost device, a weaker link); it is read only when there is no `device.yaml`.
+pub(crate) fn resource_of(dir: &Path) -> SplitResult<crate::resource::Resource> {
+    if dir.join("device.yaml").exists() {
+        return crate::device_map::DeviceMapInput::from_yaml(&read(dir, "device.yaml")?)?.resource();
+    }
+    crate::resource::Resource::parse(&read(dir, "resource.yaml")?)
+}
+
 /// The traffic a run of a conversion's directory counted, in the plan's classes and bytes per second: `measured` as in
 /// [`RunReport::measured`], and `with_global` the bytes every part sent to and got from the global model, both over
 /// `steps` steps. A step is one use of the model.
@@ -591,7 +600,7 @@ pub(crate) fn counted_traffic(dir: &Path, plan: &PartitionPlan, measured: &[(usi
         // the parts only talk to the global model: the graph says how often the model is used
         None => crate::dcg::read_file(&dir.join("graph.dcg"))?.units().iter().map(|u| u.rate_hz).max().unwrap_or(crate::rational::Rational::ZERO),
     };
-    let resource = crate::resource::Resource::parse(&read(dir, "resource.yaml")?)?;
+    let resource = resource_of(dir)?;
     let supply = crate::matching::Supply::from_device_graph(&resource.graph());
     let measured: Vec<crate::exec::Measured> = measured
         .iter()

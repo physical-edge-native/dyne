@@ -1143,9 +1143,8 @@ impl Converted {
         let text = |key: &str| layout.get(key).and_then(|v| v.as_str()).map(str::to_string);
         let shared = loaded.parts.iter().any(|p| p.local.is_shared());
         let coupling = crate::dcg::read_file(&dir.join("graph.dcg"))?;
-        let resource_yaml = read("resource.yaml")?;
-        // the devices the neighbours were decided for: resource.yaml may have been changed by observation since
-        let resource = if dir.join("device.yaml").exists() { crate::device_map::DeviceMapInput::from_yaml(&read("device.yaml")?)?.resource()? } else { Resource::parse(&resource_yaml)? };
+        let resource = run::resource_of(dir)?;
+        let resource_yaml = resource.to_yaml();
         // one model again: every place's weights from the part that has them
         let mut model = loaded.parts[0].clone();
         for part in &loaded.parts {

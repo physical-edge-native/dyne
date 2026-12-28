@@ -441,6 +441,13 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         assert_eq!(expected_plan(d, &plan).unwrap_err().code.as_str(), "E_PLAN_INVALID");
         std::fs::write(&file, text).unwrap();
     }
+    // a device that was observed to be lost since does not stop an ordinary run
+    let written = std::fs::read_to_string(out.join("resource.yaml")).unwrap();
+    let mut resource = dyne_split::resource::Resource::parse(&written).unwrap();
+    resource.set_alive("node3", false).unwrap();
+    std::fs::write(out.join("resource.yaml"), resource.to_yaml()).unwrap();
+    main(&["run", &s(&out)]).unwrap();
+    std::fs::write(out.join("resource.yaml"), written).unwrap();
     // another model in the place of the one that was converted
     let model = std::fs::read(out.join("model.onnx")).unwrap();
     std::fs::write(&path, on_the_mesh(2, true)).unwrap();
