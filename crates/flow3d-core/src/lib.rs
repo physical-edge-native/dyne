@@ -28,6 +28,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod board;
+pub mod single;
 
 /// Number of lattice velocities.
 pub const Q: usize = 19;

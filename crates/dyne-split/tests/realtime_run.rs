@@ -157,6 +157,12 @@ fn drops_by_rate_and_seed_and_the_observed_strength() {
     assert!(!Drops { rate: Rational::ZERO, seed: 1 }.lost(0, 0, 0) && Drops { rate: Rational::ONE, seed: 1 }.lost(0, 0, 0));
 
     // ten misses in a row halve the observed strength, down to 1/20; a hundred arrivals restore it
+    // a strength declared below 1/20 is not raised by misses
+    let mut weak = StrengthObserver::new(r(1, 25));
+    assert!((0..40).all(|_| weak.record(false).is_none()));
+    assert_eq!(weak.observed, r(1, 25));
+    let mut near = StrengthObserver::new(r(3, 50));
+    assert_eq!((0..40).filter_map(|_| near.record(false)).collect::<Vec<_>>(), [r(1, 20)]);
     let mut o = StrengthObserver::new(r(4, 5));
     for _ in 0..9 {
         assert_eq!(o.record(false), None);

@@ -44,6 +44,13 @@
 //! `flow3d_core::post_collision` with `omega = 1 / tau`. A part receives its neighbours' populations of the
 //! previous step (152 bytes per unit) and collides them itself. A state is the 19 populations of every unit.
 //!
+//! # The number format
+//!
+//! The arithmetic is 64-bit floating point, or 32-bit when all devices of a plan compute in `f32`
+//! ([`Arithmetic`], the functions ending in `_in`; [`run_builtin_plan`] takes the format from the plan). The run
+//! compared with is then the one on one device in `f32`. What is sent stays 8 bytes per value: the messages carry
+//! `f64`, and an `f32` is exactly an `f64`.
+//!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
 use alloc::collections::BTreeMap;
@@ -85,6 +92,99 @@ pub struct BuiltinRun {
     pub flux: Vec<FluxRecord>,
     /// What was sent, one entry per flow of the table, in the table's order.
     pub measured: Vec<Measured>,
+}
+
+/// The floating-point format a built-in run computes in (REQ-MAP-3). States, messages and flux records hold `f64`
+/// in either case: an `f32` is exactly an `f64`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arithmetic {
+    #[default]
+    F64,
+    /// Every initial value, coefficient and operation is rounded to the nearest `f32`. For one `+`, `-` or `*` of
+    /// two `f32` values, the `f64` operation followed by this rounding gives the bits of the `f32` operation (`f64`
+    /// has more than twice the digits), so these are the bits of a device that computes in `f32`.
+    F32,
+}
+
+impl Arithmetic {
+    pub fn name(self) -> &'static str {
+        match self {
+            Arithmetic::F64 => "f64",
+            Arithmetic::F32 => "f32",
+        }
+    }
+    /// `x` as the nearest value of the format.
+    #[inline]
+    pub fn round(self, x: f64) -> f64 {
+        match self {
+            Arithmetic::F64 => x,
+            Arithmetic::F32 => x as f32 as f64,
+        }
+    }
+    #[inline]
+    pub(crate) fn add(self, a: f64, b: f64) -> f64 {
+        self.round(a + b)
+    }
+    #[inline]
+    pub(crate) fn sub(self, a: f64, b: f64) -> f64 {
+        self.round(a - b)
+    }
+    #[inline]
+    pub(crate) fn mul(self, a: f64, b: f64) -> f64 {
+        self.round(a * b)
+    }
+    pub(crate) fn all(self, x: &[f64]) -> Vec<f64> {
+        x.iter().map(|&v| self.round(v)).collect()
+    }
+    /// The flux of a face: `k * (hi - lo)`.
+    #[inline]
+    pub(crate) fn flux(self, k: f64, lo: f64, hi: f64) -> f64 {
+        self.mul(k, self.sub(hi, lo))
+    }
+    /// A unit's new value from the sum of its faces' fluxes; `before`: the value one step earlier of a leapfrog
+    /// scheme, `None` for heat and for a leapfrog scheme's first step.
+    #[inline]
+    pub(crate) fn advance(self, u: f64, before: Option<f64>, acc: f64) -> f64 {
+        match before {
+            None => self.add(u, acc),
+            Some(p) => self.add(self.sub(self.mul(2.0, u), p), acc),
+        }
+    }
+    /// The coefficients rounded to the format.
+    pub(crate) fn coefficients(self, mut k: FaceK) -> FaceK {
+        for x in k.up.iter_mut().flatten().chain(k.own.iter_mut()) {
+            *x = self.round(*x);
+        }
+        k
+    }
+    /// `1 / tau`.
+    pub(crate) fn omega(self, tau: f64) -> f64 {
+        self.round(1.0 / self.round(tau))
+    }
+    /// The populations at rest of the density `rho`.
+    pub(crate) fn at_rest(self, rho: f64) -> [f64; Q] {
+        let mut e = [0.0; Q];
+        match self {
+            Arithmetic::F64 => equilibrium(rho, [0.0; 3], &mut e),
+            Arithmetic::F32 => e = flow3d_core::single::equilibrium(rho as f32, [0.0; 3]).map(f64::from),
+        }
+        e
+    }
+    /// The collision of a fluid cell without a force.
+    pub(crate) fn collide(self, pop: &[f64], omega: f64) -> [f64; Q] {
+        let mut out = [0.0; Q];
+        match self {
+            Arithmetic::F64 => post_collision(Cell::Fluid, pop, omega, [0.0; 3], &mut out),
+            Arithmetic::F32 => {
+                let mut f = [0.0f32; Q];
+                for (a, &b) in f.iter_mut().zip(pop) {
+                    *a = b as f32;
+                }
+                out = flow3d_core::single::post_collision(&f, omega as f32).map(f64::from);
+            }
+        }
+        out
+    }
 }
 
 /// What is at a relative position of a grid point.
@@ -222,10 +322,16 @@ pub(crate) fn face_coefficients(kind: &str, inst: &ProblemInstance, grid: &Grid<
 /// [`BuiltinRun::flux`] is empty); so do [`run_builtin_from`] and [`run_builtin_single`]. The other equations refuse
 /// such an instance.
 pub fn run_builtin(kind: &str, instance: &ProblemInstance, initial: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
-    if let Some(run) = with_small_steps(kind, instance, initial, table, steps)? {
+    run_builtin_in(Arithmetic::F64, kind, instance, initial, table, steps)
+}
+
+/// [`run_builtin`] in the given floating-point format. The reference is [`run_builtin_single_in`] in the same
+/// format. In `f32`, heat with places that take small steps is refused (`E_MODE_UNSUPPORTED`).
+pub fn run_builtin_in(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, initial: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
+    if let Some(run) = with_small_steps(arithmetic, kind, instance, initial, table, steps)? {
         return Ok(run);
     }
-    run_started(kind, instance, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps)
+    run_started(arithmetic, kind, instance, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps)
 }
 
 /// What a built-in run needs to go on: the state after some step. A run continued from it gives the bits of the
@@ -244,13 +350,17 @@ pub struct BuiltinState {
 impl BuiltinState {
     /// The state before the first step, from the initial values (`lbm`: the density per unit, at rest).
     pub fn initial(kind: &str, initial: &[f64]) -> BuiltinState {
+        BuiltinState::initial_in(Arithmetic::F64, kind, initial)
+    }
+
+    /// [`BuiltinState::initial`] in the given floating-point format.
+    pub fn initial_in(arithmetic: Arithmetic, kind: &str, initial: &[f64]) -> BuiltinState {
+        let initial = &arithmetic.all(initial)[..];
         match kind {
             "lbm" => {
                 let mut values = Vec::with_capacity(initial.len() * Q);
                 for &rho in initial {
-                    let mut e = [0.0; Q];
-                    equilibrium(rho, [0.0; 3], &mut e);
-                    values.extend_from_slice(&e);
+                    values.extend_from_slice(&arithmetic.at_rest(rho));
                 }
                 BuiltinState { step: 0, values, previous: Vec::new() }
             }
@@ -260,16 +370,24 @@ impl BuiltinState {
     }
 }
 
+fn small_steps_in(arithmetic: Arithmetic) -> Result<(), SplitError> {
+    match arithmetic {
+        Arithmetic::F64 => Ok(()),
+        Arithmetic::F32 => Err(unsupported("local time steps are computed in f64 only, and the devices compute in f32")),
+    }
+}
+
 /// The run of a heat problem in which places need small steps of their own ([`crate::multirate_run`]); `None` for a
 /// problem that has none. The small steps begin and end inside one step, so the values after a step are all that a
 /// later step needs, as without them.
-fn with_small_steps(kind: &str, instance: &ProblemInstance, values: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<Option<BuiltinRun>, SplitError> {
+fn with_small_steps(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, values: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<Option<BuiltinRun>, SplitError> {
     if kind != "heat" || !instance.local_time_steps {
         return Ok(None);
     }
     if crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?.max_substeps == 1 {
         return Ok(None);
     }
+    small_steps_in(arithmetic)?;
     let run = crate::multirate_run::run_heat_multirate(instance, values, table, steps)?;
     Ok(Some(BuiltinRun { states: run.states, flux: Vec::new(), measured: run.measured }))
 }
@@ -278,14 +396,19 @@ fn with_small_steps(kind: &str, instance: &ProblemInstance, values: &[f64], tabl
 /// may be another table than the one the earlier steps ran under), and returns the run and the state after it.
 /// The steps' numbers in the flux records go on from `state.step`.
 pub fn run_builtin_from(kind: &str, instance: &ProblemInstance, state: &BuiltinState, table: Option<&ExchangeTable>, steps: u64) -> Result<(BuiltinRun, BuiltinState), SplitError> {
+    run_builtin_from_in(Arithmetic::F64, kind, instance, state, table, steps)
+}
+
+/// [`run_builtin_from`] in the given floating-point format.
+pub fn run_builtin_from_in(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, state: &BuiltinState, table: Option<&ExchangeTable>, steps: u64) -> Result<(BuiltinRun, BuiltinState), SplitError> {
     let leapfrog = kind == "wave" || kind == "vibration";
     if leapfrog && state.previous.len() != state.values.len() {
         return Err(SplitError::bad_input("state.previous", "wave and vibration need the values one step earlier"));
     }
     let start = Start { values: &state.values, previous: if leapfrog { Some(&state.previous) } else { None }, first_step: state.step, populations: kind == "lbm" };
-    let run = match with_small_steps(kind, instance, &state.values, table, steps)? {
+    let run = match with_small_steps(arithmetic, kind, instance, &state.values, table, steps)? {
         Some(run) => run,
-        None => run_started(kind, instance, &start, table, steps)?,
+        None => run_started(arithmetic, kind, instance, &start, table, steps)?,
     };
     let n = run.states.len();
     let next = BuiltinState {
@@ -313,7 +436,7 @@ struct Start<'a> {
     populations: bool,
 }
 
-fn run_started(kind: &str, instance: &ProblemInstance, start: &Start<'_>, table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
+fn run_started(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, start: &Start<'_>, table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
     let initial = start.values;
     if !["heat", "wave", "vibration", "lbm"].contains(&kind) {
         return Err(unsupported(&format!("the solver \"{kind}\"")));
@@ -349,9 +472,9 @@ fn run_started(kind: &str, instance: &ProblemInstance, start: &Start<'_>, table:
     }
     let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of };
     if kind == "lbm" {
-        run_lbm(instance, &grid, start, table, steps)
+        run_lbm(arithmetic, instance, &grid, start, table, steps)
     } else {
-        run_flux(kind, instance, &grid, start, table, steps)
+        run_flux(arithmetic, kind, instance, &grid, start, table, steps)
     }
 }
 
@@ -369,8 +492,9 @@ pub fn run_builtin_plan(
     steps: u64,
 ) -> Result<BuiltinRun, SplitError> {
     check_form(kind, plan)?;
+    let arithmetic = crate::formats::one_float(plan, &format!("the run of \"{kind}\""))?;
     let table = plan.exchange_table(demand)?;
-    run_builtin(kind, instance, initial, Some(&table), steps)
+    run_builtin_in(arithmetic, kind, instance, initial, Some(&table), steps)
 }
 
 /// The form `kind`'s run exchanges in against the form every interface of `plan` was counted in.
@@ -398,6 +522,11 @@ pub fn check_form(kind: &str, plan: &crate::plan::PartitionPlan) -> Result<(), S
 /// `k * (u_hi - u_lo)` and adds them per unit in the order the module's description gives (for `lbm`: collide
 /// every unit, then stream). Returns the state after every step, as [`BuiltinRun::states`].
 pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64], steps: u64) -> Result<Vec<Vec<f64>>, SplitError> {
+    run_builtin_single_in(Arithmetic::F64, kind, instance, initial, steps)
+}
+
+/// [`run_builtin_single`] in the given floating-point format.
+pub fn run_builtin_single_in(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, initial: &[f64], steps: u64) -> Result<Vec<Vec<f64>>, SplitError> {
     if !["heat", "wave", "vibration", "lbm"].contains(&kind) {
         return Err(unsupported(&format!("the solver \"{kind}\"")));
     }
@@ -405,6 +534,7 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
     // an unstable problem is not run (REQ-ST-2)
     let check = crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
     if kind == "heat" && check.max_substeps > 1 {
+        small_steps_in(arithmetic)?;
         return crate::multirate_run::run_heat_multirate_single(instance, initial, steps);
     }
     crate::template::whole_steps_only(&crate::entries::builtin_template(kind).expect("one of the four"), instance)?;
@@ -432,19 +562,15 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
         if tau.values.is_some() {
             return Err(unsupported("a coefficient given per place"));
         }
-        let omega = 1.0 / tau.reference.to_f64();
+        let omega = arithmetic.omega(tau.reference.to_f64());
         let mut f: Vec<[f64; Q]> = initial
             .iter()
-            .map(|&rho| {
-                let mut e = [0.0; Q];
-                equilibrium(rho, [0.0; 3], &mut e);
-                e
-            })
+            .map(|&rho| arithmetic.at_rest(rho))
             .collect();
         for _ in 0..steps {
             let mut post = vec![[0.0f64; Q]; n];
             for v in 0..n {
-                post_collision(Cell::Fluid, &f[v], omega, [0.0; 3], &mut post[v]);
+                post[v] = arithmetic.collide(&f[v], omega);
             }
             for v in 0..n {
                 f[v][0] = post[v][0];
@@ -461,14 +587,14 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
         return Ok(states);
     }
     let ndim = instance.grid.len();
-    let k = face_coefficients(kind, instance, &grid, n)?;
+    let k = arithmetic.coefficients(face_coefficients(kind, instance, &grid, n)?);
     let leapfrog = kind != "heat";
     let fixed = instance.boundary == Boundary::Fixed;
-    let mut cur = initial.to_vec();
-    let mut prev = initial.to_vec();
+    let mut cur = arithmetic.all(initial);
+    let mut prev = cur.clone();
     for step in 0..steps {
         // the first step of a leapfrog scheme takes half the coefficient
-        let ks = |x: f64| if leapfrog && step == 0 { 0.5 * x } else { x };
+        let ks = |x: f64| if leapfrog && step == 0 { arithmetic.mul(0.5, x) } else { x };
         let mut next = vec![0.0f64; n];
         for v in 0..n {
             let u = cur[v];
@@ -478,20 +604,20 @@ pub fn run_builtin_single(kind: &str, instance: &ProblemInstance, initial: &[f64
                 off[a] = -1;
                 let low = match grid.nb(v, off) {
                     Nb::Unit(w) if k.closed(w, a) => 0.0,
-                    Nb::Unit(w) => -(ks(k.up[w][a]) * (u - cur[w])),
-                    Nb::None if fixed => -(ks(k.own[v]) * (u - 0.0)),
+                    Nb::Unit(w) => -arithmetic.flux(ks(k.up[w][a]), cur[w], u),
+                    Nb::None if fixed => -arithmetic.flux(ks(k.own[v]), 0.0, u),
                     _ => 0.0,
                 };
                 off[a] = 1;
                 let high = match grid.nb(v, off) {
                     Nb::Unit(_) if k.closed(v, a) => 0.0,
-                    Nb::Unit(w) => ks(k.up[v][a]) * (cur[w] - u),
-                    Nb::None if fixed => ks(k.own[v]) * (0.0 - u),
+                    Nb::Unit(w) => arithmetic.flux(ks(k.up[v][a]), u, cur[w]),
+                    Nb::None if fixed => arithmetic.flux(ks(k.own[v]), u, 0.0),
                     _ => 0.0,
                 };
-                acc = if a == 0 { low + high } else { (acc + low) + high };
+                acc = arithmetic.add(if a == 0 { low } else { arithmetic.add(acc, low) }, high);
             }
-            next[v] = if !leapfrog || step == 0 { u + acc } else { (2.0 * u - prev[v]) + acc };
+            next[v] = arithmetic.advance(u, (leapfrog && step > 0).then(|| prev[v]), acc);
         }
         prev = cur;
         cur = next;
@@ -513,11 +639,11 @@ pub(crate) fn empty_measured(table: &ExchangeTable) -> Vec<Measured> {
         .collect()
 }
 
-fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
+fn run_flux(arithmetic: Arithmetic, kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
     let initial = start.values;
     let n = initial.len();
     let ndim = inst.grid.len();
-    let k = face_coefficients(kind, inst, grid, n)?;
+    let k = arithmetic.coefficients(face_coefficients(kind, inst, grid, n)?);
     let leapfrog = kind != "heat";
     let part = &table.part;
     // every unit's upper neighbour along each axis: the faces (v, upper)
@@ -572,12 +698,12 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
         measured[i].values_per_exchange = values;
         measured[i].bytes_per_exchange = 8 * values;
     }
-    let mut cur: Vec<f64> = initial.to_vec();
-    let mut prev: Vec<f64> = start.previous.unwrap_or(initial).to_vec();
+    let mut cur: Vec<f64> = arithmetic.all(initial);
+    let mut prev: Vec<f64> = arithmetic.all(start.previous.unwrap_or(initial));
     let mut states = Vec::with_capacity(steps as usize);
     let mut flux_log = Vec::new();
     for step in start.first_step..start.first_step + steps {
-        let ks = |x: f64| if leapfrog && step == 0 { 0.5 * x } else { x };
+        let ks = |x: f64| if leapfrog && step == 0 { arithmetic.mul(0.5, x) } else { x };
         // 1. the values the owners need arrive: halo[part][unit]
         let mut halo: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
         for (i, f) in table.flows.iter().enumerate() {
@@ -605,7 +731,7 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
                     halo[c.owner].get(&u).copied().ok_or_else(|| invalid(format!("face ({},{})", c.lo, c.hi), "the owner did not receive the other side's value"))
                 }
             };
-            let f = ks(k.up[c.lo][c.axis]) * (read(c.hi)? - read(c.lo)?);
+            let f = arithmetic.flux(ks(k.up[c.lo][c.axis]), read(c.lo)?, read(c.hi)?);
             sent.insert((c.lo, c.hi), f);
             wire[c.flux_flow].extend_from_slice(&f.to_le_bytes());
             // what the other side applied is written when it applies it; until then it is not the owner's value
@@ -635,7 +761,7 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
         //    owner's value (computed by the unit's part if it is the owner, received otherwise)
         let mut face = |lo: usize, hi: usize, a: usize, me: usize| -> f64 {
             if part[lo] == part[hi] {
-                ks(k.up[lo][a]) * (cur[hi] - cur[lo])
+                arithmetic.flux(ks(k.up[lo][a]), cur[lo], cur[hi])
             } else if part[me] == part[lo].min(part[hi]) {
                 sent[&(lo, hi)]
             } else {
@@ -652,18 +778,18 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
                 let low = match lower[v][a] {
                     Nb::Unit(w) if k.closed(w, a) => 0.0,
                     Nb::Unit(w) => -face(w, v, a, v),
-                    Nb::None if inst.boundary == Boundary::Fixed => -(ks(k.own[v]) * (u - 0.0)),
+                    Nb::None if inst.boundary == Boundary::Fixed => -arithmetic.flux(ks(k.own[v]), 0.0, u),
                     _ => 0.0,
                 };
                 let high = match upper[v][a] {
                     Nb::Unit(_) if k.closed(v, a) => 0.0,
                     Nb::Unit(w) => face(v, w, a, v),
-                    Nb::None if inst.boundary == Boundary::Fixed => ks(k.own[v]) * (0.0 - u),
+                    Nb::None if inst.boundary == Boundary::Fixed => arithmetic.flux(ks(k.own[v]), u, 0.0),
                     _ => 0.0,
                 };
-                acc = if a == 0 { low + high } else { (acc + low) + high };
+                acc = arithmetic.add(if a == 0 { low } else { arithmetic.add(acc, low) }, high);
             }
-            next[v] = if !leapfrog || step == 0 { u + acc } else { (2.0 * u - prev[v]) + acc };
+            next[v] = arithmetic.advance(u, (leapfrog && step > 0).then(|| prev[v]), acc);
         }
         for (record, bits) in applied {
             flux_log[record].receiver_bits = bits;
@@ -675,7 +801,7 @@ fn run_flux(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'
     Ok(BuiltinRun { states, flux: flux_log, measured })
 }
 
-fn run_lbm(inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
+fn run_lbm(arithmetic: Arithmetic, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
     let initial = start.values;
     if inst.grid.len() != 3 {
         return Err(unsupported("the lattice Boltzmann arithmetic is the 3D one (nineteen directions)"));
@@ -687,7 +813,7 @@ fn run_lbm(inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &E
     if tau.values.is_some() {
         return Err(unsupported("a coefficient given per place"));
     }
-    let omega = 1.0 / tau.reference.to_f64();
+    let omega = arithmetic.omega(tau.reference.to_f64());
     let n = if start.populations { initial.len() / Q } else { initial.len() };
     let part = &table.part;
     // the source of every population: the unit at -c_i
@@ -703,17 +829,13 @@ fn run_lbm(inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &E
             .map(|c| {
                 let mut e = [0.0; Q];
                 e.copy_from_slice(c);
-                e
+                e.map(|x| arithmetic.round(x))
             })
             .collect()
     } else {
         initial
             .iter()
-            .map(|&rho| {
-                let mut e = [0.0; Q];
-                equilibrium(rho, [0.0; 3], &mut e);
-                e
-            })
+            .map(|&rho| arithmetic.at_rest(rho))
             .collect()
     };
     let mut measured = empty_measured(table);
@@ -721,11 +843,7 @@ fn run_lbm(inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &E
         measured[i].values_per_exchange = (fl.units.len() * Q) as u64;
         measured[i].bytes_per_exchange = (fl.units.len() * Q * 8) as u64;
     }
-    let collide = |pop: &[f64; Q]| {
-        let mut out = [0.0; Q];
-        post_collision(Cell::Fluid, pop, omega, [0.0; 3], &mut out);
-        out
-    };
+    let collide = |pop: &[f64; Q]| arithmetic.collide(pop, omega);
     let mut states = Vec::with_capacity(steps as usize);
     for _ in 0..steps {
         // 1. every part receives its neighbours' populations and collides them itself

@@ -155,8 +155,10 @@ fn a_split_for_training_refuses_another_batch_and_itemises_the_memory() {
     assert_eq!(partition(&source, &devices, &s).unwrap_err().code.as_str(), "E_BAD_INPUT");
     s.batch = 2;
     partition(&source, &devices, &s).unwrap();
-    // without training the setting has no meaning and is not looked at
-    partition(&source, &devices, &PartitionSettings { batch: 3, ..PartitionSettings::default() }).unwrap();
+    // without training the setting has no effect, and is refused
+    for unused in [PartitionSettings { batch: 3, ..PartitionSettings::default() }, PartitionSettings { optimizer: "adam".to_string(), ..PartitionSettings::default() }] {
+        assert_eq!(partition(&source, &devices, &unused).unwrap_err().code.as_str(), "E_BAD_INPUT");
+    }
 
     let small = DeviceMapInput::from_yaml("networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: mcu, memory_bytes: 512}\n  - {id: b, class: mcu, memory_bytes: 512}\n").unwrap();
     let e = partition(&source, &small, &s).unwrap_err();

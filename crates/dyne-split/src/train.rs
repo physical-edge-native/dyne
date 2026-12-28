@@ -236,6 +236,14 @@ pub struct Difference {
     pub parameters_relative_l2: f64,
 }
 
+impl Difference {
+    /// The larger of the two, number by number; one that is not a number stays (`f64::max` would drop it).
+    pub fn or(&self, other: &Difference) -> Difference {
+        let larger = |a: f64, b: f64| if a.is_nan() || a > b { a } else { b };
+        Difference { loss_relative: larger(self.loss_relative, other.loss_relative), parameters_relative_l2: larger(self.parameters_relative_l2, other.parameters_relative_l2) }
+    }
+}
+
 /// Measures `step` against `reference`: the relative difference of the loss and the relative L2 difference of the
 /// updated parameters. Both are 0 for a bit-exact step. The sums of squares run over the parameters in order.
 pub fn difference(reference: &Step, step: &Step) -> Difference {
@@ -659,7 +667,7 @@ pub fn partition_for_training(
 ) -> SplitResult<crate::plan::Partitioned> {
     use crate::error::ErrorCode;
     let graph = training_graph(net, rate_hz, batch, optimizer)?;
-    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions { task: "train".to_string(), received_in_units: true, ..Default::default() }) {
+    match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions { solver: "neural".to_string(), task: "train".to_string(), received_in_units: true, ..Default::default() }) {
         Err(mut e) if e.code == ErrorCode::InfeasibleMemory => {
             training_memory(net, batch, optimizer).add_to(&mut e, batch);
             Err(e)
@@ -1086,8 +1094,8 @@ mod tests {
         assert_eq!(m.model_load(bytes.len()), mlp_core::LOAD_OK);
         let net = Network::from_mlp(&m).unwrap();
         assert_eq!(net.layers, [DenseLayer { n_in: 2, n_out: 1, act: ACT_TANH, w: vec![0.5, -0.25], bias: vec![0.125] }]);
-        // 0.5, -0.25 and 0.125 are 32-bit values, so the network counts 4 bytes a weight
-        assert!(net.weights_f32 && net.clip.is_none());
+        // the file stores 64-bit weights, so a weight takes 8 bytes, though these would fit 32
+        assert!(!net.weights_f32 && net.clip.is_none());
         // its forward pass is the model's inference, to the bit
         let x = [0.3, -0.7];
         let mut y = [0.0];

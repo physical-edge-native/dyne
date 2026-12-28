@@ -299,6 +299,17 @@ pub struct PlanGlobal {
     pub artifact: Option<String>,
     pub artifact_sha256: Option<String>,
     pub form: Option<String>,
+    /// For a global model that computes edges of a message-passing model with the original's weights
+    /// ([`crate::sn::inherit`]): what it computes. The summaries are then the values of these vertices as they are
+    /// (`summary: {"mode":"representative"}`). `None` otherwise; written only when present.
+    pub representative: Option<Representative>,
+}
+
+/// The vertices whose values the global model reads as they are, and the edges it computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Representative {
+    pub vertices: u64,
+    pub edges: u64,
 }
 
 /// A conserved quantity and how its conservation is kept across the split.
@@ -338,6 +349,9 @@ pub struct Guarantees {
     /// For a model that was rebuilt and is compared by a measure (`equivalence` is `task_metric`): the measure.
     /// `None` otherwise; written only when present.
     pub task_metric: Option<TaskMetric>,
+    /// `inherit` for a model divided anew with its trained weights and formulas unchanged
+    /// ([`crate::sn::inherit`]). `None` otherwise; written only when present.
+    pub conversion: Option<String>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
     /// `approximate` when lost state is made up from the neighbours' values instead of restored exactly
@@ -473,6 +487,16 @@ pub struct TrafficRow {
 pub struct Traffic {
     pub networks: Vec<(String, TrafficRow)>,
     pub total: TrafficRow,
+    /// For a converted model that is run once per inference: the bytes of one. Written only when present.
+    pub per_inference: Option<PerInference>,
+}
+
+/// The bytes sent in one inference: between small models, to the global model and back from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerInference {
+    pub interface: u64,
+    pub summary: u64,
+    pub correction: u64,
 }
 
 /// Which of the four conditions of a structure-native model hold (REQ-SN-1).
@@ -846,6 +870,7 @@ pub fn build_plan_with_means(
             artifact: None,
             artifact_sha256: None,
             form: None,
+            representative: None,
         })
     };
     let networks: Vec<PlanNetwork> = supply
@@ -910,6 +935,7 @@ pub fn build_plan_with_means(
             global.as_ref().map(|_| options.tolerance)
         },
         task_metric: None,
+        conversion: None,
         conservation,
         stability: options.stability.clone(),
         recovery: None,
@@ -950,7 +976,7 @@ pub fn build_plan_with_means(
         kind: structure_native.kind(!realtime).to_string(),
         structure_native,
         task: options.task.clone(),
-        traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), zero_row())).collect(), total: zero_row() },
+        traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), zero_row())).collect(), total: zero_row(), per_inference: None },
         analysis,
         parts,
         interfaces,
@@ -1532,6 +1558,10 @@ impl PartitionPlan {
                         members.push((key, J::s(v.clone())));
                     }
                 }
+                if let Some(r) = &g.representative {
+                    members.push(("summary", J::Obj(vec![("mode", J::s("representative"))])));
+                    members.push(("representative", J::Obj(vec![("vertices", J::Num(r.vertices as u128)), ("edges", J::Num(r.edges as u128))])));
+                }
                 members
             }),
         };
@@ -1557,7 +1587,11 @@ impl PartitionPlan {
                         ("reference", J::s(r.clone())),
                         ("tolerance_to_plain_single_device", J::s(t.text())),
                     ]),
-                    (None, Some(t)) => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))]),
+                    (None, Some(t)) => {
+                        let mut members = vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))];
+                        members.extend(self.guarantees.conversion.as_ref().map(|c| ("conversion", J::s(c.clone()))));
+                        J::Obj(members)
+                    }
                     _ => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
                 },
             ),
@@ -1625,13 +1659,17 @@ impl PartitionPlan {
             ("parts", J::Arr(parts)),
             ("interfaces", J::Arr(interfaces)),
             ("networks", J::Arr(networks)),
-            (
-                "traffic",
-                J::Obj(vec![
+            ("traffic", {
+                let mut members = vec![
                     ("networks", J::Arr(self.traffic.networks.iter().map(|(id, r)| traffic_row(Some(id), r)).collect())),
                     ("total", traffic_row(None, &self.traffic.total)),
-                ]),
-            ),
+                ];
+                members.extend(self.traffic.per_inference.map(|t| {
+                    let bytes = |v: u64| J::Num(u128::from(v));
+                    ("per_inference", J::Obj(vec![("interface_bytes", bytes(t.interface)), ("summary_bytes", bytes(t.summary)), ("correction_bytes", bytes(t.correction))]))
+                }));
+                J::Obj(members)
+            }),
             ("order", J::Arr(order)),
             ("rounds", J::Num(self.rounds as u128)),
             ("global", global),
@@ -1736,7 +1774,7 @@ impl PartitionPlan {
     }
 
     /// The part of every unit, `usize::MAX` for a unit that is in none.
-    fn part_of_units_partial(&self, units: usize) -> Vec<usize> {
+    pub(crate) fn part_of_units_partial(&self, units: usize) -> Vec<usize> {
         let mut part = vec![usize::MAX; units];
         for p in &self.parts {
             for &(a, b) in &p.units {
@@ -2219,6 +2257,7 @@ fn partition_with_global_units(
         artifact: None,
         artifact_sha256: None,
         form: None,
+        representative: None,
     });
     out.plan.structure_native.global_model = true;
     out.plan.kind = out.plan.structure_native.kind(out.plan.mode == "exact").to_string();
@@ -2261,20 +2300,12 @@ pub fn partition_graph_with_weights(
     Ok(p)
 }
 
-/// [`partition_graph`] for a template and a problem's values: the graph is instantiated, the template's and the
-/// instance's hashes are recorded apart, and the template's stability conditions are evaluated and recorded (they
-/// are recorded, not enforced, at this stage).
-pub fn partition_instance(
-    template: &crate::template::Template,
-    instance: &crate::template::ProblemInstance,
-    devices: &crate::device_map::DeviceMapInput,
-    settings: &Settings,
-    options: &PlanOptions,
-) -> Result<Partitioned, SplitError> {
-    let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
-    let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
+/// What a template's stability conditions give for a problem's values, and the most small steps a place takes
+/// within one step (REQ-ST-5; 1 without). `E_UNSTABLE` when a condition does not hold, `E_STABILITY_UNVERIFIED`
+/// when one cannot be verified and that is not allowed.
+pub(crate) fn instance_stability(template: &crate::template::Template, instance: &crate::template::ProblemInstance, allow_unverified: bool) -> Result<(Stability, u64), SplitError> {
     // stops with E_UNSTABLE when a condition does not hold (REQ-ST-2)
-    let check = crate::template::check_stability(template, instance, options.allow_unverified)?;
+    let check = crate::template::check_stability(template, instance, allow_unverified)?;
     // local time steps: places that take `m` small steps within one step (REQ-ST-5)
     let substeps = check.max_substeps.max(1) as u64;
     let evidence = check.evidence;
@@ -2297,6 +2328,22 @@ pub fn partition_instance(
             }
         }
     }
+    Ok((stability, substeps))
+}
+
+/// [`partition_graph`] for a template and a problem's values: the graph is instantiated, the template's and the
+/// instance's hashes are recorded apart, and the template's stability conditions are evaluated and recorded (they
+/// are recorded, not enforced, at this stage).
+pub fn partition_instance(
+    template: &crate::template::Template,
+    instance: &crate::template::ProblemInstance,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &Settings,
+    options: &PlanOptions,
+) -> Result<Partitioned, SplitError> {
+    let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
+    let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
+    let (stability, substeps) = instance_stability(template, instance, options.allow_unverified)?;
     let provenance = Provenance {
         template_sha256: Some(made.template_sha256.clone()),
         instance_sha256: Some(made.instance_sha256.clone()),
@@ -2558,6 +2605,10 @@ impl PartitionPlan {
                 artifact: g.get("artifact").and_then(Value::as_str).map(str::to_string),
                 artifact_sha256: g.get("artifact_sha256").and_then(Value::as_str).map(str::to_string),
                 form: g.get("form").and_then(Value::as_str).map(str::to_string),
+                representative: match g.get("representative") {
+                    None => None,
+                    Some(r) => Some(Representative { vertices: num(r, "global.representative", "vertices")?, edges: num(r, "global.representative", "edges")? }),
+                },
             })
         };
         let gu = get(&root, "", "guarantees")?;
@@ -2577,6 +2628,10 @@ impl PartitionPlan {
                 None if eq.get("tolerance").is_some() => Some(rational(eq, "guarantees.equivalence", "tolerance")?),
                 None => None,
                 Some(_) => Some(rational(eq, "guarantees.equivalence", "tolerance_to_plain_single_device")?),
+            },
+            conversion: match eq.get("conversion") {
+                None => None,
+                Some(_) => Some(text_of(eq, "guarantees.equivalence", "conversion")?),
             },
             task_metric: match eq.get("metric") {
                 None => None,
@@ -2674,7 +2729,11 @@ impl PartitionPlan {
             let one = |key: &'static str| -> Result<Ratio, SplitError> { Ratio::parse(&text_of(v, place, key)?).ok_or_else(|| bad(place, "bytes per second as an exact number in text")) };
             Ok(TrafficRow { raw_sensor: one("raw_sensor")?, interface: one("interface")?, summary: one("summary")?, centralized_baseline: one("centralized_baseline")? })
         };
-        let mut traffic = Traffic { networks: Vec::new(), total: row(get(tr, "traffic", "total")?, "traffic.total")? };
+        let mut traffic = Traffic { networks: Vec::new(), total: row(get(tr, "traffic", "total")?, "traffic.total")?, per_inference: None };
+        if let Some(t) = tr.get("per_inference") {
+            let one = |key: &'static str| num(t, "traffic.per_inference", key);
+            traffic.per_inference = Some(PerInference { interface: one("interface_bytes")?, summary: one("summary_bytes")?, correction: one("correction_bytes")? });
+        }
         for v in list(tr, "traffic", "networks")? {
             traffic.networks.push((text_of(v, "traffic.networks[]", "id")?, row(v, "traffic.networks[]")?));
         }

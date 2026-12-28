@@ -120,7 +120,8 @@ fn the_command_brings_its_own_solver_also_for_the_fallback_plans() {
     assert!(text.contains("no artifact for part(s) ") && plan.contains("no artifact for part(s) ") && plan.contains("advection_upwind"), "{text}{plan}");
     assert_eq!(plan.matches("\"artifact\":null").count(), 2, "{plan}");
     ok(&["verify", s(&out)]);
-    // a file that is not there, and one that is not a solver
+    // no device of the map takes the solver; a file that is not there, and one that is not a solver
+    fails(&["partition", s(&file), "--devices", "3", "--actor", ACTOR, "-o", s(&dir.join("none"))], "E_BAD_INPUT");
     fails(&["partition", s(&file), "--devices", s(&devices), "--actor", s(&dir.join("absent.wasm")), "-o", s(&dir.join("none"))], "E_BAD_INPUT");
     fails(&["partition", s(&file), "--devices", s(&devices), "--actor", s(&file), "-o", s(&dir.join("none"))], "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
