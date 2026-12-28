@@ -243,13 +243,16 @@ fn a_part_without_a_device_stops_and_goes_on_when_it_is_back() {
 #[test]
 fn last_values_are_read_in_every_round_as_on_one_device() {
     let devices = row(4, 0);
-    // trained, two rounds of exchange per step, weights shared
-    let more = Settings { direct_conversion: false, max_steps: 5, hidden: 4, batch: 3, rounds: 2, ..Settings::default() };
-    let c = line(16, &devices, more);
+    // two rounds of exchange per step: the coefficients are applied twice
+    let mut c = line(16, &devices, Settings::default());
+    c.model.rounds = 2;
+    let mut again = devices.resource().unwrap();
+    again.set_observed_strength("w0", Rational::new(1, 2).unwrap()).unwrap();
+    assert!(c.redecide(&again).unwrap());
     let mut live = Live::from_dir(&written("rounds", &c)).unwrap();
     live.set_state(start(16)).unwrap();
     live.step().unwrap();
-    let mut resource = devices.resource().unwrap();
+    let mut resource = again;
     resource.set_alive("d1", false).unwrap();
     let part = c.plan.parts.iter().find(|p| p.device == "d1").unwrap().id;
     assert_eq!(live.revise(&resource, &[(part, None)]).unwrap().unwrap().stopped, [part]);
