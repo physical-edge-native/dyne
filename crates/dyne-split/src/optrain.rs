@@ -66,7 +66,7 @@ fn with_training_memory(g: &OpGraph, options: &Options, optimizer: Optimizer, bl
     }
     c.graph = CouplingGraph::with_blocks(c.graph.fields().to_vec(), units, c.graph.couplings().to_vec(), c.graph.blocks().to_vec()).and_then(|g| g.with_shared(crate::opcoupling::shared_weights(&c.shared))).and_then(|g| g.with_sends(c.graph.sends().to_vec())).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
     // what the step sends back and after the update, besides the forward values
-    crate::train_traffic::with_training_traffic(g, c)
+    crate::train_traffic::with_training_traffic(c)
 }
 
 /// What the whole model keeps in one training step, in bytes, by kind: weights (the stored numbers the step

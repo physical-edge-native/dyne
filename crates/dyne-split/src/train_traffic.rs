@@ -11,7 +11,8 @@
 //! - **after the update**: a stored number that several units read is sent from its home to the others, once to
 //!   each part.
 //!
-//! [`with_training_traffic`] adds both to the graph: couplings from the reader back to the unit that computed the
+//! Both are counted while the graph is built ([`crate::opcoupling`]), by whole rows where units hold rows, so that a model
+//! need not be walked product by product. [`with_training_traffic`] adds them to the graph: couplings from the reader back to the unit that computed the
 //! value, and between a stored number's home and its other readers. A unit then sends different things to
 //! different units, so the graph also says what each unit sends ([`crate::coupling::Sends`]): a value or an
 //! updated number once to every part that reads it, a term to the one unit it is for. Counted that way, the bytes
@@ -36,140 +37,43 @@ use std::vec::Vec;
 use crate::coupling::{Coupling, CouplingGraph, Kind as CouplingKind, Sends, Timescale, UnitId};
 use crate::error::{SplitError, SplitResult};
 use crate::opcoupling::OpCoupling;
-use crate::opgraph::{Kind, Op, OpGraph, ValueId};
-use crate::oprun::NodeOperator;
-use crate::ops::{Operator, Values};
 use crate::rational::Rational;
 
-const NONE: u32 = u32::MAX;
-
-struct Ones;
-
-impl Values for Ones {
-    fn get(&self, _input: usize, _element: usize) -> f64 {
-        1.0
-    }
-}
-
-/// What every unit sends in one training step: bytes by the sending unit and the set of units that get them.
+/// What every unit sends: bytes by the sending unit and the set of units that get them.
 type Sent = BTreeMap<(UnitId, Vec<UnitId>), u64>;
 
-fn sent_by_units(g: &OpGraph, unit_of_point: &[UnitId]) -> Sent {
-    let bytes_of = |v: ValueId| if g.values[v].int { 8 } else { g.format.bytes() };
-    // the unit that has each element, given or computed
-    let mut owner: Vec<Vec<u32>> = vec![Vec::new(); g.values.len()];
-    for r in g.point_ranges() {
-        owner[r.value] = unit_of_point[r.first..r.first + r.len].iter().map(|&u| u as u32).collect();
-    }
-    let trained = |v: ValueId| matches!(g.values[v].kind, Kind::Const { param: true, .. });
-    let mut home: Vec<Vec<u32>> = g.values.iter().enumerate().map(|(v, x)| if trained(v) { vec![NONE; x.len()] } else { Vec::new() }).collect();
-    // the other units that read each computed value and each trained number
-    let mut readers: BTreeMap<(ValueId, usize), BTreeSet<UnitId>> = BTreeMap::new();
-    for (k, node) in g.nodes.iter().enumerate() {
-        let operands = node.op.operands();
-        let operator = NodeOperator { graph: g, node: k };
-        let elementwise = node.op.is_elementwise();
-        if elementwise {
-            owner[node.out] = vec![NONE; g.values[node.out].len()];
-        }
-        for i in 0..g.values[node.out].len() {
-            let mut read: Vec<(ValueId, usize)> = Vec::new();
-            operator.reads_in_order(i, &mut |input, e| read.push(g.root(operands[input], e)));
-            if elementwise {
-                // computed where its first operand that is not stored is
-                let first = read.iter().find(|&&(v, _)| !matches!(g.values[v].kind, Kind::Const { .. }));
-                owner[node.out][i] = first.map_or(NONE, |&(v, e)| owner[v][e]);
-            }
-            let unit = owner[node.out][i];
-            if unit == NONE {
-                continue;
-            }
-            for (v, e) in read {
-                let holder = if trained(v) {
-                    let h = &mut home[v][e];
-                    if *h == NONE {
-                        *h = unit;
-                    }
-                    *h
-                } else {
-                    owner[v].get(e).copied().unwrap_or(NONE)
-                };
-                if holder != NONE && holder != unit {
-                    readers.entry((v, e)).or_default().insert(u64::from(unit));
-                }
-            }
-        }
-    }
+/// What the units send in the forward pass, from the couplings and the entries of a graph without blocks. For a unit
+/// that is not listed the sets of values its couplings read form a chain ([`OpCoupling::sends`]): what lies between
+/// two sizes is read by all couplings of the larger size and above.
+fn forward(graph: &CouplingGraph) -> Sent {
     let mut sent = Sent::new();
-    for ((v, e), units) in readers {
-        let holder = if trained(v) { home[v][e] } else { owner[v][e] };
-        *sent.entry((u64::from(holder), units.into_iter().collect())).or_insert(0) += bytes_of(v);
+    let mut listed: BTreeSet<UnitId> = BTreeSet::new();
+    for s in graph.sends() {
+        listed.insert(s.src);
+        sent.insert((s.src, s.readers.iter().flat_map(|&(a, b)| a..=b).collect()), s.bytes);
     }
-    // the terms of the backward pass
-    for (k, node) in g.nodes.iter().enumerate() {
-        let operands = node.op.operands();
-        let operator = NodeOperator { graph: g, node: k };
-        let holder = |input: usize, e: usize| -> Option<(u32, u64)> {
-            let (v, e) = g.root(operands[input], e);
-            let h = match &g.values[v].kind {
-                Kind::Node(_) => owner[v][e],
-                Kind::Const { param: true, .. } => home[v][e],
-                _ => NONE,
-            };
-            (h != NONE).then(|| (h, bytes_of(v)))
-        };
-        // one term, to one of several elements: which one depends on the values
-        let condition = if let Op::Where { c, .. } = &node.op { Some(*c) } else { None };
-        let chosen = condition.is_some() || matches!(node.op, Op::Pool { max: true, .. } | Op::Extreme { .. });
-        for i in 0..g.values[node.out].len() {
-            let unit = owner[node.out][i];
-            if unit == NONE {
-                continue;
-            }
-            let from = u64::from(unit);
-            if chosen {
-                let (mut units, mut bytes) = (BTreeSet::new(), 0);
-                operator.reads_in_order(i, &mut |input, e| {
-                    if Some(operands[input]) != condition {
-                        if let Some((h, b)) = holder(input, e).filter(|x| x.0 != unit) {
-                            units.insert(u64::from(h));
-                            bytes = b;
-                        }
-                    }
-                });
-                // both branches of a `Where` that are read at all are candidates
-                if let Op::Where { a, b, ia, ib, .. } = &node.op {
-                    for (v, e) in [(*a, ia.at(i)), (*b, ib.at(i))] {
-                        let input = operands.iter().position(|&x| x == v).expect("an operand");
-                        if let Some((h, b)) = holder(input, e).filter(|x| x.0 != unit) {
-                            units.insert(u64::from(h));
-                            bytes = b;
-                        }
-                    }
-                }
-                if !units.is_empty() {
-                    *sent.entry((from, units.into_iter().collect())).or_insert(0) += bytes;
-                }
-            } else if !matches!(node.op, Op::Lookup { .. } | Op::Fallback { .. }) {
-                operator.backward(g.format, &[], i, 1.0, 1.0, &Ones, &mut |input, e, _| {
-                    if let Some((h, b)) = holder(input, e).filter(|x| x.0 != unit) {
-                        *sent.entry((from, vec![u64::from(h)])).or_insert(0) += b;
-                    }
-                });
-            }
+    for of_unit in graph.couplings().chunk_by(|a, b| a.src == b.src).filter(|u| !listed.contains(&u[0].src)) {
+        let mut below = 0;
+        for size in of_unit.iter().map(|c| c.bytes).filter(|&b| b > 0).collect::<BTreeSet<u64>>() {
+            let readers: BTreeSet<UnitId> = of_unit.iter().filter(|c| c.bytes >= size).map(|c| c.dst).collect();
+            sent.insert((of_unit[0].src, readers.into_iter().collect()), size - below);
+            below = size;
         }
     }
     sent
 }
 
-/// The coupling graph of `c` (made from `g` without blocks) with what a training step sends besides the forward
-/// values. See the module documentation. A graph whose couplings are held as blocks is returned as it is: its
-/// training traffic is not counted.
-pub fn with_training_traffic(g: &OpGraph, mut c: OpCoupling) -> SplitResult<OpCoupling> {
+/// The coupling graph of `c` (made with [`crate::opcoupling::Options::train`]) with what a training step sends besides
+/// the forward values ([`OpCoupling::training`]). See the module documentation. A graph whose couplings are held as
+/// blocks is returned as it is: its training traffic is not counted.
+pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
     if !c.graph.blocks().is_empty() {
         return Ok(c);
     }
-    let sent = sent_by_units(g, &c.unit_of_point);
+    let mut sent = forward(&c.graph);
+    for s in &c.training {
+        *sent.entry((s.src, s.readers.clone())).or_insert(0) += s.bytes;
+    }
     let mut bytes: BTreeMap<(UnitId, UnitId), u64> = BTreeMap::new();
     let mut entries_of: BTreeMap<UnitId, usize> = BTreeMap::new();
     for ((src, readers), b) in &sent {
