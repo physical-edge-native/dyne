@@ -2100,8 +2100,8 @@ pub fn partition_graph(
     // with a power budget or a weight on energy, the paths of least power are recorded and may be used
     let power = settings.power_budget_w.is_some() || !settings.energy_weight.is_zero();
     let resource = devices.resource()?.with_power_paths(power);
-    let resource_yaml = resource.to_yaml();
     let device_graph = resource.graph_with(&settings.sharing);
+    let resource_yaml = resource.to_yaml_with(&device_graph);
     let supply = Supply::from_device_graph(&device_graph);
     let mut demand = Demand::from_graph(graph);
     demand.received_in_units = options.received_in_units;

@@ -213,6 +213,17 @@ impl DeviceGraph {
 
     /// [`DeviceGraph::new`] with a sharing model other than the default.
     pub fn new_with(resource: &Resource, sharing: &Sharing) -> Result<DeviceGraph, SplitError> {
+        DeviceGraph::made(resource, sharing, true)
+    }
+
+    /// Whether [`DeviceGraph::new`] succeeds, with the same error, without its tables of the paths between all pairs.
+    pub(crate) fn check(resource: &Resource) -> Result<(), SplitError> {
+        // (the ways to the cloud are found from the tables, and their sums can fail too)
+        let tables = resource.devices.iter().any(|d| d.location == Location::Cloud);
+        DeviceGraph::made(resource, &Sharing::default(), tables).map(|_| ())
+    }
+
+    fn made(resource: &Resource, sharing: &Sharing, tables: bool) -> Result<DeviceGraph, SplitError> {
         let by_id: BTreeMap<&str, usize> = resource.devices.iter().enumerate().map(|(i, d)| (d.id.as_str(), i)).collect();
         let index = |id: &str| *by_id.get(id).expect("a resource's networks name its devices");
         // the networks of every device, also of one that does not answer, in increasing order
@@ -263,7 +274,8 @@ impl DeviceGraph {
             })
             .collect();
         let n = devices.len();
-        let mut g = DeviceGraph { devices, networks, routes: vec![None; n * n], cloud: vec![None; n], power_routes: vec![None; n * n] };
+        let pairs = if tables { n * n } else { 0 };
+        let mut g = DeviceGraph { devices, networks, routes: vec![None; pairs], cloud: vec![None; n], power_routes: vec![None; pairs] };
         // seconds per bit of each network; None: it carries nothing
         let mut per_bit = Vec::with_capacity(g.networks.len());
         for net in &g.networks {
@@ -275,6 +287,9 @@ impl DeviceGraph {
         let mut searched: BTreeMap<Vec<usize>, [Vec<Option<Cost>>; 2]> = BTreeMap::new();
         for a in 0..n {
             if !g.devices[a].alive {
+                if !tables {
+                    continue;
+                }
                 let stay = Some(Route { devices: vec![a], networks: Vec::new() });
                 (g.routes[a * n + a], g.power_routes[a * n + a]) = (stay.clone(), stay);
                 continue;
@@ -292,6 +307,9 @@ impl DeviceGraph {
                     }
                 }
                 searched.insert(g.devices[a].networks.clone(), found);
+            }
+            if !tables {
+                continue;
             }
             let found = &searched[&g.devices[a].networks];
             for (best, table) in found.iter().zip([&mut g.routes, &mut g.power_routes]) {
