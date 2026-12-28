@@ -596,7 +596,7 @@ impl PartitionSettings {
     }
 
     /// The settings of an iterative solve that were given, as canonical text; `None` when none was.
-    pub(crate) fn solve_text(&self) -> Option<String> {
+    fn solve_text(&self) -> Option<String> {
         let mut text = String::new();
         if let Some(t) = self.solve_tolerance {
             text += &format!("solve_tolerance={}\n", t.text());
@@ -605,6 +605,13 @@ impl PartitionSettings {
             text += &format!("solve_max_exchanges={n}\n");
         }
         (!text.is_empty()).then_some(text)
+    }
+
+    /// The settings that are not the matcher's, one `KEY=VALUE` line each; `None` when none is given. The matcher's
+    /// hash of the settings does not contain them: the plan's `config_sha256` is the hash of that hash and this
+    /// text, and [`crate::verify_rules::SETTINGS_FILE`] keeps it.
+    pub(crate) fn beyond_the_matchers(&self) -> Option<String> {
+        self.solve_text().or(self.tolerance.map(|t| format!("tolerance={}\n", t.text())))
     }
 
     /// The optimizer of `--optimizer`.
@@ -662,9 +669,7 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSe
     if let Some(s) = stability {
         part.plan.guarantees.stability = s;
     }
-    let tolerance = settings.tolerance.map(|t| format!("tolerance={}\n", t.text()));
-    if let Some(text) = settings.solve_text().or(tolerance) {
-        // these are not the matcher's, so its hash of the settings does not contain them
+    if let Some(text) = settings.beyond_the_matchers() {
         part.plan.input.config_sha256 = sha256_hex(format!("{}\n{text}", part.plan.input.config_sha256).as_bytes());
     }
     if let Input::Problem { file, .. } = input {
@@ -1325,7 +1330,7 @@ pub(crate) fn largest_line(values: &[f64]) -> (String, bool) {
     }
     let largest = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     if largest == 0.0 {
-        return (format!("largest absolute value: {largest:?}: every value is 0, so that the runs agree proves nothing\n"), true);
+        return (format!("largest absolute value: {largest:?}\nevery value is 0: that the runs agree proves nothing\n"), true);
     }
     (format!("largest absolute value: {largest:?}\n"), true)
 }
@@ -1366,6 +1371,13 @@ fn finished(plan: &PartitionPlan, step_rate: Option<crate::matching::Ratio>, mut
         Some(rate) => crate::traffic::measured_traffic_at(plan, &counts, rate),
         None => crate::traffic::measured_traffic(plan, &counts),
     };
+    record_traffic(&mut report, traffic);
+    report
+}
+
+/// Puts the counted traffic into the report, or the reason why it could not be counted: into the statistics and
+/// into the text, before its last line.
+fn record_traffic(report: &mut RunReport, traffic: Result<crate::plan::Traffic, SplitError>) {
     match traffic {
         Ok(t) => report.traffic = Some(t),
         Err(e) => {
@@ -1377,7 +1389,6 @@ fn finished(plan: &PartitionPlan, step_rate: Option<crate::matching::Ratio>, mut
             report.traffic_error = Some(e);
         }
     }
-    report
 }
 
 fn digest(values: &[f64]) -> String {
@@ -1411,18 +1422,6 @@ fn exec_error(e: crate::exec::ExecError) -> SplitError {
 /// `dyne run out/`: runs the plan of an output directory. See the module's description for what runs and what
 /// `verify_single` compares. A comparison that does not hold is reported in the result, not as an error.
 pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
-    // a setting this directory has no use for is refused, not ignored
-    let plain = RunSettings::default();
-    if !dir.join(TASK_FILE).exists() {
-        for (name, given) in [("--target-seed", settings.target_seed != plain.target_seed), ("--rate", settings.rate != plain.rate)] {
-            if given {
-                return Err(SplitError::bad_input(name, "it applies to a plan for training (--task train), and this one is for inference"));
-            }
-        }
-    }
-    if settings.input_seed != plain.input_seed && (dir.join("problem.toml").exists() || !(dir.join("model.dynm").exists() || dir.join(ONNX_DIR).exists() || crate::sn::run::is_converted(dir))) {
-        return Err(SplitError::bad_input("--input-seed", "it draws the input of a network; this directory holds none (a problem starts from its initial values)"));
-    }
     // the output of a conversion: the small models and the global model, each on its own values
     if let Some(r) = crate::sn::run::run_dir(dir, settings)? {
         let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
@@ -1862,9 +1861,11 @@ fn run_graph(plan: &PartitionPlan, out: &Output, resource_yaml: Option<&str>, se
             s.part, plan.global.as_ref().map_or("", |g| &g.device), s.summaries, s.summary_bytes, s.corrections, s.correction_bytes, s.late, s.lost, s.newest_answer
         );
     }
-    let traffic = crate::traffic::graph_traffic(plan, &run, &ways.supply(), rate).ok();
+    let traffic = crate::traffic::graph_traffic(plan, &run, &ways.supply(), rate);
     let measured = run.measured.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
-    Ok(RunReport { values: run.values, values_sha256, steps, measured, text, traffic, ..RunReport::default() })
+    let mut report = RunReport { values: run.values, values_sha256, steps, measured, text, ..RunReport::default() };
+    record_traffic(&mut report, traffic);
+    Ok(report)
 }
 
 /// The run of a plan of the mode `realtime` (REQ-EX-2): every part advances by its own clock and uses the newest
@@ -2673,6 +2674,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 Err(e) => return Err(e),
             }
             let input = settings.read_input_on(&path, Some(&devices))?;
+            if option("--fallback").is_some() && !matches!(input, Input::Onnx { .. } | Input::Operators { .. }) {
+                return Err(SplitError::bad_input("--fallback", "it says what happens with an ONNX model's operators that have no implementation here; this input is not an ONNX model"));
+            }
             // `--ai-mode structure-native` converts instead of splitting: its own module, its own output
             if let Some(text) = crate::sn::command::from_command_line(&options, &set, &input, &devices, &settings, &out)? {
                 return Ok(text);

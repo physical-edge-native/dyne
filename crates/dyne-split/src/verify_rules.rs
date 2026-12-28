@@ -30,7 +30,7 @@ use crate::resource::Resource;
 use crate::sha256::sha256_hex;
 
 /// The file of an output directory with the settings of its split: the text whose SHA-256 is the plan's
-/// `input.config_sha256` ([`Settings::canonical`]), then a line for each setting of a solve. Written only
+/// `input.config_sha256` ([`Settings::canonical`]), then a line for each setting that is not the matcher's. Written only
 /// when the settings are not the defaults of the mode.
 pub const SETTINGS_FILE: &str = "settings.txt";
 
@@ -42,11 +42,11 @@ fn defaults_of(mode: &str) -> Settings {
 pub fn settings_file(settings: &PartitionSettings) -> Option<(String, String)> {
     let mut matcher = settings.matcher.clone();
     matcher.mode = defaults_of(&settings.mode).mode;
-    let (canonical, solve) = (matcher.canonical(), settings.solve_text());
-    if solve.is_none() && canonical == defaults_of(&settings.mode).canonical() {
+    let (canonical, more) = (matcher.canonical(), settings.beyond_the_matchers());
+    if more.is_none() && canonical == defaults_of(&settings.mode).canonical() {
         return None;
     }
-    Some((SETTINGS_FILE.to_string(), format!("{canonical}\n{}", solve.unwrap_or_default())))
+    Some((SETTINGS_FILE.to_string(), format!("{canonical}\n{}", more.unwrap_or_default())))
 }
 
 /// The hash a plan records for the first line of [`SETTINGS_FILE`] and what follows it.

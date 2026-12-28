@@ -382,8 +382,6 @@ fn the_settings_and_flags_of_partition() {
         &["--set", "sharing=wired=pair,wireless=shared"],
         &["--allow-unverified"],
         &["--allow-suspended"],
-        &["--fallback", "auto"],
-        &["--fallback", "forbid"],
     ]
     .iter()
     .enumerate()
@@ -1109,7 +1107,7 @@ fn a_run_without_steps_or_of_zeros_alone_does_not_claim_an_agreement() {
         let out = dir.join(format!("{mode}-zero"));
         ok(&["partition", s(&zero), "--devices", "2", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
         let ran = ok(&["run", s(&out), "--steps", "2", "--verify-single"]);
-        assert!(ran.contains("every value is 0, so that the runs agree proves nothing"), "{ran}");
+        assert!(ran.contains("every value is 0: that the runs agree proves nothing"), "{ran}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1121,7 +1119,7 @@ fn settings_without_effect_are_refused() {
     let heat = dir.join("heat.toml");
     std::fs::write(&heat, HEAT).unwrap();
     let (out, none) = (dir.join("out"), dir.join("none"));
-    for extra in [["--batch", "7"], ["--optimizer", "adam"]] {
+    for extra in [["--batch", "7"], ["--optimizer", "adam"], ["--fallback", "auto"], ["--fallback", "forbid"]] {
         let e = fails(&["partition", s(&heat), "--devices", "2", extra[0], extra[1], "-o", s(&none)], "E_BAD_INPUT");
         assert!(e.contains(extra[0]) && !none.exists(), "{e}");
     }
