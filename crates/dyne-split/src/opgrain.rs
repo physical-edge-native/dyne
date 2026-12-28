@@ -9,7 +9,7 @@
 //! |---|---|
 //! | `element` | one per point |
 //! | `axis:K` | one per operator and position along axis `K` of the inputs (a row of an image, a token, a node) |
-//! | `auto` (default) | `element` up to [`EDGE_LIMIT`] readings; above it groups along the axis [`axis_of`] names |
+//! | `auto` (default) | `element` up to [`EDGE_LIMIT`] readings; above it groups along the axis [`axis_of`] names, or along another when no split fits with that one ([`candidates`]) |
 //!
 //! A model above the limit whose inputs show no such axis (a plain vector per sample) stays with one unit per
 //! point: along another axis its layers would each become one unit that cannot be split.
@@ -28,6 +28,7 @@
 use std::format;
 use std::string::{String, ToString};
 use std::sync::{Arc, Mutex};
+use std::vec;
 use std::vec::Vec;
 
 use crate::coupling::UnitId;
@@ -101,20 +102,54 @@ pub fn axis_of(g: &OpGraph) -> Option<usize> {
     g.inputs.iter().any(|&v| g.values[v].dims.len() >= 3 || (g.values[v].int && g.values[v].dims.len() == 2)).then_some(1)
 }
 
-/// What a unit is for `setting`: `auto` decides by the model (see the module's description). `E_BAD_INPUT` for
-/// an axis no input has.
-pub fn grain_of(g: &OpGraph, setting: GrainSetting) -> SplitResult<Grain> {
+/// What a unit may be for `setting`, in the order in which a split tries them: one answer for `element` and
+/// `axis:K`. For `auto` one unit per point up to [`EDGE_LIMIT`] readings; above it the axis of [`axis_of`], then
+/// the other axes of the input with the most axes that are longer than 1, from the second (an image's channels)
+/// on, and the first (the samples) last. A split by rows needs the whole kernels on every device, one by channels
+/// divides them, so where one does not fit another may. `E_BAD_INPUT` for an axis no input has.
+pub fn candidates(g: &OpGraph, setting: GrainSetting) -> SplitResult<Vec<Grain>> {
     match setting {
-        GrainSetting::Element => Ok(Grain::Element),
+        GrainSetting::Element => Ok(vec![Grain::Element]),
         GrainSetting::Along(axis) => {
             if g.inputs.iter().all(|&v| g.values[v].dims.len() <= axis) {
                 return Err(SplitError::bad_input("--grain", format!("no input of the model has an axis {axis} (axes are counted from 0)")));
             }
-            Ok(Grain::Along { axis })
+            Ok(vec![Grain::Along { axis }])
         }
-        GrainSetting::Auto if readings(g) > EDGE_LIMIT => Ok(axis_of(g).map_or(Grain::Element, |axis| Grain::Along { axis })),
-        GrainSetting::Auto => Ok(Grain::Element),
+        GrainSetting::Auto => {
+            let Some(first) = (if readings(g) > EDGE_LIMIT { axis_of(g) } else { None }) else {
+                return Ok(vec![Grain::Element]);
+            };
+            let dims = g.inputs.iter().map(|&v| &g.values[v].dims).rev().max_by_key(|d| d.len()).cloned().unwrap_or_default();
+            let others = (1..dims.len()).chain([0]).filter(|&a| a != first && dims.get(a).is_some_and(|&n| n > 1));
+            Ok(std::iter::once(first).chain(others).map(|axis| Grain::Along { axis }).collect())
+        }
     }
+}
+
+/// The name of a grain as `--grain` takes it.
+pub fn name(grain: Grain) -> String {
+    match grain {
+        Grain::Element => "element".to_string(),
+        Grain::Along { axis } => format!("axis:{axis}"),
+    }
+}
+
+/// The error of a split that fits at no grain: the first grain's, with every grain that was tried and its error.
+pub fn none_fits(tried: Vec<(Grain, SplitError)>) -> SplitError {
+    let list: Vec<crate::error::Json> = tried
+        .iter()
+        .map(|(g, e)| crate::error::Json::object([("grain", crate::error::Json::from(name(*g))), ("code", crate::error::Json::from(e.code.as_str())), ("message", crate::error::Json::from(e.message.clone()))]))
+        .collect();
+    let also: Vec<String> = tried.iter().skip(1).map(|(g, e)| format!("{} ({})", name(*g), e.code.as_str())).collect();
+    let (grain, mut e) = tried.into_iter().next().expect("a grain was tried");
+    if !also.is_empty() {
+        e.message += &format!("; units along {}, and no split with {} either", name(grain), also.join(", "));
+        if let crate::error::Json::Object(o) = &mut e.details {
+            o.insert("tried".into(), crate::error::Json::Array(list));
+        }
+    }
+    e
 }
 
 /// What the plan records about its units.
@@ -145,10 +180,10 @@ pub fn note(g: &OpGraph, grain: Grain, c: &OpCoupling) -> String {
     text
 }
 
-/// The coupling graphs already made of one model, by the optimizer of a training step (`None`: inference):
+/// The coupling graphs already made of one model, by grain and by the optimizer of a training step (`None`: inference):
 /// making one of a large model takes seconds, and a command needs it more than once.
 #[derive(Clone, Default)]
-pub struct Made(Arc<Mutex<Vec<(Option<Optimizer>, Arc<OpCoupling>)>>>);
+pub struct Made(Arc<Mutex<Vec<((Grain, Option<Optimizer>), Arc<OpCoupling>)>>>);
 
 impl std::fmt::Debug for Made {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -157,10 +192,15 @@ impl std::fmt::Debug for Made {
 }
 
 impl Made {
+    /// Whether `c` is the graph made here for `grain` and `optimizer`.
+    pub(crate) fn has(&self, grain: Grain, optimizer: Option<Optimizer>, c: &Arc<OpCoupling>) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(k, made)| *k == (grain, optimizer) && Arc::ptr_eq(made, c))
+    }
+
     /// The coupling graph of `g` for one inference, or for one training step with `optimizer`.
     pub fn coupling(&self, g: &OpGraph, grain: Grain, optimizer: Option<Optimizer>) -> SplitResult<Arc<OpCoupling>> {
         let mut made = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, c)) = made.iter().find(|(o, _)| *o == optimizer) {
+        if let Some((_, c)) = made.iter().find(|(o, _)| *o == (grain, optimizer)) {
             return Ok(c.clone());
         }
         let options = Options { grain, ..Options::new(Rational::ONE) };
@@ -168,7 +208,7 @@ impl Made {
             None => crate::opcoupling::coupling_graph(g, &options)?,
             Some(o) => crate::optrain::training_coupling(g, &options, o)?,
         });
-        made.push((optimizer, c.clone()));
+        made.push(((grain, optimizer), c.clone()));
         Ok(c)
     }
 }
@@ -223,7 +263,7 @@ pub fn units_from_text(text: &str, g: &OpGraph) -> SplitResult<Vec<UnitId>> {
     if units > points {
         return Err(bad(format!("unit {} is numbered beyond the {points} points", units - 1)));
     }
-    let mut range_of_unit = std::vec![usize::MAX; units];
+    let mut range_of_unit = vec![usize::MAX; units];
     let ranges = g.point_ranges();
     for (r, range) in ranges.iter().enumerate() {
         for &u in &out[range.first..range.first + range.len] {

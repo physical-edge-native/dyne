@@ -394,6 +394,12 @@
 #      onnxruntime installed (required when REQUIRE_ONNX=1), the export of a model made in the test (fixed shapes,
 #      weights in a separate file, check against the original, the record) and dyne-onnx-run against a reference
 #      made by ONNX Runtime with graph optimisations off. Nothing is downloaded.
+#  97. the microcontrollers' solver that dyne-split's build puts into the library (crates/dyne-split/build.rs, issue
+#      #561), built with the pinned toolchain of step 49: its SHA-256 and size equal
+#      crates/dyne-split/data/solver_sha256.txt on every system and from every directory. A change of
+#      crates/split-actor or dyne-wire changes the file: write the new line with
+#      `cargo +1.97.0 run -q -p dyne-split --example solver_sha256 > crates/dyne-split/data/solver_sha256.txt`;
+#      a difference between systems is a fault of the build
 set -euo pipefail
 
 EXE=""
@@ -2000,6 +2006,17 @@ elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
   echo "dyne-export      FAIL (needs: pip install numpy onnx onnxruntime)"; fail=1
 else
   echo "dyne-export      SKIP (numpy not installed)"
+fi
+
+echo "== [97] the solver inside dyne-split has the same bytes on every system (issue #561) =="
+SV_WANT=$(tr -d '\r' < crates/dyne-split/data/solver_sha256.txt)
+if [ "$FUEL_OK" -eq 0 ]; then
+  echo "solver-bytes     SKIP (needs rustc $FUEL_TOOLCHAIN, see step 49)"
+elif SV_GOT=$("${FUEL_CARGO[@]}" run -q -p dyne-split --target-dir target/fuel-lib --example solver_sha256 2>&1 | tr -d '\r') \
+   && [ "$SV_GOT" = "$SV_WANT" ]; then
+  echo "solver-bytes     PASS (rustc $FUEL_TOOLCHAIN: $SV_GOT, as in crates/dyne-split/data/solver_sha256.txt)"
+else
+  printf '%s\n' "${SV_GOT:-}"; echo "solver-bytes     FAIL (want $SV_WANT; issue #561)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
