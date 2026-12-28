@@ -7,7 +7,7 @@ repository = "https://github.com/physical-edge-native/dyne"
 description = "Deterministic N-node 1D simulator; checks that split solutions match the single-node solution bit for bit"
 
 [dependencies]
-wasmi = "0.47"
+wasmi = { version = "0.47", default-features = false, features = ["std"] }
 dyne-core = { path = "../dyne-core" }
 # The splitting rule and uneven runs (issue #350).
 dyne-split = { path = "../dyne-split", default-features = false }

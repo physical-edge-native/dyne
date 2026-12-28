@@ -1634,6 +1634,17 @@ fn run_read(dir: &Path, out: &Output, settings: &RunSettings) -> Result<RunRepor
         if report.solve.is_some() {
             let one: Vec<_> = report.measured.iter().map(|&(i, from, to, bytes, n)| (i, from, to, bytes, n.min(1))).collect();
             crate::verify_rules::exchanged_as_planned(&out.plan, &one, &expected(1)?)?;
+        } else if out.plan.parts.iter().any(|p| p.target.1.starts_with('q')) {
+            // a run with parts in fixed point exchanges values both ways (`fixed_run`) where the plan counts one flux
+            // per face: an interface may carry less than the plan states, never more
+            let planned: Vec<_> = expected(report.steps)?;
+            let sum = |list: &[(usize, usize, usize, u64, u64)], i: usize, from: usize| list.iter().filter(|m| (m.0, m.1) == (i, from)).map(|m| m.3 as u128 * m.4 as u128).sum::<u128>();
+            for &(i, from, ..) in &report.measured {
+                let (sent, stated) = (sum(&report.measured, i, from), sum(&planned, i, from));
+                if sent > stated {
+                    return Err(SplitError::plan_invalid("REQ-EXC-2", format!("interfaces[{i}]"), format!("the run sent {sent} bytes from part {from}, more than the {stated} the plan's settings give")));
+                }
+            }
         } else {
             crate::verify_rules::exchanged_as_planned(&out.plan, &report.measured, &expected(report.steps)?)?;
         }
