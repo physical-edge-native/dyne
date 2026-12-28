@@ -103,7 +103,7 @@ fn a_fallback_block_is_one_unit_and_is_run_as_a_whole() {
     assert_eq!(to_block, 8 * 8);
     assert!(run.bytes[3] > 0 && run.bytes[5] > 0);
     // a block is not cut; and a split run needs a runner too
-    let mut cut = devices.clone();
+    let mut cut = devices.iter().copied().collect::<Vec<usize>>();
     cut[16 + 8] = 0;
     assert_eq!(infer_split_with(&g, &cut, &[x.clone()], &StandIn).unwrap_err().code, ErrorCode::BadInput);
     assert_eq!(infer_split(&g, &devices, &[x.clone()]).unwrap_err().code, ErrorCode::UnsupportedOp);
