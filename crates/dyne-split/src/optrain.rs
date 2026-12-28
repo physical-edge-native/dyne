@@ -91,7 +91,7 @@ pub enum Task {
 /// counted from 1; the model's inputs are given at position 0.
 ///
 /// The nodes are computed from the first to the last and then backward from the last to the first. A value is held from its
-/// computation to the last task that reads it, forward or backward ([`crate::oprun::backward_reads`]); the loss, at the
+/// computation to the last task that reads it, forward or backward; the loss, at the
 /// first backward task, reads the model's outputs. What the backward pass does not read (the operands of a sum, say) goes
 /// in the forward pass. Without recomputation node `k` of `n` is at `k + 1` and, backward, at `2 n - k`.
 ///
