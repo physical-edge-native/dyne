@@ -1027,8 +1027,51 @@ struct Ctx<'a> {
     runs_memo: core::cell::RefCell<BTreeMap<(Vec<usize>, Vec<usize>), Option<(Vec<usize>, Objective)>>>,
     /// the assignments the candidate builders evaluated, with their objectives (see [`Ctx::key_once`])
     evaluated: core::cell::RefCell<BTreeMap<Vec<u32>, Option<Objective>>>,
+    /// storage of the evaluation, empty between evaluations
+    exchanged: core::cell::RefCell<Exchanged>,
     /// the failure of the assignment that kept the most rules, in the rules' order (see [`rule_rank`])
     furthest: core::cell::RefCell<Option<(u8, MatchError)>>,
+}
+
+/// What pairs of devices exchange under one assignment, both directions together: only the pairs that exchange
+/// something are listed, so that a map of many devices costs what the model needs, not the square of the map. Kept
+/// between evaluations for its storage.
+#[derive(Default)]
+struct Exchanged {
+    /// for every pair of devices, row-major with the lower number first: 1 + its place in `pairs`, 0 for none
+    place: Vec<u32>,
+    pairs: Vec<ExchangedPair>,
+}
+
+#[derive(Clone, Copy)]
+struct ExchangedPair {
+    a: usize,
+    b: usize,
+    /// bytes of one exchange
+    bytes: u64,
+    /// bytes per `interval_lcm` steps
+    rated: u128,
+}
+
+impl Exchanged {
+    fn add(&mut self, nd: usize, from: usize, to: usize, bytes: u64, rated: u128) {
+        let (a, b) = (from.min(to), from.max(to));
+        let slot = &mut self.place[a * nd + b];
+        if *slot == 0 {
+            self.pairs.push(ExchangedPair { a, b, bytes: 0, rated: 0 });
+            *slot = self.pairs.len() as u32;
+        }
+        let p = &mut self.pairs[*slot as usize - 1];
+        p.bytes += bytes;
+        p.rated += rated;
+    }
+
+    fn clear(&mut self, nd: usize) {
+        for p in &self.pairs {
+            self.place[p.a * nd + p.b] = 0;
+        }
+        self.pairs.clear();
+    }
 }
 
 struct Eval {
@@ -1036,9 +1079,6 @@ struct Eval {
     comp_as: Vec<u128>,
     transfer_as: Vec<u128>,
     latency_as: Vec<u128>,
-    /// bytes from device a to device b per step, row-major over all devices
-    pair: Vec<u64>,
-    net_bytes: Vec<u64>,
 }
 
 impl<'a> Ctx<'a> {
@@ -1122,8 +1162,7 @@ impl<'a> Ctx<'a> {
 
     /// Adds what unit `src` on device `ds` sends to the devices in `seen` (device, bytes, steps between
     /// exchanges): to the bytes per pair of devices, to their rate, and to the receivers' memory.
-    #[allow(clippy::too_many_arguments)]
-    fn count_sent(&self, src: usize, ds: usize, dev_of_block: &[usize], seen: &mut [(usize, u64, u64)], pair: &mut [u64], rated: &mut [u128], mem: &mut [u64]) {
+    fn count_sent(&self, src: usize, ds: usize, dev_of_block: &[usize], seen: &mut [(usize, u64, u64)], exchanged: &mut Exchanged, mem: &mut [u64]) {
         let nd = self.supply.devices.len();
         // a unit with a list of what it sends: every entry once to each device with a reader of it
         let own = if self.demand.sends.is_empty() || seen.is_empty() { &[][..] } else { self.demand.entries(src) };
@@ -1158,8 +1197,7 @@ impl<'a> Ctx<'a> {
             }
         }
         for (dd, b, p) in seen.iter() {
-            pair[ds * nd + *dd] += *b;
-            rated[ds * nd + *dd] += *b as u128 * (self.interval_lcm / *p) as u128;
+            exchanged.add(nd, ds, *dd, *b, *b as u128 * (self.interval_lcm / *p) as u128);
             if own.is_empty() || !self.demand.received_in_units {
                 mem[*dd] = mem[*dd].saturating_add(*b);
             }
@@ -1168,6 +1206,13 @@ impl<'a> Ctx<'a> {
 
     fn eval_why(&self, dev_of_block: &[usize]) -> Result<Eval, MatchError> {
         self.evals.set(self.evals.get() + 1);
+        let mut exchanged = self.exchanged.borrow_mut();
+        let result = self.eval_with(dev_of_block, &mut exchanged);
+        exchanged.clear(self.supply.devices.len());
+        result
+    }
+
+    fn eval_with(&self, dev_of_block: &[usize], exchanged: &mut Exchanged) -> Result<Eval, MatchError> {
         let nd = self.supply.devices.len();
         let s = self.supply;
         let mut comp = vec![0u128; nd];
@@ -1195,7 +1240,6 @@ impl<'a> Ctx<'a> {
             }
         }
         // values sent: each unit once to every other device that reads it
-        let mut pair = vec![0u64; nd * nd];
         let mut cut_sb: u128 = 0;
         // which links between fields computed one after the other are cut
         let mut link_cut: Vec<bool> = vec![false; self.links.len()];
@@ -1205,8 +1249,6 @@ impl<'a> Ctx<'a> {
         let edges = &self.demand.edges;
         // (receiving device, bytes, steps between exchanges)
         let mut seen: Vec<(usize, u64, u64)> = Vec::new();
-        // bytes per `interval_lcm` steps from device a to device b
-        let mut rated = vec![0u128; nd * nd];
         for src in 0..self.block_of.len() {
             let ds = dev_of_block[self.block_of[src]];
             seen.clear();
@@ -1228,7 +1270,7 @@ impl<'a> Ctx<'a> {
                         link_cut[k as usize] = true;
                     }
                 }
-                self.count_sent(src, ds, dev_of_block, &mut seen, &mut pair, &mut rated, &mut mem);
+                self.count_sent(src, ds, dev_of_block, &mut seen, exchanged, &mut mem);
                 continue;
             }
             for i in own {
@@ -1253,8 +1295,7 @@ impl<'a> Ctx<'a> {
                     // read the face, the reading side's source otherwise. The owner's own value is not sent for
                     // it; the other side's value goes to the owner as any value does (below).
                     if self.sends_flux(i, ds, dd) {
-                        pair[ds * nd + dd] += e.bytes;
-                        rated[ds * nd + dd] += e.bytes as u128 * (self.interval_lcm / period) as u128;
+                        exchanged.add(nd, ds, dd, e.bytes, e.bytes as u128 * (self.interval_lcm / period) as u128);
                         mem[dd] = mem[dd].saturating_add(e.bytes);
                         continue;
                     }
@@ -1267,7 +1308,7 @@ impl<'a> Ctx<'a> {
                     }
                 }
             }
-            self.count_sent(src, ds, dev_of_block, &mut seen, &mut pair, &mut rated, &mut mem);
+            self.count_sent(src, ds, dev_of_block, &mut seen, exchanged, &mut mem);
         }
         for &d in &self.used {
             if mem[d] > self.mem_limit[d] {
@@ -1311,24 +1352,17 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        // per network: bytes of all interfaces through it
-        let mut net_bytes = vec![0u64; s.networks.len()];
+        // the pairs that exchange something, in the order of the interfaces; per network, what passes it
+        exchanged.pairs.sort_unstable_by_key(|p| (p.a, p.b));
         let mut net_rated = vec![0u128; s.networks.len()];
         let mut bytes: u64 = 0;
-        for a in 0..nd {
-            for b in a + 1..nd {
-                let w = pair[a * nd + b] + pair[b * nd + a];
-                if w == 0 {
-                    continue;
-                }
-                bytes += w;
-                let Some(path) = &s.paths[a][b] else {
-                    return Err(SplitError::topology_disconnected(components(s)));
-                };
-                for &n in &path.networks {
-                    net_bytes[n] += w;
-                    net_rated[n] += rated[a * nd + b] + rated[b * nd + a];
-                }
+        for p in exchanged.pairs.iter().filter(|p| p.bytes > 0) {
+            bytes += p.bytes;
+            let Some(path) = &s.paths[p.a][p.b] else {
+                return Err(SplitError::topology_disconnected(components(s)));
+            };
+            for &n in &path.networks {
+                net_rated[n] += p.rated;
             }
         }
         if self.realtime {
@@ -1347,21 +1381,13 @@ impl<'a> Ctx<'a> {
             let step = self.step_rate;
             let bps = |r: u128| -> u128 { r.saturating_mul(8).saturating_mul(step.num()) / (self.interval_lcm as u128 * step.den()).max(1) };
             let over = |r: u128, cap: u64| -> bool { mul_wide(r.saturating_mul(8), step.num()) > mul_wide(cap as u128 * self.interval_lcm as u128, step.den()) };
-            let mut interface = 0u64;
-            for a in 0..nd {
-                for b in a + 1..nd {
-                    if pair[a * nd + b] + pair[b * nd + a] == 0 {
-                        continue;
+            for (interface, p) in exchanged.pairs.iter().filter(|p| p.bytes > 0).enumerate() {
+                for &n in &s.paths[p.a][p.b].as_ref().unwrap().networks {
+                    let net = &s.networks[n];
+                    let load = if net.wireless { net_rated[n] } else { p.rated };
+                    if over(load, net.capacity_bps) {
+                        return Err(SplitError::infeasible_bandwidth(interface as u64, net.id.clone(), bps(load).min(u64::MAX as u128) as u64, net.capacity_bps));
                     }
-                    let r = rated[a * nd + b] + rated[b * nd + a];
-                    for &n in &s.paths[a][b].as_ref().unwrap().networks {
-                        let net = &s.networks[n];
-                        let load = if net.wireless { net_rated[n] } else { r };
-                        if over(load, net.capacity_bps) {
-                            return Err(SplitError::infeasible_bandwidth(interface, net.id.clone(), bps(load).min(u64::MAX as u128) as u64, net.capacity_bps));
-                        }
-                    }
-                    interface += 1;
                 }
             }
         }
@@ -1386,39 +1412,40 @@ impl<'a> Ctx<'a> {
         let mut transfer = vec![0u128; nd];
         let mut latency = vec![0u128; nd];
         let mut exact = vec![(0u128, 0u128); nd];
-        let mut uses: Vec<bool> = vec![false; s.networks.len()];
-        for a in 0..nd {
-            uses.iter_mut().for_each(|u| *u = false);
-            let mut lat_ns = 0u128;
-            for b in 0..nd {
-                if a == b || pair[a * nd + b] + pair[b * nd + a] == 0 {
-                    continue;
-                }
-                let r = rated[a * nd + b] + rated[b * nd + a];
-                let path = s.paths[a.min(b)][a.max(b)].as_ref().unwrap();
-                let mut lat = 0u128;
-                for &n in &path.networks {
-                    let net = &s.networks[n];
-                    lat += net.latency_ns as u128;
-                    if net.wireless {
-                        uses[n] = true;
-                    } else {
-                        exact[a] = add_wide(exact[a], mul_wide(r * 8, self.den_net[n]));
-                        transfer[a] += (r * 8).saturating_mul(AS_PER_S) / (lcm * net.capacity_bps.max(1) as u128);
+        // (device, wireless network it uses)
+        let mut uses: Vec<(usize, usize)> = Vec::new();
+        let mut lat_ns = vec![0u128; nd];
+        for p in exchanged.pairs.iter().filter(|p| p.bytes > 0) {
+            let path = s.paths[p.a][p.b].as_ref().unwrap();
+            let mut lat = 0u128;
+            for &n in &path.networks {
+                let net = &s.networks[n];
+                lat += net.latency_ns as u128;
+                if net.wireless {
+                    uses.extend([(p.a, n), (p.b, n)]);
+                } else {
+                    let (wide, shown) = (mul_wide(p.rated * 8, self.den_net[n]), (p.rated * 8).saturating_mul(AS_PER_S) / (lcm * net.capacity_bps.max(1) as u128));
+                    for d in [p.a, p.b] {
+                        exact[d] = add_wide(exact[d], wide);
+                        transfer[d] += shown;
                     }
                 }
-                lat_ns = lat_ns.max(lat);
             }
+            for d in [p.a, p.b] {
+                lat_ns[d] = lat_ns[d].max(lat);
+            }
+        }
+        uses.sort_unstable();
+        uses.dedup();
+        for (d, n) in uses {
+            exact[d] = add_wide(exact[d], mul_wide(net_rated[n] * 8, self.den_net[n]));
+            transfer[d] += (net_rated[n] * 8).saturating_mul(AS_PER_S) / (lcm * s.networks[n].capacity_bps.max(1) as u128);
+        }
+        for d in 0..nd {
             // one latency for each exchange that follows another within the step
-            lat_ns *= rounds as u128;
-            for (n, &u) in uses.iter().enumerate() {
-                if u {
-                    exact[a] = add_wide(exact[a], mul_wide(net_rated[n] * 8, self.den_net[n]));
-                    transfer[a] += (net_rated[n] * 8).saturating_mul(AS_PER_S) / (lcm * s.networks[n].capacity_bps.max(1) as u128);
-                }
-            }
-            exact[a] = add_wide(exact[a], mul_wide(lat_ns, self.den_ns));
-            latency[a] = lat_ns * AS_PER_NS;
+            let lat = lat_ns[d] * rounds as u128;
+            exact[d] = add_wide(exact[d], mul_wide(lat, self.den_ns));
+            latency[d] = lat * AS_PER_NS;
         }
         let mut comp_as = vec![0u128; nd];
         let mut t = 0u128;
@@ -1451,7 +1478,6 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        let _ = &net_bytes;
         let mut distance = 0u128;
         if let Some(dist) = &self.block_dist {
             for (b, &d) in dev_of_block.iter().enumerate() {
@@ -1464,14 +1490,9 @@ impl<'a> Ctx<'a> {
         if self.power_budget.is_some() || self.energy_weight > 0 {
             let step = self.step_rate;
             let mut power = 0u128;
-            for a in 0..nd {
-                for b in a + 1..nd {
-                    let r = rated[a * nd + b] + rated[b * nd + a];
-                    if r > 0 {
-                        let bits = r.saturating_mul(8).saturating_mul(step.num()) / (self.interval_lcm as u128 * step.den()).max(1);
-                        power = power.saturating_add(bits.saturating_mul(self.pair_energy[a * nd + b]));
-                    }
-                }
+            for p in exchanged.pairs.iter().filter(|p| p.rated > 0) {
+                let bits = p.rated.saturating_mul(8).saturating_mul(step.num()) / (self.interval_lcm as u128 * step.den()).max(1);
+                power = power.saturating_add(bits.saturating_mul(self.pair_energy[p.a * nd + p.b]));
             }
             if let Some((limit, budget)) = self.power_budget {
                 if power > limit {
@@ -1498,8 +1519,6 @@ impl<'a> Ctx<'a> {
             comp_as,
             transfer_as: transfer,
             latency_as: latency,
-            pair,
-            net_bytes,
         })
     }
 
@@ -2635,6 +2654,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         edge_max_lat,
         pair_lat,
         evals: core::cell::Cell::new(0),
+        exchanged: core::cell::RefCell::new(Exchanged { place: vec![0; nd_all * nd_all], pairs: Vec::new() }),
         runs_memo: core::cell::RefCell::new(BTreeMap::new()),
         evaluated: core::cell::RefCell::new(BTreeMap::new()),
         furthest: core::cell::RefCell::new(None),
@@ -3668,8 +3688,6 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             base_range: x.base,
         });
     }
-    let _ = &ev.pair;
-    let _ = &ev.net_bytes;
     let mut networks: Vec<NetworkLoad> = Vec::new();
     for (nw, net) in supply.networks.iter().enumerate() {
         let load = net_bits[nw];

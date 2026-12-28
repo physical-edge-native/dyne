@@ -139,9 +139,9 @@ fn sent_by_units(g: &OpGraph, unit_of_point: &[UnitId]) -> Sent {
                 });
                 // both branches of a `Where` that are read at all are candidates
                 if let Op::Where { a, b, ia, ib, .. } = &node.op {
-                    for (v, e) in [(*a, ia[i]), (*b, ib[i])] {
+                    for (v, e) in [(*a, ia.at(i)), (*b, ib.at(i))] {
                         let input = operands.iter().position(|&x| x == v).expect("an operand");
-                        if let Some((h, b)) = holder(input, e as usize).filter(|x| x.0 != unit) {
+                        if let Some((h, b)) = holder(input, e).filter(|x| x.0 != unit) {
                             units.insert(u64::from(h));
                             bytes = b;
                         }
