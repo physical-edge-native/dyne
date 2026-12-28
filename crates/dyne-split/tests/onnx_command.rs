@@ -171,6 +171,9 @@ fn unsupported_operators_and_the_training_task() {
     let plan = read(&train.join("plan.json"));
     assert!(plan.contains("\"task\":\"train\"") && plan.contains("\"training\":\"bit_exact\""), "{plan}");
     ok(&["verify", s(&train)]);
+    // inference has no run under self-healing yet: it is refused, not run as a graph whose units count their steps
+    std::fs::write(dir.join("runtime.yaml"), "version: 1\n").unwrap();
+    assert!(fails(&["run", s(&infer), "--steps", "3", "--runtime", s(&dir.join("runtime.yaml"))], "E_MODE_UNSUPPORTED").contains("an ONNX model (inference)"));
     // the plan for training is run by training steps
     assert!(ok(&["run", s(&train), "--verify-single"]).trim_end().ends_with("equal to one device bit for bit: yes"));
     std::fs::remove_dir_all(&dir).unwrap();

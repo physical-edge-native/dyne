@@ -1011,7 +1011,7 @@ pub(crate) fn below(file: &str) -> Result<(), SplitError> {
 pub const ONNX_DIR: &str = "model";
 
 /// The one `.onnx` file of an output directory's [`ONNX_DIR`], if the directory holds one.
-fn onnx_of(dir: &Path) -> Result<Option<PathBuf>, SplitError> {
+pub(crate) fn onnx_of(dir: &Path) -> Result<Option<PathBuf>, SplitError> {
     let model_dir = dir.join(ONNX_DIR);
     let Ok(entries) = std::fs::read_dir(&model_dir) else {
         return Ok(None);
