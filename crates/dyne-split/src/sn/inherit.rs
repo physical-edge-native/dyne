@@ -690,6 +690,7 @@ impl Inherited {
                 artifact_sha256: None,
                 form: None,
                 representative: Some(Representative { vertices: self.representatives.len() as u64, edges: global_edges }),
+                replica: None,
             });
         }
         plan.networks = supply
