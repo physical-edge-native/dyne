@@ -360,8 +360,23 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
     // the words
     (want.decisions, want.analysis.notes) = (plan.decisions.clone(), plan.analysis.notes.clone());
     claims(plan, &want)?;
-    if let Some((place, said, is)) = first_difference(&plan.json(), &want.json(), String::new()) {
-        return Err(SplitError::plan_invalid("REQ-PLAN-1", place, format!("the plan says {said}, its inputs give {is}")));
+    let (said, is) = (plan.json(), want.json());
+    let member = |j: &J, key: &str| match j {
+        J::Obj(m) => m.iter().find(|x| x.0 == key).map_or(J::Null, |x| x.1.clone()),
+        _ => J::Null,
+    };
+    // (the traffic first: a network's load follows from it)
+    let first = ["traffic", "networks"].iter().find_map(|key| first_difference(&member(&said, key), &member(&is, key), key.to_string()));
+    if let Some((place, said, is)) = first.or_else(|| first_difference(&said, &is, String::new())) {
+        let rule = match place.split(['.', '[']).next().unwrap_or_default() {
+            "traffic" => "REQ-TRAF-1",
+            "networks" => "REQ-MAP-7",
+            "global" if place.contains("links") => "REQ-MAP-2",
+            "global" => "REQ-GL-1",
+            "checkpoint" => "REQ-HEAL-3",
+            _ => "REQ-PLAN-1",
+        };
+        return Err(SplitError::plan_invalid(rule, place, format!("the plan says {said}, its inputs give {is}")));
     }
     Ok(if not_compared.is_empty() { String::new() } else { format!("; not compared: {}", not_compared.join("; ")) })
 }
@@ -375,6 +390,13 @@ fn first_difference(a: &J, b: &J, place: String) -> Option<(String, String, Stri
     match (a, b) {
         (J::Obj(x), J::Obj(y)) if x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.0 == q.0) => {
             x.iter().zip(y).find_map(|(p, q)| first_difference(&p.1, &q.1, if place.is_empty() { p.0.to_string() } else { format!("{place}.{}", p.0) }))
+        }
+        (J::Obj(x), J::Obj(y)) => {
+            // a field that only one of the two has
+            let only = |x: &[(&'static str, J)], y: &[(&'static str, J)]| x.iter().find(|p| y.iter().all(|q| q.0 != p.0)).map(|p| (p.0, shown(&p.1)));
+            let at = |key: &str| if place.is_empty() { key.to_string() } else { format!("{place}.{key}") };
+            let nothing = "nothing".to_string();
+            only(x, y).map(|(k, v)| (at(k), v, nothing.clone())).or_else(|| only(y, x).map(|(k, v)| (at(k), nothing, v)))
         }
         (J::Arr(x), J::Arr(y)) if x.len() == y.len() => x.iter().zip(y).enumerate().find_map(|(i, (p, q))| first_difference(p, q, format!("{place}[{i}]"))),
         _ => {

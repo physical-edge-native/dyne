@@ -186,11 +186,13 @@ const NETWORK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/model
 #[test]
 fn a_network() {
     check("network", "m.dynm", &std::fs::read(NETWORK).unwrap(), &[]);
+    check("network-healing", "m.dynm", &std::fs::read(NETWORK).unwrap(), &["--checkpoint-interval", "2"]);
 }
 
 #[test]
 fn a_network_for_training() {
     check("training", "m.dynm", &std::fs::read(NETWORK).unwrap(), &["--task", "train", "--batch", "2", "--optimizer", "adam"]);
+    check("training-healing", "m.dynm", &std::fs::read(NETWORK).unwrap(), &["--task", "train", "--batch", "2", "--optimizer", "adam", "--recovery", "rollback"]);
 }
 
 /// A chain of units that all exchange with one unit of a field that is the global component, given as a graph.
