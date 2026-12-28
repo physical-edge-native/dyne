@@ -161,3 +161,39 @@ fn unknown_settings_are_said_and_the_other_claims_are_checked() {
     assert!(verify(&out).is_err());
     std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
 }
+
+/// `dyne run` does not compute a plan that `dyne verify` refuses, unless it is told to leave the check out.
+#[test]
+fn a_run_refuses_a_plan_that_verify_refuses() {
+    let out = made("refuse", &["--checkpoint-interval", "2", "--allow-no-fallback"]);
+    let dir = out.to_str().unwrap();
+    dyne(&["run", dir]).unwrap();
+    let record = out.parent().unwrap().join("record");
+    dyne(&["run", dir, "--record", record.to_str().unwrap()]).unwrap();
+    edit(&out.join("plan.json"), |p| p.guarantees.stability.status = "unverified".to_string());
+    let refused = verify(&out).unwrap_err().to_json();
+    assert_eq!(dyne(&["run", dir]).unwrap_err(), refused);
+    assert_eq!(dyne(&["run", dir, "--record", record.to_str().unwrap()]).unwrap_err(), refused);
+    dyne(&["run", dir, "--skip-verify"]).unwrap();
+    std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+}
+
+/// What a self-healing run observed does not make its directory unusable; a resource.yaml changed by hand does.
+#[test]
+fn a_directory_can_be_run_again_after_a_run_that_lost_a_device() {
+    let out = made("again", &["--checkpoint-interval", "2", "--allow-no-fallback"]);
+    let dir = out.to_str().unwrap();
+    let events = out.parent().unwrap().join("runtime.yaml");
+    std::fs::write(&events, "version: 1\nstep_s: 1\nevents:\n  - {step: 1, stop_device: b}\n").unwrap();
+    let before = std::fs::read_to_string(out.join("resource.yaml")).unwrap();
+    dyne(&["run", dir, "--runtime", events.to_str().unwrap()]).unwrap();
+    assert_ne!(std::fs::read_to_string(out.join("resource.yaml")).unwrap(), before);
+    dyne(&["run", dir, "--verify-single"]).unwrap();
+    // verify is strict, and says which of the two it is
+    assert!(verify(&out).unwrap_err().to_json().contains("changed by observation since the split"));
+    std::fs::write(out.join("resource.yaml"), before.replacen("1000000", "9000000", 1)).unwrap();
+    assert!(dyne(&["run", dir]).unwrap_err().contains("resource.yaml"));
+    let e = verify(&out).unwrap_err().to_json();
+    assert!(!e.contains("changed by observation"), "{e}");
+    std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+}

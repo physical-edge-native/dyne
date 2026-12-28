@@ -568,3 +568,79 @@ fn the_traffic_of_a_calm_run_is_the_ordinary_runs() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// An output directory made with settings and without a self-healing option: a run under self-healing splits again
+/// with the settings of its plan, not with the defaults.
+#[test]
+fn a_run_uses_the_settings_the_directory_was_split_with() {
+    let dir = scratch("settings");
+    std::fs::write(dir.join("device.yaml"), "networks:\n  - {id: cable, kind: wired, latency_s: 0.0005, devices: [a, b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu, flops: 3e9}\n  - {id: c, class: cpu}\n").unwrap();
+    let poisson = "[problem]\nkind = \"poisson\"\ngrid = [12, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n";
+    let hash = |t: &str| t.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    std::fs::write(dir.join("clock.yaml"), "step_s: 0.01\n").unwrap();
+    for (name, problem, options) in [
+        ("latency", HEAT, &["--mode", "realtime", "--set", "latency_factor=1", "--set", "tolerance=1/100"][..]),
+        ("balance", HEAT, &["--set", "parts=auto", "--set", "memory_share=1/2"]),
+        ("solve", poisson, &["--set", "solve_tolerance=1/1000", "--set", "solve_max_exchanges=5000"]),
+    ] {
+        std::fs::write(dir.join("problem.toml"), problem).unwrap();
+        let out = dir.join(name);
+        ok(&[&["partition", s(&dir.join("problem.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&out)][..], options].concat());
+        assert!(out.join("settings.txt").exists() && !out.join("healing.yaml").exists());
+        let plain = ok(&["run", s(&out)]);
+        let healed = ok(&["run", s(&out), "--runtime", s(&dir.join("clock.yaml"))]);
+        assert_eq!(hash(&healed), hash(&plain), "{name}");
+        // settings that are not the plan's are found out
+        let file = out.join("settings.txt");
+        std::fs::write(&file, read(&file).replace("1/", "2/")).unwrap();
+        fails(&["run", s(&out), "--runtime", s(&dir.join("clock.yaml"))], "E_PLAN_INVALID");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Devices that compute in 32 bits: every value of the state is a 32-bit number, also the ones that come from outside
+/// a step (inputs, made-up values, faults); a loss, a return and a replay give the bits of one such device.
+#[test]
+fn a_loss_on_devices_that_compute_in_32_bits() {
+    let dir = scratch("narrow");
+    let map = |formats: [&str; 3]| {
+        let rows: String = ["a", "b", "c"].iter().zip(formats).map(|(d, f)| format!("  - {{id: {d}, class: cpu, numeric: {f}}}\n")).collect();
+        format!("networks:\n  - {{id: cable, kind: wired, devices: [a, b, c]}}\ndevices:\n{rows}")
+    };
+    std::fs::write(dir.join("device.yaml"), map(["f32"; 3])).unwrap();
+    let events = "events:\n  - {step: 12, stop_device: b}\n  - {step: 30, start_device: b}\n";
+    std::fs::write(dir.join("loss.yaml"), format!("inputs:\n  - {{unit: 5, add: 0.1}}\n{events}")).unwrap();
+    let values = |path: &Path| -> Vec<f64> { read(path).split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|x| x.parse().unwrap()).collect() };
+    let stats = dir.join("stats.json");
+    for (kind, problem) in [("heat", HEAT.to_string()), ("wave", HEAT.replace("\"heat\"", "\"wave\"").replace("alpha", "c"))] {
+        std::fs::write(dir.join("problem.toml"), problem).unwrap();
+        for recovery in ["rollback", "reconstruct"] {
+            let out = dir.join(format!("{kind}-{recovery}"));
+            ok(&["partition", s(&dir.join("problem.toml")), "--devices", s(&dir.join("device.yaml")), "--recovery", recovery, "--checkpoint-interval", "5", "-o", s(&out)]);
+            let mut run = vec!["run", s(&out), "--runtime", s(&dir.join("loss.yaml")), "--record", s(&dir.join("rec")), "--stats", s(&stats)].iter().map(|x| x.to_string()).collect::<Vec<_>>();
+            // going back to a save gives the bits of one device; a made-up state is an approximation
+            if recovery == "rollback" {
+                run.push("--verify-single".to_string());
+            }
+            let ran = ok(&run.iter().map(String::as_str).collect::<Vec<_>>());
+            assert_eq!(ran.contains("bit for bit: yes"), recovery == "rollback", "{kind}, {recovery}: {ran}");
+            assert!(values(&stats).iter().all(|&v| f64::from(v as f32) == v), "{kind}, {recovery}");
+            assert!(ok(&["replay", s(&dir.join("rec"))]).contains("\"first_difference\":null"), "{kind}, {recovery}");
+        }
+    }
+    // a bit that a 32-bit value has is turned over, another one does not exist
+    let out = dir.join("heat-rollback");
+    let hash = |t: &str| t.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    let calm = hash(&ok(&["run", s(&out)]));
+    std::fs::write(dir.join("flip.yaml"), "events:\n  - {step: 39, flip_bit: 0, unit: 0}\n").unwrap();
+    assert_ne!(hash(&ok(&["run", s(&out), "--runtime", s(&dir.join("flip.yaml"))])), calm);
+    std::fs::write(dir.join("flip.yaml"), "events:\n  - {step: 39, flip_bit: 40, unit: 0}\n").unwrap();
+    assert!(fails(&["run", s(&out), "--runtime", s(&dir.join("flip.yaml"))], "E_BAD_INPUT").contains("32 bits"));
+    // the map changes while running and a device computes in another format now: the running plan stays, and it is said
+    std::fs::write(dir.join("other.yaml"), map(["f32", "f32", "f64"])).unwrap();
+    std::fs::write(dir.join("swap.yaml"), "step_s: 0.1\nevents:\n  - {step: 5, device_yaml: other.yaml}\n").unwrap();
+    let o = dyne(&["run", s(&out), "--runtime", s(&dir.join("swap.yaml"))]);
+    assert!(o.status.success() && text(&o.stderr).contains("is not taken") && text(&o.stderr).contains("`c`"), "{}", text(&o.stderr));
+    assert_eq!(hash(&text(&o.stdout)), calm);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -347,7 +347,7 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
             if u >= n {
                 return Err(SplitError::bad_input("record", std::format!("step {}: an input for unit {u} of {n}", st.step)));
             }
-            before[u * w] += v;
+            before[u * w] = stepper.plus(before[u * w], v);
         }
         let mut after = state.clone();
         if !st.arrivals.is_empty() {
