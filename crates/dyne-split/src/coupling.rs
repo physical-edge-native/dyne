@@ -312,17 +312,58 @@ pub struct SharedWeights {
     pub units: Vec<(UnitId, UnitId)>,
 }
 
+/// Units given in increasing order without repeats, as inclusive ranges that do not touch.
+fn ranges_of(units: impl IntoIterator<Item = UnitId>) -> Vec<(UnitId, UnitId)> {
+    let mut ranges: Vec<(UnitId, UnitId)> = Vec::new();
+    for u in units {
+        match ranges.last_mut() {
+            Some(r) if r.1 + 1 == u => r.1 = u,
+            _ => ranges.push((u, u)),
+        }
+    }
+    ranges
+}
+
+/// Whether the ranges are at least one, of units below `n`, increasing and not touching.
+fn are_ranges(ranges: &[(UnitId, UnitId)], n: u64) -> bool {
+    !ranges.is_empty() && ranges.iter().all(|&(a, b)| a <= b && b < n) && ranges.windows(2).all(|r| r[0].1 + 1 < r[1].0)
+}
+
+const RANGES: &str = "the units must be ranges of existing units, first no larger than last, increasing and not touching";
+
 impl SharedWeights {
     /// From the units themselves, in increasing order without repeats.
     pub fn of_units(bytes: u64, units: impl IntoIterator<Item = UnitId>) -> SharedWeights {
-        let mut ranges: Vec<(UnitId, UnitId)> = Vec::new();
-        for u in units {
-            match ranges.last_mut() {
-                Some(r) if r.1 + 1 == u => r.1 = u,
-                _ => ranges.push((u, u)),
-            }
-        }
-        SharedWeights { bytes, units: ranges }
+        SharedWeights { bytes, units: ranges_of(units) }
+    }
+}
+
+/// Some of the values one unit sends: those that exactly these units read. Needed for a unit that holds several
+/// values of which its readers read different ones (`x` and an element-by-element result of `x`): the couplings
+/// alone say how much each reader reads, not whether two readers read the same.
+///
+/// The entries of one unit divide what it sends: each value is in exactly one entry, whose readers are all the units
+/// that read it. A part is sent the sum of the entries that have a reader in it, each once. A unit without entries
+/// sends a part the largest of its couplings into it, which is right when of any two readers one reads everything
+/// the other reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sends {
+    pub src: UnitId,
+    pub bytes: u64,
+    /// The units that read these values, as inclusive ranges in increasing order that do not touch each other.
+    pub readers: Vec<(UnitId, UnitId)>,
+}
+
+impl Sends {
+    /// From the readers themselves, in increasing order without repeats.
+    pub fn of_units(src: UnitId, bytes: u64, readers: impl IntoIterator<Item = UnitId>) -> Sends {
+        Sends { src, bytes, readers: ranges_of(readers) }
+    }
+
+    /// Whether `u` reads these values.
+    pub fn read_by(&self, u: UnitId) -> bool {
+        let after = self.readers.partition_point(|r| r.0 <= u);
+        after > 0 && u <= self.readers[after - 1].1
     }
 }
 
@@ -342,12 +383,14 @@ pub struct CouplingGraph {
     blocks: Vec<crate::blocks::Block>,
     /// Weights that several units use, sorted. Empty unless set with [`CouplingGraph::with_shared`].
     shared: Vec<SharedWeights>,
+    /// What the units that hold several values send, sorted. Empty unless set with [`CouplingGraph::with_sends`].
+    sends: Vec<Sends>,
 }
 
 impl PartialEq for CouplingGraph {
     /// Equal content, labels included (the hash ignores labels; see [`crate::dcg`]).
     fn eq(&self, o: &CouplingGraph) -> bool {
-        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared
+        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared && self.sends == o.sends
     }
 }
 
@@ -427,7 +470,7 @@ impl CouplingGraph {
         }
         let mut in_order: Vec<usize> = (0..couplings.len()).collect();
         in_order.sort_by_key(|&i| (couplings[i].dst, couplings[i].src));
-        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new() })
+        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new(), sends: Vec::new() })
     }
 
     /// [`CouplingGraph::new`] with couplings held as blocks besides the single ones: a block stands for every
@@ -481,8 +524,8 @@ impl CouplingGraph {
             if w.bytes == 0 || w.units.is_empty() {
                 return Err(GraphError::new(place(), "shared weights need at least one byte and one unit"));
             }
-            if w.units.iter().any(|&(a, b)| a > b || b >= n) || w.units.windows(2).any(|r| r[0].1 + 1 >= r[1].0) {
-                return Err(GraphError::new(place(), "the units must be ranges of existing units, first no larger than last, increasing and not touching"));
+            if !are_ranges(&w.units, n) {
+                return Err(GraphError::new(place(), RANGES));
             }
         }
         self.shared = shared;
@@ -492,6 +535,47 @@ impl CouplingGraph {
     /// The weights that several units use, sorted by their units.
     pub fn shared(&self) -> &[SharedWeights] {
         &self.shared
+    }
+
+    /// The graph with what its units of several values send, in any order: for a listed unit all its entries
+    /// ([`Sends`]). Checked: every entry has bytes, readers that are ranges of existing units, and readers unlike
+    /// those of the unit's other entries; every reader has a coupling from the unit, single or in a block; every single
+    /// coupling out of a listed unit carries the bytes of the entries its receiver reads.
+    pub fn with_sends(mut self, mut sends: Vec<Sends>) -> Result<CouplingGraph, GraphError> {
+        sends.sort_by(|a, b| a.src.cmp(&b.src).then_with(|| a.readers.cmp(&b.readers)));
+        let n = self.units.len() as u64;
+        for (i, e) in sends.iter().enumerate() {
+            let wrong = |reason: &str| Err(GraphError::new(format!("sends[{i}]"), reason));
+            if e.src >= n || e.bytes == 0 {
+                return wrong("an entry needs an existing sending unit and at least one byte");
+            }
+            if !are_ranges(&e.readers, n) {
+                return wrong(RANGES);
+            }
+            if i > 0 && (sends[i - 1].src, &sends[i - 1].readers) == (e.src, &e.readers) {
+                return wrong("two entries of one unit have the same readers: they are one entry");
+            }
+            let out = self.out_edges(e.src);
+            let coupled = |u: UnitId| out.binary_search_by_key(&u, |c| c.dst).is_ok() || self.blocks.iter().any(|b| b.covers(e.src, u));
+            if !e.readers.iter().all(|&(a, b)| (a..=b).all(coupled)) {
+                return wrong("a reader has no coupling from the sending unit");
+            }
+        }
+        for of_unit in sends.chunk_by(|a, b| a.src == b.src) {
+            for c in self.out_edges(of_unit[0].src) {
+                let read: u64 = of_unit.iter().filter(|e| e.read_by(c.dst)).map(|e| e.bytes).sum();
+                if read != c.bytes {
+                    return Err(GraphError::new(format!("couplings[({},{})]", c.src, c.dst), format!("it carries {} bytes and the entries of what unit {} sends give it {read}", c.bytes, c.src)));
+                }
+            }
+        }
+        self.sends = sends;
+        Ok(self)
+    }
+
+    /// What the units that hold several values send, sorted by the sending unit and then the readers.
+    pub fn sends(&self) -> &[Sends] {
+        &self.sends
     }
 
     /// The couplings held as blocks, sorted by `(dst_first, src_first)`.
@@ -667,6 +751,7 @@ impl CouplingGraph {
         }
         let mut g = CouplingGraph::new(fields, self.units.clone(), couplings).expect("a valid graph stays valid");
         g.shared = self.shared.clone();
+        g.sends = self.sends.clone();
         g
     }
 
