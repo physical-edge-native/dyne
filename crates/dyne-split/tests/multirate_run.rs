@@ -197,11 +197,17 @@ fn every_run_takes_the_small_steps_or_refuses() {
     let planned = run_builtin_plan("heat", &inst, &initial, &p.plan, &p.demand, 60).unwrap();
     assert_eq!(planned.states, expected);
     assert!(planned.measured.iter().any(|m| m.bytes > 0));
+    // in pieces, under different splits
+    let (first, half) = run_builtin_from("heat", &inst, &BuiltinState::initial("heat", &initial), Some(&table), 25).unwrap();
+    assert_eq!(first.states[..], expected[..25]);
+    assert_eq!(half.step, 25);
+    let (rest, end) = run_builtin_from("heat", &inst, &half, None, 35).unwrap();
+    assert_eq!(rest.states[..], expected[25..]);
+    assert_eq!((end.step, &end.values), (60, &expected[59]));
     let codes = [
-        run_builtin_from("heat", &inst, &BuiltinState::initial("heat", &initial), Some(&table), 5).unwrap_err().code,
         run_builtin_realtime("heat", &inst, &initial, &table, 5, &RealtimeOptions { tolerance: 1.0, arrival: &in_time }).unwrap_err().code,
     ];
-    assert_eq!(codes, [ErrorCode::ModeUnsupported; 2]);
+    assert_eq!(codes, [ErrorCode::ModeUnsupported; 1]);
     // uniform coefficients, stable only in small steps
     for (kind, coefficients) in [("heat", "alpha = 0.6"), ("anisotropic_diffusion", "alpha_x = 0.6\nalpha_y = 0.6")] {
         let file = dyne_split::problem_file::parse(&format!(

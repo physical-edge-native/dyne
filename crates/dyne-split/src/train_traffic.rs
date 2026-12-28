@@ -82,17 +82,17 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
             *bytes.entry((*src, r)).or_insert(0) += b;
         }
     }
-    let known: BTreeMap<(UnitId, UnitId), &Coupling> = c.graph.couplings().iter().map(|x| ((x.src, x.dst), x)).collect();
+    let known: BTreeMap<(UnitId, UnitId), Coupling> = c.graph.couplings().iter().map(|x| ((x.src, x.dst), x)).collect();
     let couplings: Vec<Coupling> = bytes
         .iter()
         .map(|(&(src, dst), &b)| match (known.get(&(src, dst)), known.get(&(dst, src))) {
-            (Some(&x), _) => Coupling { bytes: b, ..x.clone() },
-            (None, Some(&back)) => Coupling { src, dst, bytes: b, ..back.clone() },
+            (Some(&x), _) => Coupling { bytes: b, ..x },
+            (None, Some(&back)) => Coupling { src, dst, bytes: b, ..back },
             (None, None) => Coupling::new(src, dst, Rational::ZERO, Timescale::Inf, CouplingKind::Info, b),
         })
         .collect();
     // a forward coupling that a run would not send anything for (it cannot be missing) must stay in the graph
-    let rest = known.iter().filter(|(pair, _)| !bytes.contains_key(pair)).map(|(_, &x)| x.clone());
+    let rest = known.iter().filter(|(pair, _)| !bytes.contains_key(pair)).map(|(_, &x)| x);
     let couplings: Vec<Coupling> = couplings.into_iter().chain(rest).collect();
     // a unit that sends one thing only needs no entry: its couplings say it all
     let sends: Vec<Sends> = sent.into_iter().filter(|((src, _), _)| entries_of[src] > 1).map(|((src, readers), b)| Sends::of_units(src, b, readers)).collect();
