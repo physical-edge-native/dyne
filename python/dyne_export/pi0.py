@@ -24,8 +24,8 @@ Memory. Nothing here copies the checkpoint into memory:
 4. those inputs are turned into initializers that point into one separate file, written by streaming the
    mapped tensors.
 Because of 3 the exporter cannot fold constants: every dense layer keeps a `Transpose` of its weight in front
-of `MatMul`. `--max-anon-gib` limits the memory that is not backed by a file (Linux), so that a mistake fails
-instead of exhausting the computer.
+of `MatMul`. `--max-anon-gib` limits the memory that is not backed by a file (Linux) until the export is
+written, so that a mistake fails instead of exhausting the computer.
 
 **The check.** ONNX Runtime 1.29.0 keeps the separate weights as private memory (about 12 GiB here) before it
 runs anything; on a computer of 15 GiB it failed to load the model. With `--check-piece-gib G` the exported model
@@ -147,12 +147,15 @@ def cut(module, cameras, layers=0, vision_layers=0, wanted_cameras=0):
 
 
 def limit_memory(gib):
-    """Limits the memory that is not backed by a file (Linux), if `gib` is above 0."""
-    if gib > 0:
-        import resource
+    """Limits the memory that is not backed by a file (Linux), if `gib` is above 0. Returns a function that lifts the
+    limit again."""
+    if gib <= 0:
+        return lambda: None
+    import resource
 
-        limit = int(gib * 2**30)
-        resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+    before = resource.getrlimit(resource.RLIMIT_DATA)
+    resource.setrlimit(resource.RLIMIT_DATA, (int(gib * 2**30), before[1]))
+    return lambda: resource.setrlimit(resource.RLIMIT_DATA, before)
 
 
 def main():
@@ -171,7 +174,7 @@ def main():
     p.add_argument('--name', default='pi0')
     p.add_argument('--revision', default='not given', help="the checkpoint's revision, for the record")
     a = p.parse_args()
-    limit_memory(a.max_anon_gib)
+    lift_limit = limit_memory(a.max_anon_gib)
 
     import numpy as np
     import onnx
@@ -240,6 +243,8 @@ def main():
     onnx.save(proto, model_path)
     del proto, parameters, wrapper
 
+    # the limit guards the export; ONNX Runtime's memory is bounded by the size of the pieces
+    lift_limit()
     # step 4: the check against PyTorch (or its inputs and expected output, for a larger computer) and the record
     record = common.check_and_record(
         a.out, a.name, 'checkpoint as downloaded', f"checkpoint {a.revision}, lerobot {importlib.metadata.version('lerobot')}", [expected],

@@ -948,10 +948,10 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         let stored_at: &dyn Fn(usize, usize) -> (usize, usize) = if a_stored { &a_at } else { &b_at };
                         if a_stored || b_stored {
                             let used = if a_stored { &a_used } else { &b_used };
-                            // a weight that is the whole operand, every line of it read by several elements
+                            // a weight that is the whole operand, also transposed, every line of it read by several elements
                             let operand = if a_stored { *a } else { *b };
-                            if matches!(g.values[operand].kind, Kind::Const { .. }) && used.iter().all(|u| u.0 > 1) {
-                                read[operand] = ReadBy::All(MANY);
+                            if let (Some(tensor), true) = (g.whole_stored(operand), used.iter().all(|u| u.0 > 1)) {
+                                read[tensor] = ReadBy::All(MANY);
                             }
                             let mut tensors: Vec<BTreeSet<usize>> = Vec::with_capacity(used.len());
                             for (l, &(count, point)) in used.iter().enumerate() {
