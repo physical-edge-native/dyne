@@ -35,6 +35,14 @@
 //! additions, in the order above, so no sum is ever divided between devices. A parameter element is kept by every
 //! device that reads it; its gradient is added on the device that reads it first in the forward order (its home),
 //! which receives the other devices' terms and, after the update, sends the new value to the others.
+//!
+//! **Sums instead of terms.** That is [`TrainGuarantee::BitExact`], and every term is a number sent: where a matrix is
+//! split by its rows, a device gives a parameter as many terms as it has rows. Under
+//! [`TrainGuarantee::Deterministic`] ([`sgd_step_split_in`]) a device adds up its own terms for an element it does not
+//! have, from 0 and in the order above, and sends one number. The device that has the element adds the terms it computed
+//! itself in the order above, then the sums of the others in the order of their numbers. The same assignment and inputs
+//! give the same bits every time; another assignment rounds differently.
+//!
 //! The functions here run the devices one after another in one process and count what would be sent; they show
 //! what each device computes and sends, not how long it takes.
 //!
@@ -45,6 +53,7 @@
 use std::borrow::Cow;
 use std::boxed::Box;
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::string::String;
 use std::vec;
@@ -58,6 +67,7 @@ use crate::fallback::Runner;
 use crate::ops::{Operator, Values};
 use crate::products::{add_products, Real};
 use crate::run_list::RunList;
+use crate::train::TrainGuarantee;
 
 const FREE: u32 = u32::MAX;
 /// 2 / sqrt(pi)
@@ -479,6 +489,11 @@ impl Split<'_> {
         for &o in self.owner[v].iter().filter(|o| **o != FREE) {
             self.errors_now[o as usize] += self.bytes[v];
         }
+        self.look_errors();
+    }
+
+    /// Notes the most error terms held so far, and [`Split::look`].
+    fn look_errors(&mut self) {
         for (most, now) in self.most_errors.iter_mut().zip(&self.errors_now) {
             *most = (*most).max(*now);
         }
@@ -503,6 +518,15 @@ impl Split<'_> {
     fn close_errors(&mut self, v: usize) {
         for &o in self.owner[v].iter().filter(|o| **o != FREE) {
             self.errors_now[o as usize] -= self.bytes[v];
+        }
+    }
+
+    /// The device that adds the gradient terms of element `re` of value `rv`: the one that computed it, or a parameter's home.
+    #[inline]
+    fn takes_terms(&self, rv: usize, re: usize) -> u32 {
+        match self.owner[rv].get(re) {
+            Some(&o) => o,
+            None => self.home[rv].get(re).copied().unwrap_or(FREE),
         }
     }
 
@@ -590,6 +614,13 @@ struct Outside<'g> {
     emit: Option<&'g mut dyn FnMut(usize, usize, f64)>,
 }
 
+/// The terms one device gives to elements of one value that another device has, added up where they are computed: per
+/// element the sum, and one bit for whether there is a term. For [`TrainGuarantee::Deterministic`].
+struct Given {
+    sum: Held<'static>,
+    any: Vec<u64>,
+}
+
 struct State<'g> {
     g: &'g OpGraph,
     f: Format,
@@ -597,6 +628,9 @@ struct State<'g> {
     /// per value: how to read its numbers if they were left in their file (`val` is empty then)
     stored: Vec<Option<RefCell<Reader<'g>>>>,
     grad: Vec<Held<'g>>,
+    /// per value, if the devices send sums of terms ([`TrainGuarantee::Deterministic`]): by device, what it has added up for
+    /// elements of others and not sent yet. `None`: every term is sent and added by itself, in the order of one device
+    given: Option<Vec<BTreeMap<u32, Given>>>,
     split: Option<Split<'g>>,
     /// a training step
     train: bool,
@@ -800,17 +834,102 @@ impl<'g> State<'g> {
         if self.grad[rv].len() == 0 {
             return;
         }
+        if self.given.is_some() && self.elsewhere(d, rv, re) {
+            self.note_given(d, rv, re);
+            let f = self.f;
+            let own = self.given_sum(d, rv).expect("just made");
+            own.set(re, f.a(own.get(re), t));
+            return;
+        }
         let sum = self.f.a(self.grad[rv].get(re), t);
         self.grad[rv].set(re, sum);
         if let Some(s) = &mut self.split {
-            let to = match s.owner[rv].get(re) {
-                Some(&o) => o,
-                None => s.home[rv].get(re).copied().unwrap_or(FREE),
-            };
+            let to = s.takes_terms(rv, re);
             if d != FREE && to != FREE && to != d {
                 s.backward[d as usize * s.nd + to as usize] += s.bytes[rv];
             }
         }
+    }
+
+    /// Whether device `d` adds up its terms for stored or computed element `(rv, re)` for another device.
+    fn elsewhere(&self, d: u32, rv: usize, re: usize) -> bool {
+        self.split.as_ref().is_some_and(|s| {
+            let to = s.takes_terms(rv, re);
+            d != FREE && to != FREE && to != d
+        })
+    }
+
+    fn given_sum(&mut self, d: u32, rv: usize) -> Option<&mut Held<'static>> {
+        self.given.as_mut()?[rv].get_mut(&d).map(|x| &mut x.sum)
+    }
+
+    /// Device `d` has a sum for element `(rv, re)` of another device, from now on until [`State::gather`].
+    fn note_given(&mut self, d: u32, rv: usize, re: usize) {
+        let (f, value) = (self.f, &self.g.values[rv]);
+        let Some(given) = &mut self.given else { return };
+        let own = given[rv].entry(d).or_insert_with(|| Given { sum: Held::zeros(f, value), any: vec![0; value.len().div_ceil(64)] });
+        let (word, bit) = (&mut own.any[re / 64], 1u64 << (re % 64));
+        if *word & bit == 0 {
+            *word |= bit;
+            // (room for the gradient of a stored number is counted with the number)
+            if let (Some(s), Kind::Node(_)) = (&mut self.split, &value.kind) {
+                s.errors_now[d as usize] += s.bytes[rv];
+            }
+        }
+    }
+
+    /// Every device sends its sums for value `rv` to the devices that have the elements, which add them in the order of
+    /// the devices.
+    fn gather(&mut self, rv: usize) {
+        let f = self.f;
+        for (d, own) in self.given.as_mut().map_or(BTreeMap::new(), |given| std::mem::take(&mut given[rv])) {
+            let s = self.split.as_mut().expect("sums are of a split");
+            let mut sent = 0;
+            for (w, &word) in own.any.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let e = w * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let to = s.takes_terms(rv, e) as usize;
+                    s.backward[d as usize * s.nd + to] += s.bytes[rv];
+                    sent += s.bytes[rv];
+                    let sum = f.a(self.grad[rv].get(e), own.sum.get(e));
+                    self.grad[rv].set(e, sum);
+                }
+            }
+            if let Kind::Node(_) = &self.g.values[rv].kind {
+                s.errors_now[d as usize] -= sent;
+            }
+        }
+    }
+
+    /// The devices whose terms are added up apart, for the elements `of` of node result `out`: `None` stands for all of
+    /// them together, in the order of one device.
+    fn givers(&self, out: usize, of: impl Iterator<Item = usize>) -> Vec<Option<u32>> {
+        match (&self.split, &self.given) {
+            (Some(s), Some(_)) => {
+                let (mut all, mut last) = (BTreeSet::new(), None);
+                for d in of.map(|e| s.owner[out][e]) {
+                    // (neighbours mostly are on one device)
+                    if last.replace(d) != Some(d) {
+                        all.insert(d);
+                    }
+                }
+                all.into_iter().map(Some).collect()
+            }
+            _ => vec![None],
+        }
+    }
+
+    /// Whether the terms of element `i` of node result `out` are those of `giver` ([`State::givers`]).
+    #[inline]
+    fn gives(&self, giver: Option<u32>, out: usize, i: usize) -> bool {
+        giver.is_none_or(|d| self.split.as_ref().is_some_and(|s| s.owner[out][i] == d))
+    }
+
+    /// Whether every number of `v` is finite: then a term with a factor of zero changes no sum.
+    fn all_finite(&self, v: usize) -> bool {
+        (0..self.g.values[v].len()).all(|e| self.pk(v, e).is_finite())
     }
 
     fn owner_of(&self, v: usize, e: usize) -> u32 {
@@ -1539,11 +1658,16 @@ impl<'g> State<'g> {
         if self.grad[rv].len() == 0 {
             return;
         }
+        if self.given.is_some() {
+            for (d, _) in count.iter().enumerate().filter(|x| *x.1 > 0) {
+                if self.elsewhere(d as u32, rv, re) {
+                    self.note_given(d as u32, rv, re);
+                }
+            }
+            return;
+        }
         let Some(s) = &mut self.split else { return };
-        let to = match s.owner[rv].get(re) {
-            Some(&o) => o,
-            None => s.home[rv].get(re).copied().unwrap_or(FREE),
-        };
+        let to = s.takes_terms(rv, re);
         if to != FREE {
             for (d, &n) in count.iter().enumerate().filter(|&(d, &n)| n > 0 && d != to as usize) {
                 s.backward[d * s.nd + to as usize] += n * s.bytes[rv];
@@ -1551,17 +1675,33 @@ impl<'g> State<'g> {
         }
     }
 
-    /// The gradient of element `e` of `v` so far; zero if it takes none.
-    fn error_at(&self, v: usize, e: usize) -> f64 {
+    /// The gradient of element `e` of `v` so far, where `giver` ([`State::givers`]) adds its terms to it; zero if it takes
+    /// none.
+    fn error_at(&self, giver: Option<u32>, v: usize, e: usize) -> f64 {
         let (rv, re) = self.g.root(v, e);
-        if self.grad[rv].len() == 0 { 0.0 } else { self.grad[rv].get(re) }
+        if self.grad[rv].len() == 0 {
+            return 0.0;
+        }
+        match giver.filter(|&d| self.elsewhere(d, rv, re)) {
+            Some(d) => self.given.as_ref().and_then(|given| given[rv].get(&d)).map_or(0.0, |own| own.sum.get(re)),
+            None => self.grad[rv].get(re),
+        }
     }
 
-    /// The gradient of element `e` of `v` becomes `x`, if it takes one.
-    fn set_error(&mut self, v: usize, e: usize, x: f64) {
+    /// The gradient of element `e` of `v` becomes `x` where `giver` adds its terms, if it takes one.
+    fn set_error(&mut self, giver: Option<u32>, v: usize, e: usize, x: f64) {
         let (rv, re) = self.g.root(v, e);
-        if self.grad[rv].len() > 0 {
-            self.grad[rv].set(re, x);
+        if self.grad[rv].len() == 0 {
+            return;
+        }
+        match giver.filter(|&d| self.elsewhere(d, rv, re)) {
+            // (no terms, no sum: the element was noted before if there are any)
+            Some(d) => {
+                if let Some(own) = self.given_sum(d, rv) {
+                    own.set(re, x);
+                }
+            }
+            None => self.grad[rv].set(re, x),
         }
     }
 
@@ -1601,31 +1741,17 @@ impl<'g> State<'g> {
         }
         let takes = |st: &Self, roots: &[usize]| roots.iter().any(|&r| st.grad[r].len() > 0);
         let (to_a, to_b) = (takes(self, &ra), takes(self, &rb));
+        // terms of other devices count as zeros below
+        if self.given.is_some() && !(self.all_finite(a) && self.all_finite(b)) {
+            return false;
+        }
         let f = self.f;
-        let turned = |x: &[T], rows: usize, cols: usize| -> Vec<T> { (0..rows * cols).map(|e| x[e % rows * cols + e / rows]).collect() };
         for t in 0..ba.len() {
             let (a0, b0, i0) = (ba[t] as usize * rows * inner, bb[t] as usize * inner * cols, t * rows * cols);
             let error = |st: &Self, i: usize| {
                 let gi = st.grad[out].get(i0 + i);
                 T::of(if *alpha != 1.0 { f.m(gi, *alpha) } else { gi }).expect("a number of the format")
             };
-            let errors: Vec<T> = (0..rows * cols).map(|i| error(self, i)).collect();
-            // the numbers of both sides before either's sums change
-            if to_b {
-                // row q, column c of `b` sums over the rows r: error[r, c] * a[r, q]
-                let left: Vec<T> = (0..inner * rows).map(|e| T::of(self.pk(a, a0 + e % rows * inner + e / rows)).expect("a number of the format")).collect();
-                let mut sums: Vec<T> = (0..inner * cols).map(|e| T::of(self.error_at(b, b0 + e)).expect("a number of the format")).collect();
-                add_products(&left, rows, 0, &errors, cols, &mut sums, cols, 0);
-                sums.into_iter().enumerate().for_each(|(e, x)| self.set_error(b, b0 + e, x.into()));
-            }
-            if to_a {
-                // row r, column q of `a` sums over the columns c: b[q, c] * error[r, c]
-                let right: Vec<T> = (0..inner * cols).map(|e| T::of(self.pk(b, b0 + e)).expect("a number of the format")).collect();
-                let right = turned(&right, inner, cols);
-                let mut sums: Vec<T> = (0..rows * inner).map(|e| T::of(self.error_at(a, a0 + e)).expect("a number of the format")).collect();
-                add_products(&errors, cols, 0, &right, inner, &mut sums, inner, 0);
-                sums.into_iter().enumerate().for_each(|(e, x)| self.set_error(a, a0 + e, x.into()));
-            }
             if self.split.is_some() {
                 for r in 0..rows {
                     let count = self.counted(out, i0 + r * cols, 1, cols);
@@ -1634,6 +1760,31 @@ impl<'g> State<'g> {
                 for col in 0..cols {
                     let count = self.counted(out, i0 + col, cols, rows);
                     (0..inner).for_each(|q| self.count_terms(&count, b, b0 + q * cols + col));
+                }
+            }
+            for giver in self.givers(out, i0..i0 + rows * cols) {
+                // the rows and columns with a result of the device; another device's among them counts as an error of zero
+                let gives = |st: &Self, i: usize| st.gives(giver, out, i0 + i);
+                let of_rows: Vec<usize> = (0..rows).filter(|r| giver.is_none() || (0..cols).any(|c| gives(self, r * cols + c))).collect();
+                let of_cols: Vec<usize> = (0..cols).filter(|c| giver.is_none() || of_rows.iter().any(|r| gives(self, r * cols + c))).collect();
+                let (nr, nc) = (of_rows.len(), of_cols.len());
+                let errors: Vec<T> = of_rows.iter().flat_map(|r| of_cols.iter().map(move |c| r * cols + c)).map(|i| if gives(self, i) { error(self, i) } else { T::default() }).collect();
+                // the numbers of both sides before either's sums change
+                if to_b {
+                    // row q, column c of `b` sums over the rows r: error[r, c] * a[r, q]
+                    let at = |e: usize| b0 + e / nc * cols + of_cols[e % nc];
+                    let left: Vec<T> = (0..inner * nr).map(|e| T::of(self.pk(a, a0 + of_rows[e % nr] * inner + e / nr)).expect("a number of the format")).collect();
+                    let mut sums: Vec<T> = (0..inner * nc).map(|e| T::of(self.error_at(giver, b, at(e))).expect("a number of the format")).collect();
+                    add_products(&left, nr, 0, &errors, nc, &mut sums, nc, 0);
+                    sums.into_iter().enumerate().for_each(|(e, x)| self.set_error(giver, b, at(e), x.into()));
+                }
+                if to_a {
+                    // row r, column q of `a` sums over the columns c: b[q, c] * error[r, c]
+                    let at = |e: usize| a0 + of_rows[e / inner] * inner + e % inner;
+                    let right: Vec<T> = (0..nc * inner).map(|e| T::of(self.pk(b, b0 + e % inner * cols + of_cols[e / inner])).expect("a number of the format")).collect();
+                    let mut sums: Vec<T> = (0..nr * inner).map(|e| T::of(self.error_at(giver, a, at(e))).expect("a number of the format")).collect();
+                    add_products(&errors, nc, 0, &right, inner, &mut sums, inner, 0);
+                    sums.into_iter().enumerate().for_each(|(e, x)| self.set_error(giver, a, at(e), x.into()));
                 }
             }
         }
@@ -1759,6 +1910,10 @@ impl<'g> State<'g> {
             return false;
         }
         let Some(patches) = self.patches(k) else { return false };
+        let Op::Conv { x, .. } = &self.g.nodes[k].op else { return false };
+        if self.given.is_some() && !self.all_finite(*x) {
+            return false;
+        }
         match self.f {
             Format::F32 => self.convolution_back_in::<f32>(k, &patches),
             Format::F64 => self.convolution_back_in::<f64>(k, &patches),
@@ -1777,76 +1932,86 @@ impl<'g> State<'g> {
         let of = |x: f64| T::of(x).expect("a number of the format");
         let takes = |st: &Self, v: usize| st.roots(v).iter().any(|&r| st.grad[r].len() > 0);
         let (to_w, to_x) = (takes(self, *w), takes(self, *x));
+        if self.split.is_none() {
+            if let Some(b) = b {
+                (0..g.values[out].len()).for_each(|i| self.put(0, *b, i / osz % m, self.grad[out].get(i)));
+            }
+        }
+        if let Some(nd) = self.split.as_ref().map(|s| s.nd) {
+            // the terms every device gives: to a kernel's number per output channel, to an input's number per group
+            let mut to_kernel = vec![0u64; nd * ksz];
+            let mut to_input = vec![0u64; nd * isz];
+            for (row, of_row) in patches.rows(xd[0] * m) {
+                let (n, o) = (row / m, row % m);
+                let gi = o / per_group;
+                for (sp, taps) in of_row {
+                    let i = row * osz + sp;
+                    let d = self.split.as_ref().map_or(FREE, |s| s.owner[out][i]);
+                    if let Some(b) = b {
+                        self.put(d, *b, o, self.grad[out].get(i));
+                    }
+                    if d == FREE {
+                        continue;
+                    }
+                    for &(kp, at) in taps {
+                        to_kernel[kp as usize * nd + d as usize] += 1;
+                        to_input[at as usize * nd + d as usize] += 1;
+                    }
+                }
+                for (kp, count) in to_kernel.chunks_exact(nd).enumerate() {
+                    (0..cg).for_each(|c| self.count_terms(count, *w, (o * cg + c) * ksz + kp));
+                }
+                to_kernel.fill(0);
+                if (o + 1) % per_group == 0 {
+                    for (at, count) in to_input.chunks_exact(nd).enumerate() {
+                        (0..cg).for_each(|c| self.count_terms(count, *x, (n * xd[1] + gi * cg + c) * isz + at));
+                    }
+                    to_input.fill(0);
+                }
+            }
+        }
         let step = (PIECE_BYTES / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
         let mut patch: Vec<T> = Vec::new();
         for n in 0..xd[0] {
             for gi in 0..*group {
-                let (w0, x0) = (gi * per_group * line, (n * xd[1] + gi * cg) * isz);
-                let errors: Vec<T> = (0..per_group * osz).map(|e| of(self.grad[out].get((n * m + gi * per_group) * osz + e))).collect();
-                if to_w {
-                    // a kernel's number sums over the output positions: error * input
-                    let input: Vec<T> = (0..cg * isz).map(|e| of(self.pk(*x, x0 + e))).collect();
-                    let mut sums: Vec<T> = (0..per_group * line).map(|e| of(self.error_at(*w, w0 + e))).collect();
-                    for s0 in (0..osz).step_by(step) {
-                        patches.fill(&mut patch, &input, (cg, isz, ksz), s0, step.min(osz - s0), true);
-                        add_products(&errors, osz, s0, &patch, line, &mut sums, line, 0);
+                let (w0, x0, first) = (gi * per_group * line, (n * xd[1] + gi * cg) * isz, (n * m + gi * per_group) * osz);
+                for giver in self.givers(out, first..first + per_group * osz) {
+                    // the output channels with a result of the device, and from which to which position there is one; another
+                    // device's among them counts as an error of zero
+                    let gives = |st: &Self, o: usize, sp: usize| st.gives(giver, out, first + o * osz + sp);
+                    let of_rows: Vec<usize> = (0..per_group).filter(|&o| giver.is_none() || (0..osz).any(|sp| gives(self, o, sp))).collect();
+                    let used = |sp: &usize| giver.is_none() || of_rows.iter().any(|&o| gives(self, o, *sp));
+                    let (s_first, s_end) = ((0..osz).find(used).unwrap_or(0), (0..osz).rev().find(used).map_or(0, |sp| sp + 1));
+                    let errors: Vec<T> = of_rows.iter().flat_map(|&o| (0..osz).map(move |sp| (o, sp))).map(|(o, sp)| if gives(self, o, sp) { of(self.grad[out].get(first + o * osz + sp)) } else { T::default() }).collect();
+                    if to_w {
+                        // a kernel's number sums over the output positions: error * input
+                        let at = |e: usize| w0 + of_rows[e / line] * line + e % line;
+                        let input: Vec<T> = (0..cg * isz).map(|e| of(self.pk(*x, x0 + e))).collect();
+                        let mut sums: Vec<T> = (0..of_rows.len() * line).map(|e| of(self.error_at(giver, *w, at(e)))).collect();
+                        for s0 in (s_first..s_end).step_by(step) {
+                            patches.fill(&mut patch, &input, (cg, isz, ksz), s0, step.min(s_end - s0), true);
+                            add_products(&errors, osz, s0, &patch, line, &mut sums, line, 0);
+                        }
+                        sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(giver, *w, at(e), v.into()));
                     }
-                    sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(*w, w0 + e, v.into()));
-                }
-                if to_x {
-                    // an input's number sums over the output channels, then over the output positions: kernel * error; all
-                    // input channels at one position at the same time
-                    let kernels: Vec<T> = (0..per_group * line).map(|e| (e / line, e % line)).map(|(o, e)| of(self.pk(*w, w0 + (o * cg + e % cg) * ksz + e / cg))).collect();
-                    let mut sums: Vec<T> = (0..cg * isz).map(|e| of(self.error_at(*x, x0 + e % cg * isz + e / cg))).collect();
-                    for (kernel, errors) in kernels.chunks_exact(line.max(1)).zip(errors.chunks_exact(osz.max(1))) {
-                        for (taps, &error) in patches.taps.iter().zip(errors) {
-                            for &(kp, at) in taps {
-                                let (kp, at) = (kp as usize * cg, at as usize * cg);
-                                for (s, &w) in sums[at..at + cg].iter_mut().zip(&kernel[kp..kp + cg]) {
-                                    *s = *s + w * error;
+                    if to_x {
+                        // an input's number sums over the output channels, then over the output positions: kernel * error; all
+                        // input channels at one position at the same time
+                        let kernels: Vec<T> = (0..of_rows.len() * line).map(|e| (of_rows[e / line], e % line)).map(|(o, e)| of(self.pk(*w, w0 + (o * cg + e % cg) * ksz + e / cg))).collect();
+                        let mut sums: Vec<T> = (0..cg * isz).map(|e| of(self.error_at(giver, *x, x0 + e % cg * isz + e / cg))).collect();
+                        for ((kernel, errors), &o) in kernels.chunks_exact(line.max(1)).zip(errors.chunks_exact(osz.max(1))).zip(&of_rows) {
+                            for (_, (taps, &error)) in patches.taps.iter().zip(errors).enumerate().filter(|x| gives(self, o, x.0)) {
+                                for &(kp, at) in taps {
+                                    let (kp, at) = (kp as usize * cg, at as usize * cg);
+                                    for (s, &w) in sums[at..at + cg].iter_mut().zip(&kernel[kp..kp + cg]) {
+                                        *s = *s + w * error;
+                                    }
                                 }
                             }
                         }
+                        sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(giver, *x, x0 + e % cg * isz + e / cg, v.into()));
                     }
-                    sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(*x, x0 + e % cg * isz + e / cg, v.into()));
                 }
-            }
-        }
-        let Some(nd) = self.split.as_ref().map(|s| s.nd) else {
-            if let Some(b) = b {
-                (0..g.values[out].len()).for_each(|i| self.put(0, *b, i / osz % m, self.grad[out].get(i)));
-            }
-            return;
-        };
-        // the terms every device gives: to a kernel's number per output channel, to an input's number per group
-        let mut to_kernel = vec![0u64; nd * ksz];
-        let mut to_input = vec![0u64; nd * isz];
-        for (row, of_row) in patches.rows(xd[0] * m) {
-            let (n, o) = (row / m, row % m);
-            let gi = o / per_group;
-            for (sp, taps) in of_row {
-                let i = row * osz + sp;
-                let d = self.split.as_ref().map_or(FREE, |s| s.owner[out][i]);
-                if let Some(b) = b {
-                    self.put(d, *b, o, self.grad[out].get(i));
-                }
-                if d == FREE {
-                    continue;
-                }
-                for &(kp, at) in taps {
-                    to_kernel[kp as usize * nd + d as usize] += 1;
-                    to_input[at as usize * nd + d as usize] += 1;
-                }
-            }
-            for (kp, count) in to_kernel.chunks_exact(nd).enumerate() {
-                (0..cg).for_each(|c| self.count_terms(count, *w, (o * cg + c) * ksz + kp));
-            }
-            to_kernel.fill(0);
-            if (o + 1) % per_group == 0 {
-                for (at, count) in to_input.chunks_exact(nd).enumerate() {
-                    (0..cg).for_each(|c| self.count_terms(count, *x, (n * xd[1] + gi * cg + c) * isz + at));
-                }
-                to_input.fill(0);
             }
         }
     }
@@ -1871,25 +2036,27 @@ impl<'g> State<'g> {
         // a row begins at the element that is its own first one
         for first in (0..g.values[out].len()).filter(|&i| base.at(i) + offs[0] as usize == i) {
             let row: Vec<usize> = offs.iter().map(|&o| base.at(first) + o as usize).collect();
-            let y: Vec<T> = row.iter().map(|&j| of(self.val[out].get(j))).collect();
-            let mut sums: Vec<T> = row.iter().map(|&j| of(self.error_at(*x, j))).collect();
-            for (i, &at) in row.iter().enumerate() {
-                let (gi, yi) = (of(self.grad[out].get(at)), y[i]);
-                // the slope of result i by input j is y[i] * ((i == j) - y[j])
-                let zero = T::default();
-                for (s, &yj) in sums[..i].iter_mut().zip(&y[..i]) {
-                    *s = *s + gi * (yi * (zero - yj));
-                }
-                sums[i] = sums[i] + gi * (yi * (one - yi));
-                for (s, &yj) in sums[i + 1..].iter_mut().zip(&y[i + 1..]) {
-                    *s = *s + gi * (yi * (zero - yj));
-                }
-            }
-            row.iter().zip(sums).for_each(|(&j, s)| self.set_error(*x, j, s.into()));
             if let Some(s) = &self.split {
                 let mut count = vec![0; s.nd];
                 row.iter().map(|&i| s.owner[out][i]).filter(|&d| d != FREE).for_each(|d| count[d as usize] += 1);
                 row.iter().for_each(|&j| self.count_terms(&count, *x, j));
+            }
+            let y: Vec<T> = row.iter().map(|&j| of(self.val[out].get(j))).collect();
+            for giver in self.givers(out, row.iter().copied()) {
+                let mut sums: Vec<T> = row.iter().map(|&j| of(self.error_at(giver, *x, j))).collect();
+                for (i, &at) in row.iter().enumerate().filter(|x| self.gives(giver, out, *x.1)) {
+                    let (gi, yi) = (of(self.grad[out].get(at)), y[i]);
+                    // the slope of result i by input j is y[i] * ((i == j) - y[j])
+                    let zero = T::default();
+                    for (s, &yj) in sums[..i].iter_mut().zip(&y[..i]) {
+                        *s = *s + gi * (yi * (zero - yj));
+                    }
+                    sums[i] = sums[i] + gi * (yi * (one - yi));
+                    for (s, &yj) in sums[i + 1..].iter_mut().zip(&y[i + 1..]) {
+                        *s = *s + gi * (yi * (zero - yj));
+                    }
+                }
+                row.iter().zip(sums).for_each(|(&j, s)| self.set_error(giver, *x, j, s.into()));
             }
         }
         true
@@ -2061,7 +2228,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
         }
         tasks = step.tasks;
     }
-    Ok(State { g, f, val, stored, grad, split, train, release, tasks, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    Ok(State { g, f, val, stored, grad, given: None, split, train, release, tasks, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -2078,7 +2245,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), split: None, train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -2229,6 +2396,7 @@ fn run_backward(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResul
         }
         st.release(at + 1);
     }
+    g.params.iter().for_each(|&v| st.gather(v));
     Ok(f.d(loss.unwrap_or(0.0), count as f64))
 }
 
@@ -2259,6 +2427,7 @@ fn node_backward(st: &mut State<'_>, k: usize) {
         return;
     }
     st.open_errors(out);
+    st.gather(out);
     node.op.operands().into_iter().for_each(|v| st.open_errors(v));
     let operands = node.op.operands();
     let takes = |v: Option<&usize>| v.is_some_and(|&v| takes_errors(g, v));
@@ -2276,6 +2445,7 @@ fn node_backward(st: &mut State<'_>, k: usize) {
     // nothing reads them again
     st.grad[out] = Held::NONE;
     if let Some(s) = &mut st.split {
+        s.look_errors();
         s.close_errors(out);
         if st.val[out].len() == 0 {
             s.pack(out);
@@ -2355,8 +2525,9 @@ impl Kept {
 }
 
 /// One training step with the optimizer of `kept`, which moves on: on one device, or with the points spread over
-/// `devices`; then the second value is what they sent and held, with an empty [`SplitStep::step`].
-pub(crate) fn advance<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &crate::train::Hyper, kept: &mut Kept, segments: usize) -> SplitResult<(Advance, Option<SplitStep>)> {
+/// `devices` under `guarantee`; then the second value is what they sent and held, with an empty [`SplitStep::step`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &crate::train::Hyper, kept: &mut Kept, segments: usize, guarantee: TrainGuarantee) -> SplitResult<(Advance, Option<SplitStep>)> {
     let (rule, powers) = crate::train::Rule::new(kept.optimizer, g.format, rate, hyper, kept.powers)?;
     kept.powers = powers;
     let mut end = |st: &mut State<'a>, _: f64, loss: f64| finish_in_place(st, &rule, kept, loss);
@@ -2366,7 +2537,7 @@ pub(crate) fn advance<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: 
             let loss = run_backward(&mut st, targets, rate)?;
             Ok((end(&mut st, rate, loss), None))
         }
-        Some(devices) => split_step_with(g, devices, inputs, targets, rate, segments, &mut |_| {}, end).map(|(step, sent)| (step, Some(sent))),
+        Some(devices) => split_step_with(g, devices, inputs, targets, rate, segments, guarantee, &mut |_| {}, end).map(|(step, sent)| (step, Some(sent))),
     }
 }
 
@@ -2437,13 +2608,13 @@ pub fn sgd_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -
 /// ([`crate::optrain::schedule`]): the same bits and messages, in less memory and with more work.
 pub fn sgd_advance_in<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, segments: usize) -> SplitResult<(Advance, Option<SplitStep>)> {
     let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
-    advance(g, devices, inputs, targets, rate, &crate::train::Hyper::default(), &mut none, segments)
+    advance(g, devices, inputs, targets, rate, &crate::train::Hyper::default(), &mut none, segments, TrainGuarantee::BitExact)
 }
 
 /// [`sgd_step`] without its gradients, in less memory.
 pub fn sgd_advance(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<Advance> {
     let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
-    advance(g, None, inputs, targets, rate, &crate::train::Hyper::default(), &mut none, 0).map(|x| x.0)
+    advance(g, None, inputs, targets, rate, &crate::train::Hyper::default(), &mut none, 0, TrainGuarantee::BitExact).map(|x| x.0)
 }
 
 /// The result of one training step of a split model.
@@ -2454,8 +2625,9 @@ pub struct SplitStep {
     pub devices: usize,
     /// `forward_bytes[a * devices + b]`: bytes of values device `a` sent to device `b`, as in [`SplitRun::bytes`].
     pub forward_bytes: Vec<u64>,
-    /// `backward_bytes[a * devices + b]`: bytes of gradient terms device `a` sent to device `b` (one per term
-    /// whose receiving element, or whose parameter's home, is on another device). No term is sent towards the
+    /// `backward_bytes[a * devices + b]`: bytes of gradient terms device `a` sent to device `b` (one number per term
+    /// whose receiving element, or whose parameter's home, is on another device; under
+    /// [`TrainGuarantee::Deterministic`] one per such element, the sum of the device's terms). No term is sent towards the
     /// model's inputs.
     pub backward_bytes: Vec<u64>,
     /// `update_bytes[a * devices + b]`: bytes of updated parameters device `a` (their home) sent to device `b`
@@ -2463,8 +2635,8 @@ pub struct SplitStep {
     pub update_bytes: Vec<u64>,
     /// As [`SplitRun::memory_bytes`]: what each device keeps of values and parameters (not counting gradients).
     pub memory_bytes: Vec<u64>,
-    /// `most_error_bytes[d]`: the most bytes of error terms (gradients of the loss by computed values) device `d` held
-    /// at one time. The terms of a value are dropped once its own node has used them.
+    /// `most_error_bytes[d]`: the most bytes of error terms (gradients of the loss by computed values, and under
+    /// [`TrainGuarantee::Deterministic`] its sums for those of other devices) device `d` held at one time. The terms of a value are dropped once its own node has used them.
     pub most_error_bytes: Vec<u64>,
     /// `most_held_bytes[d]`: the most bytes of values (computed, given and received) and error terms together device `d`
     /// held at one time.
@@ -2476,30 +2648,37 @@ pub struct SplitStep {
 /// The same step as [`sgd_step`] with the points spread over devices. Gradients, updated parameters and the loss
 /// have the bits of [`sgd_step`] for every assignment.
 pub fn sgd_step_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<SplitStep> {
-    split_step(g, device_of_point.into(), inputs, targets, rate, finish).map(|(step, sent)| SplitStep { step, ..sent })
+    sgd_step_split_in(g, device_of_point, inputs, targets, rate, 0, TrainGuarantee::BitExact)
+}
+
+/// [`sgd_step_split`] in `segments` segments ([`crate::optrain::schedule`]) and under `guarantee`: with
+/// [`TrainGuarantee::Deterministic`] every device adds up its terms for an element and sends one number, so the bits are
+/// those of the assignment, not of one device, and far fewer bytes go back.
+pub fn sgd_step_split_in<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, segments: usize, guarantee: TrainGuarantee) -> SplitResult<SplitStep> {
+    split_step_with(g, device_of_point.into(), inputs, targets, rate, segments, guarantee, &mut |_| {}, finish).map(|(step, sent)| SplitStep { step, ..sent })
 }
 
 /// [`sgd_step_split`] without its gradients, in less memory. The second value is what the devices sent and held, with an
 /// empty [`SplitStep::step`].
 pub fn sgd_advance_split<'a>(g: &'a OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<(Advance, SplitStep)> {
     let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
-    advance(g, Some(device_of_point.into()), inputs, targets, rate, &crate::train::Hyper::default(), &mut none, 0).map(|x| (x.0, x.1.expect("a split")))
+    advance(g, Some(device_of_point.into()), inputs, targets, rate, &crate::train::Hyper::default(), &mut none, 0, TrainGuarantee::BitExact).map(|x| (x.0, x.1.expect("a split")))
 }
 
-/// [`sgd_step_split`] with every product and `Softmax` computed element by element, which is slow: the definition the
+/// [`sgd_step_split_in`] in no segments with every product and `Softmax` computed element by element, which is slow: the definition the
 /// computation by blocks is tested against.
 #[doc(hidden)]
-pub fn sgd_step_split_by_element<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<SplitStep> {
+pub fn sgd_step_split_by_element<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, guarantee: TrainGuarantee) -> SplitResult<SplitStep> {
     let mut by_element = |st: &mut State<'_>| st.by_element = true;
-    split_step_with(g, device_of_point.into(), inputs, targets, rate, 0, &mut by_element, finish).map(|(step, sent)| SplitStep { step, ..sent })
+    split_step_with(g, device_of_point.into(), inputs, targets, rate, 0, guarantee, &mut by_element, finish).map(|(step, sent)| SplitStep { step, ..sent })
 }
 
-fn split_step<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: &[Tensor], targets: &[Tensor], rate: f64, finish: impl FnOnce(&mut State<'a>, f64, f64) -> T) -> SplitResult<(T, SplitStep)> {
-    split_step_with(g, device_of_point, inputs, targets, rate, 0, &mut |_| {}, finish)
-}
-
-fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: &[Tensor], targets: &[Tensor], rate: f64, segments: usize, set: &mut dyn FnMut(&mut State<'_>), finish: impl FnOnce(&mut State<'a>, f64, f64) -> T) -> SplitResult<(T, SplitStep)> {
+#[allow(clippy::too_many_arguments)]
+fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: &[Tensor], targets: &[Tensor], rate: f64, segments: usize, guarantee: TrainGuarantee, set: &mut dyn FnMut(&mut State<'_>), finish: impl FnOnce(&mut State<'a>, f64, f64) -> T) -> SplitResult<(T, SplitStep)> {
     let mut st = prepare(g, inputs, Some(device_of_point), Some(segments))?;
+    if guarantee == TrainGuarantee::Deterministic {
+        st.given = Some((0..g.values.len()).map(|_| BTreeMap::new()).collect());
+    }
     set(&mut st);
     let loss = run_backward(&mut st, targets, rate)?;
     let result = finish(&mut st, rate, loss);
@@ -2555,7 +2734,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), split: None, train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 

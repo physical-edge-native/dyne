@@ -730,7 +730,7 @@ impl PartitionSettings {
 
     /// The training step a split for training is counted for.
     fn training(&self) -> Result<Option<crate::opgrain::Training>, SplitError> {
-        (self.task == "train").then(|| Ok(crate::opgrain::Training { optimizer: self.optimizer()?, recompute: self.recompute })).transpose()
+        (self.task == "train").then(|| Ok(crate::opgrain::Training { optimizer: self.optimizer()?, recompute: self.recompute, guarantee: self.train_guarantee.as_deref().and_then(crate::train::TrainGuarantee::from_name).unwrap_or(crate::train::TrainGuarantee::BitExact) })).transpose()
     }
 
     /// `--recompute` is for a model of operators only.

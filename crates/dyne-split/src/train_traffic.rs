@@ -11,6 +11,14 @@
 //! - **after the update**: a stored number that several units read is sent from its home to the others, once to
 //!   each part.
 //!
+//! Under [`crate::train::TrainGuarantee::Deterministic`] a part sends one sum of terms for every element, whichever of its
+//! units give the terms ([`crate::opcoupling::Sums`]). The graph lists such a sum at the unit it is **for**, with the units
+//! that give the terms as readers: a coupling's bytes are then those of both directions, which is what a split is
+//! evaluated with (a link carries what its two devices exchange), and the room for the sums is counted where they are
+//! added up. The coupling back has no bytes of its own; it says that the two units wait for each other.
+//! In a plan the bytes from one part to the other (`bytes_a_to_b`, `bytes_b_to_a`) are listed the same way; their sum, and
+//! `training`, are what the step exchanges.
+//!
 //! Both are counted while the graph is built ([`crate::opcoupling`]), by whole rows where units hold rows, so that a model
 //! need not be walked product by product. [`with_training_traffic`] adds them to the graph: couplings from the reader back to the unit that computed the
 //! value, and between a stored number's home and its other readers. A unit then sends different things to
@@ -80,12 +88,26 @@ pub fn with_training_traffic(mut c: OpCoupling) -> SplitResult<OpCoupling> {
         let e = sent.entry((s.src, s.readers.clone())).or_insert((0, 0));
         *e = (e.0 + s.bytes, e.1 + s.bytes);
     }
+    // a sum is listed the other way round, at the unit it is for: what two parts exchange counts both ways together. Room
+    // for it is needed where it is added up, with the reader, so there it does not only pass through
+    for (sums, passes) in [(&c.sums.values, 0), (&c.sums.parameters, 1)] {
+        for s in sums {
+            let e = sent.entry((s.src, s.readers.clone())).or_insert((0, 0));
+            *e = (e.0 + s.bytes, e.1 + passes * s.bytes);
+        }
+    }
     let mut bytes: BTreeMap<(UnitId, UnitId), u64> = BTreeMap::new();
     let mut entries_of: BTreeMap<UnitId, usize> = BTreeMap::new();
     for ((src, readers), (b, _)) in &sent {
         *entries_of.entry(*src).or_insert(0) += 1;
         for &r in readers {
             *bytes.entry((*src, r)).or_insert(0) += b;
+        }
+    }
+    // the sums still go back: the two units wait for each other in a step
+    for s in &c.sums.values {
+        for &r in &s.readers {
+            bytes.entry((r, s.src)).or_insert(0);
         }
     }
     let known: BTreeMap<(UnitId, UnitId), Coupling> = c.graph.couplings().iter().map(|x| ((x.src, x.dst), x)).collect();
@@ -157,11 +179,13 @@ pub fn both_directions(c: &OpCoupling, part_of_unit: &[usize], parts: usize) -> 
         out
     };
     let (training, updates) = (between(&c.training), between(&c.updates));
+    let (to_values, to_parameters) = (between(&c.sums.values), between(&c.sums.parameters));
+    let sums = |k: usize| to_values[k] + to_parameters[k];
     let mut out = Vec::new();
     for a in 0..parts {
         for b in a + 1..parts {
             let (k, l) = (a * parts + b, b * parts + a);
-            let backward = training[k] + training[l] - updates[k] - updates[l];
+            let backward = training[k] + training[l] - updates[k] - updates[l] + sums(k) + sums(l);
             let total = all[k] + all[l];
             if total > 0 {
                 out.push((a, b, total - backward, backward));

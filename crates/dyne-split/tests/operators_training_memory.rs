@@ -11,9 +11,9 @@ use dyne_split::coupling::Rational;
 use dyne_split::matching::{Demand, PASSING_PIECE};
 use dyne_split::opcoupling::{coupling_graph, Grain, Options};
 use dyne_split::opgraph::OpGraph;
-use dyne_split::oprun::{sgd_step, sgd_step_split};
+use dyne_split::oprun::{sgd_step, sgd_step_split, sgd_step_split_in};
 use dyne_split::optrain::{training_coupling, training_memory};
-use dyne_split::train::Optimizer;
+use dyne_split::train::{Optimizer, TrainGuarantee};
 
 fn hz() -> Rational {
     Rational::new(10, 1).unwrap()
@@ -162,6 +162,15 @@ fn a_split_step_holds_no_more_than_the_graph_says() {
                     let held = run.stored_bytes[d] + run.most_held_bytes[d];
                     assert!(held <= planned[d], "{name}, {grain:?}, part {d} of {parts}: {held} held, {} said", planned[d]);
                     fewer += u32::from(held < planned[d]);
+                }
+                // with sums of terms the devices hold those too, and the graph counts them
+                let sums = Options { grain, guarantee: TrainGuarantee::Deterministic, ..Options::new(hz()) };
+                let t = training_coupling(&g, &sums, Optimizer::Sgd).unwrap();
+                let run = sgd_step_split_in(&g, &t.device_of_point(&of_unit).unwrap(), &inputs, &targets, 0.1, 0, TrainGuarantee::Deterministic).unwrap();
+                let planned = Demand::from_graph(&t.graph).part_memory(&of_unit, parts);
+                for d in 0..run.devices {
+                    let held = run.stored_bytes[d] + run.most_held_bytes[d];
+                    assert!(held <= planned[d], "{name}, {grain:?}, part {d} of {parts}, sums: {held} held, {} said", planned[d]);
                 }
             }
         }

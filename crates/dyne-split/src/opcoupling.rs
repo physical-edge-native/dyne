@@ -56,6 +56,7 @@ use crate::ops::Operator;
 use crate::oprun::{cost, NodeOperator, Zeros};
 use crate::rational::Rational;
 use crate::run_list::{RunList, StepList};
+use crate::train::TrainGuarantee;
 
 /// What a unit is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,12 +82,14 @@ pub struct Options {
     /// In how many segments a training step computes values again instead of keeping them ([`crate::optrain::schedule`]);
     /// 0: none is computed again.
     pub recompute: usize,
+    /// What a training step sends back: every gradient term, or one sum per part and element.
+    pub guarantee: TrainGuarantee,
 }
 
 impl Options {
     /// One unit per point, inference.
     pub fn new(rate_hz: Rational) -> Options {
-        Options { rate_hz, grain: Grain::Element, train: false, recompute: 0 }
+        Options { rate_hz, grain: Grain::Element, train: false, recompute: 0, guarantee: TrainGuarantee::BitExact }
     }
 }
 
@@ -110,6 +113,18 @@ pub struct UnitSends {
     pub src: UnitId,
     pub bytes: u64,
     pub readers: Vec<UnitId>,
+}
+
+/// The sums of gradient terms a training step sends back under [`TrainGuarantee::Deterministic`]. An entry reads the other
+/// way round than what is sent: every part with one of the units `readers`, other than the part of `src`, sends the
+/// `bytes` once to the part of `src`, however many of its units give terms.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sums {
+    /// To computed values, `src` being the unit that computed them. A part needs room for its sums until it sends them.
+    pub values: Vec<UnitSends>,
+    /// To parameters, `src` being the unit that adds the gradient. The room is counted with the parameter: a part that
+    /// reads it has its gradient's too.
+    pub parameters: Vec<UnitSends>,
 }
 
 /// The coupling graph of a model and how its units map to the model's points.
@@ -146,6 +161,8 @@ pub struct OpCoupling {
     pub training: Vec<UnitSends>,
     /// The part of `training` that is updated parameters, sent forward after the update; the rest is gradient terms.
     pub updates: Vec<UnitSends>,
+    /// Under [`TrainGuarantee::Deterministic`]: the sums of gradient terms, which take the place of single terms.
+    pub sums: Sums,
 }
 
 impl OpCoupling {
@@ -270,6 +287,13 @@ struct Terms<'g> {
     g: &'g OpGraph,
     /// Whether they are counted at all.
     on: bool,
+    /// Whether a part sends sums of terms: then the terms are counted at the end, from who reads what.
+    summed: bool,
+    /// With sums, per value: whether nodes that give it terms read it, and whether others do.
+    read_as: Vec<(bool, bool)>,
+    /// With sums, for the values of which both are true: the elements a unit gives terms to, by (the unit that computed
+    /// them, the unit that gives). For any other value the couplings say it.
+    given: BTreeMap<(UnitId, UnitId), Runs>,
     added_by: Vec<AddedBy>,
     count: BTreeMap<(UnitId, UnitId), u64>,
     /// Bytes of terms that go to one of several units, which one being known only in the run.
@@ -281,7 +305,20 @@ struct Terms<'g> {
     looked_up: BTreeMap<(ValueId, usize), Vec<UnitId>>,
 }
 
+/// Whether node `k` gives a term to every element of the model's format it reads: not one of whole numbers, and not one
+/// whose gradient goes to one of several elements ([`Terms::chosen`]).
+fn gives_to_all(g: &OpGraph, k: usize) -> bool {
+    !g.values[g.nodes[k].out].int && !matches!(g.nodes[k].op, Op::Pool { max: true, .. } | Op::Extreme { .. } | Op::Where { .. })
+}
+
 impl Terms<'_> {
+    /// With sums: `unit` gives terms to `elements`, which `to` computed.
+    fn give(&mut self, unit: UnitId, to: UnitId, elements: &Runs) {
+        if self.on && self.summed && unit != to && elements.counts().any(|(v, _)| self.read_as[v] == (true, true)) {
+            self.given.entry((to, unit)).or_default().insert_all(elements);
+        }
+    }
+
     fn trained(&self, v: ValueId) -> bool {
         self.on && matches!(self.g.values[v].kind, Kind::Const { param: true, .. })
     }
@@ -329,7 +366,8 @@ impl Terms<'_> {
 
     /// Everything as [`OpCoupling::training`]: the terms, and every number of a parameter after the update, from the
     /// unit that adds its gradient to the others that read it. Second: the latter alone ([`OpCoupling::updates`]).
-    fn finish(self) -> (Vec<UnitSends>, Vec<UnitSends>) {
+    /// Third: with sums of terms, those to parameters ([`Sums::parameters`]).
+    fn finish(self) -> (Vec<UnitSends>, Vec<UnitSends>, Vec<UnitSends>) {
         let bytes = self.g.format.bytes();
         let mut sent: BTreeMap<(UnitId, Vec<UnitId>), u64> = BTreeMap::new();
         for (&(from, to), &n) in &self.count {
@@ -358,6 +396,8 @@ impl Terms<'_> {
                 }
             });
         }
+        // whoever reads a parameter gives its number a sum, and gets the updated number
+        let sums = if self.summed { updates.clone() } else { BTreeMap::new() };
         // which rows are looked up is not known, so neither is who adds the gradient of a row: some unit that looks up no
         // later than the reader itself. The most there can be: a term to every part with such a unit, and every row looked
         // up sent once to every part that looks up later
@@ -385,7 +425,7 @@ impl Terms<'_> {
             *sent.entry(key.clone()).or_insert(0) += b;
         }
         let list = |of: BTreeMap<(UnitId, Vec<UnitId>), u64>| of.into_iter().map(|((src, readers), bytes)| UnitSends { src, bytes, readers }).collect();
-        (list(sent), list(updates))
+        (list(sent), list(updates), list(sums))
     }
 
     /// `unit` reads all of `v`, which nothing has read before.
@@ -406,7 +446,7 @@ impl Terms<'_> {
 
     /// `n` terms from `unit` to a number of a parameter.
     fn to_param(&mut self, unit: UnitId, v: ValueId, e: usize, n: u64) {
-        if self.trained(v) {
+        if self.trained(v) && !self.summed {
             let to = self.adder(v, e);
             if to != NONE {
                 self.to_unit(unit, u64::from(to), n);
@@ -415,7 +455,7 @@ impl Terms<'_> {
     }
 
     fn to_unit(&mut self, from: UnitId, to: UnitId, n: u64) {
-        if self.on && from != to && n > 0 {
+        if self.on && !self.summed && from != to && n > 0 {
             *self.count.entry((from, to)).or_insert(0) += n;
         }
     }
@@ -447,6 +487,37 @@ pub fn coupling_graph_walked(g: &OpGraph, options: &Options) -> SplitResult<OpCo
 /// hash, and [`OpCoupling::expanded`] writes it out as the edge-by-edge graph.
 pub fn coupling_graph_with_blocks(g: &OpGraph, options: &Options) -> SplitResult<OpCoupling> {
     build(g, options, true, true)
+}
+
+/// [`Sums::values`]: who gives terms to the elements of the computed values. `edges` are the couplings with the values they
+/// read (`sources`), which say it for a value whose readers all give terms.
+fn value_sums<E>(edges: &BTreeMap<(UnitId, UnitId), E>, sources: impl Fn(&E) -> &Runs, terms: &Terms<'_>) -> Vec<UnitSends> {
+    let mut grouped: BTreeMap<(UnitId, Vec<UnitId>), u64> = BTreeMap::new();
+    let mut count = |src: UnitId, sets: &[(Vec<UnitId>, &Runs)], both: bool| {
+        Runs::by_members(sets, |v, of, who| {
+            if terms.graded(v as usize) && terms.read_as[v as usize] == (true, both) {
+                *grouped.entry((src, who)).or_insert(0) += of.len() as u64 * terms.g.format.bytes();
+            }
+        });
+    };
+    let mut sets: Vec<(Vec<UnitId>, &Runs)> = Vec::new();
+    let mut edges = edges.iter().peekable();
+    while let Some((&(src, dst), e)) = edges.next() {
+        sets.push((vec![dst], sources(e)));
+        if edges.peek().is_none_or(|e| e.0 .0 != src) {
+            count(src, &sets, false);
+            sets.clear();
+        }
+    }
+    let mut given = terms.given.iter().peekable();
+    while let Some((&(src, dst), of)) = given.next() {
+        sets.push((vec![dst], of));
+        if given.peek().is_none_or(|e| e.0 .0 != src) {
+            count(src, &sets, true);
+            sets.clear();
+        }
+    }
+    grouped.into_iter().map(|((src, readers), bytes)| UnitSends { src, bytes, readers }).collect()
 }
 
 /// [`OpCoupling::sends`]: `edges` are the couplings with the values they read (`sources`), `blocks` the couplings
@@ -579,7 +650,16 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     };
     // per stored value: which elements are read, and the units that read any of it
     let mut read: Vec<ReadBy> = vec![ReadBy::All(NONE); g.values.len()];
-    let mut terms = Terms { g, on: options.train && !as_blocks, added_by: vec![AddedBy::All(NONE); if options.train { g.values.len() } else { 0 }], count: BTreeMap::new(), chosen: BTreeMap::new(), param_reads: BTreeMap::new(), looked_up: BTreeMap::new() };
+    let mut terms = Terms { g, on: options.train && !as_blocks, summed: options.guarantee == TrainGuarantee::Deterministic, read_as: Vec::new(), given: BTreeMap::new(), added_by: vec![AddedBy::All(NONE); if options.train { g.values.len() } else { 0 }], count: BTreeMap::new(), chosen: BTreeMap::new(), param_reads: BTreeMap::new(), looked_up: BTreeMap::new() };
+    if terms.on && terms.summed {
+        terms.read_as = vec![(false, false); g.values.len()];
+        for (k, node) in g.nodes.iter().enumerate() {
+            for v in node.op.operands().into_iter().flat_map(roots_of) {
+                let as_ = &mut terms.read_as[v];
+                *as_ = (as_.0 || gives_to_all(g, k), as_.1 || !gives_to_all(g, k));
+            }
+        }
+    }
     let mut readers: Vec<BTreeSet<UnitId>> = vec![BTreeSet::new(); g.values.len()];
     let mut blocks: Vec<crate::blocks::Block> = Vec::new();
     let mut block_kernels: Vec<(UnitId, ValueId)> = Vec::new();
@@ -909,6 +989,12 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                                 let at_input = (n * group + gi) * isz + at;
                                 if terms.graded(g.root(*x, (n * channels + gi * cg) * isz + at).0) {
                                     terms.to_unit(unit, source_unit[at_input], cg as u64);
+                                    if terms.summed {
+                                        for c in 0..cg {
+                                            let (v, e) = g.root(*x, (n * channels + gi * cg + c) * isz + at);
+                                            terms.give(unit, source_unit[at_input], &Runs::one(v as u32, e as u32));
+                                        }
+                                    }
                                 }
                             }
                             if let Some(b) = b {
@@ -1196,6 +1282,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             for (dst, from) in reads {
                 for read in from.iter().filter(|read| read.src != dst) {
                     terms.to_unit(dst, read.src, read.terms);
+                    terms.give(dst, read.src, &read.elements);
                     add_edge(&mut edges, read.src, dst, read.strength)?.insert_all(&read.elements);
                 }
             }
@@ -1396,6 +1483,9 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         let (v, e) = g.root(operands[input], e);
                         if let Some(to) = terms.taker(v, e, || home_of((v, e))) {
                             terms.to_unit(unit, to, 1);
+                            if terms.graded(v) {
+                                terms.give(unit, to, &Runs::one(v as u32, e as u32));
+                            }
                         }
                     });
                 }
@@ -1493,6 +1583,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         }
     }
 
+    let value_sums = if terms.on && terms.summed { value_sums(&edges, |e| &e.sources, &terms) } else { Vec::new() };
     let sends = unit_sends(&edges, |e| &e.sources, &blocks, &block_reads, &|v| bytes_of(v as usize));
 
     // couplings between units
@@ -1551,8 +1642,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     }
     let graph = graph.with_weights(weights).map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
-    let (training, updates) = terms.finish();
-    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training, updates })
+    let (training, updates, parameters) = terms.finish();
+    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training, updates, sums: Sums { values: value_sums, parameters } })
 }
 
 /// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the
