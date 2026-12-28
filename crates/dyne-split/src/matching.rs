@@ -311,18 +311,6 @@ impl Demand {
         (0..parts).map(|p| m.most(p)).collect()
     }
 
-    /// The form of exchange of a run over devices of these number formats: with a fixed-point one among them every
-    /// part sends its values, in its own format, over every interface, and no flux ([`crate::fixed_run`]). Says
-    /// whether that changed something.
-    pub fn exchange_for(&mut self, formats: impl IntoIterator<Item = crate::device_map::Numeric>) -> bool {
-        let fixed = formats.into_iter().any(|n| matches!(n, crate::device_map::Numeric::Fixed { .. }));
-        let changes = fixed && self.fields.iter().any(|f| f.flux_form);
-        if changes {
-            self.fields.iter_mut().for_each(|f| f.flux_form = false);
-        }
-        changes
-    }
-
     /// What unit `src` sends to the place `to`, when it has entries in `sends`: `place` tells where a unit is.
     pub(crate) fn listed_bytes(&self, src: usize, to: usize, place: &dyn Fn(usize) -> usize) -> Option<u64> {
         let own = self.entries(src);
@@ -958,12 +946,14 @@ struct Ctx<'a> {
     /// the device a block is fixed to, the sensors it needs, and, for a block with sensors, the devices that
     /// may read them for it (in its units' zones, or the nearest ones; REQ-MAP-9), in increasing order
     block_pin: Vec<Option<usize>>,
-    block_sensors: Vec<Vec<String>>,
-    block_devices: Vec<Option<Vec<usize>>>,
+    /// (both only for the blocks that have sensors)
+    block_sensors: BTreeMap<usize, Vec<String>>,
+    block_devices: BTreeMap<usize, Vec<usize>>,
     /// for a cloud device: the latency in nanoseconds of the way to the nearest device that is not in the
     /// cloud, in use or not (0 for any other device); and for every block the longest such latency it tolerates: the smallest
     /// `timescale_s / latency_factor` over all edges of its units, cut or not
     cloud_lat: Vec<u128>,
+    /// (empty without a cloud device)
     block_tolerates: Vec<u128>,
     /// for a group that alone is too much for some device in use (its memory; in realtime mode without a stated
     /// deadline, its compute per second): the devices that can take it, in increasing order. A group that no
@@ -1119,17 +1109,21 @@ impl<'a> Ctx<'a> {
             return false;
         }
         // the cloud: only what is slow against the way there (REQ-MAP-10)
-        if self.cloud_lat[dev] > self.block_tolerates[block] {
+        if self.cloud_lat[dev] > self.tolerates(block) {
             return false;
         }
         // a group that only some devices can hold, or finish in time, goes to one of those
         if self.block_fits.get(&block).is_some_and(|devs| devs.binary_search(&dev).is_err()) {
             return false;
         }
-        match &self.block_devices[block] {
+        match self.block_devices.get(&block) {
             Some(devs) => devs.binary_search(&dev).is_ok(),
             None => true,
         }
+    }
+
+    fn tolerates(&self, block: usize) -> u128 {
+        self.block_tolerates.get(block).copied().unwrap_or(u128::MAX)
     }
 
     /// A block's own memory: what is there all the time, and the most of the rest at one time.
@@ -2070,7 +2064,7 @@ impl<'a> Halving<'a> {
 struct Scratch {
     /// 0: outside the set being halved, 1: left, 2: right
     side: Vec<u8>,
-    slots: Vec<usize>,
+    slots: Vec<u32>,
     /// the lowest cost this thread has found for the set being halved
     lowest: Option<u128>,
 }
@@ -2102,7 +2096,7 @@ fn in_threads<T: Send>(threads: usize, n: usize, work: &(dyn Fn(&mut Scratch, us
 
 /// A set of blocks to be halved, with the two halves of its devices.
 struct Halved<'a> {
-    set: &'a [usize],
+    set: &'a [u32],
     left: &'a [usize],
     right: &'a [usize],
     /// the halves' shares, the set's weight, and the cheapest path between the halves
@@ -2112,34 +2106,41 @@ struct Halved<'a> {
     between: u128,
     /// the devices of every group of blocks, and every block's group
     groups: &'a [Vec<usize>],
-    group_of: &'a [usize],
+    group_of: &'a [u32],
 }
 
 impl Halved<'_> {
+    /// The set along the order in which block `b` has place `p[b]`: by the places, or for a large part of all blocks by
+    /// going through the order itself.
+    fn sorted(&self, ctx: &Halving, p: &[usize], slots: &mut Vec<u32>) -> Vec<u32> {
+        let nb = ctx.block_compute.len();
+        if self.set.len() * 8 < nb {
+            let mut sorted = self.set.to_vec();
+            sorted.sort_unstable_by_key(|&b| p[b as usize]);
+            return sorted;
+        }
+        slots.clear();
+        slots.resize(nb, u32::MAX);
+        for &b in self.set {
+            slots[p[b as usize]] = b;
+        }
+        let mut sorted = Vec::with_capacity(self.set.len());
+        sorted.extend(slots.iter().copied().filter(|&b| b != u32::MAX));
+        sorted
+    }
+
     /// The cheaper way round of cutting the set along the order in which block `b` has place `p[b]`: what then has to
-    /// travel, and the two halves. `None` when no way is cheaper than what this thread found before.
-    fn along(&self, ctx: &Halving, p: &[usize], scratch: &mut Scratch) -> Option<(u128, Vec<usize>, Vec<usize>)> {
+    /// travel, whether it goes backwards, and the length of the left half ([`Halved::sorted`] gives the set in that
+    /// order). `None` when no way is cheaper than what this thread found before.
+    fn along(&self, ctx: &Halving, p: &[usize], scratch: &mut Scratch) -> Option<(u128, bool, usize)> {
+        let mut sorted = self.sorted(ctx, p, &mut scratch.slots);
         let nb = ctx.block_compute.len();
         let (set, left, right) = (self.set, self.left, self.right);
-        let Scratch { side, slots, lowest } = scratch;
+        let Scratch { side, lowest, .. } = scratch;
         side.resize(nb, 0);
         // the cheapest path from each half to every outside group, worked out when first needed
         let mut to_group: Vec<[Option<u128>; 2]> = vec![[None; 2]; self.groups.len()];
-        let mut best: Option<(u128, Vec<usize>, Vec<usize>)> = None;
-        // the set along this order: by its positions, or for a large part of all groups by going through
-        // the order itself
-        let mut sorted: Vec<usize>;
-        if set.len() * 8 >= nb {
-            slots.clear();
-            slots.resize(nb, usize::MAX);
-            for &b in set {
-                slots[p[b]] = b;
-            }
-            sorted = slots.iter().copied().filter(|&b| b != usize::MAX).collect();
-        } else {
-            sorted = set.to_vec();
-            sorted.sort_unstable_by_key(|&b| p[b]);
-        }
+        let mut best: Option<(u128, bool, usize)> = None;
         for backwards in [false, true] {
             if backwards {
                 sorted.reverse();
@@ -2148,7 +2149,7 @@ impl Halved<'_> {
             let mut acc = 0u128;
             let mut cut = 0;
             while cut < sorted.len() {
-                let c = ctx.size(sorted[cut]);
+                let c = ctx.size(sorted[cut] as usize);
                 if (2 * acc + c) * (self.sl + self.sr) > 2 * self.total * self.sl {
                     break;
                 }
@@ -2158,14 +2159,15 @@ impl Halved<'_> {
             let cut = cut.clamp(left.len(), sorted.len() - right.len());
             let (l, r) = sorted.split_at(cut);
             for &b in l {
-                side[b] = 1;
+                side[b as usize] = 1;
             }
             for &b in r {
-                side[b] = 2;
+                side[b as usize] = 2;
             }
             let mut cost = 0u128;
             // (counted from both ends when the edges go both ways, which is the same for every choice)
             for &b in set {
+                let b = b as usize;
                 let own = side[b];
                 let range = ctx.near_start[b]..ctx.near_start[b + 1];
                 let mut toward = |g: usize| *to_group[g][own as usize - 1].get_or_insert_with(|| ctx.reach(if own == 1 { left } else { right }, &self.groups[g]));
@@ -2175,7 +2177,7 @@ impl Halved<'_> {
                     for &ob in &ctx.near[range] {
                         let x = side[ob as usize];
                         if x == 0 {
-                            cost = cost.saturating_add(ctx.near_cost.same.saturating_mul(toward(self.group_of[ob as usize])));
+                            cost = cost.saturating_add(ctx.near_cost.same.saturating_mul(toward(self.group_of[ob as usize] as usize)));
                         } else {
                             across += (x != own) as u128;
                         }
@@ -2184,7 +2186,7 @@ impl Halved<'_> {
                 } else {
                     for (&ob, &amount) in ctx.near[range.clone()].iter().zip(&ctx.near_cost.each[range]) {
                         let per_byte = match side[ob as usize] {
-                            0 => toward(self.group_of[ob as usize]),
+                            0 => toward(self.group_of[ob as usize] as usize),
                             x if x != own => self.between,
                             _ => continue,
                         };
@@ -2197,11 +2199,11 @@ impl Halved<'_> {
                 }
             }
             for &b in set {
-                side[b] = 0;
+                side[b as usize] = 0;
             }
             if lowest.is_none_or(|c| cost < c) {
                 *lowest = Some(cost);
-                best = Some((cost, l.to_vec(), r.to_vec()));
+                best = Some((cost, backwards, cut));
             }
         }
         best
@@ -2225,15 +2227,15 @@ fn bisect(ctx: &Halving, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], o
     let mut assign = vec![usize::MAX; nb];
     // the devices every block may still go to: groups[group_of[b]]
     let mut groups: Vec<Vec<usize>> = vec![chain.to_vec()];
-    let mut group_of = vec![0usize; nb];
+    let mut group_of = vec![0u32; nb];
     // every set is kept sorted along the order it was last cut by; the first one along the first order
-    let mut stack: Vec<(Vec<usize>, usize)> = vec![((0..nb).collect(), 0)];
+    let mut stack: Vec<(Vec<u32>, usize)> = vec![((0..nb as u32).collect(), 0)];
     let mut scratch = Scratch::default();
     while let Some((set, gid)) = stack.pop() {
         let devs = groups[gid].clone();
         if devs.len() == 1 {
             for &b in &set {
-                assign[b] = devs[0];
+                assign[b as usize] = devs[0];
             }
             continue;
         }
@@ -2252,22 +2254,29 @@ fn bisect(ctx: &Halving, pos: &[Vec<usize>], chain: &[usize], weight: &[u128], o
         let (left, right) = devs.split_at(k);
         let speed = |ds: &[usize]| -> u128 { ds.iter().map(|&d| weight[d]).sum() };
         let (sl, sr) = (speed(left), speed(right));
-        let total: u128 = set.iter().map(|&b| ctx.size(b)).sum::<u128>().max(1);
+        let total: u128 = set.iter().map(|&b| ctx.size(b as usize)).sum::<u128>().max(1);
         let between = ctx.reach(left, right);
         let halved = Halved { set: &set, left, right, sl, sr, total, between, groups: &groups, group_of: &group_of };
         let tries: Vec<usize> = (0..pos.len()).filter(|&oi| only.is_none_or(|o| o == oi)).collect();
         let best = in_threads(ctx.threads(set.len()), tries.len(), &|scratch: &mut Scratch, i| halved.along(ctx, &pos[tries[i]], scratch), &mut scratch);
         // the first of the cheapest, in the order of the tries
-        let best = best.into_iter().flatten().reduce(|x, y| if y.0 < x.0 { y } else { x });
-        let (_, l, r) = best?;
+        let best = best.into_iter().enumerate().filter_map(|(i, x)| x.map(|x| (i, x))).reduce(|x, y| if y.1 .0 < x.1 .0 { y } else { x });
+        let (i, (_, backwards, cut)) = best?;
+        let mut l = halved.sorted(ctx, &pos[tries[i]], &mut scratch.slots);
+        drop(set);
+        if backwards {
+            l.reverse();
+        }
+        let r = l.split_off(cut);
+        l.shrink_to_fit();
         let (gl, gr) = (groups.len(), groups.len() + 1);
         groups.push(left.to_vec());
         groups.push(right.to_vec());
         for &b in &l {
-            group_of[b] = gl;
+            group_of[b as usize] = gl as u32;
         }
         for &b in &r {
-            group_of[b] = gr;
+            group_of[b as usize] = gr as u32;
         }
         stack.push((r, gr));
         stack.push((l, gl));
@@ -2485,7 +2494,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     let mut block_compute = vec![0u128; nb];
     let mut block_memory = vec![0u64; nb];
     let mut block_pin: Vec<Option<usize>> = vec![None; nb];
-    let mut block_sensors: Vec<Vec<String>> = vec![Vec::new(); nb];
+    let mut block_sensors: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for (b, us) in blocks.iter().enumerate() {
         for &u in us {
             let x = &demand.units[u];
@@ -2503,8 +2512,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
                 block_pin[b] = Some(d);
             }
             if let Some(s) = &x.sensor {
-                if !block_sensors[b].contains(s) {
-                    block_sensors[b].push(s.clone());
+                let of_block = block_sensors.entry(b).or_default();
+                if !of_block.contains(s) {
+                    of_block.push(s.clone());
                 }
             }
         }
@@ -2544,7 +2554,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     // A unit with a sensor goes to a device that can read it: one in the unit's zone if it has a zone, else the
     // nearest one if positions are known, else any (REQ-MAP-9). Every unit and sensor without such a device is
     // named in the error.
-    let mut block_devices: Vec<Option<Vec<usize>>> = vec![None; nb];
+    let mut block_devices: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut missing: Vec<(usize, String)> = Vec::new();
     for (b, us) in blocks.iter().enumerate() {
         for &u in us {
@@ -2560,14 +2570,14 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
                 }
             }
             // the block's devices suit all its units
-            let all = match block_devices[b].take() {
+            let all = match block_devices.remove(&b) {
                 Some(before) => before.into_iter().filter(|d| devs.contains(d)).collect::<Vec<usize>>(),
                 None => devs,
             };
             if all.is_empty() {
                 missing.push((u, s.clone()));
             }
-            block_devices[b] = Some(all);
+            block_devices.insert(b, all);
         }
     }
     if let Some((u, s)) = missing.first() {
@@ -2635,8 +2645,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         demand.edges.iter().map(|e| links.binary_search(&(demand.units[e.src].field, demand.units[e.dst].field)).map_or(u32::MAX, |k| k as u32)).collect()
     };
     let mut cloud_lat = vec![0u128; nd_all];
-    let mut block_tolerates = vec![u128::MAX; nb];
+    let mut block_tolerates = Vec::new();
     if used.iter().any(|&d| supply.devices[d].cloud) {
+        block_tolerates.resize(nb, u128::MAX);
         for &c in used.iter().filter(|&&d| supply.devices[d].cloud) {
             // (the nearest device on site, in use or not: a plan with the cloud alone is no nearer to the site)
             let ways = (0..nd_all).filter(|&d| supply.devices[d].alive && !supply.devices[d].cloud && supply.paths[c][d].is_some()).map(|d| pair_lat[c * nd_all + d]);
@@ -2982,6 +2993,7 @@ fn build_by_orders(ctx: &Ctx, orders: &[(String, Vec<usize>)], first: usize, cha
     let add = |label: String, assign: Vec<usize>, objective: Objective, cands: &mut Vec<Candidate>| {
         if !cands.iter().any(|c| c.assign == assign) {
             cands.push(Candidate { label, assign, objective });
+            keep_best(ctx, cands, IMPROVED);
         }
     };
     let mut dev_orders: Vec<(&str, Vec<usize>)> = vec![("devices along the networks", chain.to_vec())];
@@ -3313,6 +3325,20 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
     Ok(cands)
 }
 
+/// The most candidates that are looked at again ([`improve`]), and that are in the result: the chosen one and three
+/// alternatives.
+const IMPROVED: usize = 12;
+const SHOWN: usize = 4;
+
+/// For a large model, where every candidate is a large list: only the best `n` stay. The others would not be looked
+/// at again.
+fn keep_best(ctx: &Ctx, cands: &mut Vec<Candidate>, n: usize) {
+    if ctx.blocks.len() > 100_000 && cands.len() > n {
+        sort_candidates(ctx, cands);
+        cands.truncate(n);
+    }
+}
+
 /// Best first.
 fn sort_candidates(ctx: &Ctx, cands: &mut [Candidate]) {
     cands.sort_by(|x, y| {
@@ -3333,11 +3359,12 @@ fn improve(ctx: &Ctx, settings: &Settings, cands: &mut Vec<Candidate>) {
     // are alike on their networks differ in where they stand, and parts in whom they exchange with)
     swap_devices(ctx, cands);
     sort_candidates(ctx, cands);
+    keep_best(ctx, cands, IMPROVED);
     // improve the twelve best, each with an equal share of the budget
     let e = ctx.demand.edges.len().max(1) as u64;
     // bounded work: an evaluation visits every edge once
     let total = settings.refine_limit.min(150_000_000 / e).max(64);
-    let top = cands.len().min(12);
+    let top = cands.len().min(IMPROVED);
     let mut improved: Vec<Candidate> = Vec::new();
     for c in cands.iter().take(top) {
         let mut a = c.assign.clone();
@@ -3346,8 +3373,10 @@ fn improve(ctx: &Ctx, settings: &Settings, cands: &mut Vec<Candidate>) {
         refine(ctx, &mut a, &mut o, &mut budget);
         if a != c.assign {
             improved.push(Candidate { label: format!("{}, then single moves", c.label), assign: a, objective: o });
+            keep_best(ctx, &mut improved, SHOWN);
         }
     }
+    keep_best(ctx, cands, SHOWN);
     for c in improved {
         if !cands.iter().any(|x| x.assign == c.assign) {
             cands.push(c);
@@ -3426,8 +3455,10 @@ pub fn match_one_format(demand: &Demand, supply: &Supply, settings: &Settings) -
         let Ok(mut m) = match_split(demand, &only, settings) else { continue };
         m.other_format_devices = groups.iter().filter(|o| *o != g).flatten().copied().collect();
         m.other_format_devices.sort_unstable();
-        // (the time before the balance: a group of one device is always in balance)
-        let key = |m: &Matching| (m.objective.weighted, m.objective.t_exact.clone(), m.objective.clone());
+        // A format that no run of Dyne computes in comes last. (The time before the balance: a group of one device
+        // is always in balance.)
+        let no_run = |m: &Matching| m.parts.iter().any(|p| supply.devices[p.device].numeric == crate::device_map::Numeric::F16);
+        let key = |m: &Matching| (no_run(m), m.objective.weighted, m.objective.t_exact.clone(), m.objective.clone());
         if best.as_ref().is_none_or(|b| key(&m) < key(b)) {
             best = Some(m);
         }
@@ -3560,7 +3591,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             continue;
         }
         free_blocks += 1;
-        if !whole.block_sensors[b].is_empty() && !needed.iter().any(|&d| whole.allowed(b, d)) {
+        if whole.block_sensors.contains_key(&b) && !needed.iter().any(|&d| whole.allowed(b, d)) {
             if let Some(&d) = by_speed.iter().find(|&&d| whole.allowed(b, d)) {
                 needed.push(d);
             }
@@ -4356,9 +4387,9 @@ pub fn describe_assignment(demand: &Demand, supply: &Supply, settings: &Settings
             let (dev, unit) = (assign[b], ctx.blocks[b][0]);
             let (rule, why) = if ctx.block_pin[b].is_some_and(|p| p != dev) {
                 ("REQ-SP-6", "it is fixed to another device")
-            } else if ctx.cloud_lat[dev] > ctx.block_tolerates[b] {
+            } else if ctx.cloud_lat[dev] > ctx.tolerates(b) {
                 ("REQ-MAP-10", "that device is in the cloud, and the unit's couplings are too fast for the way there")
-            } else if ctx.block_devices[b].as_ref().is_some_and(|devs| devs.binary_search(&dev).is_err()) {
+            } else if ctx.block_devices.get(&b).is_some_and(|devs| devs.binary_search(&dev).is_err()) {
                 ("REQ-MAP-9", "it needs a sensor or a runtime of another device")
             } else {
                 ("REQ-SP-5", "that device cannot hold its group or finish it in time")
