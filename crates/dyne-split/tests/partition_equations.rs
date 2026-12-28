@@ -400,3 +400,28 @@ fn a_field_with_the_role_global_becomes_the_plans_global_component() {
         assert!(table.flows.iter().all(|f| !f.units.contains(&8)));
     }
 }
+
+/// With local time steps the plan says how many small steps a place takes at most and by what method stability
+/// was checked; the exchange stays once per whole step (REQ-ST-5).
+#[test]
+fn local_time_steps_are_recorded_in_the_plan() {
+    use dyne_split::template::Coefficient;
+    // a block of the plate conducts five times better: it takes three small steps
+    let (nx, ny) = (14usize, 10usize);
+    let values = (0..nx * ny).map(|p| if (5..8).contains(&(p % nx)) && (3..7).contains(&(p / nx)) { r(25, 16) } else { r(5, 16) }).collect();
+    let mut inst = ProblemInstance::new(&[nx as u32, ny as u32], r(1, 20), r(1, 1000));
+    inst.coefficients.insert("alpha".to_string(), Coefficient { reference: r(5, 16), values: Some(values) });
+    inst.local_time_steps = true;
+    let devices = DeviceMapInput::from_yaml(TWO_GROUPS).unwrap();
+    let p = partition_instance(&equations::heat(), &inst, &devices, &Settings::default(), &PlanOptions::default()).unwrap();
+    assert_eq!((p.plan.substeps, p.plan.guarantees.stability.method.as_str()), (3, "multirate-local-cfl"));
+    assert!(p.plan.interfaces.iter().all(|i| i.exchange.period_steps == 1));
+    let text = p.plan.to_json();
+    assert!(text.contains(r#""rounds":1,"substeps":3,"global":"#), "{text}");
+    assert_eq!(dyne_split::plan::PartitionPlan::from_json(&text).unwrap(), p.plan);
+    // without them nothing is written
+    inst.local_time_steps = false;
+    inst.coefficients.insert("alpha".to_string(), Coefficient { reference: r(5, 16), values: None });
+    let p = partition_instance(&equations::heat(), &inst, &devices, &Settings::default(), &PlanOptions::default()).unwrap();
+    assert!(p.plan.substeps == 1 && !p.plan.to_json().contains("substeps"));
+}

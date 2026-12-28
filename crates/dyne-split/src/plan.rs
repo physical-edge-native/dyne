@@ -355,6 +355,9 @@ pub struct FixedPoint {
     pub operations: u64,
     pub bound: Ratio,
     pub magnitude: Ratio,
+    /// A bound worked out for the run's own arithmetic (it also counts the conversion of the coefficients), when
+    /// the caller has one; recorded beside `bound`, never instead of it. Written only when present.
+    pub bound_worked_out: Option<Ratio>,
 }
 
 /// The measure of a rebuilt model against its original, on data set aside ([`crate::sn`]).
@@ -416,6 +419,8 @@ pub struct PartitionPlan {
     /// after the other (the layers of a network) the most cut links between them on any path. The latency
     /// counts this many times in the step time.
     pub rounds: u64,
+    /// The most small steps a place takes within one step (local time steps); 1 without, and then not written.
+    pub substeps: u64,
     pub global: Option<PlanGlobal>,
     pub guarantees: Guarantees,
     /// Failed device and the plan to switch to; empty until the fallback plans exist.
@@ -531,8 +536,14 @@ pub struct PlanOptions {
     /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
     /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
     pub fixed_point_run: Option<(u64, u64, Ratio)>,
-    /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2); 1/100000 by default.
-    pub realtime_tolerance: Ratio,
+    /// A bound worked out for that run's arithmetic, recorded beside the short form as `bound_worked_out`.
+    pub fixed_point_bound_worked_out: Option<Ratio>,
+    /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2). `None`: 1/100000, or 1/1000
+    /// when a part's target is a fixed-point format.
+    pub realtime_tolerance: Option<Ratio>,
+    /// The most small steps a place takes within one step (local time steps, REQ-ST-5); 1 without. The exchange
+    /// stays once per whole step. Recorded as the plan's `substeps` when above 1.
+    pub substeps: u64,
     /// `infer` (the default) or `train` (REQ-TASK-1), recorded as the plan's `task`.
     pub task: String,
     /// Go on when a field's stability cannot be verified (REQ-ST-3): the plan then says `unverified`. `false`
@@ -559,7 +570,9 @@ impl Default for PlanOptions {
             model_dtype: None,
             train_guarantee: None,
             fixed_point_run: None,
-            realtime_tolerance: ratio(1, 100_000),
+            fixed_point_bound_worked_out: None,
+            realtime_tolerance: None,
+            substeps: 1,
             task: "infer".to_string(),
             allow_unverified: false,
         }
@@ -865,7 +878,12 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
     let guarantees = Guarantees {
         equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
-        equivalence_tolerance: if realtime { Some(options.realtime_tolerance) } else { global.as_ref().map(|_| options.tolerance) },
+        equivalence_tolerance: if realtime {
+            let fixed = m.parts.iter().any(|p| matches!(crate::device_graph::target_numeric(supply.devices[p.device].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. }));
+            Some(options.realtime_tolerance.unwrap_or(if fixed { ratio(1, 1000) } else { ratio(1, 100_000) }))
+        } else {
+            global.as_ref().map(|_| options.tolerance)
+        },
         task_metric: None,
         conservation,
         stability: options.stability.clone(),
@@ -888,6 +906,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
                 operations,
                 bound: ratio(steps as u128 * operations as u128, 1u128 << (frac as u32 + 1).min(127)),
                 magnitude,
+                bound_worked_out: options.fixed_point_bound_worked_out,
             })
         }),
     };
@@ -914,6 +933,7 @@ pub fn build_plan(demand: &Demand, supply: &Supply, settings: &Settings, m: &Mat
         order: m.order.iter().map(|&(a, b)| (field_id(a), field_id(b))).collect(),
         part_order: parts_in_order,
         rounds: m.objective.rounds,
+        substeps: options.substeps.max(1),
         global,
         guarantees,
         fallbacks: Vec::new(),
@@ -1513,7 +1533,10 @@ impl PartitionPlan {
                     ("operations", J::Num(f.operations as u128)),
                     ("bound", J::s(f.bound.text())),
                     ("magnitude", J::s(f.magnitude.text())),
-                ]),
+                ]
+                .into_iter()
+                .chain(f.bound_worked_out.map(|b| ("bound_worked_out", J::s(b.text()))))
+                .collect()),
             ));
         }
         let guarantees = J::Obj(guarantees);
@@ -1568,6 +1591,10 @@ impl PartitionPlan {
             ("decisions", J::Arr(decisions)),
             ("seed", self.seed.map_or(J::Null, |s| J::Num(s as u128))),
         ];
+        if self.substeps > 1 {
+            let at = keys.iter().position(|k| k.0 == "global").expect("just written");
+            keys.insert(at, ("substeps", J::Num(self.substeps as u128)));
+        }
         if !self.suspended.is_empty() {
             let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
             let list = self.suspended.iter().map(|(u, r, t)| J::Obj(vec![("unit", J::Num(*u as u128)), ("reason", J::s(r.clone())), ("text", J::s(t.clone()))])).collect();
@@ -2115,13 +2142,19 @@ pub fn partition_instance(
     let graph_error = |e: crate::coupling::GraphError| SplitError::bad_input(e.place.clone(), e.reason.clone());
     let made = crate::template::instantiate(template, instance).map_err(graph_error)?;
     // stops with E_UNSTABLE when a condition does not hold (REQ-ST-2)
-    let evidence = crate::template::check_stability(template, instance, options.allow_unverified)?.evidence;
+    let check = crate::template::check_stability(template, instance, options.allow_unverified)?;
+    // local time steps: places that take `m` small steps within one step (REQ-ST-5)
+    let substeps = check.max_substeps.max(1) as u64;
+    let evidence = check.evidence;
     let mut stability = Stability::default();
     if !evidence.is_empty() {
         let all = evidence.iter().all(|e| e.holds);
         let sufficient = evidence.iter().all(|e| !e.necessary_only);
         stability.status = if all && sufficient { "verified" } else { "unverified" }.to_string();
-        stability.method = "explicit_step_limit".to_string();
+        stability.method = if substeps > 1 { "multirate-local-cfl" } else { "explicit_step_limit" }.to_string();
+        if substeps > 1 {
+            stability.evidence.push(("substeps".to_string(), substeps.to_string()));
+        }
         for e in &evidence {
             stability.evidence.push((format!("field {}: {}", e.field, e.quantity), e.value.text()));
             stability.evidence.push((format!("field {}: limit ({})", e.field, if e.above { "must be above" } else { "must not exceed" }), e.limit.text()));
@@ -2141,6 +2174,7 @@ pub fn partition_instance(
     };
     let mut options = options.clone();
     options.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
+    options.substeps = substeps;
     partition_graph(&made.graph, devices, settings, &provenance, &options)
 }
 
@@ -2427,6 +2461,10 @@ impl PartitionPlan {
                     operations: num(f, "guarantees.fixed_point", "operations")?,
                     bound: rational(f, "guarantees.fixed_point", "bound")?,
                     magnitude: rational(f, "guarantees.fixed_point", "magnitude")?,
+                    bound_worked_out: match f.get("bound_worked_out") {
+                        None => None,
+                        Some(_) => Some(rational(f, "guarantees.fixed_point", "bound_worked_out")?),
+                    },
                 }),
             },
         };
@@ -2507,6 +2545,10 @@ impl PartitionPlan {
             rounds: match root.get("rounds") {
                 None => 1,
                 Some(_) => num(&root, "", "rounds")?,
+            },
+            substeps: match root.get("substeps") {
+                None => 1,
+                Some(_) => num(&root, "", "substeps")?,
             },
             global,
             guarantees,

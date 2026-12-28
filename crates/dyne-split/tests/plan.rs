@@ -167,11 +167,13 @@ fn the_plan_records_targets_the_training_guarantee_and_the_fixed_point_bound() {
     assert_eq!((plain.guarantees.training.clone(), plain.guarantees.fixed_point.clone()), (None, None));
     assert!(!plain.to_json().contains("\"training\"") && !plain.to_json().contains("fixed_point"));
     // 300 steps of 5 operations in q15.16: 1500 * 2^-17
-    let o = PlanOptions { fixed_point_run: Some((300, 5, ratio(4, 1))), task: "train".to_string(), ..PlanOptions::default() };
+    let o = PlanOptions { fixed_point_run: Some((300, 5, ratio(4, 1))), fixed_point_bound_worked_out: Some(ratio(1, 50)), task: "train".to_string(), ..PlanOptions::default() };
     let p = build_plan(&d, &s, &settings, &m, &o).unwrap().plan;
     let f = p.guarantees.fixed_point.clone().unwrap();
     assert_eq!((f.format.as_str(), f.steps, f.operations, f.bound, f.magnitude), ("q15.16", 300, 5, ratio(1500, 1 << 17), ratio(4, 1)));
     assert_eq!(p.guarantees.training.as_deref(), Some("bit_exact"));
+    assert_eq!(f.bound_worked_out, Some(ratio(1, 50)));
+    assert!(p.to_json().contains(r#""magnitude":"4/1","bound_worked_out":"1/50""#));
     assert_eq!(PartitionPlan::from_json(&p.to_json()).unwrap(), p);
     // a floating-point model keeps its own type on every device
     let o = PlanOptions { model_dtype: Some(Numeric::F32), fixed_point_run: Some((300, 5, ratio(4, 1))), train_guarantee: Some("deterministic".to_string()), task: "train".to_string(), ..PlanOptions::default() };
@@ -217,6 +219,12 @@ fn the_plan_says_why_a_split_over_more_devices_was_not_possible() {
     let m = match_split(&d, &s, &settings).unwrap();
     let p = build_plan(&d, &s, &settings, &m, &PlanOptions::default()).unwrap().plan;
     assert_eq!(p.parts.len(), 1);
+    // the tolerance the run is checked against: 1e-5, or 1e-3 when a part runs in fixed point
+    assert_eq!(p.guarantees.equivalence_tolerance, Some(ratio(1, 100_000)));
+    let mut fixed = s.clone();
+    fixed.devices[0].numeric = dyne_split::device_map::Numeric::Fixed { int_bits: 15, frac_bits: 16 };
+    let q = build_plan(&d, &fixed, &settings, &match_split(&d, &fixed, &settings).unwrap(), &PlanOptions::default()).unwrap().plan;
+    assert_eq!(q.guarantees.equivalence_tolerance, Some(ratio(1, 1000)));
     let why = p.decisions.iter().find(|x| x.rule == "REQ-SP-2").expect("a decision about the latency rule");
     let get = |k: &str| why.evidence.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     assert_eq!((get("code"), get("timescale_s"), get("latency_s")), (Some("E_INFEASIBLE_LATENCY"), Some("\"1/100\""), Some("\"1/200\"")));

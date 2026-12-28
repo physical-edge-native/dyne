@@ -186,7 +186,7 @@ fn the_tolerance_is_the_plans() {
     assert_eq!(run.tolerance, TOLERANCE);
     assert_eq!(run.within, run.final_error <= TOLERANCE);
     // the plan's setting changes what the run reports against, not what it computes
-    let loose = split(&realtime, &PlanOptions { realtime_tolerance: r(1, 10), ..PlanOptions::default() });
+    let loose = split(&realtime, &PlanOptions { realtime_tolerance: Some(r(1, 10)), ..PlanOptions::default() });
     let run2 = run_builtin_realtime_plan(kind, &inst, &initial, &loose.plan, &loose.demand, 40, &late, None).unwrap();
     assert_eq!(run2.tolerance, 0.1);
     assert!(run2.within && run2.final_error > 0.0);
