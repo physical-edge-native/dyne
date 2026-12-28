@@ -321,6 +321,12 @@ impl Demand {
     }
 }
 
+/// The most bytes of a message that only passes through ([`DemandSends::passing`]) a device needs room for at one time.
+/// Such a message is added to what the device holds, or replaces it, in its order, so it can arrive in pieces. This is
+/// a condition on the transport of a training step: it hands over at most so many bytes at once. A plan whose figures
+/// rest on it says so.
+pub const PASSING_PIECE: u64 = 1 << 16;
+
 /// Weights that several units use, held once by every device that has one of the units.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DemandShared {
@@ -3732,7 +3738,7 @@ fn match_groups(demand: &Demand, supply: &Supply, settings: &Settings, by_memory
 }
 
 /// [`match_split`] with the devices `all` only.
-fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<usize>, by_memory: bool) -> Result<Matching, MatchError> {
+fn match_within<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, all: Vec<usize>, by_memory: bool) -> Result<Matching, MatchError> {
     // a device on which the mandatory rules allow no unit at all (a cloud device when every coupling is too fast
     // for the way to it, a device too small for any group of units) is not used: recorded, not an error
     {
@@ -3752,7 +3758,7 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
     let nd = all.len();
     let realtime = settings.mode == Mode::Realtime;
     let search = if by_memory { search_by_memory } else { search };
-    let run = |used: Vec<usize>| -> Result<(Ctx, Vec<Candidate>), MatchError> {
+    let run = |used: Vec<usize>| -> Result<(Ctx<'a>, Vec<Candidate>), MatchError> {
         if realtime {
             // first with the edges that no pair of these devices can cut held together, which finds the splits
             // that exist; if that finds none, without, so that the error names the rule that stands in the way
@@ -3812,6 +3818,30 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
     by_room.sort_by(|&a, &b| whole.mem_limit[b].cmp(&whole.mem_limit[a]));
     drop(whole);
     let of_memory = |e: &MatchError| matches!(e.code, crate::error::ErrorCode::InfeasibleMemory | crate::error::ErrorCode::ConstraintTooLarge);
+    // When no split over the devices chosen keeps the memory, unless there is none at all: fewer devices, some of which
+    // the memory leaves empty (24.1 item 6). All choices for a small problem, else those with the most memory.
+    let smaller = |e: &MatchError| -> Vec<Vec<usize>> {
+        if nd < 2 || !of_memory(e) || context(demand, supply, settings, all.clone(), false).ok().is_none_or(|c| packing::proof(&c).is_some()) {
+            return Vec::new();
+        }
+        let mut out: Vec<Vec<usize>> = if nd <= 6 && demand.edges.len() <= 20_000 {
+            (1..(1usize << nd) - 1).map(|mask| all.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|(_, &d)| d).collect()).collect()
+        } else {
+            let sizes = core::iter::successors(Some(nd / 2), |k| (*k > 1).then_some(k / 2));
+            sizes
+                .map(|k| {
+                    let mut used = needed.clone();
+                    used.extend(by_room.iter().copied().filter(|d| !needed.contains(d)).take(k.saturating_sub(needed.len())));
+                    used.sort_unstable();
+                    used
+                })
+                .filter(|used| used.len() < nd)
+                .collect()
+        };
+        out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        out.dedup();
+        out
+    };
     // the devices used when `k` are asked for: the needed ones, then the fastest others (more than `k` only when
     // the hard rules need more)
     let pick = |k: usize, others: &[usize]| -> Vec<usize> {
@@ -3828,6 +3858,24 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
         used
     };
     let mut left_empty: Vec<usize> = Vec::new();
+    // the best split over the most devices of the `choices` (in decreasing number), with the devices it leaves empty
+    let over_fewer = |choices: &[Vec<usize>], split: &dyn Fn(Vec<usize>) -> Result<(Ctx<'a>, Vec<Candidate>), MatchError>| {
+        let mut best: Option<(Ctx<'a>, Vec<Candidate>)> = None;
+        for used in choices {
+            if best.as_ref().is_some_and(|(c, _)| c.used.len() > used.len()) {
+                break;
+            }
+            if let Ok((c, s)) = split(used.clone()) {
+                if best.as_ref().is_none_or(|(_, b)| s[0].objective < b[0].objective) {
+                    best = Some((c, s));
+                }
+            }
+        }
+        best.map(|r| {
+            let empty = all.iter().copied().filter(|d| !r.0.used.contains(d)).collect::<Vec<usize>>();
+            (r, empty)
+        })
+    };
     // parts = auto: why other numbers of devices were not possible, one failure per rule
     let mut refused: Vec<MatchError> = Vec::new();
     let (ctx, cands) = match settings.parts {
@@ -3863,7 +3911,12 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             }
             match found {
                 Some(r) => r,
-                None => return Err(first_err.unwrap()),
+                None => {
+                    let e = first_err.unwrap();
+                    let (r, empty) = over_fewer(&smaller(&e), &run).ok_or(e)?;
+                    left_empty = empty;
+                    r
+                }
             }
         }
         Parts::All => {
@@ -3885,7 +3938,11 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
                                 used.retain(|&x| x != d);
                                 left_empty.push(d);
                             }
-                            _ => return Err(e),
+                            _ => {
+                                let (r, empty) = over_fewer(&smaller(&e), &run).ok_or(e)?;
+                                left_empty = empty;
+                                break r;
+                            }
                         }
                     }
                 }
@@ -3950,7 +4007,17 @@ fn match_within(demand: &Demand, supply: &Supply, settings: &Settings, all: Vec<
             }
             match best {
                 Some(b) => b,
-                None => return Err(first_err.unwrap()),
+                None => {
+                    let e = first_err.unwrap();
+                    let free = |used: Vec<usize>| {
+                        let mut c = context(demand, supply, &auto, used, false)?;
+                        c.balance = None;
+                        search(&c, &auto).map(|s| (c, s))
+                    };
+                    let (r, empty) = over_fewer(&smaller(&e), &free).ok_or(e)?;
+                    left_empty = empty;
+                    r
+                }
             }
         }
     };
