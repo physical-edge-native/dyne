@@ -445,14 +445,15 @@ fn the_conversions_bound_holds_with_late_and_lost_messages() {
 }
 
 /// In exact mode the owner of a cut face computes its flux and both sides apply it, in fixed point too. In realtime
-/// mode a plan with a part in fixed point exchanges values, says so, and does not claim conservation. The cut has
+/// mode a plan with a part in fixed point exchanges values and says so, and no plan claims conservation. The cut has
 /// corners, where values and fluxes are different numbers of bytes.
 #[test]
 fn a_plan_with_fixed_point_states_what_its_run_sends() {
     for (name, formats) in [("mixed", ["q15.16", "f64", "q7.24"]), ("all", ["q15.16", "q3.20", "q7.24"]), ("float", ["f64", "f64", "f64"])] {
         for mode in ["exact", "realtime"] {
-            let conserved = name == "float" || mode == "exact";
-            let form = if conserved { "flux" } else { "values" };
+            // (a flux that the other side can use in a later step keeps nothing: no claim in realtime mode)
+            let conserved = mode == "exact";
+            let form = if name == "float" || mode == "exact" { "flux" } else { "values" };
             let dir = scratch(&format!("form-{name}-{mode}"));
             let map: String = formats.iter().enumerate().map(|(i, f)| format!("  - {{id: m{i}, class: mcu, flops: 1000000000, numeric: {f}}}\n")).collect();
             let map = format!("networks:\n  - {{id: radio, kind: wireless, latency_s: 0.0001, devices: [m0, m1, m2]}}\ndevices:\n{map}");
