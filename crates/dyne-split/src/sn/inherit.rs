@@ -182,7 +182,27 @@ fn settle(plan: &mut PartitionPlan, part_of_unit: &mut [usize], supply: &Supply,
             (all as u64).saturating_sub(p.memory_bytes.saturating_sub(held[p.id]))
         })
         .collect();
-    let moved = Shift { adj, compute, memory, talk: &talk, room: &room, tolerance: settings.matcher.balance_tolerance }.run(part_of_unit);
+    let mut load = vec![0u64; plan.parts.len()];
+    part_of_unit.iter().zip(compute).for_each(|(&p, &c)| load[p] += c);
+    let shift = Shift { adj, compute, memory, talk: &talk, room: &room, first: &load, tolerance: settings.matcher.balance_tolerance };
+    let start = part_of_unit.to_vec();
+    shift.run(part_of_unit);
+    // where single moves get stuck, a search that also takes moves for the worse, a few times
+    let mut best = shift.cost(part_of_unit);
+    for seed in 0..SEARCHES {
+        if best.0 == 0 {
+            break;
+        }
+        let mut other = part_of_unit.to_vec();
+        shift.wander(&mut other, seed);
+        shift.run(&mut other);
+        let cost = shift.cost(&other);
+        if cost < best {
+            best = cost;
+            part_of_unit.copy_from_slice(&other);
+        }
+    }
+    let moved = part_of_unit.iter().zip(&start).filter(|(a, b)| a != b).count();
     if moved == 0 {
         return Ok(());
     }
@@ -198,6 +218,9 @@ fn settle(plan: &mut PartitionPlan, part_of_unit: &mut [usize], supply: &Supply,
     plan.analysis.notes.push(format!("{moved} vertices of the mesh moved between parts after the matching, so that fewer edges join devices that do not talk to each other directly; every part stays within the balance tolerance of its work"));
     Ok(())
 }
+
+/// How many times [`Shift::wander`] is tried.
+const SEARCHES: u64 = 8;
 
 /// Divides the model over the devices ([module description](self)). `positions` holds the position of every place
 /// (set after set); it may be empty when the model has one set of vertices.
@@ -301,7 +324,7 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
         "values are 32-bit; every sum is taken in 64 bits and rounded once".to_string(),
         format!("sets of vertices, in the order of the places: {:?}", p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>()),
     ];
-    let options = PlanOptions { solver: "neural".to_string(), artifacts: false, ..PlanOptions::default() };
+    let options = PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() };
     let mut part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &options)?;
     let of_place = part.plan.part_of_units(n)?;
     let mut part_of_unit: Vec<usize> = of_mesh.iter().map(|&i| of_place[i]).collect();
@@ -341,7 +364,7 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
     }
     let share = Rational::from_int(settings.representatives as u64).checked_div(Rational::from_int(n as u64)).unwrap_or(Rational::ONE);
     if share > settings.representative_limit {
-        return Err(SplitError::bad_input("representative_limit", format!("{} coarse vertices of {n}, more than the limit {}", settings.representatives, settings.representative_limit.text())));
+        return Err(SplitError::bad_input("representative_limit", format!("{} of {n} vertices are coarse, more than the limit {}", settings.representatives, settings.representative_limit.text())));
     }
     let global_edges = distinct_edges(p, &global);
     if global_edges > 0 {
@@ -388,7 +411,7 @@ fn distinct_edges(p: &Program, global: &Share) -> u64 {
 /// directly: in every round such an edge costs a way through the global model. The partitioner's division is the
 /// start; a vertex moves only when that lowers the number of such edges, or leaves it and lowers the number of cut
 /// edges, and when every part stays within `tolerance` of the work the partitioner gave it and within its device's
-/// memory. Returns how many vertices are elsewhere than at the start.
+/// memory.
 struct Shift<'a> {
     adj: &'a [BTreeMap<usize, u64>],
     compute: &'a [u64],
@@ -397,41 +420,112 @@ struct Shift<'a> {
     talk: &'a [Vec<bool>],
     /// The most memory of a part's units.
     room: &'a [u64],
+    /// The work the partitioner gave every part.
+    first: &'a [u64],
     tolerance: (u64, u64),
 }
 
 impl Shift<'_> {
-    fn run(&self, part: &mut [usize]) -> usize {
-        let start = part.to_vec();
-        let parts = self.talk.len();
-        let (mut load, mut held) = (vec![0u64; parts], vec![0u64; parts]);
+    /// The work and the memory of every part.
+    fn sums(&self, part: &[usize]) -> (Vec<u64>, Vec<u64>) {
+        let (mut load, mut held) = (vec![0u64; self.talk.len()], vec![0u64; self.talk.len()]);
         for (k, &p) in part.iter().enumerate() {
             load[p] += self.compute[k];
             held[p] += self.memory[k];
         }
-        let first = load.clone();
-        let (num, den) = self.tolerance;
-        let within = |l: u64, p: usize| u128::from(l.abs_diff(first[p])) * u128::from(den) <= u128::from(first[p]) * u128::from(num);
-        // (edges between devices that do not talk, cut edges) of vertex `k` in part `p`
-        let cost = |k: usize, p: usize, part: &[usize]| {
-            self.adj[k].iter().fold((0u64, 0u64), |(apart, cut), (&j, &n)| {
-                let q = part[j];
-                (apart + if self.talk[p][q] { 0 } else { n }, cut + if p == q { 0 } else { n })
-            })
+        (load, held)
+    }
+
+    fn within(&self, load: u64, p: usize) -> bool {
+        u128::from(load.abs_diff(self.first[p])) * u128::from(self.tolerance.1) <= u128::from(self.first[p]) * u128::from(self.tolerance.0)
+    }
+
+    /// The edges between devices that do not talk, and the cut edges (both counted from both ends).
+    fn cost(&self, part: &[usize]) -> (u64, u64) {
+        let mut sum = (0, 0);
+        for (k, a) in self.adj.iter().enumerate() {
+            for (&j, &n) in a {
+                let (p, q) = (part[k], part[j]);
+                sum.0 += if self.talk[p][q] { 0 } else { n };
+                sum.1 += if p == q { 0 } else { n };
+            }
+        }
+        sum
+    }
+
+    /// (edges to devices that do not talk, cut edges) of vertex `k` if it were in part `p`.
+    fn at(&self, k: usize, p: usize, part: &[usize]) -> (u64, u64) {
+        self.adj[k].iter().fold((0, 0), |(apart, cut), (&j, &n)| {
+            let q = part[j];
+            (apart + if self.talk[p][q] { 0 } else { n }, cut + if p == q { 0 } else { n })
+        })
+    }
+
+    /// Many random moves of a vertex to a neighbour's part. A move for the worse is taken too while it is not worse
+    /// than a limit that falls to nothing (threshold accepting: no exponential, so every computer gives the same).
+    /// Balance and memory hold all the time, and a part further from its first work counts as worse. Ends early
+    /// at a division without edges between devices that do not talk.
+    fn wander(&self, part: &mut [usize], seed: u64) {
+        let (mut load, mut held) = self.sums(part);
+        let mut state = seed;
+        let mut random = |below: usize| {
+            // splitmix64
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % below.max(1) as u64) as usize
         };
+        let mut apart = self.cost(part).0 / 2;
+        let steps = (part.len() * 1000).min(4_000_000);
+        // how far part `p` is from its first work, squared, in units of that work
+        let off = |load: u64, p: usize| {
+            let first = self.first[p].max(1) as f64;
+            (load as f64 - first) * (load as f64 - first) / first
+        };
+        let typical = self.compute.iter().sum::<u64>() as f64 / part.len().max(1) as f64;
+        for step in 0..steps {
+            if apart == 0 {
+                break;
+            }
+            let k = random(part.len());
+            if self.adj[k].is_empty() {
+                continue;
+            }
+            let (Some((&j, _)), p) = (self.adj[k].iter().nth(random(self.adj[k].len())), part[k]) else { continue };
+            let q = part[j];
+            let (c, m) = (self.compute[k], self.memory[k]);
+            if q == p || !self.within(load[q] + c, q) || !self.within(load[p] - c, p) || held[q] + m > self.room[q] {
+                continue;
+            }
+            let (now, then) = (self.at(k, p, part), self.at(k, q, part));
+            let edges = 6.0 * (then.0 as f64 - now.0 as f64) + 0.3 * (then.1 as f64 - now.1 as f64);
+            let balance = (off(load[q] + c, q) - off(load[q], q) + off(load[p] - c, p) - off(load[p], p)) / typical;
+            let limit = 6.0 * (steps - step) as f64 / steps as f64;
+            if edges + 3.0 * balance <= limit {
+                part[k] = q;
+                (load[p], load[q]) = (load[p] - c, load[q] + c);
+                (held[p], held[q]) = (held[p] - m, held[q] + m);
+                apart = apart + then.0 - now.0;
+            }
+        }
+    }
+
+    fn run(&self, part: &mut [usize]) {
+        let (mut load, mut held) = self.sums(part);
         loop {
             let mut moved = false;
             for k in 0..part.len() {
                 let p = part[k];
-                let now = cost(k, p, part);
+                let now = self.at(k, p, part);
                 if now.1 == 0 {
                     continue;
                 }
                 let near: BTreeSet<usize> = self.adj[k].keys().map(|&j| part[j]).filter(|&q| q != p).collect();
                 let best = near
                     .into_iter()
-                    .filter(|&q| within(load[q] + self.compute[k], q) && within(load[p] - self.compute[k], p) && held[q] + self.memory[k] <= self.room[q])
-                    .map(|q| (cost(k, q, part), q))
+                    .filter(|&q| self.within(load[q] + self.compute[k], q) && self.within(load[p] - self.compute[k], p) && held[q] + self.memory[k] <= self.room[q])
+                    .map(|q| (self.at(k, q, part), q))
                     .min();
                 if let Some((then, q)) = best.filter(|(then, _)| *then < now) {
                     debug_assert!(then < now);
@@ -447,7 +541,6 @@ impl Shift<'_> {
                 break;
             }
         }
-        part.iter().zip(&start).filter(|(a, b)| a != b).count()
     }
 }
 
@@ -840,4 +933,47 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     }
     let values_sha256 = sha256_hex(&values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
     Ok(RunReport { values, values_sha256, steps: 1, measured, equal_to_single: equal, text, solve: None, substeps: None, traffic: None, traffic_error: None, training: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A square grid with diagonals, one quarter per device, and the four devices in a row: the quarters of the
+    /// first and the last touch along a side, and no single move helps.
+    #[test]
+    fn a_search_that_takes_moves_for_the_worse_parts_devices_that_do_not_talk() {
+        const SIDE: usize = 12;
+        let mut adj = vec![BTreeMap::new(); SIDE * SIDE];
+        for a in 0..SIDE * SIDE {
+            for b in 0..SIDE * SIDE {
+                if a != b && (a / SIDE).abs_diff(b / SIDE) <= 1 && (a % SIDE).abs_diff(b % SIDE) <= 1 {
+                    adj[a].insert(b, 1);
+                }
+            }
+        }
+        let start: Vec<usize> = (0..SIDE * SIDE).map(|v| [[0, 1], [3, 2]][v / SIDE / (SIDE / 2)][v % SIDE / (SIDE / 2)]).collect();
+        let talk: Vec<Vec<bool>> = (0..4usize).map(|p| (0..4).map(|q| p.abs_diff(q) <= 1).collect()).collect();
+        let one = vec![1; SIDE * SIDE];
+        let first = [36; 4];
+        let shift = Shift { adj: &adj, compute: &one, memory: &one, talk: &talk, room: &[40; 4], first: &first, tolerance: (1, 6) };
+        let mut greedy = start.clone();
+        shift.run(&mut greedy);
+        assert!(shift.cost(&greedy).0 > 0);
+        let found: Vec<Vec<usize>> = (0..SEARCHES)
+            .map(|seed| {
+                let mut part = greedy.clone();
+                shift.wander(&mut part, seed);
+                part
+            })
+            .collect();
+        assert!(found.iter().any(|p| shift.cost(p).0 == 0));
+        for part in &found {
+            // the tolerance allows 42, the memory only 40
+            assert!((0..4).all(|p| (30..=40).contains(&part.iter().filter(|&&q| q == p).count())));
+        }
+        let mut again = greedy;
+        shift.wander(&mut again, 0);
+        assert_eq!(again, found[0]);
+    }
 }

@@ -269,3 +269,11 @@ fn fallback_plans_made_side_by_side_are_the_ones_made_in_turn() {
         }
     }
 }
+
+/// A setting that is not implemented is refused, not passed over.
+#[test]
+fn a_replica_of_the_global_component_is_refused_until_it_exists() {
+    let heal = HealSettings { global_replica: true, ..HealSettings::default() };
+    let e = partition_with_fallbacks(&heat(), &devices(THREE), &PartitionSettings::default(), &heal).unwrap_err();
+    assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("global_replica"), "{}", e.to_json());
+}
