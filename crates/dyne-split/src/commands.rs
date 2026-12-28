@@ -1351,7 +1351,12 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     let devices = DeviceMapInput::from_yaml(&read_text(&dir.join("device.yaml"))?)?;
     let saves = crate::heal_cmd::saves_of(dir, &out.plan)?;
     let traffic = if out.plan.task == "train" && dir.join(TASK_FILE).exists() { Some(training_traffic_of(dir, out.graph.len())?) } else { None };
-    let given = crate::verify_rules::Given { graph: expanded_graph.as_ref(), resource: &resource, settings: settings.as_deref(), received_in_units, source: &source, reconstructs, training: training.as_deref(), devices: &devices, saves: saves.as_ref(), training_traffic: traffic.as_deref() };
+    let from_files = match &source {
+        crate::verify_rules::Source::Rebuilt => Some(crate::sn::expected::expected_plan(dir, &out.plan)?),
+        crate::verify_rules::Source::Problem { replaced: true, .. } => Some(crate::sn::replace::claims_from_files(dir, &out.plan)?),
+        _ => None,
+    };
+    let given = crate::verify_rules::Given { graph: expanded_graph.as_ref(), resource: &resource, settings: settings.as_deref(), received_in_units, source: &source, reconstructs, training: training.as_deref(), devices: &devices, saves: saves.as_ref(), training_traffic: traffic.as_deref(), from_files: from_files.as_ref() };
     let rules = crate::verify_rules::check(&out.plan, &given)?;
     prepared_for_every_loss(dir, &out.plan, &resource, saves.is_some())?;
     for (failed, file) in &out.plan.fallbacks {

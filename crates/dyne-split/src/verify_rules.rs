@@ -11,7 +11,9 @@
 //! Then the plan is made a second time, by [`crate::plan::partition_graph`] with the plan's own division given to it
 //! ([`Settings::given`]) and from the problem or model in the directory ([`Source`]), and the two are compared field by
 //! field, the words apart (`compare`). A guarantee that was made weaker is refused like one that was made stronger.
-//! What cannot be worked out again, the report names.
+//! What cannot be worked out again, the report names. The plan of a conversion, and the claims about a replaced solver,
+//! are made again from the directory's files by the code that wrote them ([`crate::sn::expected`],
+//! [`crate::sn::replace::claims_from_files`]).
 //!
 //! The evaluation needs the settings of the split (a deadline, a memory share, a power budget). A plan holds only
 //! their hash. A split with other settings than its mode's defaults therefore writes them next to the plan
@@ -150,6 +152,9 @@ pub struct Given<'a> {
     /// For the task `train`: what a step sends between the parts, from the part of every unit and the number of parts;
     /// `None` when only a run can count it.
     pub training_traffic: Option<&'a TrainingTraffic<'a>>,
+    /// For a converted model and for a split with a replaced solver: the plan the files of the directory lead to, made
+    /// by the code that wrote it.
+    pub from_files: Option<&'a PartitionPlan>,
 }
 
 /// How the parts' state is saved (`healing.yaml`).
@@ -274,14 +279,12 @@ pub fn check(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, SplitErr
     })?;
     if matches!(given.source, Source::Rebuilt) {
         rebuilt_claims(plan)?;
-        return Ok(format!("the split keeps the mandatory rules; the measure a converted model is judged by needs its data and was not worked out again{unknown}"));
+        let want = given.from_files.ok_or_else(|| SplitError::plan_invalid("REQ-SN-1", "plan.json", "the files of the conversion are missing"))?;
+        every_field(plan, want)?;
+        return Ok(format!("the split keeps the mandatory rules; its figures are those the files of the conversion give; the measure a converted model is judged by needs its data and was not worked out again; not compared: {}{unknown}", crate::sn::expected::TAKEN_OVER.join("; ")));
     }
     let left_out = compare(plan, made, given, &number, &suspended, &matcher, known.is_some())?;
-    let guarantees = match given.source {
-        Source::Problem { replaced: true, .. } => "; its figures and guarantees are those the inputs give, but for the replaced solver's stability",
-        _ => "; its figures and guarantees are those the inputs give",
-    };
-    Ok(format!("the split keeps the mandatory rules{guarantees}{left_out}{unknown}"))
+    Ok(format!("the split keeps the mandatory rules; its figures and guarantees are those the inputs give{left_out}{unknown}"))
 }
 
 /// Compares the whole plan with `made`, the split its inputs give for its own division. The result says what could
@@ -335,12 +338,13 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
         }
     }
     if matches!(given.source, Source::Problem { replaced: true, .. }) {
-        for (w, p) in want.parts.iter_mut().zip(&plan.parts) {
+        let files = given.from_files.ok_or_else(|| SplitError::plan_invalid("REQ-HY-1", "parts", "the networks of the replaced solvers are missing"))?;
+        for (w, p) in want.parts.iter_mut().zip(&files.parts) {
             w.solver = p.solver.clone();
         }
-        want.guarantees.stability = plan.guarantees.stability.clone();
-        want.guarantees.equivalence_reference = Some(crate::plan::SAME_SOLVERS.to_string());
-        want.kind = want.structure_native.kind(want.keeps_the_original()).to_string();
+        want.guarantees.stability = files.guarantees.stability.clone();
+        want.guarantees.equivalence_reference = files.guarantees.equivalence_reference.clone();
+        want.kind = files.kind.clone();
     }
     // the files a part is in are compared by their hashes, and the fallback plans are checked one by one
     for (w, p) in want.parts.iter_mut().zip(&plan.parts) {
@@ -360,6 +364,12 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
     // the words
     (want.decisions, want.analysis.notes) = (plan.decisions.clone(), plan.analysis.notes.clone());
     claims(plan, &want)?;
+    every_field(plan, &want)?;
+    Ok(if not_compared.is_empty() { String::new() } else { format!("; not compared: {}", not_compared.join("; ")) })
+}
+
+/// `E_PLAN_INVALID` with the place of the first field in which `plan` is not `want`.
+fn every_field(plan: &PartitionPlan, want: &PartitionPlan) -> Result<(), SplitError> {
     let (said, is) = (plan.json(), want.json());
     let member = |j: &J, key: &str| match j {
         J::Obj(m) => m.iter().find(|x| x.0 == key).map_or(J::Null, |x| x.1.clone()),
@@ -378,7 +388,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
         };
         return Err(SplitError::plan_invalid(rule, place, format!("the plan says {said}, its inputs give {is}")));
     }
-    Ok(if not_compared.is_empty() { String::new() } else { format!("; not compared: {}", not_compared.join("; ")) })
+    Ok(())
 }
 
 /// The first place where two JSON values differ, with what stands there in each.
