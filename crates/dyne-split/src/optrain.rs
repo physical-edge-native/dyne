@@ -61,7 +61,7 @@ fn with_training_memory(g: &OpGraph, options: &Options, optimizer: Optimizer, bl
             s.bytes *= 1 + per_param;
         }
     }
-    c.graph = CouplingGraph::with_blocks(c.graph.fields().to_vec(), units, c.graph.couplings().to_vec(), c.graph.blocks().to_vec()).and_then(|g| g.with_shared(c.graph.shared().to_vec())).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
+    c.graph = CouplingGraph::with_blocks(c.graph.fields().to_vec(), units, c.graph.couplings().to_vec(), c.graph.blocks().to_vec()).and_then(|g| g.with_shared(c.graph.shared().to_vec())).and_then(|g| g.with_sends(c.graph.sends().to_vec())).map_err(|e| SplitError::bad_input(e.place, e.reason))?;
     Ok(c)
 }
 
