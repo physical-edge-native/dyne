@@ -141,9 +141,6 @@ pub struct OpCoupling {
     /// gradient terms and updated parameters. [`crate::train_traffic`] defines them and puts them into the graph.
     /// Empty for inference and with blocks.
     pub training: Vec<UnitSends>,
-    /// With [`Options::train`]: the error terms each unit holds and over which positions of a training step
-    /// ([`crate::optrain::error_spans`]). They are in no unit's memory here; [`crate::optrain`] puts them into the graph.
-    pub errors: Vec<Held>,
     /// The part of `training` that is updated parameters, sent forward after the update; the rest is gradient terms.
     pub updates: Vec<UnitSends>,
 }
@@ -549,19 +546,22 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             last_reader[r] = Some(k);
         }
     }
-    // the positions over which a run of inference holds a value made at `first`; training holds every value to the end
-    // of its step and counts that by itself
+    // the positions over which a run holds a value made at `first`
     let error_spans = if options.train { crate::optrain::error_spans(g) } else { vec![None; g.nodes.len()] };
+    let value_spans = if options.train { crate::optrain::value_spans(g) } else { Vec::new() };
     let mut kept_to_end = vec![false; g.values.len()];
     g.outputs.iter().copied().flat_map(roots_of).for_each(|v| kept_to_end[v] = true);
     let span = |v: ValueId, first: usize| -> Option<(u32, u32)> {
+        if options.train {
+            return value_spans[v];
+        }
         let last = match last_reader[v] {
             _ if kept_to_end[v] => g.nodes.len(),
             Some(k) => k + 1,
             // an input that nothing reads is kept, a result that nothing reads is given back at once
             None => if first == 0 { g.nodes.len() } else { first },
         };
-        (!options.train).then_some((first as u32, last as u32))
+        Some((first as u32, last as u32))
     };
     // per stored value: which elements are read, and the units that read any of it
     let mut read: Vec<ReadBy> = vec![ReadBy::All(NONE); g.values.len()];
@@ -590,7 +590,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         values: Vec<u64>,
         // the bytes held only for a time, by unit and positions
         held: BTreeMap<(UnitId, u32, u32), u64>,
-        // in training: the bytes of error terms, by unit and positions ([`OpCoupling::errors`])
+        // in training: the bytes of error terms, by unit and positions ([`crate::optrain::error_spans`])
         errors: BTreeMap<(UnitId, u32, u32), u64>,
         // the row being added to: elements next to each other mostly belong to one
         row: ((UnitId, u32, u32), u64),
@@ -638,7 +638,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         }
 
         /// Adds one element that belongs to `unit`.
-        /// `span`: the positions over which a run of inference holds it; `None`: all the time.
+        /// `span`: the positions over which a run holds it; `None`: all the time.
         fn count(&mut self, unit: UnitId, compute: u64, bytes: u64, int: bool, span: Option<(u32, u32)>) {
             let u = unit as usize;
             if self.compute.len() <= u {
@@ -655,17 +655,15 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                     }
                     self.row.1 += bytes;
                 }
-                None => {
-                    self.memory[u] += bytes;
-                    // (an error term is a number of the model's format, as its value)
-                    if let Some((first, last)) = self.error_span {
-                        if self.error_row.0 != (unit, first, last) {
-                            self.close_row();
-                            self.error_row.0 = (unit, first, last);
-                        }
-                        self.error_row.1 += bytes;
-                    }
+                None => self.memory[u] += bytes,
+            }
+            // (an error term is a number of the model's format, as its value)
+            if let Some((first, last)) = self.error_span {
+                if self.error_row.0 != (unit, first, last) {
+                    self.close_row();
+                    self.error_row.0 = (unit, first, last);
                 }
+                self.error_row.1 += bytes;
             }
             self.values[u] += u64::from(!int);
         }
@@ -1416,6 +1414,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         .and_then(|g| g.with_shared(shared_weights(&shared)))
         .and_then(|g| g.with_sends(sends.iter().map(|s| crate::coupling::Sends::of_units(s.src, s.bytes, s.readers.iter().copied())).collect()))
         .map_err(graph_error)?;
+    let mut held = held;
+    errors.into_iter().for_each(|(at, bytes)| *held.entry(at).or_insert(0) += bytes);
     let graph = graph.with_held(held.into_iter().map(|((unit, first, last), bytes)| Held { unit, bytes, first, last }).collect()).map_err(graph_error)?;
     // the stored numbers the units read, also inside a part another runtime runs; with blocks too, so that the graph
     // with blocks written out is the one without
@@ -1431,9 +1431,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     }
     let graph = graph.with_weights(weights).map_err(graph_error)?;
     let fallback = block_unit.iter().map(|(&block, &unit)| (unit, g.fallback[block].clone())).collect();
-    let errors = errors.into_iter().map(|((unit, first, last), bytes)| Held { unit, bytes, first, last }).collect();
     let (training, updates) = terms.finish();
-    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training, updates, errors })
+    Ok(OpCoupling { graph, unit_of_point, shared, unit_values, unit_params, block_kernels, fallback, sends, training, updates })
 }
 
 /// The coupling graph of `g` with one unit per point: unit `p` is point `p` of [`OpGraph::point_ranges`], so the

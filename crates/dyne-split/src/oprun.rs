@@ -137,6 +137,53 @@ fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
     }
 }
 
+/// Whether [`unary_term`] reads the operand.
+fn reads_operand(kind: Unary) -> bool {
+    !matches!(kind, Unary::Tanh | Unary::Sigmoid | Unary::Sqrt | Unary::Number | Unary::IsNaN | Unary::NotZero | Unary::Whole | Unary::Low32 | Unary::Neg | Unary::Reciprocal | Unary::Exp | Unary::Tan)
+}
+
+/// Whether the backward computation of an operator of two operands reads the first and the second one, `to_a` and `to_b`
+/// saying which of them takes terms.
+fn binary_reads(kind: Binary, to_a: bool, to_b: bool) -> (bool, bool) {
+    match kind {
+        Binary::Mul => (to_b, to_a),
+        Binary::Div => (false, true),
+        Binary::Pow | Binary::Max | Binary::Min => (true, true),
+        Binary::Add | Binary::Sub | Binary::Equal | Binary::Greater | Binary::GreaterOrEqual | Binary::LessOrEqual | Binary::And => (false, false),
+    }
+}
+
+/// Whether some element of `v` takes error terms or a gradient: a computed number or a trained one.
+fn takes_errors(g: &OpGraph, v: usize) -> bool {
+    let takes = |r: usize| !g.values[r].int && matches!(g.values[r].kind, Kind::Node(_) | Kind::Const { param: true, .. });
+    match &g.values[v].kind {
+        Kind::View(map) => map.roots().any(takes),
+        _ => takes(v),
+    }
+}
+
+/// The values whose numbers the backward computation of node `k` reads: some of its operands, its own result, or both.
+pub(crate) fn backward_reads(g: &OpGraph, k: usize) -> Vec<usize> {
+    let node = &g.nodes[k];
+    match &node.op {
+        Op::Reduce { .. } | Op::Sums { .. } | Op::ScatterAdd { .. } | Op::Interpolate { .. } | Op::Fallback { .. } | Op::Pool { max: false, .. } => Vec::new(),
+        Op::Softmax { .. } => vec![node.out],
+        Op::Lookup { indices, .. } => vec![*indices],
+        Op::Where { c, .. } => vec![*c],
+        Op::Unary { x, f } => {
+            let of_result = matches!(f, Unary::Tanh | Unary::Sigmoid | Unary::Elu(_) | Unary::Sqrt | Unary::Reciprocal | Unary::Exp | Unary::Tan);
+            reads_operand(*f).then_some(*x).into_iter().chain(of_result.then_some(node.out)).collect()
+        }
+        Op::Binary { a, b, f, .. } => {
+            let (to_a, to_b) = (takes_errors(g, *a), takes_errors(g, *b));
+            let (reads_a, reads_b) = binary_reads(*f, to_a, to_b);
+            let of_result = matches!(f, Binary::Div | Binary::Pow) && to_b;
+            reads_a.then_some(*a).into_iter().chain(reads_b.then_some(*b)).chain(of_result.then_some(node.out)).collect()
+        }
+        op => op.operands(),
+    }
+}
+
 /// The term an element-by-element result with gradient `g` gives to its operand `x` (`y` is the result).
 fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
     match kind {
@@ -383,8 +430,20 @@ impl Split<'_> {
                 self.held_now[d] -= before.get(d).copied().unwrap_or(0);
             }
         }
+        self.look();
+    }
+
+    /// Notes the most held so far, values and error terms together.
+    fn look(&mut self) {
         for d in 0..self.nd {
-            self.most[d] = self.most[d].max(self.held_now[d]);
+            self.most[d] = self.most[d].max(self.held_now[d] + self.errors_now[d]);
+        }
+    }
+
+    /// The numbers of value `v` are given back.
+    fn gone(&mut self, v: usize) {
+        for (d, bytes) in std::mem::take(&mut self.now[v]).into_iter().enumerate() {
+            self.held_now[d] -= bytes;
         }
     }
 
@@ -410,6 +469,7 @@ impl Split<'_> {
         for (most, now) in self.most_errors.iter_mut().zip(&self.errors_now) {
             *most = (*most).max(*now);
         }
+        self.look();
     }
 
     /// The error terms of value `v` have been used.
@@ -443,9 +503,7 @@ impl Split<'_> {
 
     /// After the last reader of value `v`.
     fn close(&mut self, v: usize) {
-        for (d, bytes) in std::mem::take(&mut self.now[v]).into_iter().enumerate() {
-            self.held_now[d] -= bytes;
-        }
+        self.gone(v);
         let mut kept = std::mem::take(&mut self.kept);
         self.count(v, &mut kept);
         self.kept = kept;
@@ -503,8 +561,13 @@ struct State<'g> {
     stored: Vec<Option<RefCell<Reader<'g>>>>,
     grad: Vec<Held<'g>>,
     split: Option<Split<'g>>,
-    /// a training step: every value is kept for the backward computation
+    /// a training step
     train: bool,
+    /// in a training step, per position ([`crate::optrain::value_spans`]): the values last used there
+    release: Vec<Vec<usize>>,
+    /// whether the first, and the second, operand of the node in the backward computation takes error terms: if one does
+    /// not, the other's numbers may be gone
+    takes: (bool, bool),
     /// compute products and `Softmax` element by element too (what the faster ways are tested against)
     by_element: bool,
     outside: Option<Outside<'g>>,
@@ -1020,10 +1083,13 @@ impl<'g> State<'g> {
                 // the slope of result i by input j is y[i] * ((i == j) - y[j]); the device computes y[j] again
                 // from the row it read, which gives the bits of the forward computation
                 let b = base.at(i);
-                let (largest, sum) = self.soft_row(k, d, *x, b, offs);
+                let again = if self.outside.is_some() { Some(self.soft_row(k, d, *x, b, offs)) } else { None };
                 for &o in offs {
                     let j = b + o as usize;
-                    let yj = f.d(f.exp(f.s(self.pk(*x, j), largest)), sum);
+                    let yj = match again {
+                        Some((largest, sum)) => f.d(f.exp(f.s(self.pk(*x, j), largest)), sum),
+                        None => self.val[g.nodes[k].out].get(j),
+                    };
                     let same = if j == i { 1.0 } else { 0.0 };
                     let t = f.m(gi, f.m(y, f.s(same, yj)));
                     self.put(d, *x, j, t);
@@ -1042,12 +1108,16 @@ impl<'g> State<'g> {
                 }
             }
             Op::Unary { x, f: kind } => {
-                let t = unary_term(f, *kind, self.pk(*x, i), y, gi);
+                let xv = if reads_operand(*kind) { self.pk(*x, i) } else { f64::NAN };
+                let t = unary_term(f, *kind, xv, y, gi);
                 self.put(d, *x, i, t);
             }
             Op::Binary { a, b, f: kind, ia, ib } => {
                 let (ae, be) = (ia.at(i), ib.at(i));
-                let (av, bv) = (self.pk(*a, ae), self.pk(*b, be));
+                let (to_a, to_b) = self.takes;
+                let (reads_a, reads_b) = binary_reads(*kind, to_a, to_b);
+                let av = if reads_a { self.pk(*a, ae) } else { f64::NAN };
+                let bv = if reads_b { self.pk(*b, be) } else { f64::NAN };
                 let (ta, tb) = match kind {
                     Binary::Add => (gi, gi),
                     Binary::Sub => (gi, f.r(-gi)),
@@ -1174,7 +1244,7 @@ impl<'g> State<'g> {
     fn run_forward(&mut self) -> SplitResult<()> {
         let g = self.g;
         let done = if self.train { vec![Vec::new(); g.nodes.len()] } else { last_readers(g) };
-        if let Some(s) = self.split.as_mut().filter(|_| !self.train) {
+        if let Some(s) = self.split.as_mut() {
             s.weigh(g.inputs.iter().copied());
         }
         for (k, node) in g.nodes.iter().enumerate() {
@@ -1194,12 +1264,18 @@ impl<'g> State<'g> {
                 }
                 self.weigh(k);
                 self.give_back(&done[k]);
+                if self.train {
+                    self.release(k + 1);
+                }
                 continue;
             }
             if self.products(k) || self.convolution(k) {
                 self.close_stored(k)?;
                 self.weigh(k);
                 self.give_back(&done[k]);
+                if self.train {
+                    self.release(k + 1);
+                }
                 continue;
             }
             self.val[out] = Held::zeros(self.f, &g.values[out]);
@@ -1226,6 +1302,9 @@ impl<'g> State<'g> {
             self.close_stored(k)?;
             self.weigh(k);
             self.give_back(&done[k]);
+            if self.train {
+                self.release(k + 1);
+            }
         }
         Ok(())
     }
@@ -1233,8 +1312,7 @@ impl<'g> State<'g> {
     /// What the devices hold after node `k` ([`Split::weigh`]).
     fn weigh(&mut self, k: usize) {
         let g = self.g;
-        // (a training step keeps everything)
-        let Some(s) = self.split.as_mut().filter(|_| !self.train) else { return };
+        let Some(s) = self.split.as_mut() else { return };
         let mut values: std::collections::BTreeSet<usize> = [g.nodes[k].out].into();
         for v in g.nodes[k].op.operands() {
             match &g.values[v].kind {
@@ -1245,6 +1323,17 @@ impl<'g> State<'g> {
             }
         }
         s.weigh(values.into_iter().filter(|&v| !matches!(g.values[v].kind, Kind::Const { .. })));
+    }
+
+    /// Gives back the numbers last used at position `at` of a training step. (Who has them stays known: their error terms
+    /// go to the devices that computed them.)
+    fn release(&mut self, at: usize) {
+        for v in std::mem::take(&mut self.release[at]) {
+            self.val[v] = Held::NONE;
+            if let Some(s) = &mut self.split {
+                s.gone(v);
+            }
+        }
     }
 
     /// Gives back the memory of values that nothing reads any more.
@@ -1915,7 +2004,15 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             Some(split)
         }
     };
-    Ok(State { g, f, val, stored, grad, split, train, by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    let mut release: Vec<Vec<usize>> = vec![Vec::new(); if train { 2 * g.nodes.len() + 1 } else { 0 }];
+    if train {
+        for (v, span) in crate::optrain::value_spans(g).into_iter().enumerate() {
+            if let Some((_, last)) = span {
+                release[last as usize].push(v);
+            }
+        }
+    }
+    Ok(State { g, f, val, stored, grad, split, train, release, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -1932,7 +2029,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), split: None, train: false, by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), split: None, train: false, release: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -2080,9 +2177,13 @@ fn run_backward(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResul
         }
         st.open_errors(out);
         node.op.operands().into_iter().for_each(|v| st.open_errors(v));
+        let operands = node.op.operands();
+        let takes = |v: Option<&usize>| v.is_some_and(|&v| takes_errors(g, v));
+        st.takes = (takes(operands.first()), takes(operands.get(1)));
         let by_blocks = !st.by_element && (st.products_back(k) || st.convolution_back(k) || st.softmax_back(k));
         for i in 0..if by_blocks { 0 } else { g.values[out].len() } {
-            let (y, gi) = (st.val[out].get(i), st.grad[out].get(i));
+            // (a result its own backward computation does not read may be gone)
+            let (y, gi) = (if st.val[out].len() > 0 { st.val[out].get(i) } else { f64::NAN }, st.grad[out].get(i));
             let d = match &st.split {
                 None => 0,
                 Some(s) => s.owner[out][i],
@@ -2091,6 +2192,7 @@ fn run_backward(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResul
         }
         // nothing reads them again
         st.grad[out] = Held::NONE;
+        st.release(2 * g.nodes.len() - k);
         if let Some(s) = &mut st.split {
             s.close_errors(out);
         }
@@ -2274,6 +2376,11 @@ pub struct SplitStep {
     /// `most_error_bytes[d]`: the most bytes of error terms (gradients of the loss by computed values) device `d` held
     /// at one time. The terms of a value are dropped once its own node has used them.
     pub most_error_bytes: Vec<u64>,
+    /// `most_held_bytes[d]`: the most bytes of values (computed, given and received) and error terms together device `d`
+    /// held at one time.
+    pub most_held_bytes: Vec<u64>,
+    /// `stored_bytes[d]`: the stored numbers device `d` reads, without gradients.
+    pub stored_bytes: Vec<u64>,
 }
 
 /// The same step as [`sgd_step`] with the points spread over devices. Gradients, updated parameters and the loss
@@ -2319,8 +2426,10 @@ fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: 
         }
     }
     let memory_bytes = memory(g, &s);
+    let mut stored_bytes = vec![0; s.nd];
+    (0..g.values.len()).filter(|&v| s.marks[v].len > 0).for_each(|v| s.count(v, &mut stored_bytes));
     let none = Step { gradients: Vec::new(), updated: Vec::new(), loss };
-    Ok((result, SplitStep { step: none, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes, most_error_bytes: s.most_errors }))
+    Ok((result, SplitStep { step: none, devices: s.nd, forward_bytes: s.forward, backward_bytes: s.backward, update_bytes, memory_bytes, most_error_bytes: s.most_errors, most_held_bytes: s.most, stored_bytes }))
 }
 
 pub(crate) struct Zeros;
@@ -2356,7 +2465,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), split: None, train: false, by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), split: None, train: false, release: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 
