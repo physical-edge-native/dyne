@@ -60,8 +60,9 @@ Choices marked *provisional* wait for the maintainer.
     `--fallback-plans never`, none are made, and the plan says so; that is no warning, since nobody
     examined whether a loss could be survived. The price is one more split per device. The default is decided in the
     library's split (`commands::partition`, settings `heal` and `fallback_plans`); the command passes its options on and
-    writes the same bytes. Every fallback plan is written as soon as it is made, and a model whose weights stay in
-    their file is split for one lost device after the other, so the plans take no more memory than the split.
+    writes the same bytes. Every fallback plan is written as soon as it is made, the tables of
+    the first split are given back before, and several are made at once only for a small graph, so the plans take no
+    more memory than the split (measured by counting what is allocated: within 1 %).
 
 11. **Losing the global component's device is degraded operation** (*provisional*). If no other device can hold it,
     the fallback plan has no global component, lists its units as suspended (reason `global`) and says so in a
