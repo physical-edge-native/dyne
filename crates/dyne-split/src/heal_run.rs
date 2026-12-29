@@ -752,6 +752,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// The simulated device `device` stops: no heartbeats, no computing, its state is gone.
     pub fn lose(&mut self, device: &str) {
         self.up.insert(device.to_string(), false);
+        // (also what it held of the others' last save, whether or not anybody notices that it was gone)
+        self.saved_on.iter_mut().for_each(|on| on.retain(|d| d != device));
         for (u, o) in self.owner.iter().enumerate() {
             if o == device {
                 self.frozen[u] = true;
