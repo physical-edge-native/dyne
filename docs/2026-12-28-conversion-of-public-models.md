@@ -64,6 +64,9 @@ dyne partition exported/graphcast/model.onnx --devices 4 --ai-mode structure-nat
 dyne run out/ --inputs exported/graphcast --verify-single
 ```
 
+With fewer exchanges and 16-bit numbers the traffic falls to 10.3 MB, at a price in accuracy: see
+`2026-12-29-graphcast-exchange-and-accuracy.md`.
+
 What this does not show: the devices were threads of one computer, each holding only its own rows and exchanging
 messages; no separate machines were used. The result agrees within a tolerance and not bit for bit, because the edges
 into a vertex are added up in another order. The lists of edges come from the ONNX file; the positions of the vertices
