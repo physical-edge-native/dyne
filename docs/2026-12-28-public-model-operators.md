@@ -267,6 +267,27 @@ In the run on one device the targets were the model's own outputs, each moved by
 model learns. That computing values again gives the same bits is checked on Depth Anything 3 small and on small models; the
 step of SmolVLA that keeps every value does not fit the computer used (15 GiB).
 
+### Which stored numbers are trained
+
+An ONNX file does not say which of its stored numbers were learned. Without more information a training step updates all of
+them, which in GraphCast includes the features of the mesh. The export scripts therefore write `parameters.txt`, the names
+of the original model's parameters in the graph, and `--parameters parameters.txt` trains only those
+(`python/dyne_export/parameters.py`). A tensor that the exporter renamed or stored turned round is found by its bytes.
+For a model that is exported already, `python -m dyne_export.parameters` makes the list from the original's weights.
+
+| | learned, in the graph | other stored floating-point numbers | the original's parameters that are not in the graph |
+|---|---:|---:|---|
+| ResNet-18 | 62 tensors, 11,689,512 | none but the statistics of the normalisations | none |
+| DistilBERT SST-2 | 104 tensors, 66,955,010 | none | none |
+| Depth Anything 3 small | 277 tensors, 25,652,971 | 3 tensors, 526,464 | 160: an auxiliary head and the encoder of given cameras, whose results are not used, and the position embedding and the camera token, of which the exporter stored parts already computed (the 3 other tensors) |
+| SmolVLA | 460 tensors, 393,496,416 | none | 8: most of the last language layer, the last normalisation and the output head, which the action does not use |
+
+The first two were checked against the known sizes of the models, the other two against the published checkpoints. The lists
+of GraphCast and pi0 have not been made yet: their scripts are changed in the same way and were not run.
+**Two limits for real training:** a parameter that the exporter computed with ahead of time (the position embedding of Depth
+Anything 3) stays as it is; and in SmolVLA 32 normalisation weights of the action part were all ones, like a 33rd, so the
+exporter kept one tensor for all of them, and trained they stay equal. `export.json` names such parameters.
+
 ## Reproducing
 
 ```

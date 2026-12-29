@@ -16,7 +16,8 @@
 //! weight), its stored operand is first taken over by points of its own, which hold the numbers unchanged.
 //!
 //! **Parameters.** The model's floating-point initializers are its parameters: the tensors a training step
-//! updates ([`OpGraph::params`]). Tensors of `Constant` nodes are constants. The mean and variance of a
+//! updates ([`OpGraph::params`]), or those of them that a list names ([`OpGraph::train_only`]): an ONNX file does not say
+//! which of its stored numbers were learned. Tensors of `Constant` nodes are constants. The mean and variance of a
 //! `BatchNormalization` are constants too (the operator is read in its inference form).
 //!
 //! **`BatchNormalization`.** When it follows a `Conv` or a `Gemm`/`MatMul` whose result nothing else reads and
@@ -746,6 +747,17 @@ pub struct OpGraph {
     /// The nodes (`Constant`, `Cast`) that ask for the other floating-point format than the model's: a model whose
     /// inputs and weights are all of one format is computed in it as a whole, on one device and split.
     pub other_format: Vec<String>,
+    /// Which of the stored tensors were chosen to be trained.
+    pub trained: Trained,
+}
+
+/// The choice of the parameters ([`OpGraph::train_only`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trained {
+    /// The names given; `None`: every stored tensor of floating-point numbers that a node reads is trained.
+    pub list: Option<Vec<String>>,
+    /// The biases a folded `BatchNormalization` made, each with the normalisation's own bias, whose name stands for it.
+    pub folded: Vec<(ValueId, ValueId)>,
 }
 
 fn bad(at: &str, reason: impl Into<String>) -> SplitError {
@@ -829,6 +841,42 @@ impl OpGraph {
     /// The number of parameters (single numbers).
     pub fn param_count(&self) -> u64 {
         self.params.iter().map(|&v| self.values[v].len() as u64).sum()
+    }
+
+    /// Trains only the stored tensors named in `names`; the others keep their numbers. A name is an initializer's name in
+    /// the ONNX file. One that is there and that no node reads by itself any more (a normalisation folded into the layer
+    /// before it) is taken note of and changes nothing, except that a folded normalisation's bias stands for the bias that
+    /// the layer got from it. `E_BAD_INPUT` for a name that the file does not have or that names whole numbers, for a name
+    /// given twice, and if nothing would be trained.
+    pub fn train_only(&mut self, names: &[String]) -> SplitResult<()> {
+        let place = "list of parameters";
+        let mut chosen: std::collections::BTreeSet<ValueId> = Default::default();
+        let stored: BTreeMap<&str, ValueId> = self.values.iter().enumerate().filter(|(_, v)| matches!(v.kind, Kind::Const { .. }) && !v.name.is_empty()).map(|(k, v)| (v.name.as_str(), k)).rev().collect();
+        for name in names {
+            let &v = stored.get(name.as_str()).ok_or_else(|| bad(place, format!("the model has no stored tensor {name:?}")))?;
+            if self.values[v].int {
+                return Err(bad(place, format!("{name:?} holds whole numbers, which are not trained")));
+            }
+            if !chosen.insert(v) {
+                return Err(bad(place, format!("{name:?} is there twice")));
+            }
+        }
+        for &(made, bias) in &self.trained.folded {
+            if chosen.contains(&bias) {
+                chosen.insert(made);
+            }
+        }
+        if !self.params.iter().any(|v| chosen.contains(v)) {
+            return Err(bad(place, "none of the names is a tensor that a training step could update"));
+        }
+        self.params.retain(|v| chosen.contains(v));
+        for (v, value) in self.values.iter_mut().enumerate() {
+            if let Kind::Const { param, .. } = &mut value.kind {
+                *param &= chosen.contains(&v);
+            }
+        }
+        self.trained.list = Some(names.to_vec());
+        Ok(())
     }
 
     /// Reads a model from the bytes of an ONNX file. `input_shapes` fixes the shape of inputs by name (the empty
@@ -922,7 +970,7 @@ impl OpGraph {
             })
             .map(|n| n.name.clone())
             .collect();
-        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format }, names: BTreeMap::new(), types: BTreeMap::new(), small: false, readers: BTreeMap::new(), opset: version };
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format, trained: Trained::default() }, names: BTreeMap::new(), types: BTreeMap::new(), small: false, readers: BTreeMap::new(), opset: version };
         for n in &model.nodes {
             for name in &n.inputs {
                 *b.readers.entry(name.clone()).or_insert(0) += 1;
@@ -2964,6 +3012,7 @@ impl Builder {
                             None => {
                                 let v = self.push(&folded_bias_name, vec![xd[1]], false, Kind::Const { data: new_bias(None).into(), param: true });
                                 self.g.params.push(v);
+                                self.g.trained.folded.push((v, bias));
                                 v
                             }
                         };
@@ -2997,6 +3046,7 @@ impl Builder {
                             None => {
                                 let v = self.push(&folded_bias_name, vec![cols], false, Kind::Const { data: new_bias(None).into(), param: true });
                                 self.g.params.push(v);
+                                self.g.trained.folded.push((v, bias));
                                 v
                             }
                         };
@@ -3041,7 +3091,7 @@ pub(crate) fn eval_single(n: &Node, args: &[Option<&crate::onnx_run::Tensor>], o
     // `all_stored`: every operand is taken as stored. For a single node that is no loss, and it lets an
     // operator whose output's shape depends on an operand's values (Range) be evaluated.
     let build = |all_stored: bool| -> SplitResult<(Builder, Vec<Tensor>)> {
-        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format: Vec::new() }, names: BTreeMap::new(), types: BTreeMap::new(), small: false, readers: BTreeMap::new(), opset };
+        let mut b = Builder { g: OpGraph { format, values: Vec::new(), nodes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), params: Vec::new(), fallback: Vec::new(), other_format: Vec::new(), trained: Trained::default() }, names: BTreeMap::new(), types: BTreeMap::new(), small: false, readers: BTreeMap::new(), opset };
         let mut given: Vec<Tensor> = Vec::new();
         for (name, t) in n.inputs.iter().zip(args) {
             let Some(t) = t else { continue };
