@@ -683,10 +683,57 @@ impl<'a> Rewriter<'a> {
     }
 }
 
+/// The most bytes of given and computed numbers that are held at one time when the nodes run in order and a value is given
+/// back after the last node that reads it. Only the values `mine` says count: `mine(value, reader)` is asked for the value's
+/// own node (`None`) and for every node that reads it.
+pub(crate) fn most_held(g: &OpGraph, mine: &dyn Fn(ValueId, Option<usize>) -> bool) -> u64 {
+    let n = g.nodes.len();
+    // from where to where each value is held
+    let mut from: Vec<Option<usize>> = vec![None; g.values.len()];
+    let mut to = vec![0; g.values.len()];
+    let mut own = vec![false; g.values.len()];
+    for v in g.inputs.iter().copied().filter(|&v| mine(v, None)) {
+        (from[v], own[v]) = (Some(0), true);
+    }
+    for (k, node) in g.nodes.iter().enumerate() {
+        for v in node.op.operands() {
+            let mut roots: Vec<ValueId> = match &g.values[v].kind { Kind::View(of) => of.roots().collect(), _ => vec![v] };
+            roots.sort_unstable();
+            roots.dedup();
+            for r in roots.into_iter().filter(|&r| !matches!(g.values[r].kind, Kind::Const { .. })) {
+                let reads = mine(r, Some(k));
+                if reads && from[r].is_none() {
+                    from[r] = Some(k);
+                }
+                if reads || own[r] {
+                    to[r] = k;
+                }
+            }
+        }
+        if mine(node.out, None) {
+            (from[node.out], own[node.out], to[node.out]) = (Some(k), true, k);
+        }
+    }
+    let mut change = vec![0i64; n + 2];
+    for (v, value) in g.values.iter().enumerate() {
+        if let Some(a) = from[v] {
+            let bytes = value.len() as i64 * if value.int { 8 } else { g.format.bytes() as i64 };
+            change[a] += bytes;
+            change[to[v].max(a) + 1] -= bytes;
+        }
+    }
+    let (mut held, mut most) = (0, 0);
+    for c in change {
+        held += c;
+        most = most.max(held);
+    }
+    most as u64
+}
+
 /// What a model takes in one inference as it is. What has no place is not counted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Work {
-    /// Of a place, on average: operations, and bytes of the numbers computed. Every token goes through the same weights; what
+    /// Of a place, on average: operations, and the bytes of the numbers held at one time. Every token goes through the same weights; what
     /// tells one place from another is only where a convolution's window ends at the edge of a picture, and that would make
     /// the parts ragged.
     pub place: (u64, u64),
@@ -699,7 +746,7 @@ pub struct Work {
 pub fn work_of_places(g: &OpGraph, place_of_input: &[Option<usize>], places: &Places) -> SplitResult<Work> {
     let everywhere = vec![0; places.len()];
     let mut s = Rewriter::new(g, &places.pos, place_of_input, &everywhere, 1, Vec::new(), Vec::new());
-    let (mut work, mut token) = ((0u64, 0u64), 0);
+    let (mut work, mut token) = (0u64, 0);
     for k in 0..g.nodes.len() {
         if s.is_stored(k) {
             s.fold(k)?;
@@ -717,14 +764,13 @@ pub fn work_of_places(g: &OpGraph, place_of_input: &[Option<usize>], places: &Pl
             }
             None => s.places_of(k),
         };
-        let bytes = if g.values[out].int { 8 } else { g.format.bytes() };
         for (i, _) in s.labels[out].iter().enumerate().filter(|(_, l)| **l & !MIXED != FREE) {
-            work = (work.0 + crate::oprun::cost(g, k, i).0, work.1 + bytes);
+            work += crate::oprun::cost(g, k, i).0;
         }
     }
     let stored = g.values.iter().map(|v| if let Kind::Const { data, .. } = &v.kind { data.len() as u64 * g.format.bytes() } else { 0 }).sum();
     let n = places.len() as u64;
-    Ok(Work { place: (work.0.div_ceil(n), work.1.div_ceil(n)), stored, token })
+    Ok(Work { place: (work.div_ceil(n), most_held(g, &|_, reader| reader.is_none()).div_ceil(n)), stored, token })
 }
 
 /// The group of every place: `pool` steps of the grid the places lie on, along every axis.

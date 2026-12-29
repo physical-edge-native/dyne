@@ -397,22 +397,76 @@ struct Converted {
     resource_yaml: String,
 }
 
+/// What a role takes: operations of one inference with all its steps, and the most bytes it holds at one time without the
+/// weights.
+fn work_of_role(d: &Divided, role: u8) -> (u64, u64) {
+    let g = &d.graph;
+    let steps = if usize::from(role) == d.roles.encoders.len() { d.roles.repeat.as_ref().map_or(1, |l| l.steps as u64) } else { 1 };
+    let is_of = |v: ValueId| d.role[v].get(0) == Some(&role);
+    let mut operations = 0;
+    for (k, node) in g.nodes.iter().enumerate().filter(|(_, n)| is_of(n.out)) {
+        // the middle number stands for all: only a convolution's window at the edge of a picture takes less
+        let n = g.values[node.out].len();
+        operations += steps * n as u64 * crate::oprun::cost(g, k, n / 2).0;
+    }
+    // an input counts where it is read
+    let computed = |v: ValueId| matches!(g.values[v].kind, Kind::Node(_)) && is_of(v);
+    (operations, crate::sn::attention::most_held(g, &|v, reader| reader.map_or_else(|| computed(v), |k| is_of(g.nodes[k].out))))
+}
+
+/// The bytes of the stored numbers, by the roles that read them.
+fn weights_of_roles(d: &Divided) -> std::collections::BTreeMap<Vec<u8>, u64> {
+    let g = &d.graph;
+    let mut read: Vec<BTreeSet<u8>> = vec![BTreeSet::new(); g.values.len()];
+    for n in &g.nodes {
+        let Some(&role) = d.role[n.out].get(0) else { continue };
+        for v in n.op.operands() {
+            match &g.values[v].kind {
+                Kind::View(of) => of.roots().for_each(|r| { read[r].insert(role); }),
+                _ => { read[v].insert(role); }
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for (value, roles) in g.values.iter().zip(read) {
+        if let (Kind::Const { data, .. }, false) = (&value.kind, roles.is_empty()) {
+            *out.entry(roles.into_iter().collect()).or_default() += data.len() as u64 * g.format.bytes();
+        }
+    }
+    out
+}
+
 fn graph_of(d: &Divided, rate_hz: Rational) -> SplitResult<CouplingGraph> {
     let n = d.roles.roles();
-    let mut work = vec![(0u64, 0u64); n + 1];
-    let g = &d.graph;
-    for (k, node) in g.nodes.iter().enumerate() {
-        let n = g.values[node.out].len() as u64;
-        let Some(&r) = d.role[node.out].get(0) else { continue };
-        // the middle one stands for all: only a convolution's window at the edge of a picture takes less
-        let w = &mut work[usize::from(r)];
-        *w = (w.0 + n * crate::oprun::cost(g, k, n as usize / 2).0, w.1 + n * if g.values[node.out].int { 8 } else { g.format.bytes() });
-    }
     let mut field = Field::new(0, Reach::Finite { hops: 1 });
     field.label = "roles".to_string();
-    let stored = g.values.iter().map(|v| if let Kind::Const { data, .. } = &v.kind { data.len() as u64 * g.format.bytes() } else { 0 }).sum();
-    let units = work[..n].iter().enumerate().map(|(i, &(compute, memory))| Unit::new(i as u64, 0, compute, memory, rate_hz)).collect();
-    Ok(CouplingGraph::new(vec![field], units, Vec::new())?.with_shared(vec![SharedWeights { bytes: stored, units: vec![(0, n as u64 - 1)] }])?)
+    let units = (0..n)
+        .map(|i| {
+            let (compute, memory) = work_of_role(d, i as u8);
+            Unit::new(i as u64, 0, compute, memory, rate_hz)
+        })
+        .collect();
+    // the global model is no unit: its weights are not counted here
+    let mut shared = Vec::new();
+    for (roles, bytes) in weights_of_roles(d) {
+        let units: Vec<(u64, u64)> = roles.into_iter().map(u64::from).filter(|&r| r < n as u64).map(|r| (r, r)).collect();
+        if !units.is_empty() {
+            shared.push(SharedWeights { bytes, units: joined(units) });
+        }
+    }
+    Ok(CouplingGraph::new(vec![field], units, Vec::new())?.with_shared(shared)?)
+}
+
+/// Ranges of one number each, in rising order, as the fewest ranges.
+fn joined(ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if last.1 + 1 == a => last.1 = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
 }
 
 /// The plan of `d` with role `r` on the device `device_of_role[r]`, each role a part.
@@ -453,6 +507,8 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
         ("encoders", J::Arr(d.roles.encoders.iter().enumerate().map(|(k, e)| J::Obj(vec![("name", J::Str(e.name.clone())), ("part", J::Num(part_of_role[k] as u128)), ("summary_bytes", sizes(k))])).collect())),
         ("action_part", J::Num(part_of_role[d.roles.encoders.len()] as u128)),
         ("correction_bytes", J::Num(u128::from(ran.bytes[(d.workers() - 1) * d.workers() + d.roles.encoders.len()]))),
+        // what the device of the global model needs besides what is planned for its part
+        ("global_memory_bytes", J::Num(u128::from(work_of_role(&d, d.workers() as u8 - 1).1 + weights_of_roles(&d).iter().filter(|(r, _)| r.contains(&(d.workers() as u8 - 1))).map(|(_, b)| b).sum::<u64>()))),
         ("model_sha256", tokens::files_json(&d.files)),
     ]));
     if let Some(g) = &mut plan.global {
