@@ -194,7 +194,7 @@ vertical velocity). These states are averages over cells and so smoother. The co
 
 ### What this does not show
 
-- **One step of 6 hours.** GraphCast is used by feeding its output back. Errors near a cut can grow and spread over many steps; that was not measured.
+- **One step of 6 hours.** GraphCast is used by feeding its output back. Errors near a cut grow and spread over many steps: see `2026-12-29-graphcast-ten-days.md`.
 - 16 dates, 4 devices, one division. With more devices more of the globe is near a cut, so fewer exchanges would harm more.
 - The rows with a reduced exchange with the global model also reduce the one between neighbours; the global model's part is read off by
   comparing rows. Why pressure is a little worse with every 2nd round than with every 4th was not looked into.
