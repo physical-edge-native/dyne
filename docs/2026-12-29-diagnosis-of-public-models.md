@@ -1,0 +1,120 @@
+# What four public models' outputs depend on, measured before a conversion
+
+Status: 2026-12-29. Figures only: whether a model is suited to a conversion is not judged here.
+Written by an AI assistant (Claude Code) for issue #561.
+
+`dyne sn-diagnose` (`dyne_split::sn::diagnose`) changes inputs of a model a little and looks at the outputs. It trains
+nothing. It measures
+
+1. how much of the influence of a place's inputs stays within every distance on the graph of the places;
+2. how many numbers sum up what a part's outputs take from far away: the singular values that make up 90, 95 and 99 % of
+   the squares of its responses to the inputs outside the part and more than one step from it;
+3. the share of the inputs that have no place.
+
+A change has 0.1 times the standard deviation of its input tensor over all samples. All differences are taken at one real
+sample.
+
+## What was measured
+
+| model | original run by | real inputs | samples; measured at | places | parts | seed | runs |
+|---|---|---|---|---|---:|---:|---:|
+| Depth Anything 3 small, one view of 224 x 224 | ONNX Runtime 1.29.0, 32 bits | random crops of 7 photographs, most of them sample pictures of scikit-image | 64; 0 | 256 patches in a grid | 4 | 0 | 577 |
+| GraphCast, 1 degree, 13 levels | ONNX Runtime 1.29.0, 32 bits | ERA5 states of January 2022 (the published examples) | 6; 0 | 10,242 mesh vertices, joined by the edges of the finest mesh; a grid point is with its nearest vertex | 4 | 0 | not measured yet |
+| SmolVLA (`lerobot/smolvla_base`, `5e8d12a6`), one denoising step | PyTorch 2.12.1, 32 bits | an SO-100 arm: `lerobot/svla_so101_pickplace` (Apache-2.0, `f641879e`), 8 of 11,939 frames | 8; 0 and 3 | 6 joints in a row | 6 | 0 | 393 each |
+| pi0 (`lerobot/pi0_base`, `6e245399`), one denoising step | PyTorch 2.12.1, 32 bits, weights mapped from the file | the same frames | 8; 0 | 6 joints in a row | 6 | 0 | 393 each |
+
+**The two robot models.** The body is the SO-100: five joints and the gripper in a chain, each a place with its value of
+the state and its value of the noisy action at all 50 steps. The pictures (two cameras), the words, the time of the
+denoising step and the 26 values of every action step that only fill the model's width have no place. A sample has the
+pictures, the state, the task's words and the next 50 actions of its frame, normalised with the dataset's own mean and
+deviation, and a noisy action made from these and noise of the seed (time 0.5 in sample 0, 0.8 in sample 3). Words are
+whole numbers and cannot be changed a little, so the rows of the embedding table are the input. The two models are base
+models and were not fitted to this dataset. As a check that they get what they expect, the error of the velocity they
+predict was compared with that of the answer zero: SmolVLA 0.976 against 1.172 (sample 0) and 0.971 against 1.584
+(sample 3), pi0 0.448 against 1.172 (sample 0).
+
+## 1. The share of influence within a distance
+
+| model | sample | within 0 | 1 | 2 | 3 | 4 | 5 | to outputs without a place |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Depth Anything 3 small | 0 | 2.4 % | 7.4 % | 12.6 % | 17.6 % | 22.8 % | 27.8 % | (8.8 %) |
+| SmolVLA | 0 | 86.5 % | 90.5 % | 93.8 % | 96.9 % | 99.9 % | 100.0 % | (0.8 %) |
+| SmolVLA | 3 | 88.0 % | 93.9 % | 96.2 % | 99.0 % | 99.6 % | 100.0 % | (0.8 %) |
+| pi0 | 0 | 98.6 % | 99.0 % | 99.7 % | 99.9 % | 100.0 % | 100.0 % | (0.1 %) |
+
+GraphCast has not been measured yet: the first run was stopped for lack of memory. Depth Anything 3 reaches 58.6 % within distance 11.
+
+In brackets: the share of the change that goes to outputs without a place (the camera's 21 numbers; the 26 filling
+values), which is not in the shares.
+
+## 2. Responses to far inputs
+
+"Far" is what is outside the part and more than one step from it. The count of singular values cannot be larger than the
+number of directions or of far inputs.
+
+| model | sample | columns | part | far inputs | share of its response | for 90 % | 95 % | 99 % |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Depth Anything 3 small | 0 | 64 random directions | 0 | 103488 | 43.2 % | 1 | 1 | 3 |
+| Depth Anything 3 small | 0 | 64 random directions | 1 | 103488 | 42.9 % | 1 | 1 | 2 |
+| Depth Anything 3 small | 0 | 64 random directions | 2 | 103488 | 50.3 % | 1 | 1 | 1 |
+| Depth Anything 3 small | 0 | 64 random directions | 3 | 103488 | 81.0 % | 1 | 1 | 1 |
+| SmolVLA | 0 | every input | 0 | 204 | 3.4 % | 3 | 4 | 18 |
+| SmolVLA | 0 | every input | 1 | 153 | 25.1 % | 1 | 1 | 3 |
+| SmolVLA | 0 | every input | 2 | 153 | 18.4 % | 1 | 1 | 2 |
+| SmolVLA | 0 | every input | 3 | 153 | 18.6 % | 2 | 2 | 5 |
+| SmolVLA | 0 | every input | 4 | 153 | 1.3 % | 2 | 3 | 16 |
+| SmolVLA | 0 | every input | 5 | 204 | 1.1 % | 6 | 17 | 39 |
+| SmolVLA | 3 | every input | 0 | 204 | 7.4 % | 3 | 5 | 23 |
+| SmolVLA | 3 | every input | 1 | 153 | 1.0 % | 10 | 19 | 37 |
+| SmolVLA | 3 | every input | 2 | 153 | 2.0 % | 7 | 15 | 35 |
+| SmolVLA | 3 | every input | 3 | 153 | 5.4 % | 2 | 3 | 18 |
+| SmolVLA | 3 | every input | 4 | 153 | 2.4 % | 3 | 5 | 28 |
+| SmolVLA | 3 | every input | 5 | 204 | 18.2 % | 2 | 3 | 15 |
+| pi0 | 0 | every input | 0 | 204 | 0.5 % | 2 | 3 | 5 |
+| pi0 | 0 | every input | 1 | 153 | 0.8 % | 2 | 3 | 5 |
+| pi0 | 0 | every input | 2 | 153 | 0.3 % | 2 | 3 | 5 |
+| pi0 | 0 | every input | 3 | 153 | 1.2 % | 2 | 3 | 4 |
+| pi0 | 0 | every input | 4 | 153 | 0.2 % | 2 | 4 | 8 |
+| pi0 | 0 | every input | 5 | 204 | 0.4 % | 3 | 3 | 6 |
+
+GraphCast has not been measured yet: the first run was stopped for lack of memory.
+
+## 3. Inputs without a place
+
+The share of the change of all outputs: all inputs without a place changed at once, against the sum over the places
+changed one by one; and the same with one of them alone.
+
+| model | sample | all at once | pictures | words | filling values of the noisy action | time |
+|---|---:|---:|---:|---:|---:|---:|
+| Depth Anything 3 small | | 0 % (none) | | | | |
+| SmolVLA | 0 | 77.1 % | 42.4 % | 3.3 % | 68.8 % | 41.0 % |
+| SmolVLA | 3 | 78.7 % | 53.2 % | 18.1 % | 62.0 % | 43.4 % |
+| pi0 | 0 | 82.1 % | 37.5 % | 7.0 % | 76.3 % | 52.5 % |
+
+The filling values are noise in every use of the model, and yet they move the joints' velocities more than the pictures
+do in all rows.
+
+## Limits
+
+- One or two samples per model. Of Depth Anything 3 and GraphCast a part of the inputs was changed only in random
+  directions; the number is in the tables.
+- The size of a change is relative to a tensor's own deviation. Pictures, words and joints are different things, and the
+  shares in section 3 depend on that choice.
+- Differences of 32-bit runs carry rounding errors. A model run by Dyne in the same bits gave the same singular values
+  within 5e-6 on a small synthetic model; on the four models this was not examined.
+
+## How
+
+```text
+dyne sn-diagnose da3-small/model.onnx --places 16x16 --elements-file elements.txt --devices 4 --data pairs.npy \
+    --run-with "python -m dyne_export.serve da3-small/model.onnx" -o da3.json
+dyne sn-diagnose graphcast/model.onnx --places-file places.txt --elements-file elements.txt --devices 4 --data inputs/ \
+    --directions 32 --probes 40 --run-with "python -m dyne_export.serve graphcast/model.onnx" -o graphcast.json
+python -m dyne_export.serve_robot samples --policy smolvla --checkpoint smolvla_base --tokenizer tokenizer.json \
+    --dataset svla_so101_pickplace --cameras up,side --out robot
+dyne sn-diagnose smolvla_base/model.safetensors --places-file robot/places.txt --elements-file robot/elements.txt \
+    --devices 6 --data robot/samples -o smolvla.json \
+    --run-with "python -m dyne_export.serve_robot run --policy smolvla --checkpoint smolvla_base --shapes robot/shapes.json"
+```
+
+No weights and no data are in the repository.
