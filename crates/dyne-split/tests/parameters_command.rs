@@ -236,3 +236,43 @@ fn parameters_are_kept_on_disk_when_asked() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Constants that are not finite, behind a `Where` that never takes them: training them is refused before anything is
+/// split, with their names. Not trained they are allowed, and so they are in inference.
+#[test]
+fn a_tensor_that_is_not_finite_is_not_trained() {
+    let dir = scratch("finite");
+    let (model_file, list, out) = (dir.join("m.onnx"), dir.join("parameters.txt"), dir.join("out"));
+    let mut nodes = vec![node("MatMul", &["x", "w"], "h0", &[]), node("LessOrEqual", &["x", "limit"], "under", &[])];
+    let mut constants = vec![tensor("w", &[4, 4], &numbers(1, 16), false), tensor("limit", &[1], &[9.0], false)];
+    for k in 0..7 {
+        // the odd number stands last or first
+        let mut bad = numbers(20 + k, 4);
+        bad[if k % 2 == 0 { 3 } else { 0 }] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY][k as usize % 3];
+        constants.push(tensor(&format!("gap{k}"), &[4], &bad, false));
+        nodes.push(node("Where", &["under", &format!("h{k}"), &format!("gap{k}")], &format!("h{}", k + 1), &[]));
+    }
+    nodes.push(node("Tanh", &["h7"], "y", &[]));
+    std::fs::write(&model_file, model(&nodes, &constants, &[2, 4], false)).unwrap();
+    let on = [text(&model_file), "--devices", "2", "--grain", "axis:0"];
+    let refused = |args: &[&str], says: &str| {
+        let e = dyne(&[args, &on, &["-o", text(&out)]].concat()).unwrap_err();
+        assert!(e.code == ErrorCode::BadInput && e.message.contains(says) && e.message.contains("--parameters"), "{e:?}");
+        assert!(!out.exists());
+    };
+    let first_five = "7 of the 9 tensors that a training step would update hold numbers that are not finite (NaN or infinite): \"gap0\", \"gap1\", \"gap2\", \"gap3\", \"gap4\" and 2 more";
+    refused(&["train", "--steps", "1"], first_five);
+    refused(&["partition", "--task", "train"], first_five);
+    refused(&["partition", "--task", "train", "--recovery", "rollback"], first_five);
+    std::fs::write(&list, "w\ngap3\n").unwrap();
+    refused(&["train", "--steps", "1", "--parameters", text(&list)], "1 of the 2 tensors that a training step would update hold numbers that are not finite (NaN or infinite): \"gap3\";");
+    // the same constants, not trained: the step is finite and the bits are those of one device
+    std::fs::write(&list, "w\n").unwrap();
+    let ran = dyne(&[&["train", "--steps", "2", "--verify-single", "--parameters", text(&list)], &on[..], &["-o", text(&out)]].concat()).unwrap();
+    assert!(ran.contains("equal to one device bit for bit") && ran.contains("every step): yes"), "{ran}");
+    // inference
+    let plain = dir.join("infer");
+    dyne(&[&["partition"], &on[..], &["-o", text(&plain)]].concat()).unwrap();
+    assert!(dyne(&["run", text(&plain), "--verify-single"]).unwrap().contains("yes"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -247,6 +247,35 @@ pub(crate) fn trained_note(g: &OpGraph) -> String {
     text
 }
 
+/// `E_BAD_INPUT` if a tensor that a training step would update holds a number that is not finite, with the first few names: the
+/// first step would end in nothing but such numbers. An exported model can have them where they never matter, in a constant
+/// that a `Where` always passes over. Only the parameters are looked at, a block of the file at a time.
+pub(crate) fn are_finite(g: &OpGraph) -> SplitResult<()> {
+    const NAMED: usize = 5;
+    let (mut names, mut count) = (Vec::new(), 0usize);
+    for &v in &g.params {
+        let Kind::Const { data, .. } = &g.values[v].kind else { continue };
+        let mut numbers = data.reader(crate::numbers::BLOCK_BYTES);
+        let found = (0..data.len()).any(|e| !numbers.get(e).is_finite());
+        // (a read that failed gives such a number, too)
+        numbers.finish()?;
+        if found {
+            count += 1;
+            if names.len() < NAMED {
+                names.push(format!("{:?}", g.values[v].name));
+            }
+        }
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let more = if count > names.len() { format!(" and {} more", count - names.len()) } else { String::new() };
+    Err(SplitError::bad_input(
+        "parameters",
+        format!("{count} of the {} tensors that a training step would update hold numbers that are not finite (NaN or infinite): {}{more}; name the tensors to train, without these, in a file given with --parameters", g.params.len(), names.join(", ")),
+    ))
+}
+
 /// SHA-256 of the parameters' eight-byte numbers, in the order of [`OpGraph::params`].
 pub(crate) fn digest(g: &OpGraph) -> SplitResult<String> {
     let mut hash = crate::sha256::Sha256::new();
@@ -355,6 +384,7 @@ fn checked(graph: &OpGraph, settings: &PartitionSettings, run: &TrainSettings) -
         .ok_or_else(|| SplitError::bad_input("--optimizer", format!("sgd, momentum or adam, not {:?}", settings.optimizer)))?;
     // room on the disk is looked for now, too: splitting a large model takes minutes
     Files::new(graph, optimizer, guarantee, run).check_room()?;
+    are_finite(graph)?;
     Ok((guarantee, optimizer))
 }
 

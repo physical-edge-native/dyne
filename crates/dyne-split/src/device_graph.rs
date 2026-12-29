@@ -728,6 +728,7 @@ pub fn target_numeric(device: Numeric, model: Option<Numeric>) -> Numeric {
 }
 
 /// The number format of a model that computes in this one.
+#[cfg(feature = "std")]
 pub(crate) fn numeric_of(format: crate::num::Format) -> Numeric {
     match format {
         crate::num::Format::F32 => Numeric::F32,
