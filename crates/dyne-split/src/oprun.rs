@@ -163,17 +163,9 @@ fn binary_reads(kind: Binary, to_a: bool, to_b: bool) -> (bool, bool) {
     }
 }
 
-/// Whether some element of `v` takes error terms or a gradient: a computed number or a trained one.
-fn takes_errors(g: &OpGraph, v: usize) -> bool {
-    let takes = |r: usize| !g.values[r].int && matches!(g.values[r].kind, Kind::Node(_) | Kind::Const { param: true, .. });
-    match &g.values[v].kind {
-        Kind::View(map) => map.roots().any(takes),
-        _ => takes(v),
-    }
-}
-
 /// The values whose numbers the backward computation of node `k` reads: some of its operands, its own result, or both.
-pub(crate) fn backward_reads(g: &OpGraph, k: usize) -> Vec<usize> {
+/// `graded`: [`OpGraph::graded`].
+pub(crate) fn backward_reads(g: &OpGraph, graded: &[bool], k: usize) -> Vec<usize> {
     let node = &g.nodes[k];
     match &node.op {
         Op::Reduce { .. } | Op::Sums { .. } | Op::ScatterAdd { .. } | Op::Interpolate { .. } | Op::Fallback { .. } | Op::Pool { max: false, .. } => Vec::new(),
@@ -185,7 +177,7 @@ pub(crate) fn backward_reads(g: &OpGraph, k: usize) -> Vec<usize> {
             reads_operand(*f).then_some(*x).into_iter().chain(of_result.then_some(node.out)).collect()
         }
         Op::Binary { a, b, f, .. } => {
-            let (to_a, to_b) = (takes_errors(g, *a), takes_errors(g, *b));
+            let (to_a, to_b) = (graded[*a], graded[*b]);
             let (reads_a, reads_b) = binary_reads(*f, to_a, to_b);
             let of_result = matches!(f, Binary::Div | Binary::Pow) && to_b;
             reads_a.then_some(*a).into_iter().chain(reads_b.then_some(*b)).chain(of_result.then_some(node.out)).collect()
@@ -713,6 +705,8 @@ struct State<'g> {
     near: BTreeSet<usize>,
     /// a training step
     train: bool,
+    /// in a training step, per value whether it takes error terms ([`OpGraph::graded`])
+    graded: Vec<bool>,
     /// in a training step that keeps its parameters on disk ([`Storage`]), per node: the parameters (their places in
     /// [`OpGraph::params`]) that no node after it in the backward pass reads. Empty: all of them stay to the end
     last_of: Vec<Vec<usize>>,
@@ -890,7 +884,7 @@ impl<'g> State<'g> {
         let mut open = |r: usize| {
             let value = &g.values[r];
             let of_param = !self.last_of.is_empty() && matches!(value.kind, Kind::Const { param: true, .. });
-            if !value.int && (of_param || matches!(value.kind, Kind::Node(_))) && self.grad[r].len() != value.len() {
+            if (of_param || matches!(value.kind, Kind::Node(_)) && self.graded[r]) && self.grad[r].len() != value.len() {
                 self.grad[r] = Held::zeros(self.f, value);
                 if let (Some(s), false) = (&mut self.split, of_param) {
                     s.unpack(r);
@@ -2377,7 +2371,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             last_of[first_reader[v].expect("a parameter is read by a node")].push(j);
         }
     }
-    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, last_of, release, tasks, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, graded: if train { g.graded() } else { Vec::new() }, last_of, release, tasks, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -2394,7 +2388,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -2576,15 +2570,15 @@ fn node_backward(st: &mut State<'_>, k: usize) {
     let g = st.g;
     let node = &g.nodes[k];
     let out = node.out;
-    // whole numbers and conditions have no gradient
-    if g.values[out].int {
+    // whole numbers and conditions have no gradient, nor has what no parameter has a part in
+    if !st.graded[out] {
         return;
     }
     st.open_errors(out);
     st.gather(out);
     node.op.operands().into_iter().for_each(|v| st.open_errors(v));
     let operands = node.op.operands();
-    let takes = |v: Option<&usize>| v.is_some_and(|&v| takes_errors(g, v));
+    let takes = |v: Option<&usize>| v.is_some_and(|&v| st.graded[v]);
     st.takes = (takes(operands.first()), takes(operands.get(1)));
     let by_blocks = !st.by_element && (st.products_back(k) || st.convolution_back(k) || st.softmax_back(k));
     for i in 0..if by_blocks { 0 } else { g.values[out].len() } {
@@ -2979,7 +2973,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 

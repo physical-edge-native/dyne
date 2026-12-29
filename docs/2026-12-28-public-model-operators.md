@@ -263,6 +263,11 @@ From the step on one device the loss does not differ and the updated parameters 
 small rate of 0.0001, with which the parameters hardly move). Making the split and running the three steps took 52 minutes
 and at most 10,029 MiB in one process.
 
+With `--weights-on-disk` the same command held at most 2,415 MiB, and ended with the same parameters, bit for bit. The one
+process stands for all four devices; each parameter is in memory only while an operator needs it, and the updated ones go
+to a file of 1.6 GB beside the output directory, removed at the end (a run that is interrupted leaves it). It took 60 minutes, with other programs
+running.
+
 In the run on one device the targets were the model's own outputs, each moved by 0.125: the run shows that a step fits and is finite, not that the
 model learns. That computing values again gives the same bits is checked on Depth Anything 3 small and on small models; the
 step of SmolVLA that keeps every value does not fit the computer used (15 GiB).
@@ -310,3 +315,32 @@ Tools used here: Python 3.13.18, onnx 1.24.0, onnxruntime 1.29.0, numpy 2.5.5 (2
 for Depth Anything 3: torch 2.8.0+cpu, omegaconf 2.4.0, safetensors 0.8.0, einops 0.8.2, addict 2.4.0;
 for GraphCast: Python 3.12, jax 0.12.1, dm-haiku 0.0.17, jax2onnx 0.23.0, xarray 2024.11.0, pandas 2.2.3;
 for SmolVLA and pi0: Python 3.12, torch 2.12.1+cpu, lerobot 0.7.1, transformers 5.22.2, accelerate 1.16.0.
+
+## Observed: `ScatterND` with a reduction in ONNX Runtime with several threads
+
+Seen on 2026-12-29 while GraphCast (18 such nodes) was measured: the same input gave other outputs every time. The
+smallest reproduction made here is one node: `data` zeros of shape [N, W], constant `indices` of shape [E, 1] drawn at random
+from 0 to N-1, `updates` of shape [E, W] drawn from 0.5 to 1.5, 32-bit floats, opset 18, CPU execution provider, on 4 cores.
+"Wrong" means more than 0.1 % of the largest value away from the result with one thread.
+
+| ONNX Runtime | operator, reduction | E x W into N | threads | wrong runs | largest error | largest value |
+|---|---|---|---:|---:|---:|---:|
+| 1.29.0 | `ScatterND`, add | 325,000 x 64 into 10,242 | 1 | 0 of 20 | 0 | 61 |
+| 1.29.0 | `ScatterND`, add | 325,000 x 64 into 10,242 | 2 | 20 of 20 | 5.0 | 61 |
+| 1.29.0 | `ScatterND`, add | 325,000 x 64 into 10,242 | 4 | 20 of 20 | 34 | 61 |
+| 1.32.0 | `ScatterND`, add | 325,000 x 64 into 10,242 | 2 | 20 of 20 | 9.9 | 61 |
+| 1.32.0 | `ScatterND`, add | 325,000 x 64 into 10,242 | 4 | 20 of 20 | 29 | 61 |
+| 1.29.0 | `ScatterND`, add | 10,000 x 64 into 1,000 | 4 | 17 of 50 | 3.0 | 27 |
+| 1.29.0 | `ScatterND`, add | 1,000 x 64 into 100 | 4 | 0 of 50 | 0 | 22 |
+| 1.29.0 | `ScatterND`, mul | 100,000 x 64 into 1,000 | 4 | 50 of 50 | 0.11 | 1.1 |
+| 1.29.0 | `ScatterND`, max | 100,000 x 64 into 1,000 | 4 | 31 of 50 | 0.23 | 1.5 |
+| 1.29.0 | `ScatterElements`, add, mul, max | 100,000 x 64 into 1,000 | 4 | 0 of 50 each | 0 | |
+
+- With one thread the result agrees with NumPy in 64 bits to the rounding of 32 bits.
+- Wrong sums were always too small, as if terms were lost when two threads add into one row. That is a reading of the
+  figures; the code of ONNX Runtime was not examined, and nothing was reported to the project.
+- On a larger node of the same kind (W = 512, 1.29.0) the option `use_deterministic_compute` did not change it.
+- `min` was not tested in a way that says anything. Other execution providers and versions were not tested.
+- In GraphCast, `ScatterElements` in place of the 18 nodes gives, with 4 threads, the bits of the original with one thread.
+
+The references in this repository (`dyne_export.common`, `dyne_export.reference`) use one thread and are not affected.

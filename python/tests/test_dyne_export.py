@@ -317,6 +317,13 @@ class Pairs(unittest.TestCase):
         self.assertEqual(json.loads(line), {'inputs': [{'name': 'x', 'elements': 4, 'whole': False}, {'name': 'w', 'elements': 1, 'whole': True}],
                                             'outputs': [{'name': 'y', 'elements': 3, 'whole': False}]})
         np.testing.assert_array_equal(np.frombuffer(answers, '<f8'), [4, 6, 7, 0.5, 0, 1])
+        # with a folder to keep the answers in, a second start computes nothing and answers the same
+        with tempfile.TemporaryDirectory() as keep:
+            first = code.replace('])])', f"])], {keep!r})")
+            second = first.replace('np.append(v[0].sum(0), v[1])', '1 // 0')
+            for c in (first, second):
+                again = subprocess.run([sys.executable, '-c', c], input=samples.tobytes(), capture_output=True, check=True, env=env).stdout
+                self.assertEqual(again, out)
 
 
 if __name__ == '__main__':

@@ -3307,6 +3307,9 @@ impl PartitionPlan {
                 None
             } else {
                 let place = "interfaces[].exchange.if_reversed";
+                if text_of(rev, place, "direction")? != "both" {
+                    return Err(bad("interfaces[].exchange.if_reversed.direction", "it is \"both\": the exchange of a flow that can run either way"));
+                }
                 Some(Prepared { units_a_to_b: ranges_of(rev, place, "units_a_to_b")?, units_b_to_a: ranges_of(rev, place, "units_b_to_a")?, bytes_a_to_b: num(rev, place, "bytes_a_to_b")?, bytes_b_to_a: num(rev, place, "bytes_b_to_a")? })
             };
             let (fwd, bwd) = (get(i, "interfaces[]", "forward_bytes")?, get(i, "interfaces[]", "backward_bytes")?);

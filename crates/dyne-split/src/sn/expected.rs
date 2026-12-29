@@ -24,7 +24,7 @@ use crate::sn::{inherit, stability, Converted};
 /// or from coefficients the measure with what it was reached with (the training data are not in the directory).
 pub const TAKEN_OVER: [&str; 8] = [
     "parts[].device and parts[].units",
-    "guarantees.equivalence: metric, value, threshold, data_sha256, seed, batch and steps of a conversion judged by a measure",
+    "guarantees.equivalence: metric, value, threshold, data_sha256, seed, batch, steps and the values of groups (the measure of every output) of a conversion judged by a measure",
     "guarantees.stability: that an unverified result was allowed",
     "guarantees.stability.method: which of the checks was asked for (each is made again)",
     "structure_native.matching",
