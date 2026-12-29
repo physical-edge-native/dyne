@@ -109,6 +109,9 @@ pub struct Delivery {
     pub interface: usize,
     pub from: usize,
     pub to: usize,
+    /// The values in one message, counted where it is made up (0 before the first): border values, fluxes, or the 19
+    /// populations of every border cell.
+    pub values: u64,
     pub sent: u64,
     /// Arrived at a later step than they were sent for.
     pub late: u64,
@@ -397,20 +400,22 @@ fn run_values_realtime<'m, M: crate::exec::VertexModel + 'm>(
     let mut deliveries: Vec<Delivery> = table
         .flows
         .iter()
-        .map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 })
+        .map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, values: 0, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 })
         .collect();
     let mut stale_run = vec![0u64; table.flows.len()];
     let mut states = Vec::with_capacity(steps as usize);
     for step in 0..steps {
         for (i, f) in table.flows.iter().enumerate() {
             let (channel, d) = (&mut channels[i], &mut deliveries[i]);
+            let payload: Vec<f64> = f.units.iter().map(|&u| cur[u]).collect();
             d.sent += 1;
+            d.values = payload.len() as u64;
             match (options.arrival)(i, step) {
                 None => d.lost += 1,
                 Some(a) if a < step => return Err(SplitError::bad_input("arrival", format!("a message sent for step {step} cannot arrive at step {a}"))),
                 Some(a) => {
                     d.late += u64::from(a > step);
-                    channel.pending.push((a, step, f.units.iter().map(|&u| cur[u]).collect()));
+                    channel.pending.push((a, step, payload));
                 }
             }
             channel.deliver(step);
@@ -481,12 +486,13 @@ fn realtime_started(
     let mut deliveries: Vec<Delivery> = table
         .flows
         .iter()
-        .map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 })
+        .map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, values: 0, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 })
         .collect();
     let mut stale_run = vec![0u64; table.flows.len()];
     let flow_of = |from: usize, to: usize| table.flows.iter().position(|f| f.from == from && f.to == to);
     let send = |i: usize, step: u64, payload: Vec<f64>, channels: &mut Vec<Channel>, deliveries: &mut Vec<Delivery>| -> Result<(), SplitError> {
         deliveries[i].sent += 1;
+        deliveries[i].values = payload.len() as u64;
         match (options.arrival)(i, step) {
             None => deliveries[i].lost += 1,
             Some(a) if a < step => return Err(SplitError::bad_input("arrival", format!("a message sent for step {step} cannot arrive at step {a}"))),
@@ -941,7 +947,7 @@ pub fn run_model_realtime<M: crate::exec::VertexModel>(problem: &crate::Problem,
             return Err(SplitError::plan_invalid("REQ-EXC-2", "interfaces", format!("unit {v} of part {} reads unit {u} of part {}, which no exchange sends", table.part[v], table.part[*u])));
         }
     }
-    let mut deliveries: Vec<Delivery> = table.flows.iter().map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 }).collect();
+    let mut deliveries: Vec<Delivery> = table.flows.iter().map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, values: 0, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 }).collect();
     let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
     let mut stale_run = vec![0u64; table.flows.len()];
     let (mut split, mut single) = (start.clone(), start);
@@ -952,12 +958,14 @@ pub fn run_model_realtime<M: crate::exec::VertexModel>(problem: &crate::Problem,
             let period = f.period_steps.max(1);
             if step % period == f.phase_steps {
                 deliveries[i].sent += 1;
+                let payload: Vec<f64> = f.units.iter().map(|&u| model.value(u, &split[u])).collect();
+                deliveries[i].values = payload.len() as u64;
                 match (options.arrival)(i, step) {
                     None => deliveries[i].lost += 1,
                     Some(at) if at < step => return Err(SplitError::bad_input("arrival", format!("a message sent for step {step} cannot arrive at step {at}"))),
                     Some(at) => {
                         deliveries[i].late += u64::from(at > step);
-                        channels[i].pending.push((at, step, f.units.iter().map(|&u| model.value(u, &split[u])).collect()));
+                        channels[i].pending.push((at, step, payload));
                     }
                 }
             }
@@ -1233,7 +1241,7 @@ fn run_graph(
     let mut deliveries: Vec<Delivery> = table
         .flows
         .iter()
-        .map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 })
+        .map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, values: 0, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 })
         .collect();
     let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
     let mut stale_run = vec![0u64; table.flows.len()];
@@ -1250,6 +1258,8 @@ fn run_graph(
             let period = f.period_steps.max(1);
             if step % period == f.phase_steps {
                 deliveries[i].sent += 1;
+                let payload: Vec<f64> = f.units.iter().map(|&u| values[u]).collect();
+                deliveries[i].values = payload.len() as u64;
                 measured[i].exchanges += 1;
                 measured[i].bytes += measured[i].bytes_per_exchange;
                 match arrival(i, step) {
@@ -1257,7 +1267,7 @@ fn run_graph(
                     Some(at) if at < step => return Err(SplitError::bad_input("arrival", format!("a message sent for step {step} cannot arrive at step {at}"))),
                     Some(at) => {
                         deliveries[i].late += u64::from(at > step);
-                        channels[i].pending.push((at, step, f.units.iter().map(|&u| values[u]).collect()));
+                        channels[i].pending.push((at, step, payload));
                     }
                 }
             }

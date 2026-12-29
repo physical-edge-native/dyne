@@ -2433,6 +2433,14 @@ fn lateness(plan: &PartitionPlan, table: &crate::exec::ExchangeTable, ways: &Way
     Ok(times.collect::<Result<Vec<_>, _>>()?.into_iter().unzip())
 }
 
+/// What the realtime run of a problem sent: `(interface, from part, to part, bytes of one message, messages)`. The
+/// values are the run's own count, never the plan's bytes, so that comparing the two says something (REQ-EXC-2). A
+/// value takes 4 bytes where both parts compute in f32, else 8; a module's messages hold 64-bit numbers.
+fn messages_sent(plan: &PartitionPlan, deliveries: &[crate::realtime_run::Delivery]) -> Vec<(usize, usize, usize, u64, u64)> {
+    let single = |p: usize| plan.parts[p].target.1 == "f32" && plan.parts[p].module.is_none();
+    deliveries.iter().map(|d| (d.interface, d.from, d.to, d.values * if single(d.from) && single(d.to) { 4 } else { 8 }, d.sent)).collect()
+}
+
 /// The lines about the messages of a realtime run.
 fn deliveries_text(deliveries: &[crate::realtime_run::Delivery], delay: &[Rational], compute: &[Rational]) -> String {
     let mut text = String::new();
@@ -2620,15 +2628,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         run.tolerance,
         yes(run.within)
     );
-    // every delivery is one direction of an interface: its bytes are the plan's
-    let measured = run
-        .deliveries
-        .iter()
-        .filter_map(|d| {
-            let i = plan.interfaces.iter().find(|i| i.id == d.interface)?;
-            Some((d.interface, d.from, d.to, if d.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a }, d.sent))
-        })
-        .collect();
+    let measured = messages_sent(plan, &run.deliveries);
     Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), text, ..RunReport::default() }))
 }
 
@@ -2678,14 +2678,7 @@ fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, de
         options.tolerance,
         yes(run.within)
     );
-    let measured = run
-        .deliveries
-        .iter()
-        .filter_map(|d| {
-            let i = plan.interfaces.iter().find(|i| i.id == d.interface)?;
-            Some((d.interface, d.from, d.to, if d.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a }, d.sent))
-        })
-        .collect();
+    let measured = messages_sent(plan, &run.deliveries);
     let solve = SolveStats {
         converged: run.converged,
         tolerance,
