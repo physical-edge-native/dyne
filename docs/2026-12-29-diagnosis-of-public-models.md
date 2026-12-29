@@ -19,7 +19,7 @@ sample.
 | model | original run by | real inputs | samples; measured at | places | parts | seed | runs |
 |---|---|---|---|---|---:|---:|---:|
 | Depth Anything 3 small, one view of 224 x 224 | ONNX Runtime 1.29.0, 32 bits | random crops of 7 photographs, most of them sample pictures of scikit-image | 64; 0 | 256 patches in a grid | 4 | 0 | 577 |
-| GraphCast, 1 degree, 13 levels | ONNX Runtime 1.29.0, 32 bits, `ScatterElements` in place of `ScatterND` (see Limits) | ERA5 states of January 2022 (the published examples) | 6; 0 | 10,242 mesh vertices, joined by the edges of the finest mesh; a grid point is with its nearest vertex | 4 | 0 | 201 |
+| GraphCast, 1 degree, 13 levels | ONNX Runtime 1.29.0, 32 bits, `ScatterElements` in place of `ScatterND` (see Limits) | ERA5 states of January 2022 (the published examples) | 6; 0 | 10,242 mesh vertices, joined by the edges of the finest mesh, 40 of them changed; a grid point is with its nearest vertex | 4 | 0 | 201 |
 | SmolVLA (`lerobot/smolvla_base`, `5e8d12a6`), one denoising step | PyTorch 2.12.1, 32 bits | an SO-100 arm: `lerobot/svla_so101_pickplace` (Apache-2.0, `f641879e`), 8 of 11,939 frames | 8; 0 and 3 | 6 joints in a row | 6 | 0 | 393 each |
 | pi0 (`lerobot/pi0_base`, `6e245399`), one denoising step | PyTorch 2.12.1, 32 bits, weights mapped from the file | the same frames | 8; 0 and 3 | 6 joints in a row | 6 | 0 | 393 each |
 
@@ -57,7 +57,7 @@ values), which is not in the shares.
 ## 2. Responses to far inputs
 
 "Far" is what is outside the part and more than one step from it. The count of singular values cannot be larger than the
-number of directions or of far inputs.
+number of directions or of far inputs. "At least": the count is near the number of directions tried, so more may be needed.
 
 | model | sample | columns | part | far inputs | share of its response | for 90 % | 95 % | 99 % |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
@@ -65,10 +65,10 @@ number of directions or of far inputs.
 | Depth Anything 3 small | 0 | 64 random directions | 1 | 103488 | 42.9 % | 1 | 1 | 2 |
 | Depth Anything 3 small | 0 | 64 random directions | 2 | 103488 | 50.3 % | 1 | 1 | 1 |
 | Depth Anything 3 small | 0 | 64 random directions | 3 | 103488 | 81.0 % | 1 | 1 | 1 |
-| GraphCast | 0 | 32 random directions | 0 | 8568975 | 0.8 % | 25 | 28 | 32 |
-| GraphCast | 0 | 32 random directions | 1 | 8634123 | 1.0 % | 24 | 28 | 32 |
-| GraphCast | 0 | 32 random directions | 2 | 8652972 | 1.0 % | 25 | 29 | 32 |
-| GraphCast | 0 | 32 random directions | 3 | 8608137 | 1.0 % | 22 | 27 | 31 |
+| GraphCast | 0 | 32 random directions | 0 | 8568975 | 0.8 % | at least 25 | at least 28 | at least 32 |
+| GraphCast | 0 | 32 random directions | 1 | 8634123 | 1.0 % | at least 24 | at least 28 | at least 32 |
+| GraphCast | 0 | 32 random directions | 2 | 8652972 | 1.0 % | at least 25 | at least 29 | at least 32 |
+| GraphCast | 0 | 32 random directions | 3 | 8608137 | 1.0 % | at least 22 | at least 27 | at least 31 |
 | SmolVLA | 0 | every input | 0 | 204 | 3.4 % | 3 | 4 | 18 |
 | SmolVLA | 0 | every input | 1 | 153 | 25.1 % | 1 | 1 | 3 |
 | SmolVLA | 0 | every input | 2 | 153 | 18.4 % | 1 | 1 | 2 |
