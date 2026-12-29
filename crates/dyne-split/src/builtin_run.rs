@@ -113,6 +113,13 @@ impl Arithmetic {
             Arithmetic::F32 => "f32",
         }
     }
+    /// Bytes of one value sent between two parts that both compute in this format.
+    pub const fn value_bytes(self) -> u64 {
+        match self {
+            Arithmetic::F64 => 8,
+            Arithmetic::F32 => 4,
+        }
+    }
     /// `x` as the nearest value of the format.
     #[inline]
     pub fn round(self, x: f64) -> f64 {
@@ -190,6 +197,10 @@ impl Arithmetic {
 /// How a flux-form run computes: the flux of a face, and a unit's step from its faces' fluxes. `first`: the first
 /// step of the run (a leapfrog scheme takes half its coefficient there).
 pub(crate) trait FluxRule {
+    /// Bytes of one value or flux sent between two parts.
+    fn value_bytes(&self) -> u64 {
+        8
+    }
     /// The initial value `x` as unit `v` holds it.
     fn start(&self, v: usize, x: f64) -> f64;
     /// The flux of the face above `lo` along `axis`, to `hi`.
@@ -215,6 +226,9 @@ impl FloatRule<'_> {
 }
 
 impl FluxRule for FloatRule<'_> {
+    fn value_bytes(&self) -> u64 {
+        self.arithmetic.value_bytes()
+    }
     fn start(&self, _v: usize, x: f64) -> f64 {
         self.arithmetic.round(x)
     }
@@ -759,7 +773,7 @@ fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInst
         let is_value_flow = cuts.iter().any(|c| c.value_flow == i);
         let values = if fluxes > 0 { fluxes } else if is_value_flow { f.units.len() as u64 } else { 0 };
         measured[i].values_per_exchange = values;
-        measured[i].bytes_per_exchange = 8 * values;
+        measured[i].bytes_per_exchange = rule.value_bytes() * values;
     }
     let own = |x: &[f64]| -> Vec<f64> { x.iter().enumerate().map(|(v, &x)| rule.start(v, x)).collect() };
     let mut cur: Vec<f64> = own(initial);
@@ -905,7 +919,7 @@ fn run_lbm(arithmetic: Arithmetic, inst: &ProblemInstance, grid: &Grid<'_>, star
     let mut measured = empty_measured(table);
     for (i, fl) in table.flows.iter().enumerate() {
         measured[i].values_per_exchange = (fl.units.len() * Q) as u64;
-        measured[i].bytes_per_exchange = (fl.units.len() * Q * 8) as u64;
+        measured[i].bytes_per_exchange = (fl.units.len() * Q) as u64 * arithmetic.value_bytes();
     }
     let collide = |pop: &[f64; Q]| arithmetic.collide(pop, omega);
     let mut states = Vec::with_capacity(steps as usize);
