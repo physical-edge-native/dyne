@@ -3386,7 +3386,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("a command is missing: {}; {HELP}", COMMANDS.join(", ")));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range", "--sample", "--probes", "--directions", "--run-with"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range", "--sample", "--probes", "--directions", "--division", "--run-with"];
     let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--global-replica", "--skip-verify"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
@@ -3674,7 +3674,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
         }
         "sn-diagnose" => {
-            allowed(&["-o", "--output", "--devices", "--nodes", "--places-file", "--places", "--elements-file", "--neighbors", "--division", "--data", "--seed", "--sample", "--halo", "--probes", "--directions", "--run-with"])?;
+            allowed(&["-o", "--output", "--devices", "--nodes", "--places-file", "--places", "--elements-file", "--neighbors", "--division", "--data", "--seed", "--sample", "--halo", "--probes", "--directions", "--division", "--run-with"])?;
             let devices = devices_of(option("--devices"), option("--nodes"))?;
             crate::sn::diagnose::command(&one("model")?, &|name| option(name).map(str::to_string), &devices)
         }

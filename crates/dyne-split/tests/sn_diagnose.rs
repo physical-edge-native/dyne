@@ -221,7 +221,8 @@ fn a_division_can_be_given_and_the_places_of_every_part_are_listed() {
     all.sort_unstable();
     assert_eq!((all, matched.get("division").unwrap().as_str()), ((0..NX * NY).collect(), Some("matched")));
     // refused: unequal blocks, not a part for every device, a place left out
-    let base = ["sn-diagnose", s(&dir.join("m.onnx")), "--places", "9x5", "--devices", "3", "--data", s(&dir.join("data.txt")), "--division"];
+    let (file_of_model, data) = (dir.join("m.onnx"), dir.join("data.txt"));
+    let base = ["sn-diagnose", s(&file_of_model), "--places", "9x5", "--devices", "3", "--data", s(&data), "--division"];
     let refused = |division: &str| main(&[&base[..], &[division]].concat()).unwrap_err().message;
     assert!(refused("2x1").contains("equal blocks"));
     assert!(refused("1x5").contains("5 parts for 3 devices"));

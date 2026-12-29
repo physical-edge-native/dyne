@@ -413,7 +413,7 @@ fn needed(values: &[f64], share: f64) -> usize {
 
 /// Measures the model at one of `samples` ([module description](self)). `E_BAD_INPUT` for samples or a domain that do
 /// not fit the model.
-pub fn diagnose(model: &mut dyn Evaluate, domain: &Domain, samples: &[Vec<f64>], settings: &Settings) -> SplitResult<Diagnosis> {
+pub fn diagnose(model: &mut dyn Evaluate, domain: &Domain, mut samples: Vec<Vec<f64>>, settings: &Settings) -> SplitResult<Diagnosis> {
     let (inputs, outputs) = (model.inputs().to_vec(), model.outputs().to_vec());
     let (n_in, n_out): (usize, usize) = (inputs.iter().map(|p| p.elements).sum(), outputs.iter().map(|p| p.elements).sum());
     let places = domain.graph.len();
@@ -426,7 +426,9 @@ pub fn diagnose(model: &mut dyn Evaluate, domain: &Domain, samples: &[Vec<f64>],
     if settings.probes == 0 || settings.directions == 0 {
         return Err(SplitError::bad_input("--probes, --directions", "at least 1"));
     }
-    let deviation = deviations(&inputs, samples);
+    let deviation = deviations(&inputs, &samples);
+    let sample = samples.swap_remove(settings.sample);
+    drop(samples);
     // per input number the size of its change; 0: it is left as it is
     let size: Vec<f64> = inputs.iter().zip(&deviation).flat_map(|(p, d)| core::iter::repeat_n(if p.whole { 0.0 } else { CHANGE * d }, p.elements)).collect();
     let mut of_place: Vec<Vec<usize>> = vec![Vec::new(); places];
@@ -437,7 +439,7 @@ pub fn diagnose(model: &mut dyn Evaluate, domain: &Domain, samples: &[Vec<f64>],
             None => free.push(e),
         }
     }
-    let x = &samples[settings.sample];
+    let x = &sample;
     let y = model.run(core::slice::from_ref(x))?.pop().ok_or_else(|| SplitError::bad_input("model", "the original gave nothing"))?;
     if y.len() != n_out {
         return Err(SplitError::bad_input("model", format!("{} outputs where {n_out} are declared", y.len())));
@@ -517,10 +519,11 @@ pub fn diagnose(model: &mut dyn Evaluate, domain: &Domain, samples: &[Vec<f64>],
     let mut all: Vec<usize> = of_place.iter().flatten().copied().collect();
     all.sort_unstable();
     let every_input = all.len() <= (parts + 1) * settings.directions;
-    let mut columns: Vec<Vec<Vec<f64>>> = vec![Vec::new(); parts];
+    let mut singular: Vec<Vec<f64>> = vec![Vec::new(); parts];
     // the sum of squares of a part's responses to all inputs with a place
     let mut to_all = vec![0.0; parts];
     if every_input {
+        let mut columns: Vec<Vec<Vec<f64>>> = vec![Vec::new(); parts];
         let is_far: Vec<std::collections::BTreeSet<usize>> = far.iter().map(|l| l.iter().copied().collect()).collect();
         diff.each(all.len(), &|k| vec![(all[k], size[all[k]])], &mut |k, dy| {
             for q in 0..parts {
@@ -531,6 +534,7 @@ pub fn diagnose(model: &mut dyn Evaluate, domain: &Domain, samples: &[Vec<f64>],
                 }
             }
         })?;
+        singular = columns.iter().map(|c| singular_values(c)).collect();
     } else {
         let scale = 1.0 / (CHANGE * (settings.directions as f64).sqrt());
         diff.each(settings.directions, &|k| at_random(&all, &mut stream(settings.seed, 3, k as u64)), &mut |_, dy| {
@@ -539,14 +543,17 @@ pub fn diagnose(model: &mut dyn Evaluate, domain: &Domain, samples: &[Vec<f64>],
             }
         })?;
         for q in (0..parts).filter(|&q| !far[q].is_empty()) {
+            let mut columns: Vec<Vec<f64>> = Vec::with_capacity(settings.directions);
             diff.each(settings.directions, &|k| at_random(&far[q], &mut stream(settings.seed, 4 + q as u64, k as u64)), &mut |_, dy| {
-                columns[q].push(own_outputs[q].iter().map(|&e| dy[e] * scale).collect());
+                columns.push(own_outputs[q].iter().map(|&e| dy[e] * scale).collect());
             })?;
+            // (a part's columns are given back before the next part's: a large model leaves little memory)
+            singular[q] = singular_values(&columns);
         }
     }
     let responses = (0..parts)
         .map(|q| {
-            let singular = singular_values(&columns[q]);
+            let singular = std::mem::take(&mut singular[q]);
             let energy: f64 = singular.iter().map(|v| v * v).sum();
             FarResponse {
                 part: q,
@@ -728,7 +735,8 @@ pub fn command(model: &Path, option: &dyn Fn(&str) -> Option<String>, devices: &
     let graph = places.graph(&split.neighbors)?;
     let (part_of_place, device_of_part) = crate::sn::divided(&places, devices, &split)?;
     let domain = Domain { graph, place_of_input: elements.inputs, place_of_output: elements.outputs, part_of_place };
-    let d = diagnose(original.as_mut(), &domain, &samples, &settings)?;
+    let count = samples.len();
+    let d = diagnose(original.as_mut(), &domain, samples, &settings)?;
     let mut file = std::fs::File::open(model).map_err(|e| SplitError::io(model, &e))?;
     let mut hash = crate::sha256::Sha256::new();
     let mut piece = vec![0u8; 1 << 20];
@@ -744,7 +752,7 @@ pub fn command(model: &Path, option: &dyn Fn(&str) -> Option<String>, devices: &
         ("model_sha256", J::Str(hash.finish_hex())),
         ("run_with", option("--run-with").map_or(J::Str("dyne".to_string()), |_| J::Str("another_program".to_string()))),
         ("data_sha256", J::Str(data_sha256)),
-        ("samples", n(samples.len())),
+        ("samples", n(count)),
         ("sample", n(settings.sample)),
         ("seed", J::Num(u128::from(settings.seed))),
         ("change_in_standard_deviations", J::Str(format!("{CHANGE:?}"))),

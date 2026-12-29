@@ -250,7 +250,8 @@ impl<'a> Rewriter<'a> {
     fn attention(&self, out: usize) -> SplitResult<Option<Attention>> {
         let Op::MatMul { a, .. } = &self.g.nodes[out].op else { return Ok(None) };
         let Kind::Node(softmax) = self.g.values[*a].kind else { return Ok(None) };
-        let Op::Softmax { x, .. } = &self.g.nodes[softmax].op else { return Ok(None) };
+        // (a tensor put together here has no number among the original's nodes)
+        let Some(Op::Softmax { x, .. }) = self.g.nodes.get(softmax).map(|n| &n.op) else { return Ok(None) };
         let (mut at, mut chain) = (*x, Vec::new());
         let score = loop {
             let Kind::Node(k) = self.g.values[at].kind else { return Ok(None) };
