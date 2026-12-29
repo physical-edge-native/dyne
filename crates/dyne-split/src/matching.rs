@@ -1654,25 +1654,7 @@ impl<'a> Ctx<'a> {
                 StepTime::Sum(core::mem::take(&mut sums[d]))
             });
         }
-        // how far each used device's compute is from its share by speed: |C_d - s_d C| / (s_d C), with
-        // s_d C = f_d * total / speed
-        let speed: u128 = self.used.iter().map(|&d| s.devices[d].flops.max(1) as u128).sum();
-        let total: u128 = self.used.iter().map(|&d| comp[d]).sum();
-        let (mut deviation, mut excess) = (0u128, 0u128);
-        let mut rels: Vec<u128> = Vec::with_capacity(self.used.len());
-        for &d in &self.used {
-            let share = s.devices[d].flops.max(1) as u128 * total;
-            let dev = comp[d].saturating_mul(speed).abs_diff(share);
-            let rel = dev.saturating_mul(1_000_000_000) / share.max(1);
-            deviation = deviation.max(rel);
-            rels.push(rel);
-            if let Some((num, den)) = self.balance {
-                // outside the tolerance: dev / share > num / den
-                if mul_wide(dev, den) > mul_wide(share, num) {
-                    excess = excess.max(rel.max(1));
-                }
-            }
-        }
+        let (excess, deviations, deviation) = self.balance_of(&comp);
         let mut distance = 0u128;
         if let Some(dist) = &self.block_dist {
             for (b, &d) in dev_of_block.iter().enumerate() {
@@ -1703,12 +1685,6 @@ impl<'a> Ctx<'a> {
                 weighted = if self.realtime { e_cut.saturating_add(wp) } else { t.saturating_add(mul_wide(wp, AS_PER_S).0 << 64 | mul_wide(wp, AS_PER_S).1 >> 64) };
             }
         }
-        let deviations = if excess > 0 {
-            rels.sort_unstable_by(|a, b| b.cmp(a));
-            rels
-        } else {
-            Vec::new()
-        };
         Ok(Eval {
             objective: Objective { excess, deviations, weighted, e_cut, t_exact, t_as: t, cut_strength_bytes: cut_sb, bytes, deviation, distance, rounds },
             memory: mem,
@@ -1716,6 +1692,55 @@ impl<'a> Ctx<'a> {
             transfer_as: transfer,
             latency_as: latency,
         })
+    }
+
+    /// How far each used device's compute (`comp`, per device) is from its share by speed, `|C_d - s_d C| / (s_d C)` with
+    /// `s_d C = f_d * total / speed`: [`Objective::excess`], [`Objective::deviations`] and [`Objective::deviation`].
+    fn balance_of(&self, comp: &[u128]) -> (u128, Vec<u128>, u128) {
+        let s = self.supply;
+        let speed: u128 = self.used.iter().map(|&d| s.devices[d].flops.max(1) as u128).sum();
+        let total: u128 = self.used.iter().map(|&d| comp[d]).sum();
+        let (mut deviation, mut excess) = (0u128, 0u128);
+        let mut rels: Vec<u128> = Vec::with_capacity(self.used.len());
+        for &d in &self.used {
+            let share = s.devices[d].flops.max(1) as u128 * total;
+            let dev = comp[d].saturating_mul(speed).abs_diff(share);
+            let rel = dev.saturating_mul(1_000_000_000) / share.max(1);
+            deviation = deviation.max(rel);
+            rels.push(rel);
+            if let Some((num, den)) = self.balance {
+                // outside the tolerance: dev / share > num / den
+                if mul_wide(dev, den) > mul_wide(share, num) {
+                    excess = excess.max(rel.max(1));
+                }
+            }
+        }
+        if excess > 0 {
+            rels.sort_unstable_by(|a, b| b.cmp(a));
+        } else {
+            rels.clear();
+        }
+        (excess, rels, deviation)
+    }
+
+    /// Whether the assignment is worse than one with the objective `best` by its compute alone, whatever it
+    /// communicates: by the balance, which is compared first, or, in exact mode without a weight on energy, by the
+    /// time the slowest device computes, which the step time is not below. `false` says nothing.
+    fn worse_by_compute(&self, dev_of_block: &[usize], best: &Objective) -> bool {
+        let mut comp = vec![0u128; self.supply.devices.len()];
+        for (b, &d) in dev_of_block.iter().enumerate() {
+            comp[d] = comp[d].saturating_add(self.block_compute[b]);
+        }
+        let (excess, deviations, _) = self.balance_of(&comp);
+        match (excess, &deviations).cmp(&(best.excess, &best.deviations)) {
+            core::cmp::Ordering::Less => false,
+            core::cmp::Ordering::Greater => true,
+            core::cmp::Ordering::Equal => {
+                // `t_as` is a sum of figures each rounded down by less than one: the compute, and one per network
+                let above = best.t_as.saturating_add(self.supply.networks.len() as u128 + 2);
+                !self.realtime && self.energy_weight == 0 && self.used.iter().any(|&d| comp[d].checked_mul(AS_PER_S).is_some_and(|x| x / (self.interval_lcm as u128 * self.supply.devices[d].flops.max(1) as u128) > above))
+            }
+        }
     }
 
     fn key(&self, dev_of_block: &[usize]) -> Option<Objective> {
@@ -2093,6 +2118,11 @@ fn best_runs(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]) -> Opt
     let consider = |cuts: &[usize], best: &mut Option<(Vec<usize>, Objective)>| {
         let mut a = runs_assign(order, devs, cuts);
         ctx.repair(&mut a);
+        // most cuts are far from balanced: they are not evaluated once a better one is known. (What an evaluation
+        // leaves behind, the reason of a split that breaks a rule, is asked for only when no split keeps them.)
+        if best.as_ref().is_some_and(|(_, o)| ctx.worse_by_compute(&a, o)) {
+            return;
+        }
         if let Some(o) = ctx.key(&a) {
             if best.as_ref().is_none_or(|(ba, bo)| better(ctx, &o, &a, bo, ba)) {
                 *best = Some((a, o));
@@ -2105,6 +2135,17 @@ fn best_runs(ctx: &Ctx, order: &[usize], devs: &[usize], weight: &[u128]) -> Opt
         let memo_key = (order.to_vec(), devs.to_vec());
         if let Some(found) = ctx.runs_memo.borrow().get(&memo_key) {
             return found.clone();
+        }
+        // The cuts by the shares first, so that there is a good split to compare the others with. The result is the
+        // same: it is the best of all cuts, and two different splits never compare equal. (Evaluated without a note of
+        // a rule it breaks: the note is of the first cut in order that breaks it.)
+        let mut near = runs_assign(order, devs, &proportional_cuts(ctx, order, devs, weight));
+        ctx.repair(&mut near);
+        // (where a unit fits no device at all, every cut is looked at, for the reason it leaves behind)
+        if (0..n).all(|b| ctx.allowed(b, near[b])) {
+            if let Ok(e) = ctx.eval_why(&near) {
+                best = Some((near, e.objective));
+            }
         }
         let mut cuts: Vec<usize> = (1..k).collect();
         loop {
@@ -4871,4 +4912,76 @@ pub fn candidates(demand: &Demand, supply: &Supply, settings: &Settings) -> Resu
     let ctx = context(demand, supply, settings, all, false)?;
     let cands = search(&ctx, settings)?;
     Ok(cands.into_iter().map(|c| (c.label, c.objective, ctx.block_of.iter().map(|&b| c.assign[b]).collect())).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path of units of unequal compute, some computed half as often, coupled with strengths that differ.
+    fn path(n: usize) -> Demand {
+        let units = (0..n).map(|u| DemandUnit { field: 0, compute: 1_000 + (u as u64 * 7_919) % 4_001, memory: 16, rate_hz: ratio(if u % 5 == 0 { 500 } else { 1000 }, 1), pin: None, group: None, sensor: None, zone: None, pos: None }).collect();
+        let field = DemandField { id: 0, name: "u".to_string(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None, flux_form: false };
+        let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false, units, edges: Default::default(), fields: vec![field] };
+        for u in 0..n - 1 {
+            let strength = ratio(1, 2 + (u as u128 * 5) % 7);
+            for (src, dst) in [(u, u + 1), (u + 1, u)] {
+                d.edges.push(DemandEdge { src, dst, kind: Kind::Info, bytes: 4 + (u as u64 * 13) % 90, strength, base: None, factor: None, raw: false, timescale_s: crate::coupling::Timescale::Seconds(ratio(1, 1)), span: 1 });
+            }
+        }
+        d.edges.sort();
+        d
+    }
+
+    /// Cuts that lose by their compute alone are not evaluated: the best cut is the one that evaluating all of them
+    /// gives, and nothing is called worse that is not.
+    #[test]
+    fn the_cuts_that_are_not_evaluated_are_not_the_best() {
+        let (mut skipped, mut slowest) = (0, 0);
+        for flops in [&[400_000_000u64, 400_000_000][..], &[400_000_000, 120_000_000], &[600_000_000, 300_000_000, 210_000_000]] {
+            for (mode, parts, energy) in [(Mode::Exact, Parts::All, false), (Mode::Exact, Parts::Auto, false), (Mode::Realtime, Parts::All, false), (Mode::Realtime, Parts::Auto, false), (Mode::Exact, Parts::Auto, true)] {
+                let (n, k) = (23, flops.len());
+                let demand = path(n);
+                let mut supply = Supply::uniform(k, 1, 1 << 20, 10_000_000, 1_000);
+                supply.devices.iter_mut().zip(flops).for_each(|(d, &f)| d.flops = f);
+                let settings = Settings { mode, parts, energy_weight: if energy { ratio(1, 1000) } else { Ratio::ZERO }, ..Settings::default() };
+                let ctx = context(&demand, &supply, &settings, (0..k).collect(), false).unwrap();
+                assert!(ctx.interval_lcm > 1);
+                let blocks = ctx.blocks.len();
+                for order in [(0..blocks).collect::<Vec<_>>(), (0..blocks).map(|i| i * 7 % blocks).collect()] {
+                    let devs: Vec<usize> = (0..k).rev().collect();
+                    let mut all: Vec<(Vec<usize>, Objective)> = Vec::new();
+                    for a in 1..blocks {
+                        for b in if k == 2 { blocks..blocks + 1 } else { a + 1..blocks } {
+                            let cuts = [a, b];
+                            let assign = runs_assign(&order, &devs, &cuts[..k - 1]);
+                            all.extend(ctx.key(&assign).map(|o| (assign, o)));
+                        }
+                    }
+                    let mut best = all[0].clone();
+                    for (a, o) in &all[1..] {
+                        if better(&ctx, o, a, &best.1, &best.0) {
+                            best = (a.clone(), o.clone());
+                        }
+                    }
+                    // from good and from bad shares
+                    for weight in [vec![1u128; k], (0..k).map(|d| 1 + 1000 * d as u128).collect()] {
+                        ctx.runs_memo.borrow_mut().clear();
+                        assert_eq!(best_runs(&ctx, &order, &devs, &weight), Some(best.clone()), "{flops:?} {mode:?} {parts:?} {energy}");
+                    }
+                    for (_, other) in all.iter().step_by(5) {
+                        for (a, o) in &all {
+                            if ctx.worse_by_compute(a, other) {
+                                assert!(o > other, "{flops:?} {mode:?} {parts:?} {energy}");
+                                skipped += 1;
+                                slowest += usize::from((o.excess, &o.deviations) == (other.excess, &other.deviations));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // both reasons to skip were met
+        assert!(skipped > slowest && slowest > 0, "{skipped} {slowest}");
+    }
 }
