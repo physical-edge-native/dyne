@@ -906,13 +906,13 @@ fn late_text(stats: &RunStats) -> String {
     late.map(|l| std::format!("part {} on {}, plan from step {}: {} steps not computed, {} steps on an older value\n", l.part, l.device, l.plan_from_step, l.not_computed, l.on_older_values)).collect()
 }
 
-/// How the lines about the comparison with one device begin.
-const EQUAL_LINE: &str = "equal to one device bit for bit: ";
+/// How the line about the comparison of a realtime run with one device begins.
 const NEAR_LINE: &str = "relative L2 difference ";
 
 /// Whether the text of a run under self-healing says that it is not the run on one device.
 pub(crate) fn differs_from_one_device(text: &str) -> bool {
-    text.lines().any(|l| (l.starts_with(EQUAL_LINE) || l.starts_with(NEAR_LINE)) && l.ends_with(": NO"))
+    // (what one device is said to have computed differs: the same problem, inferences, or converted model)
+    text.contains("bit for bit: NO") || text.lines().any(|l| l.starts_with(NEAR_LINE) && l.ends_with(": NO"))
 }
 
 /// The comparison of a realtime run with one device, as `dyne run` makes it: by the relative L2 difference and the
@@ -1258,7 +1258,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
             let tolerance = plan.guarantees.equivalence_tolerance.map_or(crate::realtime_run::TOLERANCE, |t| t.to_f64());
             text += &near_text("of the final state from one device", &values, &one, tolerance, finite && behind.is_empty());
         } else {
-            text += &std::format!("{EQUAL_LINE}{}\n", if equal && finite && behind.is_empty() { "yes" } else { "NO" });
+            text += &std::format!("equal to one device bit for bit: {}\n", if equal && finite && behind.is_empty() { "yes" } else { "NO" });
         }
     }
     Ok(text)
