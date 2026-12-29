@@ -224,6 +224,63 @@ class Export(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parameters.published(model, 53)
 
+    def test_onnx_runtime_gets_one_thread_where_it_would_lose_terms(self):
+        from onnx import TensorProto, helper
+
+        from dyne_export import common, from_onnx, reference
+
+        n, rows = 50_000, 1_000
+        made, real = [], onnxruntime.InferenceSession
+
+        def session(model, sess_options=None, **more):
+            made.append((sess_options.intra_op_num_threads, sess_options.inter_op_num_threads))
+            return real(model, sess_options, **more)
+
+        def scatter(path, **reduction):
+            info = lambda name, kind, dims: helper.make_tensor_value_info(name, kind, dims)
+            graph = helper.make_graph([helper.make_node('ScatterND', ['d', 'i', 'u'], ['y'], **reduction)], 'g',
+                                      [info('d', TensorProto.FLOAT, [rows]), info('i', TensorProto.INT64, [n, 1]), info('u', TensorProto.FLOAT, [n])], [info('y', TensorProto.FLOAT, [rows])])
+            onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid('', 18)], ir_version=9), path)
+            return path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adds, places = scatter(os.path.join(tmp, 'adds.onnx'), reduction='add'), scatter(os.path.join(tmp, 'places.onnx'))
+            self.assertEqual([reference.threads_for(adds, k) for k in (0, 1, 4)], [1, 1, 1])
+            self.assertEqual([reference.threads_for(places, k) for k in (0, 1, 4)], [0, 1, 4])
+            onnxruntime.InferenceSession = session
+            try:
+                # rows in no order, each of them many times: whole numbers, so the sums are exact
+                rng = np.random.default_rng(1)
+                at, terms = rng.integers(0, rows, n), rng.integers(1, 9, n).astype(np.float32)
+                want = np.zeros(rows, np.float32)
+                np.add.at(want, at, terms)
+                for _ in range(5):
+                    got = common.run_onnx(adds, {'d': np.zeros(rows, np.float32), 'i': at[:, None], 'u': terms})[0]
+                    self.assertTrue(np.array_equal(got, want))
+                small = os.path.join(tmp, 'small.onnx')
+                self.model(small)
+                reference.reference(small, os.path.join(tmp, 'ref'), shapes={'x': [2, 6]}, any_version=True)
+                from_onnx.export(small, os.path.join(tmp, 'out'), 'small', 'test', {'x': [2, 6]}, fold_constants=True)
+            finally:
+                onnxruntime.InferenceSession = real
+        self.assertGreaterEqual(len(made), 9)
+        self.assertEqual(set(made), {(1, 1)})
+
+    def test_no_script_leaves_the_threads_of_onnx_runtime_open(self):
+        # a session without the setting takes all the computer's threads
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
+        seen = 0
+        for folder in ('python/dyne', 'python/dyne_export', 'scripts', 'crates/dyne-split/src'):
+            for name in sorted(os.listdir(os.path.join(root, folder))):
+                if name.endswith('.py'):
+                    with open(os.path.join(root, folder, name), encoding='utf-8') as f:
+                        text = f.read()
+                    if 'InferenceSession(' in text:
+                        seen += 1
+                        self.assertIn('intra_op_num_threads', text, name)
+                        self.assertNotRegex(text, r'InferenceSession\([^,()]*,\s*providers', name)
+        self.assertGreaterEqual(seen, 8)
+
     def test_an_open_dimension_left_open_and_sixteen_bit_weights(self):
         from dyne_export import common
         from onnx import TensorProto, numpy_helper

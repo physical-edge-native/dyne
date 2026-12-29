@@ -274,7 +274,7 @@ def run(job):
         return k, 'no reference', ''
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    options.log_severity_level, options.intra_op_num_threads = 4, 1
+    options.log_severity_level, options.intra_op_num_threads, options.inter_op_num_threads = 4, 1, 1
     try:
         session = ort.InferenceSession(model.SerializeToString(), options, providers=['CPUExecutionProvider'])
         want = session.run(None, {f'x{j}': x for j, x in enumerate(inputs) if x is not None and j not in stored})

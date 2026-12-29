@@ -130,7 +130,8 @@ def opsets(model):
 
 
 def open_session(model_path):
-    """ONNX Runtime as the reference is made: CPU, graph optimisations off, one thread."""
+    """ONNX Runtime as the reference is made: CPU, graph optimisations off, one thread (with more, ONNX Runtime 1.29.0
+    loses terms of a `ScatterND` with a reduction: `reference.threads_for`)."""
     import onnxruntime as ort
 
     options = ort.SessionOptions()
