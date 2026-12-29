@@ -91,8 +91,9 @@ changed one by one; and the same with one of them alone.
 | SmolVLA | 3 | 78.7 % | 53.2 % | 18.1 % | 62.0 % | 43.4 % |
 | pi0 | 0 | 82.1 % | 37.5 % | 7.0 % | 76.3 % | 52.5 % |
 
-The filling values are noise in every use of the model, and yet they move the joints' velocities more than the pictures
-do in all rows.
+In every row the filling values change the outputs more than the pictures do. **That says nothing about the joints**: the
+outputs counted here include the velocities of the 26 filling values themselves, and how the change divides between
+these and the joints was not measured.
 
 ## Limits
 

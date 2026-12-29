@@ -179,9 +179,10 @@ loop x_t v_t timestep 10
 - The **action computation** depends on the noisy action or the time. It is on one device, runs for every denoising step
   and sends nothing. Summaries and corrections are sent once per picture and instruction and used in all steps.
 
-Nothing in the model changes, and every worker computes its own graph from what it is given and what it received. The run of all 10 steps
-against the original on a real frame of an SO-100 arm is not finished; on a small generated model the result has the
-original's bits.
+Nothing in the model changes, and every worker computes its own graph from what it is given and what it received. On one real
+frame of an SO-100 arm (two camera pictures, the third slot filled with -1, the task's words) the result of all 10 steps
+has the bits of the original run by Dyne on one device, which computes everything in every step. All workers ran on
+one computer.
 
 The kind is `distributed`: three of the four conditions of a structure-native plan hold, and "small models talk to
 their neighbours" does not, because the encoders and the action computation do not talk to each other. Dividing the
