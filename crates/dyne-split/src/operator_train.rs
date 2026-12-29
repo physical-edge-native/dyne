@@ -129,6 +129,30 @@ pub fn difference(reference: &Advance, step: &Advance) -> Difference {
     Difference { loss_relative: rel((step.loss - reference.loss).abs(), reference.loss.abs()), parameters_relative_l2: rel(num.sqrt(), den.sqrt()) }
 }
 
+/// Which stored numbers a training step updates, for the plan's notes.
+pub(crate) fn trained_note(g: &OpGraph) -> String {
+    let numbers = |of: &mut dyn Iterator<Item = ValueId>| of.fold((0usize, 0usize), |(n, sum), v| (n + 1, sum + g.values[v].len()));
+    let (tensors, count) = numbers(&mut g.params.iter().copied());
+    let Some(list) = &g.trained.list else {
+        return format!("a training step updates every stored tensor of floating-point numbers that the model reads, {tensors} with {count} numbers: no list of parameters was given (--parameters)");
+    };
+    let mut read = std::vec![false; g.values.len()];
+    for v in g.nodes.iter().flat_map(|n| n.op.operands()) {
+        match &g.values[v].kind {
+            Kind::View(map) => map.roots().for_each(|r| read[r] = true),
+            _ => read[v] = true,
+        }
+    }
+    let still = |v: &ValueId| read[*v] && !g.values[*v].int && matches!(g.values[*v].kind, Kind::Const { param: false, .. });
+    let (kept, kept_count) = numbers(&mut (0..g.values.len()).filter(still));
+    let used = g.params.iter().filter(|&&v| !g.trained.folded.iter().any(|f| f.0 == v)).count();
+    let mut text = format!("a training step updates the {tensors} stored tensors with {count} numbers that the list of parameters names; {kept} other stored tensors with {kept_count} numbers stay as they are");
+    if list.len() > used {
+        text += &format!("; {} names of the list are of tensors that no operator reads by itself, such as a normalisation folded into the layer before it", list.len() - used);
+    }
+    text
+}
+
 /// SHA-256 of the parameters' eight-byte numbers, in the order of [`OpGraph::params`].
 pub(crate) fn digest(g: &OpGraph) -> SplitResult<String> {
     let mut hash = crate::sha256::Sha256::new();

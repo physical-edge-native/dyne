@@ -4,12 +4,12 @@
 //! ```text
 //! dyne analyze <input> [--grain auto|element|axis:K] [--input-shape [NAME=]N,N,...]... -o graph.dcg
 //! dyne partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native]
-//!                [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N]
+//!                [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt]
 //!                [--train-guarantee bit_exact|deterministic] [--input-shape [NAME=]N,N,...]...
 //!                [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm]
 //!                [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/
 //! dyne train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam]
-//!            [--recompute N] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/
+//!            [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/
 //! dyne resource device.yaml -o resource.yaml
 //! dyne run out/ [--steps N] [--verify-single] [--stats stats.json] [--skip-verify]                (a problem)
 //! dyne run out/ [--input-seed S] [--verify-single] [--stats stats.json] [--skip-verify]           (a network)
@@ -152,6 +152,11 @@
 //! `--recompute N` lets a step compute values again in N segments instead of keeping them for the backward pass
 //! ([`crate::optrain::schedule`]): the same bits, less memory, more work; the plan counts both. More segments do not always save
 //! more: compare the plans.
+//! `--parameters FILE` names the stored tensors of an ONNX model that are trained, one initializer's name a line (empty
+//! lines and lines that begin with `#` are skipped); the others keep their numbers and need no gradient. The scripts of
+//! `python/dyne_export` write such a list, `parameters.txt`, beside the model. Without the option every stored tensor of
+//! floating-point numbers is trained. The plan's notes say which; the output directory keeps the list as
+//! `model.parameters`.
 //!
 //! **`dyne train`** ([`train`]) makes that split and runs training steps on it: the mean of the squared errors on
 //! one fixed batch (`--batch` samples; inputs and targets are numbers between −1 and 1 drawn from `--input-seed`
@@ -205,10 +210,28 @@ use crate::sha256::sha256_hex;
 use crate::solvers::GridSolver;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: the options at the end of `dyne --help`)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--global-replica] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
+pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: the options at the end of `dyne --help`)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--global-replica] [--allow-no-fallback] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// The file of an output directory of the task `train` with the options the split was made with.
 pub const TASK_FILE: &str = "task.json";
+
+/// The names of the tensors that are trained (`--parameters`), in an output directory.
+pub const PARAMETERS_FILE: &str = "model.parameters";
+
+/// The names in a file of `--parameters`.
+fn parameters_of(path: &Path) -> Result<Vec<String>, SplitError> {
+    let text = read_text(path)?;
+    let names: Vec<String> = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect();
+    if names.is_empty() {
+        return Err(SplitError::bad_input(path.display().to_string(), "it names no parameter: one stored tensor's name a line"));
+    }
+    Ok(names)
+}
+
+/// The options of a split as its output directory keeps them: a list of parameters is the directory's own file.
+fn kept_options<'a>(options: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    options.iter().map(|&(k, v)| if k == "--parameters" { (k, PARAMETERS_FILE) } else { (k, v) }).collect()
+}
 
 /// What a command splits.
 #[derive(Clone, Debug)]
@@ -502,6 +525,9 @@ pub struct PartitionSettings {
     /// instead of keeping them for the backward pass (`--recompute`): the same bits with less memory and more work
     /// ([`crate::optrain::schedule`]). 0, the default: every value is kept.
     pub recompute: usize,
+    /// With `task = train`, for a model of operators: the file with the names of the stored tensors that are trained
+    /// (`--parameters`); applied when the input is read ([`crate::opgraph::OpGraph::train_only`]). `None`: all of them.
+    pub parameters: Option<PathBuf>,
     /// Go on when a field's stability cannot be verified (`--allow-unverified`).
     pub allow_unverified: bool,
     /// Let a first split leave out units that no device can take (`--allow-suspended`).
@@ -548,6 +574,7 @@ impl Default for PartitionSettings {
             batch: 1,
             optimizer: "sgd".to_string(),
             recompute: 0,
+            parameters: None,
             allow_unverified: false,
             allow_suspended: false,
             fallback: "auto".to_string(),
@@ -575,6 +602,7 @@ impl PartitionSettings {
     /// is refused with that reason when no device has the runtime ([`crate::fallback::require_file_on`]).
     pub fn read_input_on(&self, path: &Path, devices: Option<&DeviceMapInput>) -> Result<Input, SplitError> {
         let mut input = self.read_any(path, devices)?;
+        self.choose_parameters(&mut input)?;
         match &mut input {
             Input::Operators { grain, .. } => *grain = self.grain,
             _ => self.grain_applies(&input)?,
@@ -594,6 +622,17 @@ impl PartitionSettings {
         }
         if self.task != "train" && self.recompute != plain.recompute {
             return Err(unused("--recompute", self.recompute.to_string()));
+        }
+        if let (true, Some(file)) = (self.task != "train", &self.parameters) {
+            return Err(unused("--parameters", file.display().to_string()));
+        }
+        Ok(())
+    }
+
+    /// Trains what the settings' list names, if there is one.
+    fn choose_parameters(&self, input: &mut Input) -> Result<(), SplitError> {
+        if let (Some(file), Input::Operators { graph, .. }) = (&self.parameters, input) {
+            graph.train_only(&parameters_of(file)?)?;
         }
         Ok(())
     }
@@ -734,10 +773,13 @@ impl PartitionSettings {
         (self.task == "train").then(|| Ok(crate::opgrain::Training { optimizer: self.optimizer()?, recompute: self.recompute, guarantee: self.train_guarantee.as_deref().and_then(crate::train::TrainGuarantee::from_name).unwrap_or(crate::train::TrainGuarantee::BitExact) })).transpose()
     }
 
-    /// `--recompute` is for a model of operators only.
+    /// `--recompute` and `--parameters` are for a model of operators only.
     fn recompute_applies(&self) -> Result<(), SplitError> {
         if self.recompute != 0 {
             return Err(SplitError::bad_input("--recompute", "it is for an ONNX model read as a graph of operators: the training step of a .dynm network keeps its values"));
+        }
+        if self.parameters.is_some() {
+            return Err(SplitError::bad_input("--parameters", "it is for an ONNX model: every weight of a .dynm network is trained"));
         }
         Ok(())
     }
@@ -896,6 +938,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
                 let crate::optrain::Schedule { again, segments, .. } = crate::optrain::schedule(graph, settings.recompute);
                 let asked = if segments == settings.recompute { String::new() } else { format!(" ({} were asked for, more than there is room for)", settings.recompute) };
                 notes.push(format!("a training step computes values again in {segments} segments{asked} instead of keeping them: {} of {} operators are computed twice; memory and work are counted so", again.iter().filter(|&&a| a).count(), again.len()));
+            }
+            if train {
+                notes.push(crate::operator_train::trained_note(graph));
             }
             for (g, e) in &tried {
                 notes.push(format!("units along {} were tried before: {} ({})", crate::opgrain::name(*g), e.code.as_str(), e.message));
@@ -1076,8 +1121,11 @@ pub fn write_output_files(dir: &Path, input: &Input, devices: &DeviceMapInput, p
         Input::Onnx { .. } | Input::Operators { .. } => {
             let (path, mut files) = match input {
                 Input::Onnx { path, net } => (path, net.files.iter().filter(|(p, _)| p != path).map(|(p, rel)| (p.clone(), PathBuf::from(rel))).collect::<Vec<_>>()),
-                Input::Operators { path, shapes, .. } => {
+                Input::Operators { path, shapes, graph, .. } => {
                     staged.write("model.shapes", shapes_text(shapes).as_bytes())?;
+                    if let Some(names) = &graph.trained.list {
+                        staged.write(PARAMETERS_FILE, names.iter().map(|n| format!("{n}\n")).collect::<String>().as_bytes())?;
+                    }
                     if let Some(units) = unit_of_point(part) {
                         staged.write(crate::opgrain::UNITS_FILE, crate::opgrain::units_text(units).as_bytes())?;
                     }
@@ -1949,10 +1997,12 @@ pub(crate) fn training_of(dir: &Path) -> Result<(PartitionPlan, Input, DeviceMap
     let (options, flags) = crate::sn::kept::options_of(TASK_FILE, &read_text(&dir.join(TASK_FILE))?)?;
     let options: Vec<(&str, &str)> = options.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
-    let split = PartitionSettings { task: "train".to_string(), ..partition_settings(&options, &flags)? };
+    let mut split = PartitionSettings { task: "train".to_string(), ..partition_settings(&options, &flags)? };
+    split.parameters = split.parameters.map(|_| dir.join(PARAMETERS_FILE));
     let input = match onnx_of(dir)? {
         Some(model) => {
             let mut input = Input::read_onnx(&model, &shapes_of(&read_text(&dir.join("model.shapes"))?)?)?;
+            split.choose_parameters(&mut input)?;
             if let Input::Operators { grain, .. } = &mut input {
                 *grain = split.grain;
             }
@@ -3192,6 +3242,7 @@ pub fn partition_settings(options: &[(&str, &str)], set: &[&str]) -> Result<Part
     if let Some(n) = option("--recompute") {
         settings.recompute = n.parse::<usize>().map_err(|_| SplitError::bad_input("--recompute", format!("a whole number, not {n:?}")))?;
     }
+    settings.parameters = option("--parameters").map(PathBuf::from);
     if let Some(g) = option("--grain") {
         settings.grain = GrainSetting::parse(g)?;
     }
@@ -3230,7 +3281,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("a command is missing: {}; {HELP}", COMMANDS.join(", ")));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--set", "--stats", "--recovery", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range"];
     let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--global-replica", "--skip-verify"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
@@ -3300,7 +3351,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             Ok(format!("{}: {} units, {} couplings, {} fields; sha256 {}\n", out.display(), g.len(), g.couplings().len(), g.fields().len(), crate::dcg::sha256_hex(&g)))
         }
         "partition" => {
-            let own: Vec<&str> = ["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--fallback", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--input-shape", "--grain", "--actor", "--set", "--allow-unverified", "--allow-suspended", "--recovery", "--checkpoint-interval", "--replicas", "--global-replica", "--allow-no-fallback"].iter().copied().chain(crate::sn::command::OPTIONS).chain(crate::sn::command::FLAGS).collect();
+            let own: Vec<&str> = ["-o", "--devices", "--nodes", "--mode", "--ai-mode", "--fallback", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--grain", "--actor", "--set", "--allow-unverified", "--allow-suspended", "--recovery", "--checkpoint-interval", "--replicas", "--global-replica", "--allow-no-fallback"].iter().copied().chain(crate::sn::command::OPTIONS).chain(crate::sn::command::FLAGS).collect();
             allowed(&own)?;
             // the device map first: without one nothing is read or split
             let devices = devices_of(option("--devices"), option("--nodes"))?;
@@ -3308,7 +3359,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let mut settings = partition_settings(&options, &set)?;
             // (a conversion trains its small models: `--batch` is its samples per training step)
             let converts = settings.ai_mode == "structure-native";
-            if let Some(name) = ["--batch", "--optimizer", "--recompute"].into_iter().find(|n| settings.task != "train" && option(n).is_some() && !(converts && *n == "--batch")) {
+            if let Some(name) = ["--batch", "--optimizer", "--recompute", "--parameters"].into_iter().find(|n| settings.task != "train" && option(n).is_some() && !(converts && *n == "--batch")) {
                 return Err(SplitError::bad_input(name, "it is for a split for training: give --task train"));
             }
             settings.actor = option("--actor").map(|f| std::fs::read(f).map_err(|e| SplitError::io(Path::new(f), &e))).transpose()?;
@@ -3337,13 +3388,13 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 return Err(SplitError::mode_unsupported("--recompute", "training under self-healing keeps every value: give --recompute without the options of self-healing"));
             }
             let part = match heal {
-                Some(heal) => crate::heal_cmd::partition(&out, &input, &devices, &settings, &heal, &options, &set)?,
+                Some(heal) => crate::heal_cmd::partition(&out, &input, &devices, &settings, &heal, &kept_options(&options), &set)?,
                 None => {
                     let mut part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;
                     // the split is made: writing it needs the graph again, and no longer the matcher's copy of it
                     part.demand = Default::default();
                     // a plan for training keeps the options its split was counted with, for `dyne run`
-                    let mut kept = if settings.task == "train" { vec![(TASK_FILE.to_string(), crate::sn::kept::options_text(&options, &set))] } else { Vec::new() };
+                    let mut kept = if settings.task == "train" { vec![(TASK_FILE.to_string(), crate::sn::kept::options_text(&kept_options(&options), &set))] } else { Vec::new() };
                     // and one with other settings than the defaults keeps them, for `dyne verify`
                     kept.extend(crate::verify_rules::settings_file(&settings));
                     write_output_of(&out, &input, &devices, &part, &kept, graph_of(&input, &settings, &part)?.as_ref())?;
@@ -3381,7 +3432,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             Ok(text + &crate::part_module::modules_text(&part))
         }
         "train" => {
-            allowed(&["-o", "--devices", "--nodes", "--mode", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--input-shape", "--grain", "--set", "--steps", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range", "--verify-single", "--allow-unverified"])?;
+            allowed(&["-o", "--devices", "--nodes", "--mode", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--grain", "--set", "--steps", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range", "--verify-single", "--allow-unverified"])?;
             let devices = devices_of(option("--devices"), option("--nodes"))?;
             let (path, out) = (one("input")?, output()?);
             let settings = PartitionSettings { task: "train".to_string(), ..partition_settings(&options, &set)? };
@@ -3398,7 +3449,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let report = train(&input, &devices, &settings, &run)?;
             let split_only: Vec<(&str, &str)> = options.iter().copied().filter(|(k, _)| !["--steps", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"].contains(k)).collect();
             let flags: Vec<&str> = set.iter().copied().filter(|f| *f != "--verify-single").collect();
-            let mut more = vec![("training.json".to_string(), report.to_json(&settings)), (TASK_FILE.to_string(), crate::sn::kept::options_text(&split_only, &flags))];
+            let mut more = vec![("training.json".to_string(), report.to_json(&settings)), (TASK_FILE.to_string(), crate::sn::kept::options_text(&kept_options(&split_only), &flags))];
             more.extend(crate::verify_rules::settings_file(&settings));
             write_output_of(&out, &input, &devices, &report.partitioned, &more, graph_of(&input, &settings, &report.partitioned)?.as_ref())?;
             report_warnings(&report.partitioned.plan);

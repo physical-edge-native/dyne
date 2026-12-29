@@ -169,6 +169,60 @@ class Export(unittest.TestCase):
             self.assertIn('checked in 2 pieces', record['notes'][-1])
             self.assertFalse([f for f in os.listdir(out) if f.startswith('piece')])
 
+    def test_the_list_of_parameters_has_what_was_learned_and_nothing_else(self):
+        from onnx import TensorProto, helper, numpy_helper
+
+        from dyne_export import common, parameters
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rng = np.random.default_rng(3)
+            of = lambda *dims: rng.standard_normal(dims).astype(np.float32)
+            w, b, turned, tied, gamma, places = of(3, 4), of(4), of(4, 5), of(4, 4), of(5), of(4)
+            stored = {'m.w': w, 'b_1': b, 'onnx::MatMul_7': turned.T.copy(), 'places': places, 'start': np.zeros(4, np.float32),
+                      'gamma': gamma, 'beta': np.zeros(5, np.float32), 'mean': of(5), 'var': np.abs(of(5)), 'to': np.array([1, 20], np.int64)}
+            nodes = [helper.make_node('MatMul', ['x', 'm.w'], ['a']), helper.make_node('Add', ['a', 'b_1'], ['c']), helper.make_node('Mul', ['c', 'places'], ['d']),
+                     helper.make_node('Add', ['d', 'start'], ['e']), helper.make_node('Gemm', ['e', 'onnx::MatMul_7'], ['f'], transB=1),
+                     helper.make_node('BatchNormalization', ['f', 'gamma', 'beta', 'mean', 'var'], ['g']), helper.make_node('Reshape', ['g', 'to'], ['y'])]
+            info = lambda name, dims: helper.make_tensor_value_info(name, TensorProto.FLOAT, dims)
+            graph = helper.make_graph(nodes, 'g', [info('x', [4, 3])], [info('y', [1, 20])], [numpy_helper.from_array(v, k) for k, v in stored.items()])
+            model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 17)])
+            common.save_with_external_weights(model, tmp)
+            # the original: one name kept, one tensor renamed, one turned round, one that the graph does not have, a bias of
+            # zeros that kept its name and one that did not
+            originals = {'m.w': w, 'm.b': b, 'm.v': turned, 'm.head': tied, 'gamma': gamma, 'beta': np.zeros(5, np.float32), 'm.zero': np.zeros(4, np.float32),
+                         'other.beta': np.zeros(5, np.float32)}
+            record = parameters.write(tmp, originals.items())
+            with open(os.path.join(tmp, 'parameters.txt'), encoding='utf-8') as f:
+                self.assertEqual(f.read().split('\n'), ['m.w', 'b_1', 'onnx::MatMul_7', 'gamma', 'beta', ''])
+            self.assertEqual((record['tensors'], record['numbers'], record['other_tensors'], record['other_numbers']), (5, 12 + 4 + 20 + 5 + 5, 2, 8))
+            self.assertEqual((record['not_in_the_graph_first'], record['unclear']), (['m.head', 'm.zero'], ['start']))
+            self.assertEqual((record['equal_to_another'], record['equal_to_another_first']), (1, ['other.beta']))
+            self.assertIn('NOT TOLD APART', parameters.line(record))
+            # the same from a file of the original's weights
+            path = os.path.join(tmp, 'original.npz')
+            np.savez(path, **{'params:' + k: v for k, v in originals.items()}, step=np.array(3))
+            self.assertEqual(parameters.write(tmp, parameters.read_originals(path, 'params:')), record)
+            # (one of them in 16 bits, as checkpoints have them: the graph's is another number then)
+            data, header = b'', {'__metadata__': {'format': 'pt'}}
+            for name, v in originals.items():
+                raw = (v.view('<u4') >> 16).astype('<u2').tobytes() if name == 'm.b' else v.tobytes()
+                header['model.' + name] = {'dtype': 'BF16' if name == 'm.b' else 'F32', 'shape': list(v.shape), 'data_offsets': [len(data), len(data) + len(raw)]}
+                data += raw
+            path = os.path.join(tmp, 'original.safetensors')
+            with open(path, 'wb') as f:
+                text = json.dumps(header).encode()
+                f.write(len(text).to_bytes(8, 'little') + text + data)
+            read = dict(parameters.read_originals(path, 'model.m.', 'm.'))
+            self.assertTrue(all(np.array_equal(read[k], v) for k, v in originals.items() if k.startswith('m.') and k != 'm.b'))
+            self.assertTrue(np.array_equal(read['m.b'].view('<u4'), b.view('<u4') & 0xffff0000))
+            self.assertEqual(parameters.write(tmp, read.items())['tensors'], 2)
+            with self.assertRaises(ValueError):
+                parameters.write(tmp, [('other', of(2, 2))])
+            # a model published as ONNX: everything but the statistics, if their number is the model's
+            self.assertEqual(parameters.published(model, 54), ['m.w', 'b_1', 'onnx::MatMul_7', 'places', 'start', 'gamma', 'beta'])
+            with self.assertRaises(ValueError):
+                parameters.published(model, 53)
+
     def test_an_open_dimension_left_open_and_sixteen_bit_weights(self):
         from dyne_export import common
         from onnx import TensorProto, numpy_helper

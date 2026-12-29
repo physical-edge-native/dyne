@@ -11,15 +11,17 @@ Written by an AI assistant (Claude Code), 2026-12-28.
 import os
 import tempfile
 
-from . import common
+from . import common, parameters
 
 
-def export(source, out_dir, name, version, shapes, int_ranges=None, seed=1, fold_constants=False, notes=()):
+def export(source, out_dir, name, version, shapes, int_ranges=None, seed=1, fold_constants=False, notes=(), learned=None):
+    """`learned`: how many numbers of the published model are parameters; with it the list of them is written."""
     import onnx
     import onnxruntime as ort
 
     original = onnx.load(source)
     widened = common.widen_float16(original)
+    names = None if learned is None else parameters.published(original, learned)
     model = common.fix_input_shapes(original, shapes)
     feeds = common.seeded_feeds(model, seed, int_ranges)
     # the original, as published, on the same input (its open dimensions take the fixed sizes)
@@ -40,4 +42,5 @@ def export(source, out_dir, name, version, shapes, int_ranges=None, seed=1, fold
         notes.append(f'constants folded by onnxruntime {ort.__version__} (ORT_ENABLE_BASIC) after the shapes were fixed')
     common.save_with_external_weights(model, out_dir)
     return common.check_and_record(out_dir, name, os.path.basename(source), version, expected, feeds,
-                                   'the published ONNX file in ONNX Runtime', notes)
+                                   'the published ONNX file in ONNX Runtime', notes,
+                                   parameters=None if names is None else parameters.write_named(out_dir, names))

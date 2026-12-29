@@ -33,7 +33,7 @@ import os
 import sys
 import tempfile
 
-from . import common
+from . import common, parameters
 
 OUTPUTS = ('depth', 'depth_conf', 'extrinsics', 'intrinsics')
 PATCH = 14
@@ -114,6 +114,7 @@ def main():
         proto = onnx.load(path)
     common.widen_float16(proto)
     common.save_with_external_weights(proto, a.out)
+    names = parameters.write(a.out, ((name, p.detach().numpy()) for name, p in model.named_parameters()))
     if a.views == 1:
         with open(os.path.join(a.out, 'elements.txt'), 'w', encoding='utf-8', newline='\n') as f:
             f.write(f'input image 3 {a.size} {a.size} {PATCH}  # {grid} x {grid} places\n')
@@ -122,7 +123,7 @@ def main():
     # step 4: the check against PyTorch and the record
     record = common.check_and_record(
         a.out, a.name, 'weights and code as downloaded', f'weights {a.revision}, code {a.code_revision}', expected, {'image': x.numpy()},
-        f'PyTorch {torch.__version__}', [f'torch.onnx.export(dynamo=False), torch {torch.__version__}, opset {a.opset}', f'{a.views} view(s) of {a.size} x {a.size}'])
+        f'PyTorch {torch.__version__}', [f'torch.onnx.export(dynamo=False), torch {torch.__version__}, opset {a.opset}', f'{a.views} view(s) of {a.size} x {a.size}'], parameters=names)
     sys.exit(common.report(record))
 
 

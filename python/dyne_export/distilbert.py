@@ -6,7 +6,7 @@ Download the file yourself (Hugging Face repository optimum/distilbert-base-unca
 model.onnx; SHA-256 d59a5577be6a248acf73055c5c81a7a05fc436548f302c7847a6cd1164b0c216 at revision 4fddcd23) and
 mind its licence as stated there. The file was made by its publishers with PyTorch's exporter; this script
 fixes the two inputs (`input_ids` and `attention_mask`, whole numbers, batch 1 by `--tokens`), writes the weights
-to model.onnx.data, checks the result against the published file and writes export.json. The check's input has
+to model.onnx.data, the parameters' names to parameters.txt (dyne_export.parameters), checks the result against the published file and writes export.json. The check's input has
 token numbers below the vocabulary size and a mask of ones and zeros.
 
 `--fold-constants`: the published graph computes shapes at run time (`Shape` and what hangs on it). With the
@@ -23,6 +23,8 @@ from . import common, from_onnx
 
 SHA256 = 'd59a5577be6a248acf73055c5c81a7a05fc436548f302c7847a6cd1164b0c216'
 VOCABULARY = 30522
+#: The learned numbers of DistilBERT with a head of two classes.
+PARAMETERS = 66955010
 
 
 def main():
@@ -38,7 +40,7 @@ def main():
     shape = [1, a.tokens]
     record = from_onnx.export(a.source, a.out, 'DistilBERT SST-2 (optimum/distilbert-base-uncased-finetuned-sst-2-english)', f'sha256 {sha}',
                               {'input_ids': shape, 'attention_mask': shape}, int_ranges={'input_ids': (0, VOCABULARY), 'attention_mask': (0, 2)},
-                              seed=a.seed, fold_constants=a.fold_constants, notes=notes)
+                              seed=a.seed, fold_constants=a.fold_constants, notes=notes, learned=PARAMETERS)
     sys.exit(common.report(record))
 
 

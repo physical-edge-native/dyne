@@ -2931,6 +2931,7 @@ mod tests {
                     params: Vec::new(),
                     fallback: Vec::new(),
                     other_format: Vec::new(),
+                    trained: Default::default(),
                 };
                 let x: Vec<Tensor> = [(0usize, 3u64), (1, 4)].map(|(v, seed)| Tensor { name: String::new(), dtype: Dtype::F32, dims: g.values[v].dims.clone(), data: numbers(f, seed, g.values[v].len()) }).into();
                 let len = g.values[4].len();
