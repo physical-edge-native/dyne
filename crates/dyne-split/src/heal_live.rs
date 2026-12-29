@@ -17,7 +17,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::prelude::v1::*;
 use std::vec;
 
@@ -61,6 +61,9 @@ pub struct LiveRun<C: Clock> {
     recurrent: bool,
     up: BTreeMap<String, bool>,
     held: BTreeMap<String, u64>,
+    /// Devices that stopped while they had a part whose values the next step needs. Up again, such a device has nothing to
+    /// go on with: it sends no heartbeat, and computes nothing, until the others have noticed that it was gone.
+    emptied: BTreeSet<String>,
     beat_ns: BTreeMap<String, u64>,
     queued: Vec<Rewrite>,
     /// The device of every part; `None` while it waits.
@@ -111,6 +114,7 @@ impl<C: Clock> LiveRun<C> {
             recurrent,
             up,
             held: BTreeMap::new(),
+            emptied: BTreeSet::new(),
             beat_ns: BTreeMap::new(),
             queued: Vec::new(),
             placed,
@@ -214,11 +218,17 @@ impl<C: Clock> LiveRun<C> {
         self
     }
 
-    /// The simulated device `device` stops: no heartbeats, no computing, its values are gone.
+    /// The simulated device `device` stops: no heartbeats, no computing; its values and what it held of the last save are
+    /// gone.
     pub fn lose(&mut self, device: &str) {
         self.up.insert(device.to_string(), false);
+        self.saved.2.iter_mut().for_each(|on| on.retain(|d| d != device));
+        if self.recurrent && self.placed.iter().flatten().any(|d| d == device) {
+            self.emptied.insert(device.to_string());
+        }
     }
 
+    /// `device` is up again. Its weights are in its files; the values it had are not.
     pub fn bring_back(&mut self, device: &str) {
         self.up.insert(device.to_string(), true);
     }
@@ -293,6 +303,9 @@ impl<C: Clock> LiveRun<C> {
             self.stats.rollbacks.push(Rollback { noticed_at_step: self.step, to_step: to });
             self.step = to;
             self.live.set_state(values)?;
+            // (a device that is up has the values of its part again; one that is down does not)
+            let up = &self.up;
+            self.emptied.retain(|d| !up.get(d).copied().unwrap_or(false));
             // everybody has these values now, and holds them where the new plan says
             self.save(to, &written);
         }
@@ -363,8 +376,11 @@ impl<C: Clock> LiveRun<C> {
         let now = self.keeper.clock().now_ns();
         let mut rewrites = std::mem::take(&mut self.queued);
         let ids: Vec<String> = self.up.iter().filter(|(_, &up)| up).map(|(id, _)| id.clone()).collect();
+        // once its loss was noticed a device is like any other that comes back
+        let there: BTreeSet<&String> = self.keeper.resource().devices.iter().filter(|d| d.observed.alive).map(|d| &d.id).collect();
+        self.emptied.retain(|d| there.contains(d));
         for id in ids {
-            let held = self.held.get(&id).is_some_and(|&until| now < until);
+            let held = self.held.get(&id).is_some_and(|&until| now < until) || self.emptied.contains(&id);
             if !held && self.beat_ns.get(&id).is_none_or(|&t| now >= t + self.interval_ns) {
                 self.beat_ns.insert(id.clone(), now);
                 rewrites.extend(self.keeper.heartbeat(&id, &Heartbeat::default())?);
@@ -387,7 +403,7 @@ impl<C: Clock> LiveRun<C> {
         }
         // every device in use must be there; that one is gone is known only when its heartbeats stay out
         let global = self.live.plan().global.as_ref().filter(|g| g.links.iter().any(|l| !l.is_empty())).map(|g| &g.device);
-        if self.placed.iter().flatten().chain(global).any(|d| !self.is_up(d)) {
+        if self.placed.iter().flatten().chain(global).any(|d| !self.is_up(d) || self.emptied.contains(d)) {
             return Ok(Progress::Waiting);
         }
         let s = self.step;

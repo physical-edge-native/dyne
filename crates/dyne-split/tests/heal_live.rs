@@ -156,6 +156,11 @@ fn a_model_with_an_input_per_step_loses_no_answer() {
     assert!(fine && lost.contains("bit for bit: yes") && lost.contains("30 steps computed"), "{lost} {e}");
     assert_eq!(hash(&lost), hash(&calm));
     assert!(std::fs::read_to_string(&stats).unwrap().contains("\"rollbacks\":[]"));
+    // a device that is back at once had nothing to lose: the step it did not finish is computed again, and nothing else
+    let (fine, quick, e) = go("\n  - {at_s: 0.5, stop_device: b}\n  - {at_s: 0.6, start_device: b}", &[]);
+    assert!(fine && quick.contains("bit for bit: yes") && quick.contains("30 steps computed") && quick.contains("0 switches"), "{quick} {e}");
+    assert_eq!(hash(&quick), hash(&calm));
+    assert!(std::fs::read_to_string(&stats).unwrap().contains("\"degraded\":[]"));
     let (fine, _, e) = go(" []", &["--record", s(&dir.join("rec"))]);
     assert!(!fine && e.contains("E_MODE_UNSUPPORTED") && e.contains("--record"), "{e}");
     let (fine, _, e) = go("\n  - {step: 1, flip_bit: 0, unit: 1}", &[]);
@@ -225,6 +230,53 @@ fn a_converted_model_goes_back_to_its_last_save() {
     ok(&["replace", s(&allowed), "--part", "0", "--solver", s(&dir.join("heat.toml"))]);
     assert!(before.is_some() && plan_of(&allowed).checkpoint == before);
     ok(&["verify", s(&allowed)]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A device that stops and is up again before its silence was noticed (0.3 s) has lost what it held all the same: the
+/// values of its part, and its copies of the others' saves. The run goes back for them; before it went on with values
+/// that no device had.
+#[test]
+fn a_device_that_is_back_at_once_has_lost_its_state() {
+    let dir = scratch("quick");
+    let none = converted(&dir, &["--global", "forbid"]);
+    let calm = hash(&run(&dir, &none, "").0);
+    let quick = |d: &str, at: f64| format!("\n  - {{at_s: {at}, stop_device: {d}}}\n  - {{at_s: {}, start_device: {d}}}", at + 0.1);
+    let back = |stats: &str, to: u64| {
+        assert_eq!(stats.matches("\"to_step\":").count(), 1, "{stats}");
+        assert!(stats.contains(&format!("\"to_step\":{to}}}")) && !stats.contains("\"until_step\":null"), "{stats}");
+        assert!(stats.contains("\"cause\":\"device_lost\"") && stats.contains("\"cause\":\"device_returned\""), "{stats}");
+    };
+    // nothing saved: from the start, to the same values
+    let (t, stats, _) = run(&dir, &none, &quick("b", 1.0));
+    back(&stats, 0);
+    assert_eq!(hash(&t), calm);
+    // with saves: from the last one; also a part that a new plan had put on the device
+    let saving = converted(&dir, &["--global", "forbid", "--recovery", "rollback", "--checkpoint-interval", "8"]);
+    let (t, stats, _) = run(&dir, &saving, &quick("b", 1.0));
+    back(&stats, 16);
+    assert_eq!(hash(&t), calm);
+    let (t, stats, _) = run(&dir, &saving, &format!("{JOIN}\n  - {{step: 10, stop_device: b}}{}", quick("d", 2.0)));
+    assert_eq!(stats.matches("\"to_step\":").count(), 2, "{stats}");
+    assert_eq!(hash(&t), calm);
+    // the device of the global model, which keeps nothing from one step to the next, and of a part, which does
+    let whole = converted(&dir, &["--recovery", "rollback", "--checkpoint-interval", "8"]);
+    let with_global = hash(&run(&dir, &whole, "").0);
+    let device = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(whole.join("plan.json")).unwrap()).unwrap().global.expect("a global model").device;
+    let (t, stats, _) = run(&dir, &whole, &quick(&device, 1.0));
+    back(&stats, 16);
+    assert_eq!(hash(&t), with_global);
+    let saving = converted(&dir, &["--global", "forbid", "--recovery", "rollback", "--checkpoint-interval", "8"]);
+    // a device without a part (aa joins and keeps the copy of a's values): its copies are gone, so a loss of a before
+    // the next save leaves nothing of the last one
+    let joined = JOIN.replace("heartbeat: d", "heartbeat: aa");
+    let gone = "\n  - {step: 20, stop_device: a}";
+    let (t, stats, _) = run(&dir, &saving, &format!("{joined}{gone}"));
+    assert!(stats.contains("\"to_step\":16}"), "{stats}");
+    assert_eq!(hash(&t), calm);
+    let (t, stats, _) = run(&dir, &saving, &format!("{joined}\n  - {{step: 17, stop_device: aa}}\n  - {{step: 18, start_device: aa}}{gone}"));
+    assert!(stats.contains("\"to_step\":0}") && !stats.contains("\"to_step\":16}"), "{stats}");
+    assert_eq!(hash(&t), calm);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
