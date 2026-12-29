@@ -38,6 +38,7 @@ use std::{format, vec};
 pub mod check;
 pub mod command;
 pub mod data;
+pub mod diagnose;
 pub mod direct;
 pub mod expected;
 pub mod inherit;
@@ -939,6 +940,12 @@ fn layout(places: &Places, format: Format, devices: &DeviceMapInput, settings: &
     }
     let decided = neighbors::decide(&graph, &part_of_place, &device_of_part, &resource)?;
     Ok(Layout { graph, coupling, part, part_of_place, device_of_part, by_hand, decided, resource })
+}
+
+/// The part of every place and the device of every part, as a conversion with these settings divides the places.
+pub(crate) fn divided(places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<(Vec<usize>, Vec<String>)> {
+    let l = layout(places, Format::F64, devices, settings, (1, 1))?;
+    Ok((l.part_of_place, l.device_of_part))
 }
 
 /// Converts `original` into small models and a global model over the devices of `devices`.
