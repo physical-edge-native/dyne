@@ -21,7 +21,7 @@ sample.
 | Depth Anything 3 small, one view of 224 x 224 | ONNX Runtime 1.29.0, 32 bits | random crops of 7 photographs, most of them sample pictures of scikit-image | 64; 0 | 256 patches in a grid | 4 | 0 | 577 |
 | GraphCast, 1 degree, 13 levels | ONNX Runtime 1.29.0, 32 bits | ERA5 states of January 2022 (the published examples) | 6; 0 | 10,242 mesh vertices, joined by the edges of the finest mesh; a grid point is with its nearest vertex | 4 | 0 | not measured yet |
 | SmolVLA (`lerobot/smolvla_base`, `5e8d12a6`), one denoising step | PyTorch 2.12.1, 32 bits | an SO-100 arm: `lerobot/svla_so101_pickplace` (Apache-2.0, `f641879e`), 8 of 11,939 frames | 8; 0 and 3 | 6 joints in a row | 6 | 0 | 393 each |
-| pi0 (`lerobot/pi0_base`, `6e245399`), one denoising step | PyTorch 2.12.1, 32 bits, weights mapped from the file | the same frames | 8; 0 | 6 joints in a row | 6 | 0 | 393 each |
+| pi0 (`lerobot/pi0_base`, `6e245399`), one denoising step | PyTorch 2.12.1, 32 bits, weights mapped from the file | the same frames | 8; 0 and 3 | 6 joints in a row | 6 | 0 | 393 each |
 
 **The two robot models.** The body is the SO-100: five joints and the gripper in a chain, each a place with its value of
 the state and its value of the noisy action at all 50 steps. The pictures (two cameras), the words, the time of the
@@ -41,8 +41,9 @@ predict was compared with that of the answer zero: SmolVLA 0.976 against 1.172 (
 | SmolVLA | 0 | 86.5 % | 90.5 % | 93.8 % | 96.9 % | 99.9 % | 100.0 % | (0.8 %) |
 | SmolVLA | 3 | 88.0 % | 93.9 % | 96.2 % | 99.0 % | 99.6 % | 100.0 % | (0.8 %) |
 | pi0 | 0 | 98.6 % | 99.0 % | 99.7 % | 99.9 % | 100.0 % | 100.0 % | (0.1 %) |
+| pi0 | 3 | 96.0 % | 97.2 % | 97.9 % | 99.5 % | 99.8 % | 100.0 % | (0.6 %) |
 
-GraphCast has not been measured yet: the first run was stopped for lack of memory. Depth Anything 3 reaches 58.6 % within distance 11.
+GraphCast has not been measured yet. Depth Anything 3 reaches 58.6 % within distance 11.
 
 In brackets: the share of the change that goes to outputs without a place (the camera's 21 numbers; the 26 filling
 values), which is not in the shares.
@@ -76,8 +77,14 @@ number of directions or of far inputs.
 | pi0 | 0 | every input | 3 | 153 | 1.2 % | 2 | 3 | 4 |
 | pi0 | 0 | every input | 4 | 153 | 0.2 % | 2 | 4 | 8 |
 | pi0 | 0 | every input | 5 | 204 | 0.4 % | 3 | 3 | 6 |
+| pi0 | 3 | every input | 0 | 204 | 2.2 % | 1 | 1 | 2 |
+| pi0 | 3 | every input | 1 | 153 | 1.4 % | 2 | 2 | 2 |
+| pi0 | 3 | every input | 2 | 153 | 1.8 % | 2 | 2 | 2 |
+| pi0 | 3 | every input | 3 | 153 | 2.2 % | 2 | 2 | 2 |
+| pi0 | 3 | every input | 4 | 153 | 1.3 % | 2 | 2 | 3 |
+| pi0 | 3 | every input | 5 | 204 | 3.1 % | 2 | 2 | 2 |
 
-GraphCast has not been measured yet: the first run was stopped for lack of memory.
+GraphCast has not been measured yet.
 
 ## 3. Inputs without a place
 
@@ -90,8 +97,11 @@ changed one by one; and the same with one of them alone.
 | SmolVLA | 0 | 77.1 % | 42.4 % | 3.3 % | 68.8 % | 41.0 % |
 | SmolVLA | 3 | 78.7 % | 53.2 % | 18.1 % | 62.0 % | 43.4 % |
 | pi0 | 0 | 82.1 % | 37.5 % | 7.0 % | 76.3 % | 52.5 % |
+| pi0 | 3 | 95.6 % | 93.6 % | 46.6 % | 76.2 % | 60.0 % |
 
-In every row the filling values change the outputs more than the pictures do. **That says nothing about the joints**: the
+**The filling values are no sensor's reading.** The models work with 32 values per action step and the robot has 6; the
+other 26 are drawn as noise at the start and carry nothing about the robot or its surroundings. In three of the four
+rows they change the outputs more than the pictures do. **That says nothing about the joints**: the
 outputs counted here include the velocities of the 26 filling values themselves, and how the change divides between
 these and the joints was not measured.
 
@@ -101,8 +111,14 @@ these and the joints was not measured.
   directions; the number is in the tables.
 - The size of a change is relative to a tensor's own deviation. Pictures, words and joints are different things, and the
   shares in section 3 depend on that choice.
-- Differences of 32-bit runs carry rounding errors. A model run by Dyne in the same bits gave the same singular values
-  within 5e-6 on a small synthetic model; on the four models this was not examined.
+- Differences of 32-bit runs carry rounding errors. They do not matter here: the same input twice gives the same bits,
+  and for a change 10,000 to 100,000 times smaller than the one used the sum of squares of the outputs' change is 1e-7 of the
+  signal or less (looked at for single places of every model, GraphCast included).
+- **ONNX Runtime with several threads must not be used for GraphCast.** Version 1.29.0 loses terms when several threads add
+  into the same rows of a `ScatterND` with addition: the same input then gives other outputs every time, by up to 4
+  where the values are of the order of 6 (one such node alone, random numbers). `dyne_export.serve` runs such a model with one thread.
+- The response to a change of this size is not quite linear in Depth Anything 3: at a tenth of the change the squares
+  fall by 26 to 880 times, not by 100 (three patches).
 
 ## How
 

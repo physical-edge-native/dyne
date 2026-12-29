@@ -149,7 +149,8 @@ one picture over the networks; the global model is on the device of part 0, whos
   1e-4 (1 + |expected|). It does for the halos 0, 1 and 2 on all 8 crops and all four outputs: the largest difference is
   8.2e-6 from the original run by Dyne on one device and 8.6e-6 from its recorded outputs (ONNX Runtime).
 - With larger groups the result is an approximation. It is neither passed nor failed here. Every row is above every
-  baseline in depth and in "all". The confidence at `pool` = 8 is close to the baseline "the crop before", and the
+  baseline in depth and in "all". The cheapest row, halo 0 with `pool` = 8, loses 7 % of the depth against the original.
+  **The confidence at `pool` = 8 is near its baseline** "the crop before" (0.712 to 0.798 against 0.704), and the
   extrinsics say nothing: any constant reaches 0.999.
 - **Means help more per byte than a wider halo.** From halo 0 to 4 at `pool` = 4 the depth goes from 0.940 to 0.960 for 5.3 MB
   more; from `pool` = 4 to 2 at halo 0 it goes to 0.965 for 4.6 MB more.

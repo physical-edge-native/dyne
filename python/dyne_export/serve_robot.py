@@ -26,6 +26,9 @@ deviation, and the task's words. The noisy actions are `t * noise + (1 - t) * ac
 the times 0.5, 1.0, 0.2, 0.8, 0.4, 0.9, 0.1, 0.7, … **Places**: one per joint, connected as `--body` says; pictures,
 words, time and the values that only fill the model's width have none.
 
+**The joints alone**: `run --joints-only K` keeps the filling values (`x_rest`) at those of sample K and gives the velocities
+of the joints only. Under `--out`, `joints/` has the samples and the declaration for it; measure at `--sample K`.
+
 Written by an AI assistant (Claude Code), 2026-12-29.
 """
 
@@ -181,6 +184,7 @@ def samples(a):
         from lerobot.policies.common.vla_utils import resize_with_pad as resize
         options = {"pad_value": 0}
     step = Step(a.policy, a.checkpoint)
+    only = os.path.join(a.out, "joints")
     height, width = step.cfg.image_resolution if a.policy == "pi0" else step.cfg.resize_imgs_with_padding[::-1]
     chosen = [int((k + 0.5) * len(state) / a.samples) for k in range(a.samples)]
     pictures = [frames(read("videos", f"observation.images.{c}", "chunk-000", "file-000.mp4"), chosen) for c in a.cameras.split(",")]
@@ -194,11 +198,13 @@ def samples(a):
         noise, time = rng.standard_normal((steps, wide)).astype(np.float32), TIMES[k % len(TIMES)]
         x = (time * noise + (1 - time) * clean).astype(np.float32)
         given = [images.astype(np.float32), words, state[at], x[:, :robot], x[:, robot:], np.array([time], np.float32)]
-        folder = os.path.join(a.out, "samples", str(k))
-        os.makedirs(folder, exist_ok=True)
-        for i, t in enumerate(given):
-            with open(os.path.join(folder, f"input_{i}.pb"), "wb") as f:
-                f.write(onnx.numpy_helper.from_array(np.ascontiguousarray(t)).SerializeToString())
+        for root, tensors in ((a.out, given), (only, given[:4] + given[5:])):
+            folder = os.path.join(root, "samples", str(k))
+            os.makedirs(folder, exist_ok=True)
+            for i, t in enumerate(tensors):
+                with open(os.path.join(folder, f"input_{i}.pb"), "wb") as f:
+                    f.write(onnx.numpy_helper.from_array(np.ascontiguousarray(t)).SerializeToString())
+        np.save(os.path.join(only, f"x_rest_{k}.npy"), given[4])
         if k < a.check:
             v = np.concatenate(step(*given), axis=1)
             apart = float(np.abs(v - step.plain(given[0], tokens, *given[2:])).max())
@@ -211,6 +217,9 @@ def samples(a):
     by_joint = lambda side: f"{side} places 0 {robot} 1\n" * steps + f"{side} none {steps * rest}\n"
     with open(os.path.join(a.out, "elements.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(f"input none {count * 3 * height * width}\ninput none {words.size}\ninput places 0 {robot} 1\n{by_joint('input')}input none 1\n{by_joint('output')}")
+    placed = f"places 0 {robot} 1\n"
+    with open(os.path.join(only, "elements.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"input none {count * 3 * height * width}\ninput none {words.size}\ninput {placed}" + f"input {placed}" * steps + "input none 1\n" + f"output {placed}" * steps)
     shapes = {"images": [count, 3, height, width], "words": list(words.shape), "state": [robot], "x_joints": [steps, robot], "x_rest": [steps, rest], "time": [1]}
     with open(os.path.join(a.out, "shapes.json"), "w", encoding="utf-8") as f:
         json.dump(shapes, f)
@@ -226,6 +235,10 @@ def run(a):
         shapes = json.load(f)
     with contextlib.redirect_stdout(sys.stderr):  # lerobot prints while it builds a model
         step = Step(a.policy, a.checkpoint)
+    if a.joints_only is not None:
+        filling = np.load(os.path.join(os.path.dirname(os.path.abspath(a.shapes)), "joints", f"x_rest_{a.joints_only}.npy"))
+        given = {n: s for n, s in shapes.items() if n != "x_rest"}
+        return serve([(n, s, np.float32) for n, s in given.items()], [("v_joints", shapes["x_joints"], np.float32)], lambda x: step(*x[:4], filling, x[4])[:1])
     serve([(n, s, np.float32) for n, s in shapes.items()], [("v_joints", shapes["x_joints"], np.float32), ("v_rest", shapes["x_rest"], np.float32)], lambda given: step(*given))
 
 
@@ -235,6 +248,7 @@ def main():
     p.add_argument("--policy", choices=["smolvla", "pi0"], required=True)
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--shapes", help="run: shapes.json written by samples")
+    p.add_argument("--joints-only", type=int, metavar="K", help="run: the filling values stay those of sample K; the joints' velocities only")
     p.add_argument("--tokenizer")
     p.add_argument("--dataset")
     p.add_argument("--cameras")
