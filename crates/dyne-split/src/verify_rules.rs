@@ -371,7 +371,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
         want.guarantees.equivalence_tolerance = plan.guarantees.equivalence_tolerance;
         want.networks = plan.networks.clone();
         for (w, i) in want.interfaces.iter_mut().zip(&plan.interfaces) {
-            (w.exchange.per_step, w.transfer_s) = (i.exchange.per_step, i.transfer_s);
+            w.transfer_s = i.transfer_s;
         }
         not_compared.push("the hash of the settings, the tolerances, the networks' loads and the transfer times, which depend on the settings");
     }
@@ -540,6 +540,10 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
         Source::Body | Source::Rebuilt => settings.plan_options("classical"),
         Source::Direct => PlanOptions { stability: Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() }, ..PlanOptions::default() },
     };
+    // (without the settings: the solve ends as the plan's entry says, and its interfaces must say the same)
+    if let (None, Some(s)) = (known, &plan.solver) {
+        (options.tolerance, options.max_exchanges) = (s.tolerance, s.max_rounds);
+    }
     // (the descriptions too: the files are compared with them)
     options.artifacts = !matches!(given.source, Source::Direct | Source::Rebuilt);
     options.received_in_units = given.received_in_units;

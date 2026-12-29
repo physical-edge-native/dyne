@@ -81,9 +81,7 @@ fn it_converges_with_late_and_lost_messages() {
 #[test]
 fn without_summaries_it_does_not_say_that_it_converged() {
     let mut p = split(&[12], 2, 1000);
-    for i in p.plan.interfaces.iter_mut() {
-        i.exchange.per_step = dyne_split::plan::PerStep::UntilConverged { tolerance: Rational::new(1, 1000).unwrap(), max_exchanges: 50 };
-    }
+    p.plan.solver.as_mut().expect("a solve by iteration").max_rounds = 50;
     let run = solve(&p, &|_, s| Some(s), &|i, s| (i != 0).then_some(s));
     assert!(!run.converged);
     assert_eq!((run.iterations, run.sweeps, run.corrected), (50, 50, 0));

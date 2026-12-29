@@ -1059,9 +1059,19 @@ fn an_iterative_solve_ends_at_the_tolerance_that_was_set_and_states_its_iteratio
     let stats = dir.join("one.json");
     ok(&["run", s(&one), "--stats", s(&stats)]);
     assert!(read(&stats).contains("\"tolerance\":1e-8"), "{}", read(&stats));
+    // the plan says it in an entry of its own, with one part and with four, and with or without settings
+    assert!(read(&one.join("plan.json")).contains("\"solver\":{\"tolerance\":\"1/100000000\",\"max_rounds\":10000}"));
+    let usual = dir.join("usual").join("plan.json");
+    let stated = "\"solver\":{\"tolerance\":\"1/1000000\",\"max_rounds\":10000}";
+    assert!(read(&usual).contains(stated));
+    // an entry that says something else than the interfaces is found, also when the settings are not there to compare
+    std::fs::write(&usual, read(&usual).replace(stated, &stated.replace("10000}", "9000}"))).unwrap();
+    let e = fails(&["verify", s(&dir.join("usual"))], "E_PLAN_INVALID");
+    assert!(e.contains("per_step") || e.contains("solver"), "{e}");
     // a heat run in the exact mode sends what its plan states, class by class
     let out = dir.join("heat");
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
+    assert!(!read(&out.join("plan.json")).contains("\"solver\":{"));
     ok(&["run", s(&out), "--steps", "7", "--stats", s(&stats)]);
     let planned = read(&out.join("plan.json"));
     let measured = read(&stats);

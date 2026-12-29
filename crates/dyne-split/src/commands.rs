@@ -520,7 +520,7 @@ pub struct PartitionSettings {
     pub recurrent: bool,
     /// For a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which the
     /// solve ends (`--set solve_tolerance`, 1/1000000 by default), and the most exchanges it may take
-    /// (`--set solve_max_exchanges`, 10000 by default). The plan's interfaces record both and the run reads them.
+    /// (`--set solve_max_exchanges`, 10000 by default). The plan records both in its entry `solver` and the run reads them there.
     pub solve_tolerance: Option<Rational>,
     pub solve_max_exchanges: Option<u64>,
     /// For a dense network (`--set prune_zero_weights=true`): a weight of exactly zero gives no coupling, and no run
@@ -963,10 +963,6 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             let worked_out = crate::fixed_run::plan_bound(file, &part.plan)?;
             if let Some(f) = part.plan.guarantees.fixed_point.as_mut() {
                 f.bound_worked_out = worked_out;
-            }
-            if part.plan.interfaces.is_empty() && settings.solve_text().is_some() {
-                // a plan states them on its interfaces; one part has none
-                crate::global::state_convergence(&mut part.plan, plan_options.tolerance, plan_options.max_exchanges);
             }
             Ok(part)
         }

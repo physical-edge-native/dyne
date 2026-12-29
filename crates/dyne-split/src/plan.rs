@@ -539,6 +539,15 @@ pub(crate) fn follow_interfaces(decisions: &[Decision], old: &[PlanInterface], n
     out
 }
 
+/// How a field that is solved by iteration ends (REQ-EXC-1): a round is one exchange and one residual check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanSolver {
+    /// The residual, relative to the right-hand side (2-norms), at which the solve ends.
+    pub tolerance: Ratio,
+    /// The most rounds it may take.
+    pub max_rounds: u64,
+}
+
 /// The partition plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionPlan {
@@ -569,6 +578,9 @@ pub struct PartitionPlan {
     pub rounds: u64,
     /// The most small steps a place takes within one step (local time steps); 1 without, and then not written.
     pub substeps: u64,
+    /// For a plan with a field solved by iteration: how the solve ends, also when the plan has one part and no
+    /// interface. The interfaces' `per_step` says the same. `None` otherwise; written only when present.
+    pub solver: Option<PlanSolver>,
     pub global: Option<PlanGlobal>,
     pub guarantees: Guarantees,
     /// Failed device and the plan to switch to; empty until the fallback plans exist.
@@ -1170,6 +1182,7 @@ pub fn build_plan_with_means(
         part_order: parts_in_order,
         rounds: m.objective.rounds,
         substeps: options.substeps.max(1),
+        solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance: options.tolerance, max_rounds: options.max_exchanges }),
         global,
         guarantees,
         fallbacks: Vec::new(),
@@ -1995,6 +2008,10 @@ impl PartitionPlan {
         if self.substeps > 1 {
             let at = keys.iter().position(|k| k.0 == "global").expect("just written");
             keys.insert(at, ("substeps", J::Num(self.substeps as u128)));
+        }
+        if let Some(s) = &self.solver {
+            let at = keys.iter().position(|k| k.0 == "global").expect("just written");
+            keys.insert(at, ("solver", J::Obj(vec![("tolerance", J::s(s.tolerance.text())), ("max_rounds", J::Num(s.max_rounds as u128))])));
         }
         if !self.suspended.is_empty() {
             let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
@@ -3307,6 +3324,10 @@ impl PartitionPlan {
             substeps: match root.get("substeps") {
                 None => 1,
                 Some(_) => num(&root, "", "substeps")?,
+            },
+            solver: match root.get("solver") {
+                None => None,
+                Some(s) => Some(PlanSolver { tolerance: rational(s, "solver", "tolerance")?, max_rounds: num(s, "solver", "max_rounds")? }),
             },
             global,
             guarantees,
