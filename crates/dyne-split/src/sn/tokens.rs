@@ -4,7 +4,8 @@
 //! `dyne partition model.onnx --ai-mode structure-native --convert-mode inherit --places 16x16 --elements-file F
 //! --devices D [--halo H] [--pool P] [--neighbors RULE] [--data FILE] -o out/`
 //!
-//! 1. The places are divided as for the other conversions; a place's work is what its numbers take in the model as it is.
+//! 1. The places are divided as for the other conversions, every place with the same work: what the model as it is takes for
+//!    one on average.
 //! 2. The model is rewritten for this division, run once, and what it sends goes into the plan: between parts, to the
 //!    global model (the means) and back (their keys and values, and those of the tokens without a place). The amounts do
 //!    not depend on the input.
@@ -12,7 +13,7 @@
 //!    and must be within it. With a larger group the result is an approximation: `--data` is required, the measure is
 //!    recorded in the plan, and nothing is passed or failed on it.
 //!
-//! Two parts that exchange numbers must be neighbours. A convolution behind the Transformer also reads diagonally: then
+//! Two parts that exchange numbers must be neighbours: some of their places are at most `halo` steps apart (at least one). A convolution behind the Transformer also reads diagonally: then
 //! the declaration has to say that such places are neighbours, `--neighbors radius:1.5` on a grid.
 //!
 //! **The output directory** holds `plan.json`, the model file as given, `places.txt` and `elements.txt`, `inherit.json`
@@ -74,7 +75,7 @@ pub struct Converted {
     resource_yaml: String,
 }
 
-fn hashes(model: &Path) -> SplitResult<Vec<(String, String)>> {
+pub(crate) fn hashes(model: &Path) -> SplitResult<Vec<(String, String)>> {
     let read = |p: &Path| std::fs::read(p).map(|b| sha256_hex(&b)).map_err(|e| SplitError::io(p, &e));
     let mut files = vec![("model.onnx".to_string(), read(model)?)];
     for name in OpGraph::external_files_of(model)? {
@@ -82,6 +83,19 @@ fn hashes(model: &Path) -> SplitResult<Vec<(String, String)>> {
         files.push((name, sha));
     }
     Ok(files)
+}
+
+pub(crate) fn files_json(files: &[(String, String)]) -> J {
+    J::Arr(files.iter().map(|(name, sha)| J::Arr(vec![J::Str(name.clone()), J::Str(sha.clone())])).collect())
+}
+
+/// `E_PLAN_INVALID` when one of the model's files is not the one `v` (the text of [`FILE`]) recorded.
+pub(crate) fn same_model(v: &Value, files: &[(String, String)]) -> SplitResult<()> {
+    let recorded = v.get("model_sha256").and_then(Value::as_arr).unwrap_or(&[]);
+    match files.iter().find(|(name, sha)| !recorded.iter().filter_map(|r| r.as_arr()).any(|r| r.iter().map(Value::as_str).eq([Some(name.as_str()), Some(sha.as_str())]))) {
+        Some((name, _)) => Err(SplitError::plan_invalid("REQ-SN-5", name, "the model's file is not the one that was converted (its SHA-256 differs)")),
+        None => Ok(()),
+    }
 }
 
 impl Ground {
@@ -95,17 +109,17 @@ impl Ground {
                 return Err(SplitError::bad_input("--elements-file", format!("it says where {} {what} belong, among {} places; the model has {is}", declared.len(), places.len())));
             }
         }
-        let (work, stored) = attention::work_of_places(&graph, &elements.inputs, places.len())?;
-        let units = work.iter().enumerate().map(|(i, &(compute, memory))| {
-            let mut u = Unit::new(i as u64, 0, compute, memory, rate_hz);
+        let work = attention::work_of_places(&graph, &elements.inputs, &places)?;
+        let units = (0..places.len()).map(|i| {
+            let mut u = Unit::new(i as u64, 0, work.place.0, work.place.1, rate_hz);
             u.pos = Some(places.pos[i]);
             u
         }).collect();
-        // which places are neighbours is what counts here; what is sent follows from the division
-        let couplings = near.adj.iter().enumerate().flat_map(|(i, adj)| adj.iter().map(move |&j| Coupling::new(j as u64, i as u64, Rational::ONE, Timescale::Inf, Kind::Info, 4))).collect();
+        // a token goes to the parts beside it; what is sent in the end follows from the division
+        let couplings = near.adj.iter().enumerate().flat_map(|(i, adj)| adj.iter().map(|&j| (i, j)).collect::<Vec<_>>()).map(|(i, j)| Coupling::new(j as u64, i as u64, Rational::ONE, Timescale::Inf, Kind::Info, work.token.max(1))).collect();
         let mut field = Field::new(0, FieldReach::Finite { hops: 1 });
         field.label = "places".to_string();
-        let coupling = CouplingGraph::new(vec![field], units, couplings)?.with_shared(vec![SharedWeights { bytes: stored, units: vec![(0, places.len() as u64 - 1)] }])?;
+        let coupling = CouplingGraph::new(vec![field], units, couplings)?.with_shared(vec![SharedWeights { bytes: work.stored, units: vec![(0, places.len() as u64 - 1)] }])?;
         Ok(Ground { files: hashes(model)?, graph, places, near, elements, reach, coupling })
     }
 
@@ -129,12 +143,9 @@ impl Ground {
         if self.graph.format.bytes() == 8 { Dtype::F64 } else { Dtype::F32 }
     }
 
-    fn sha256(&self) -> J {
-        J::Arr(self.files.iter().map(|(name, sha)| J::Arr(vec![J::Str(name.clone()), J::Str(sha.clone())])).collect())
-    }
 }
 
-fn options() -> PlanOptions {
+pub(crate) fn options() -> PlanOptions {
     PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() }
 }
 
@@ -158,7 +169,7 @@ fn sent(bytes: &[u64], devices: usize, parts: usize) -> Sent {
 }
 
 /// The largest `|got − expected| / (1 + |expected|)` and the relative L2 distance, for each output.
-fn differences(got: &[Tensor], expected: &[Tensor]) -> Vec<(f64, f64)> {
+pub(crate) fn differences(got: &[Tensor], expected: &[Tensor]) -> Vec<(f64, f64)> {
     got.iter().zip(expected).map(|(g, e)| {
         let (mut worst, mut off, mut size) = (0.0f64, 0.0, 0.0);
         for (&g, &e) in g.data.iter().zip(&e.data) {
@@ -173,13 +184,13 @@ fn differences(got: &[Tensor], expected: &[Tensor]) -> Vec<(f64, f64)> {
 fn finish(ground: Ground, part_of_place: &[usize], device_of_part: &[String], devices: &DeviceMapInput, matcher: &crate::matching::Settings, rate_hz: Rational) -> SplitResult<Converted> {
     let resource = devices.resource()?;
     let n = ground.places.len();
-    let decided = neighbors::decide(&ground.near, part_of_place, device_of_part, &resource)?;
+    let decided = neighbors::decide(&ground.near.within(ground.reach.halo.max(1)), part_of_place, device_of_part, &resource)?;
     let numbers: Option<Vec<usize>> = device_of_part.iter().map(|id| resource.devices.iter().position(|d| &d.id == id)).collect();
     let numbers = numbers.ok_or_else(|| SplitError::bad_input("parts", "a part's device is not in the device map"))?;
     let device_of_unit: Vec<usize> = part_of_place.iter().map(|&q| numbers[q]).collect();
     let reach = ground.reach;
     let notes = vec![
-        "structure conversion that keeps the original's weights: one unit per place, with the work of its numbers in the original model".to_string(),
+        "structure conversion that keeps the original's weights: one unit per place, with the average work of a place in the original model".to_string(),
         format!("Attention: in full to the tokens at most {} steps from the part and to those without a place; beyond, to means over {} places along every axis, whose keys and values the global model computes", reach.halo, reach.pool),
         format!("bytes per second, network loads and power are for {} uses of the model per second (--rate-hz; 1/3600 unless it is given)", rate_hz.text()),
     ];
@@ -227,7 +238,7 @@ fn finish(ground: Ground, part_of_place: &[usize], device_of_part: &[String], de
         ("pool", J::Num(reach.pool as u128)),
         ("attentions", J::Num(rewritten.attentions as u128)),
         ("tokens_without_a_place", J::Num(rewritten.free_tokens as u128)),
-        ("model_sha256", ground.sha256()),
+        ("model_sha256", files_json(&ground.files)),
     ]));
     if let Some(g) = &mut plan.global {
         g.artifact_sha256 = Some(sha256_hex(text.as_bytes()));
@@ -359,11 +370,6 @@ fn summary(dir: &Path, c: &Converted) -> String {
     text
 }
 
-/// Whether `dir` holds the output of this conversion.
-pub fn is_tokens(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join(FILE)).ok().and_then(|t| crate::json::parse(&t).ok()).is_some_and(|v| v.get("form").and_then(Value::as_str) == Some("attention"))
-}
-
 /// The conversion made again from the files of `dir`, with the division of `plan`.
 fn again(dir: &Path, plan: &PartitionPlan, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| SplitError::io(&dir.join(name), &e));
@@ -378,10 +384,7 @@ fn again(dir: &Path, plan: &PartitionPlan, matcher: &crate::matching::Settings) 
     if ground.coupling != coupling {
         return Err(SplitError::plan_invalid("REQ-SN-1", "graph.dcg", "it is not the graph of the model with these places"));
     }
-    let recorded = v.get("model_sha256").and_then(Value::as_arr).unwrap_or(&[]);
-    if let Some((name, _)) = ground.files.iter().find(|(name, sha)| !recorded.iter().filter_map(|r| r.as_arr()).any(|r| r.iter().map(Value::as_str).eq([Some(name.as_str()), Some(sha.as_str())]))) {
-        return Err(SplitError::plan_invalid("REQ-SN-5", name, "the model's file is not the one that was converted (its SHA-256 differs)"));
-    }
+    same_model(&v, &ground.files)?;
     let device_of_part: Vec<String> = plan.parts.iter().map(|p| p.device.clone()).collect();
     let part_of_place = plan.part_of_units(ground.places.len())?;
     finish(ground, &part_of_place, &device_of_part, &super::expected::devices(dir, plan)?, matcher, rate_hz)

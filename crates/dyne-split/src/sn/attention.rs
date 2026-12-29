@@ -35,7 +35,7 @@ use crate::sn::places::{PlaceGraph, Places};
 
 /// No place: a constant, or a token that has none.
 const FREE: u32 = (1 << 31) - 1;
-/// Numbers of several places went into it; the rest is the place most of them have.
+/// Numbers of several places went into it; the rest is one of them ([`decide`]).
 const MIXED: u32 = 1 << 31;
 
 /// How far a token refers to others in full, and how many it sees as one beyond.
@@ -64,22 +64,33 @@ fn not(node: &OpNode, why: impl core::fmt::Display) -> SplitError {
     SplitError::mode_unsupported("--convert-mode inherit", format!("node {:?} ({}): {why}", node.name, node.onnx_op))
 }
 
-/// The place most of these have, marked when they are not all the same. Free ones do not count.
-fn decide(labels: impl Iterator<Item = u32>) -> u32 {
-    let mut seen: Vec<(u32, u32)> = Vec::new();
+/// The place these have; if they are not all the same, the one of them nearest to their middle, marked. Free ones do not
+/// count. Any choice gives the same numbers; this one leaves a convolution's result where its window is, so that the work does
+/// not drift to one side of a picture.
+fn decide(pos: &[[f64; 3]], labels: impl Iterator<Item = u32>) -> u32 {
+    let mut seen: Vec<(u32, f64)> = Vec::new();
     let mut mixed = 0;
     for l in labels {
         mixed |= l & MIXED;
         let l = l & !MIXED;
         if l != FREE {
             match seen.iter_mut().find(|s| s.0 == l) {
-                Some(s) => s.1 += 1,
-                None => seen.push((l, 1)),
+                Some(s) => s.1 += 1.0,
+                None => seen.push((l, 1.0)),
             }
         }
     }
-    let most = seen.iter().fold((FREE, 0), |best, &(l, n)| if n > best.1 || (n == best.1 && l < best.0) { (l, n) } else { best });
-    most.0 | if seen.len() > 1 { MIXED } else { mixed }
+    match seen.len() {
+        0 => FREE | mixed,
+        1 => seen[0].0 | mixed,
+        _ => {
+            let count: f64 = seen.iter().map(|s| s.1).sum();
+            let middle = [0, 1, 2].map(|c| seen.iter().map(|&(l, n)| pos[l as usize][c] * n).sum::<f64>() / count);
+            let away = |l: u32| (0..3).map(|c| (pos[l as usize][c] - middle[c]) * (pos[l as usize][c] - middle[c])).sum::<f64>();
+            let nearest = seen.iter().map(|&(l, _)| (away(l), l)).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            nearest.expect("at least two").1 | MIXED
+        }
+    }
 }
 
 /// One Attention: the products and what is between them.
@@ -93,6 +104,7 @@ struct Attention {
 
 struct Rewriter<'a> {
     g: OpGraph,
+    pos: &'a [[f64; 3]],
     /// Per value that is given or computed: the place of every element.
     labels: Vec<Vec<u32>>,
     part_of_place: &'a [usize],
@@ -125,7 +137,7 @@ struct Region {
 }
 
 impl<'a> Rewriter<'a> {
-    fn new(g: &OpGraph, place_of_input: &[Option<usize>], part_of_place: &'a [usize], parts: usize, near: Vec<Vec<bool>>, group: Vec<u32>) -> Rewriter<'a> {
+    fn new(g: &OpGraph, pos: &'a [[f64; 3]], place_of_input: &[Option<usize>], part_of_place: &'a [usize], parts: usize, near: Vec<Vec<bool>>, group: Vec<u32>) -> Rewriter<'a> {
         let mut labels = vec![Vec::new(); g.values.len()];
         let mut at = 0;
         for &v in &g.inputs {
@@ -133,7 +145,7 @@ impl<'a> Rewriter<'a> {
             labels[v] = place_of_input[at..at + n].iter().map(|p| p.map_or(FREE, |p| p as u32)).collect();
             at += n;
         }
-        Rewriter { g: g.clone(), labels, part_of_place, parts, near, group, nodes: Vec::with_capacity(g.nodes.len()), workers: BTreeMap::new(), found: 0, free_tokens: 0, seen: vec![(0, 0); parts] }
+        Rewriter { g: g.clone(), pos, labels, part_of_place, parts, near, group, nodes: Vec::with_capacity(g.nodes.len()), workers: BTreeMap::new(), found: 0, free_tokens: 0, seen: vec![(0, 0); parts] }
     }
 
     /// Whether node `k` reads stored numbers only.
@@ -148,6 +160,10 @@ impl<'a> Rewriter<'a> {
         let data = crate::oprun::fold(&self.g, k)?;
         self.g.values[self.g.nodes[k].out].kind = Kind::Const { data: data.into(), param: false };
         Ok(())
+    }
+
+    fn decide(&self, labels: impl Iterator<Item = u32>) -> u32 {
+        decide(self.pos, labels)
     }
 
     fn is_const(&self, v: ValueId) -> bool {
@@ -167,35 +183,35 @@ impl<'a> Rewriter<'a> {
         let of = |v: ValueId| (0..self.g.values[v].len()).map(|e| self.label(v, e)).collect::<Vec<u32>>();
         match &node.op {
             Op::Unary { x, .. } => of(*x),
-            Op::Binary { a, b, ia, ib, .. } => (0..n).map(|i| decide([self.label(*a, ia.at(i)), self.label(*b, ib.at(i))].into_iter())).collect(),
+            Op::Binary { a, b, ia, ib, .. } => (0..n).map(|i| self.decide([self.label(*a, ia.at(i)), self.label(*b, ib.at(i))].into_iter())).collect(),
             Op::MatMul { a, b, rows, inner, cols, ba, bb, .. } => {
-                let row: Vec<u32> = of(*a).chunks(*inner).map(|r| decide(r.iter().copied())).collect();
+                let row: Vec<u32> = of(*a).chunks(*inner).map(|r| self.decide(r.iter().copied())).collect();
                 let b = if self.g.values[*b].len() > 0 && !self.g.is_variable(*b) { Vec::new() } else { of(*b) };
                 let batches = b.len() / (inner * cols).max(1);
-                let col: Vec<u32> = (0..batches * cols).map(|c| decide((0..*inner).map(|j| b[(c / cols * inner + j) * cols + c % cols]))).collect();
+                let col: Vec<u32> = (0..batches * cols).map(|c| self.decide((0..*inner).map(|j| b[(c / cols * inner + j) * cols + c % cols]))).collect();
                 let mut out = Vec::with_capacity(n);
                 for (&ta, &tb) in ba.iter().zip(bb) {
                     for r in 0..*rows {
                         let of_row = row[ta as usize * rows + r];
                         // (of a row of one place and a column of another: the row's)
-                        out.extend((0..*cols).map(|c| if col.is_empty() { of_row } else { let both = decide([of_row, col[tb as usize * cols + c]].into_iter()); if of_row == FREE { both } else { of_row | both & MIXED } }));
+                        out.extend((0..*cols).map(|c| if col.is_empty() { of_row } else { let both = self.decide([of_row, col[tb as usize * cols + c]].into_iter()); if of_row == FREE { both } else { of_row | both & MIXED } }));
                     }
                 }
                 out
             }
             Op::Reduce { x, base, offs, .. } => {
                 let x = of(*x);
-                base.iter().map(|&b| decide(offs.iter().map(|&o| x[(b + o) as usize]))).collect()
+                base.iter().map(|&b| self.decide(offs.iter().map(|&o| x[(b + o) as usize]))).collect()
             }
             Op::Softmax { x, base, offs } => {
                 let x = of(*x);
                 let mut rows: BTreeMap<usize, u32> = BTreeMap::new();
-                (0..n).map(|i| { let b = base.at(i); *rows.entry(b).or_insert_with(|| decide(offs.iter().map(|&o| x[b + o as usize]))) }).collect()
+                (0..n).map(|i| { let b = base.at(i); *rows.entry(b).or_insert_with(|| self.decide(offs.iter().map(|&o| x[b + o as usize]))) }).collect()
             }
             Op::Interpolate { x, taps } => {
                 let x = of(*x);
                 let mut read = Vec::new();
-                (0..n).map(|i| { read.clear(); taps.each(i, &mut |e, _| read.push(x[e])); decide(read.iter().copied()) }).collect()
+                (0..n).map(|i| { read.clear(); taps.each(i, &mut |e, _| read.push(x[e])); self.decide(read.iter().copied()) }).collect()
             }
             // the first channel a result reads stands for all: which worker computes a number does not change it
             Op::Conv { x, group, win, .. } => {
@@ -206,7 +222,7 @@ impl<'a> Rewriter<'a> {
                 for s in 0..samples {
                     let first: Vec<Vec<u32>> = (0..*group).map(|q| {
                         let at = (s * channels + q * (channels / group)) * space;
-                        (0..out).map(|o| { let mut read = Vec::new(); win.taps(o, |_, i| read.push(self.label(*x, at + i))); decide(read.into_iter()) }).collect()
+                        (0..out).map(|o| { let mut read = Vec::new(); win.taps(o, |_, i| read.push(self.label(*x, at + i))); self.decide(read.into_iter()) }).collect()
                     }).collect();
                     (0..m).for_each(|c| all.extend(&first[c / (m / group)]));
                 }
@@ -220,13 +236,13 @@ impl<'a> Rewriter<'a> {
                 for s in 0..samples {
                     let first: Vec<Vec<u32>> = (0..*group).map(|q| {
                         let at = (s * channels + q * (channels / group)) * space;
-                        (0..out).map(|o| { let mut read = Vec::new(); win.sources(o, |_, i| read.push(self.label(*x, at + i))); decide(read.into_iter()) }).collect()
+                        (0..out).map(|o| { let mut read = Vec::new(); win.sources(o, |_, i| read.push(self.label(*x, at + i))); self.decide(read.into_iter()) }).collect()
                     }).collect();
                     (0..m).for_each(|c| all.extend(&first[c / (m / group)]));
                 }
                 all
             }
-            _ => (0..n).map(|i| decide(crate::oprun::reads(&self.g, k, i).into_iter().map(|(v, e)| self.label(v, e)))).collect(),
+            _ => (0..n).map(|i| self.decide(crate::oprun::reads(&self.g, k, i).into_iter().map(|(v, e)| self.label(v, e)))).collect(),
         }
     }
 
@@ -507,8 +523,8 @@ impl<'a> Rewriter<'a> {
         let column_of_value = |h: usize, j: usize, q: usize| (vb[h] as usize * cols + j) * width + q;
         let row_of_query = |h: usize, i: usize, x: usize| (ba[h] as usize * rows + i) * inner + x;
         let one_place = |l: u32, what: &str| if l & MIXED == 0 { Ok(l) } else { Err(not(&score, format!("a {what} is computed from several places"))) };
-        let place_of_column: Vec<u32> = (0..cols).map(|j| one_place(decide((0..heads).flat_map(|h| (0..inner).map(move |x| (h, x))).map(|(h, x)| self.label(key, column_of_key(h, x, j)))), "key")).collect::<SplitResult<_>>()?;
-        let place_of_row: Vec<u32> = (0..rows).map(|i| one_place(decide((0..heads).flat_map(|h| (0..inner).map(move |x| (h, x))).map(|(h, x)| self.label(query, row_of_query(h, i, x)))), "query")).collect::<SplitResult<_>>()?;
+        let place_of_column: Vec<u32> = (0..cols).map(|j| one_place(self.decide((0..heads).flat_map(|h| (0..inner).map(move |x| (h, x))).map(|(h, x)| self.label(key, column_of_key(h, x, j)))), "key")).collect::<SplitResult<_>>()?;
+        let place_of_row: Vec<u32> = (0..rows).map(|i| one_place(self.decide((0..heads).flat_map(|h| (0..inner).map(move |x| (h, x))).map(|(h, x)| self.label(query, row_of_query(h, i, x)))), "query")).collect::<SplitResult<_>>()?;
         let root = |s: &Self, v: ValueId, e: usize| { let (r, e) = s.g.root(v, e); (r as u32, e as u32) };
         let wanted = (0..heads).flat_map(|h| (0..cols).map(move |j| (h, j))).flat_map(|(h, j)| {
             let keys = (0..inner).map(move |x| (key, column_of_key(h, x, j)));
@@ -667,12 +683,23 @@ impl<'a> Rewriter<'a> {
     }
 }
 
-/// What the numbers of every place take in one inference of the model as it is: operations, and bytes of the numbers
-/// computed; and the bytes of the stored numbers. What has no place is not counted.
-pub fn work_of_places(g: &OpGraph, place_of_input: &[Option<usize>], places: usize) -> SplitResult<(Vec<(u64, u64)>, u64)> {
-    let everywhere = vec![0; places];
-    let mut s = Rewriter::new(g, place_of_input, &everywhere, 1, Vec::new(), Vec::new());
-    let mut work = vec![(0u64, 0u64); places];
+/// What a model takes in one inference as it is. What has no place is not counted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Work {
+    /// Of a place, on average: operations, and bytes of the numbers computed. Every token goes through the same weights; what
+    /// tells one place from another is only where a convolution's window ends at the edge of a picture, and that would make
+    /// the parts ragged.
+    pub place: (u64, u64),
+    /// Bytes of the stored numbers.
+    pub stored: u64,
+    /// Bytes of a token's keys in all Attentions together: about what a token sends to a part beside it.
+    pub token: u64,
+}
+
+pub fn work_of_places(g: &OpGraph, place_of_input: &[Option<usize>], places: &Places) -> SplitResult<Work> {
+    let everywhere = vec![0; places.len()];
+    let mut s = Rewriter::new(g, &places.pos, place_of_input, &everywhere, 1, Vec::new(), Vec::new());
+    let (mut work, mut token) = ((0u64, 0u64), 0);
     for k in 0..g.nodes.len() {
         if s.is_stored(k) {
             s.fold(k)?;
@@ -683,20 +710,21 @@ pub fn work_of_places(g: &OpGraph, place_of_input: &[Option<usize>], places: usi
             Some(t) => {
                 // a token's result is its own
                 let Op::MatMul { a, rows, inner, ba, .. } = &g.nodes[t.score].op else { unreachable!() };
-                let row: Vec<u32> = (0..ba.len() * rows).map(|r| decide((0..*inner).map(|x| s.label(*a, (ba[r / rows] as usize * rows + r % rows) * inner + x)))).collect();
+                token += (ba.len() * inner) as u64 * g.format.bytes();
+                let row: Vec<u32> = (0..ba.len() * rows).map(|r| s.decide((0..*inner).map(|x| s.label(*a, (ba[r / rows] as usize * rows + r % rows) * inner + x)))).collect();
                 let width = g.values[out].len() / row.len();
                 (0..g.values[out].len()).map(|e| row[e / width]).collect()
             }
             None => s.places_of(k),
         };
         let bytes = if g.values[out].int { 8 } else { g.format.bytes() };
-        for (i, l) in s.labels[out].iter().map(|l| l & !MIXED).enumerate().filter(|(_, l)| *l != FREE) {
-            let w = &mut work[l as usize];
-            (w.0, w.1) = (w.0 + crate::oprun::cost(g, k, i).0, w.1 + bytes);
+        for (i, _) in s.labels[out].iter().enumerate().filter(|(_, l)| **l & !MIXED != FREE) {
+            work = (work.0 + crate::oprun::cost(g, k, i).0, work.1 + bytes);
         }
     }
     let stored = g.values.iter().map(|v| if let Kind::Const { data, .. } = &v.kind { data.len() as u64 * g.format.bytes() } else { 0 }).sum();
-    Ok((work, stored))
+    let n = places.len() as u64;
+    Ok(Work { place: (work.0.div_ceil(n), work.1.div_ceil(n)), stored, token })
 }
 
 /// The group of every place: `pool` steps of the grid the places lie on, along every axis.
@@ -711,6 +739,34 @@ fn groups(places: &Places, pool: usize) -> Vec<u32> {
     }).collect();
     let mut number: BTreeMap<[usize; 3], u32> = BTreeMap::new();
     (0..places.len()).map(|i| { let n = number.len() as u32; *number.entry([axes[0][i], axes[1][i], axes[2][i]]).or_insert(n) }).collect()
+}
+
+/// Gives `g` those of `nodes` (in order) that its outputs need. What nothing reads any more is emptied; the numbers of the
+/// values stay.
+pub(crate) fn only_needed(g: &mut OpGraph, nodes: Vec<OpNode>) {
+    let mut needed = vec![false; g.values.len()];
+    let need = |g: &OpGraph, needed: &mut Vec<bool>, v: ValueId| {
+        needed[v] = true;
+        if let Kind::View(of) = &g.values[v].kind {
+            of.roots().for_each(|r| needed[r] = true);
+        }
+    };
+    g.outputs.iter().for_each(|&v| need(g, &mut needed, v));
+    let mut kept = Vec::with_capacity(nodes.len());
+    for node in nodes.into_iter().rev() {
+        if needed[node.out] {
+            node.op.operands().into_iter().for_each(|v| need(g, &mut needed, v));
+            kept.push(node);
+        }
+    }
+    kept.reverse();
+    kept.iter().enumerate().for_each(|(k, n)| g.values[n.out].kind = Kind::Node(k));
+    for (value, _) in g.values.iter_mut().zip(&needed).filter(|(value, needed)| !**needed && !matches!(value.kind, Kind::Input)) {
+        value.dims = vec![0];
+        value.kind = Kind::Const { data: Vec::new().into(), param: false };
+    }
+    g.params.retain(|&v| needed[v]);
+    g.nodes = kept;
 }
 
 /// Rewrites the Attentions of `g` for the parts `part_of_place` ([module description](self)). `place_of_input`: the place of
@@ -734,7 +790,7 @@ pub fn rewrite(g: &OpGraph, place_of_input: &[Option<usize>], places: &Places, g
         }
         near
     }).collect();
-    let mut s = Rewriter::new(g, place_of_input, part_of_place, parts, near, groups(places, reach.pool));
+    let mut s = Rewriter::new(g, &places.pos, place_of_input, part_of_place, parts, near, groups(places, reach.pool));
     for k in 0..g.nodes.len() {
         let node = &g.nodes[k];
         // what only stored numbers go into is computed once, here, and not sent
@@ -753,31 +809,8 @@ pub fn rewrite(g: &OpGraph, place_of_input: &[Option<usize>], places: &Places, g
     if s.found == 0 {
         return Ok(None);
     }
-    // only what the outputs need
-    let mut needed = vec![false; s.g.values.len()];
-    let need = |g: &OpGraph, needed: &mut Vec<bool>, v: ValueId| {
-        needed[v] = true;
-        if let Kind::View(of) = &g.values[v].kind {
-            of.roots().for_each(|r| needed[r] = true);
-        }
-    };
-    s.g.outputs.clone().into_iter().for_each(|v| need(&s.g, &mut needed, v));
-    let mut kept = Vec::with_capacity(s.nodes.len());
-    for node in std::mem::take(&mut s.nodes).into_iter().rev() {
-        if needed[node.out] {
-            node.op.operands().into_iter().for_each(|v| need(&s.g, &mut needed, v));
-            kept.push(node);
-        }
-    }
-    kept.reverse();
-    kept.iter().enumerate().for_each(|(k, n)| s.g.values[n.out].kind = Kind::Node(k));
-    // what nothing reads any more
-    for (_, value) in s.g.values.iter_mut().enumerate().filter(|(v, value)| !needed[*v] && !matches!(value.kind, Kind::Input)) {
-        value.dims = vec![0];
-        value.kind = Kind::Const { data: Vec::new().into(), param: false };
-    }
-    s.g.params.retain(|&v| needed[v]);
-    s.g.nodes = kept;
+    let nodes = std::mem::take(&mut s.nodes);
+    only_needed(&mut s.g, nodes);
     let mut worker = RunList::new();
     for r in s.g.point_ranges() {
         match s.workers.get(&r.value) {

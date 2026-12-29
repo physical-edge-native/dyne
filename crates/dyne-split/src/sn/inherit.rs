@@ -448,8 +448,10 @@ fn finish(program: Program, ground: &Ground, part_of_place: &[usize], device_of_
 /// positions in `graph.dcg` and `device.yaml`, without searching for a division. `E_PLAN_INVALID` when a file
 /// besides the plan is not the one that belongs to it.
 pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings) -> SplitResult<PartitionPlan> {
-    if super::tokens::is_tokens(dir) {
-        return super::tokens::expected(dir, plan, matcher);
+    match super::roles::form_of(dir).as_deref() {
+        Some("attention") => return super::tokens::expected(dir, plan, matcher),
+        Some("roles") => return super::roles::expected(dir, plan, matcher),
+        _ => {}
     }
     let program = Program::from_onnx(&dir.join("model.onnx"))?;
     let coupling = crate::dcg::read_file(&dir.join("graph.dcg"))?;
@@ -1042,8 +1044,10 @@ pub fn read_dir(dir: &Path) -> SplitResult<(PartitionPlan, Program, Division)> {
 /// `dyne run out/` for this conversion. With `verify_single` the result is compared with the original model on one
 /// device (the same formulas, all rows in one worker) within [`TOLERANCE`].
 pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
-    if super::tokens::is_tokens(dir) {
-        return super::tokens::run_dir(dir, settings);
+    match super::roles::form_of(dir).as_deref() {
+        Some("attention") => return super::tokens::run_dir(dir, settings),
+        Some("roles") => return super::roles::run_dir(dir, settings),
+        _ => {}
     }
     let (plan, p, division) = read_dir(dir)?;
     if settings.steps.is_some_and(|s| s != 1) {

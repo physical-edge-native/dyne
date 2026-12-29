@@ -49,6 +49,7 @@ pub mod model;
 pub mod neighbors;
 pub mod places;
 pub mod replace;
+pub mod roles;
 pub mod rows;
 pub mod run;
 pub mod stability;

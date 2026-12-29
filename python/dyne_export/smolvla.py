@@ -145,6 +145,7 @@ def main():
     }
     args = tuple(torch.from_numpy(v) for v in feeds.values())
 
+    torch.set_num_threads(1)  # with several, two runs of the same model can differ in the last bits
     # work-around 1: the patch positions, recorded in a run of the unchanged model, as a constant
     vision_embeddings = model.vlm_with_expert.get_vlm_model().vision_model.embeddings
     recorded = []

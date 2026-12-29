@@ -56,12 +56,12 @@ use crate::rational::Rational;
 use crate::sn::{convert, inherit, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
-pub const OPTIONS: [&str; 21] =
-    ["--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const OPTIONS: [&str; 22] =
+    ["--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
 pub const FLAGS: [&str; 2] = ["--recurrent", "--uneven-places"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--rate-hz X] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--rate-hz X] [--roles-file FILE] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -429,6 +429,9 @@ fn may_pass_messages(path: &Path) -> SplitResult<bool> {
 const INHERIT: [&str; 13] =
     ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file"];
 
+/// The same for a model divided by roles ([`crate::sn::roles`]).
+const INHERIT_ROLES: [&str; 11] = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--rate-hz", "--roles-file"];
+
 /// The same for a Transformer whose tokens have places ([`crate::sn::tokens`]).
 const INHERIT_TOKENS: [&str; 18] = [
     "-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--rate-hz", "--places-file", "--places", "--elements-file", "--neighbors", "--halo", "--pool", "--data", "--global",
@@ -561,8 +564,19 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     if let Some(m) = mode.as_deref().filter(|m| !["inherit", "train"].contains(m)) {
         return Err(bad("--convert-mode", format!("inherit or train, not {m:?}")));
     }
-    if mode.as_deref() != Some("train") && (mode.is_some() || may_pass_messages(path)?) {
+    if mode.as_deref() != Some("train") && (mode.is_some() || option("--roles-file").is_some() || may_pass_messages(path)?) {
         exact_inference(settings)?;
+        if let Some(roles) = option("--roles-file") {
+            if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !INHERIT_ROLES.contains(k)) {
+                return Err(bad(k, "it has no effect on a conversion by roles (--roles-file)"));
+            }
+            let rate_hz = inherit_settings(&option, settings)?.rate_hz;
+            let (plan, text) = crate::sn::roles::convert_file(path, &read_text(&roles)?, devices, &crate::sn::roles::Settings { rate_hz, matcher: settings.matcher.clone() }, out)?;
+            for w in crate::commands::plan_warnings(&plan) {
+                std::eprintln!("{}", w.to_json());
+            }
+            return Ok(Some(text));
+        }
         if mode.is_some() && !may_pass_messages(path)? {
             if let Some(text) = inherit_tokens(path, options, flags, devices, settings, out)? {
                 return Ok(Some(text));
