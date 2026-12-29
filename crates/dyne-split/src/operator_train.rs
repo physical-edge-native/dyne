@@ -338,8 +338,8 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     Ok(TrainReport { partitioned, losses, parameters_sha256, verified, difference, largest_difference, text })
 }
 
-/// [`train`] for `dyne run` on a directory whose plan is there: `is_the_plan` looks at the plan of the split before the
-/// first step. Gives what the steps gave, the plan with what the last one sent, and the split's rate of steps. The graph of
+/// [`train`] for the commands: `split` gets the split before the first step, to compare its plan (`dyne run`) or to write it
+/// (`dyne train`). Gives what the steps gave, the plan with what the last one sent, and the split's rate of steps. The graph of
 /// the split and the matcher's view of it are gone when the first step starts: for a graph network of millions of units
 /// they take as much memory as the step.
 pub(crate) fn train_as_planned(
@@ -347,7 +347,7 @@ pub(crate) fn train_as_planned(
     devices: &DeviceMapInput,
     settings: &PartitionSettings,
     run: &TrainSettings,
-    is_the_plan: impl FnOnce(&PartitionPlan) -> Result<(), SplitError>,
+    split: impl FnOnce(&Input, &crate::plan::Partitioned) -> Result<(), SplitError>,
 ) -> Result<(TrainSteps, PartitionPlan, crate::matching::Ratio), SplitError> {
     let Input::Operators { graph, .. } = &input else {
         return Err(SplitError::mode_unsupported("task train", "this training is for an ONNX model read as a graph of operators"));
@@ -355,7 +355,7 @@ pub(crate) fn train_as_planned(
     let settings = PartitionSettings { task: "train".to_string(), ..settings.clone() };
     let (guarantee, optimizer) = checked(graph, &settings, run)?;
     let partitioned = crate::commands::partition_alone(&input, devices, &settings)?;
-    is_the_plan(&partitioned.plan)?;
+    split(&input, &partitioned)?;
     let part = crate::commands::part_of_points(&partitioned)?;
     let rate = crate::traffic::step_rate(&partitioned.demand);
     let mut plan = partitioned.plan.clone();
