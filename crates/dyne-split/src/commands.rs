@@ -119,6 +119,7 @@
 //! | `energy_weight` | a number, 0 or more | `0` | the weight of energy in the objective |
 //! | `solve_tolerance` | above 0, below 1 | `1/1000000` | a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which it ends |
 //! | `solve_max_exchanges` | a whole number | `10000` | the same: the most exchanges it may take |
+//! | `solve_rounds` | a whole number, at most `solve_max_exchanges` | one round | the same: the rounds of one step that load, deadline, power and traffic of the plan are counted for |
 //! | `prune_zero_weights` | `true` or `false` | `false` | a dense network: a weight of exactly zero gives no coupling, and the run (split and on one device) does not read the value it would multiply |
 //! | `tolerance` | above 0, below 1 | `1/100000`, with a fixed-point device `1/1000` | realtime mode: the criterion for the relative L2 difference from one device, which the plan records and `run` reports against |
 //!
@@ -555,9 +556,12 @@ pub struct PartitionSettings {
     pub recurrent: bool,
     /// For a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which the
     /// solve ends (`--set solve_tolerance`, 1/1000000 by default), and the most exchanges it may take
-    /// (`--set solve_max_exchanges`, 10000 by default). The plan's interfaces record both and the run reads them.
+    /// (`--set solve_max_exchanges`, 10000 by default). The plan records both in its entry `solver` and the run reads them there.
     pub solve_tolerance: Option<Rational>,
     pub solve_max_exchanges: Option<u64>,
+    /// The same: the rounds of one step the plan's load, deadline, power and traffic are counted for (`--set
+    /// solve_rounds`); `None`: one, and the plan says so.
+    pub solve_rounds: Option<u64>,
     /// For a dense network (`--set prune_zero_weights=true`): a weight of exactly zero gives no coupling, and no run
     /// reads the value it would multiply. The plan says so ([`crate::entries::PRUNED_NOTE`]) and the run goes by it.
     pub prune_zero_weights: bool,
@@ -593,6 +597,7 @@ impl Default for PartitionSettings {
             recurrent: false,
             solve_tolerance: None,
             solve_max_exchanges: None,
+            solve_rounds: None,
             prune_zero_weights: false,
             tolerance: None,
             actor: None,
@@ -711,6 +716,10 @@ impl PartitionSettings {
                 let n = value.parse::<u64>().ok().filter(|&n| n > 0);
                 self.solve_max_exchanges = Some(n.ok_or_else(|| SplitError::bad_input(place, format!("a whole number above 0, not {value:?}")))?);
             }
+            "solve_rounds" => {
+                let n = value.parse::<u64>().ok().filter(|&n| n > 0);
+                self.solve_rounds = Some(n.ok_or_else(|| SplitError::bad_input(place, format!("a whole number above 0, not {value:?}")))?);
+            }
             "prune_zero_weights" => {
                 self.prune_zero_weights = match value {
                     "true" => true,
@@ -733,6 +742,9 @@ impl PartitionSettings {
         }
         if let Some(n) = self.solve_max_exchanges {
             text += &format!("solve_max_exchanges={n}\n");
+        }
+        if let Some(n) = self.solve_rounds {
+            text += &format!("solve_rounds={n}\n");
         }
         (!text.is_empty()).then_some(text)
     }
@@ -764,7 +776,7 @@ impl PartitionSettings {
         // part's device has a fixed-point format): the file's steps, one product per face and one for the unit
         // itself, and the largest magnitude of an initial value
         let fixed_point_run = crate::fixed_run::assumed_magnitude(file)?.map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
-        let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: self.mode == "realtime" || self.matcher.mode == crate::matching::Mode::Realtime, ..self.plan_options("classical") };
+        let mut plan_options = PlanOptions { fixed_point_run, ..self.plan_options("classical") };
         plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
         plan_options.fixed_point_modules = file.kind == "heat";
         plan_options.weighted_mean = file.kind == "heat" || file.kind == "advection_upwind";
@@ -773,6 +785,13 @@ impl PartitionSettings {
         }
         if let Some(n) = self.solve_max_exchanges {
             plan_options.max_exchanges = n;
+        }
+        plan_options.solve_rounds = self.solve_rounds;
+        if !file.velocity_schedule.entries.is_empty() && file.instance.solid.is_none() {
+            plan_options.next_to = crate::flow_run::next_to(&file.instance);
+        }
+        if let Some(n) = self.solve_rounds.filter(|&n| n > plan_options.max_exchanges) {
+            return Err(SplitError::bad_input("--set solve_rounds", format!("{n} rounds are more than the solve may take ({}, solve_max_exchanges)", plan_options.max_exchanges)));
         }
         Ok(plan_options)
     }
@@ -913,7 +932,7 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         return Err(SplitError::bad_input("--set tolerance", "it is the realtime mode's criterion for the difference from one device, for a problem file"));
     }
     if settings.solve_text().is_some() && !matches!(input, Input::Problem { file, .. } if file.kind == "poisson") {
-        return Err(SplitError::bad_input("--set", "solve_tolerance and solve_max_exchanges are for a problem solved by iteration (poisson)"));
+        return Err(SplitError::bad_input("--set", "solve_tolerance, solve_max_exchanges and solve_rounds are for a problem solved by iteration (poisson)"));
     }
     if settings.prune_zero_weights && (settings.task != "infer" || realtime || !matches!(input, Input::Network { .. } | Input::Onnx { .. })) {
         return Err(SplitError::mode_unsupported("--set prune_zero_weights", "zero weights are left out of a dense network (a .dynm file, or an ONNX model that is a chain of dense layers), for exact inference"));
@@ -1014,13 +1033,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         Input::Problem { file, .. } => {
             let plan_options = settings.problem_options(file)?;
             let mut part = partition_instance(&file.template(), &file.instance, devices, &matcher, &plan_options)?;
-            let worked_out = crate::fixed_run::plan_bound(file, &part.plan)?;
+            let bound = crate::fixed_run::plan_bound(file, &part.plan)?;
             if let Some(f) = part.plan.guarantees.fixed_point.as_mut() {
-                f.bound_worked_out = worked_out;
-            }
-            if part.plan.interfaces.is_empty() && settings.solve_text().is_some() {
-                // a plan states them on its interfaces; one part has none
-                crate::global::state_convergence(&mut part.plan, plan_options.tolerance, plan_options.max_exchanges);
+                f.bound = bound;
             }
             Ok(part)
         }
@@ -2359,10 +2374,10 @@ fn formats_text(plan: &PartitionPlan) -> String {
 /// The bound of the fixed-point conversion after `steps` steps, with what it assumes (24.1 item 13).
 fn bound_text(model: &crate::fixed_run::MixedDiffusion, steps: u64) -> Result<String, SplitError> {
     Ok(format!(
-        "fixed point rounds to the nearest; bound of the difference from 64-bit floating point after {steps} steps: {:e} (assumed magnitude of the values {:e}; short form steps x operations x half a unit: {:e})\n",
+        "fixed point rounds to the nearest; bound of the difference from 64-bit floating point after {steps} steps: {:e} (assumed magnitude of the values {:e}; guide value, no bound: steps x operations x half a unit = {:e})\n",
         model.error_bound(steps)?,
         model.magnitude(),
-        model.recorded_bound(steps)
+        model.bound_guide(steps)
     ))
 }
 
@@ -2527,8 +2542,8 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     let formats = crate::formats::problem_run(plan, &pf.kind)?;
-    // (in fixed point, and for transport by a flow, the run sends values, whatever the form)
-    if formats != crate::formats::Formats::WithFixed && pf.kind != "advection_upwind" {
+    // (transport by a flow sends values, whatever the form)
+    if pf.kind != "advection_upwind" {
         crate::builtin_run::check_form(&pf.kind, plan)?;
     }
     let table = plan.exchange_table(&out.demand)?;
@@ -2584,7 +2599,10 @@ fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, de
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a Poisson problem is solved once, by iteration: 1 step (--set solve_max_exchanges=N of `dyne partition` bounds the iterations)"));
     }
-    let (ways, dt) = (Ways::of(plan, devices), pf.instance.dt);
+    // a round is due once a step, or as often as the plan counts
+    let counted = plan.solver.and_then(|s| s.counted_rounds).unwrap_or(1);
+    let dt = pf.instance.dt.checked_div(Rational::from_int(counted)).ok_or_else(|| SplitError::bad_input("--set solve_rounds", "the time of one round does not fit an exact 128-bit fraction"))?;
+    let ways = Ways::of(plan, devices);
     let table = plan.exchange_table(&out.demand)?;
     let (delay, compute) = lateness(plan, &table, &ways, dt)?;
     let arrival = |exchange: usize, s: u64| Some(crate::realtime_run::arrival_time(delay[exchange], compute[exchange], s));
@@ -2601,7 +2619,7 @@ fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, de
     let run = crate::global_realtime::solve_plan_realtime(&out.demand, plan, &crate::solvers::poisson_rhs(pf), &options, &summary)?;
     let (tolerance, max_exchanges) = crate::global::convergence_of(plan);
     let values_sha256 = digest(&run.values);
-    let mut text = format!("problem: {}, solved by iteration, one round per step of {} s, initial {}\n", pf.kind, dt.text(), initial_name(pf));
+    let mut text = format!("problem: {}, solved by iteration, one round every {} s, initial {}\n", pf.kind, dt.text(), initial_name(pf));
     text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its sender's computation and its path's latency\n";
     text += &format!("{} parts ran {} rounds ({} sweeps, {} corrections by the global component), residual within the plan's tolerance: {}\n", plan.parts.len(), run.iterations, run.sweeps, run.corrected, yes(run.converged));
     text += &format!("sha256 of the final values {values_sha256}\n");
@@ -2802,8 +2820,9 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 values = solved.values;
             }
             "advection_upwind" if !pf.velocity_schedule.entries.is_empty() => {
-                // a flow that changes during the run: the interfaces switch to both ways when it reverses
-                let split = crate::flow_run::run_advection_tables_in(arithmetic, &pf.instance, &pf.velocity_schedule, &pattern, &table, None, steps)?;
+                // a flow that changes during the run: the interfaces switch to the both-ways exchange of the plan when it reverses
+                let reversed = out.plan.exchange_table_both_ways(&out.demand)?;
+                let split = crate::flow_run::run_advection_tables_in(arithmetic, &pf.instance, &pf.velocity_schedule, &pattern, &table, Some(&reversed), steps)?;
                 for sw in &split.switches {
                     text += &format!("step {}: parts {} and {} exchange both ways from here on (the flow reversed)\n", sw.step, sw.a, sw.b);
                 }

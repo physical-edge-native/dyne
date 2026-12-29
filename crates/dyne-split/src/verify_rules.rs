@@ -333,7 +333,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
             None => {
                 not_compared.push("the bytes of a training step, which `dyne train` measured");
                 for (w, i) in want.interfaces.iter_mut().zip(&plan.interfaces) {
-                    (w.training, w.bytes, w.if_reversed) = (i.training, i.bytes, i.if_reversed);
+                    (w.training, w.bytes, w.if_reversed) = (i.training, i.bytes, i.if_reversed.clone());
                     w.exchange.direction = i.exchange.direction;
                 }
             }
@@ -371,7 +371,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
         want.guarantees.equivalence_tolerance = plan.guarantees.equivalence_tolerance;
         want.networks = plan.networks.clone();
         for (w, i) in want.interfaces.iter_mut().zip(&plan.interfaces) {
-            (w.exchange.per_step, w.transfer_s) = (i.exchange.per_step, i.transfer_s);
+            w.transfer_s = i.transfer_s;
         }
         not_compared.push("the hash of the settings, the tolerances, the networks' loads and the transfer times, which depend on the settings");
     }
@@ -520,7 +520,7 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
             let mut o = settings.problem_options(file)?;
             // (the figures of the modules that are there: `dyne partition --actor` can have made them from another solver)
             o.modules = crate::part_module::sizes_of_plan(plan);
-            o.fixed_point_bound_worked_out = crate::fixed_run::plan_bound(file, plan)?;
+            o.fixed_point_bound = crate::fixed_run::plan_bound(file, plan)?;
             (o.stability, o.substeps) = crate::plan::instance_stability(&file.template(), &file.instance, true)?;
             let made = crate::template::instantiate(&file.template(), &file.instance).map_err(SplitError::from)?;
             o.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
@@ -540,6 +540,10 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
         Source::Body | Source::Rebuilt => settings.plan_options("classical"),
         Source::Direct => PlanOptions { stability: Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() }, ..PlanOptions::default() },
     };
+    // (without the settings: the solve ends as the plan's entry says, and its interfaces must say the same)
+    if let (None, Some(s)) = (known, &plan.solver) {
+        (options.tolerance, options.max_exchanges, options.solve_rounds) = (s.tolerance, s.max_rounds, s.counted_rounds);
+    }
     // (the descriptions too: the files are compared with them)
     options.artifacts = !matches!(given.source, Source::Direct | Source::Rebuilt);
     options.received_in_units = given.received_in_units;

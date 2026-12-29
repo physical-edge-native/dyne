@@ -617,7 +617,7 @@ fn the_plan_claims_a_shared_flux_only_where_one_is_used() {
     assert!(basis(&exact).is_empty());
     let late = made(&t, &heat, &Settings { mode: dyne_split::matching::Mode::Realtime, latency_factor: 1, ..Settings::default() });
     assert!(late.guarantees.conservation.is_empty());
-    assert!(!late.interfaces.is_empty() && text_of(&late, "REQ-SP-3").contains("conservation is not claimed"));
+    assert!(!late.interfaces.is_empty() && text_of(&late, "REQ-SP-3").contains("conservation is not guaranteed"));
     // values are sent: no shared flux
     let lbm = made(&dyne_split::entries::builtin_template("lbm").unwrap(), &{
         let mut x = ProblemInstance::new(&[8, 6], r(1, 1), r(1, 1));

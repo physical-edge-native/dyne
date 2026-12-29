@@ -133,7 +133,8 @@ fn a_reversal_follows_the_plans_both_ways_table() {
         for w in &run.switches {
             let i = &part.plan.interfaces[w.interface.expect("the pair has an interface")];
             assert_eq!((i.a, i.b), (w.a, w.b));
-            let (ab, ba) = i.if_reversed.expect("a one-way interface says what it switches to");
+            let r = i.if_reversed.as_ref().expect("a one-way interface says what it switches to");
+            let (ab, ba) = (r.bytes_a_to_b, r.bytes_b_to_a);
             let sent = |from: usize, to: usize| run.measured.iter().find(|m| (m.from, m.to) == (from, to)).map_or(0, |m| m.bytes_per_exchange_both_ways);
             assert_eq!((sent(w.a, w.b), sent(w.b, w.a)), (ab, ba), "{boundary}: interface {}", i.id);
         }
@@ -143,17 +144,70 @@ fn a_reversal_follows_the_plans_both_ways_table() {
         let e = run_advection_tables(&f.instance, &f.velocity_schedule, &initial, &table, Some(&other), f.steps).unwrap_err();
         assert_eq!(e.code, dyne_split::error::ErrorCode::PlanInvalid);
     }
-    // a flow that starts along an axis where the plan had none: the plan has no edge there to turn round
+    // a flow that starts along an axis where the plan had none: parts cut along the flow have no interface, and start an
+    // exchange of their own at that step (it is recorded without one)
     let f = problem("velocity_schedule = [[0, 10, 0], [20, 10, 4]]", "insulated");
     let map = DeviceMapInput::from_yaml(&devices(4)).unwrap();
     let part = partition_instance(&f.template(), &f.instance, &map, &Settings::default(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
     let table = part.plan.exchange_table(&part.demand).unwrap();
     let reversed = part.plan.exchange_table_both_ways(&part.demand).unwrap();
     let crosses_y = (0..16 * 11).any(|p| table.part[p] != table.part[p + 16]);
-    let run = run_advection_tables(&f.instance, &f.velocity_schedule, &start(), &table, Some(&reversed), f.steps);
-    if crosses_y {
-        assert_eq!(run.unwrap_err().code, dyne_split::error::ErrorCode::PlanInvalid);
-    } else {
-        assert!(run.unwrap().switches.is_empty());
+    let run = run_advection_tables(&f.instance, &f.velocity_schedule, &start(), &table, Some(&reversed), f.steps).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!(run.states, run_advection_single(&f.instance, &f.velocity_schedule, &start(), f.steps).unwrap());
+    assert!(crosses_y && !run.switches.is_empty() && run.switches.iter().all(|w| w.step == 20 && w.interface.is_none()), "{:?}", run.switches);
+}
+
+/// `dyne partition` of a flow with a schedule writes at every interface what it is to switch to: all units next to the
+/// other part. The run takes it from there, and `dyne verify` finds a plan that prepares something else. That includes a diagonal flow, where a pair of parts needs values it was not reading before.
+#[test]
+fn the_run_takes_the_prepared_exchange_from_the_plan() {
+    use dyne_split::commands::{self, Input, PartitionSettings, RunSettings};
+    use dyne_split::plan::PartitionPlan;
+    let dir = std::env::temp_dir().join(format!("dyne-prepared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut switched = 0;
+    for (n, boundary) in ["insulated", "periodic"].into_iter().enumerate() {
+        for (k, schedule) in ["[[0, 10, 4], [4, -10, 4], [8, -10, -4]]", "[[0, 10, 0], [4, -10, 4]]", "[[0, 0, 4], [3, 10, -4], [6, 0, 0], [9, -10, 0]]"].into_iter().enumerate() {
+            let (file, out) = (dir.join("flow.toml"), dir.join(format!("out-{n}-{k}")));
+            std::fs::write(&file, format!("[problem]\nkind = \"advection_upwind\"\ngrid = [16, 12]\nspacing = 0.05\ndt = 0.001\nsteps = 12\n[flow]\nvelocity_schedule = {schedule}\n[boundary]\nkind = \"{boundary}\"\n")).unwrap();
+            let input = Input::read(&file).unwrap();
+            let map = DeviceMapInput::from_yaml(&devices(5)).unwrap();
+            let part = commands::partition(&input, &map, &PartitionSettings::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+            commands::write_output(&out, &input, &map, &part).unwrap();
+            commands::verify(&out).unwrap_or_else(|e| panic!("{}", e.to_json()));
+            let run = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()));
+            assert_eq!(run.equal_to_single, Some(true), "{}", run.text);
+            // every unit next to the other part, both ways
+            let of = |u: u64| part.plan.parts.iter().position(|p| p.units.iter().any(|&(a, b)| (a..=b).contains(&u))).unwrap();
+            for i in &part.plan.interfaces {
+                let Some(r) = &i.if_reversed else { continue };
+                let list = |units: &[(u64, u64)]| units.iter().flat_map(|&(a, b)| a..=b).collect::<Vec<u64>>();
+                for (units, bytes, from, to) in [(&r.units_a_to_b, r.bytes_a_to_b, i.a, i.b), (&r.units_b_to_a, r.bytes_b_to_a, i.b, i.a)] {
+                    let next = |u: u64| {
+                        let (x, y) = (u % 16, u / 16);
+                        let wrap = boundary == "periodic";
+                        [(x > 0 || wrap).then(|| (x + 15) % 16 + 16 * y), (x < 15 || wrap).then(|| (x + 1) % 16 + 16 * y), (y > 0 || wrap).then(|| x + 16 * ((y + 11) % 12)), (y < 11 || wrap).then(|| x + 16 * ((y + 1) % 12))].into_iter().flatten().any(|w| of(w) == to)
+                    };
+                    let want: Vec<u64> = (0..192).filter(|&u| of(u) == from && next(u)).collect();
+                    assert_eq!((list(units), bytes), (want.clone(), 8 * want.len() as u64), "{schedule} {boundary}: interface {}", i.id);
+                }
+            }
+            switched += run.text.matches("exchange both ways from here on").count();
+            // a plan that prepares one unit less is not the one of its inputs
+            let text = std::fs::read_to_string(out.join("plan.json")).unwrap();
+            let mut plan = PartitionPlan::from_json(&text).unwrap();
+            if let Some(r) = plan.interfaces.iter_mut().find_map(|i| i.if_reversed.as_mut()) {
+                r.units_a_to_b[0].0 += 1;
+                if r.units_a_to_b[0].0 > r.units_a_to_b[0].1 {
+                    r.units_a_to_b.remove(0);
+                }
+                std::fs::write(out.join("plan.json"), plan.to_json()).unwrap();
+                let e = commands::verify(&out).unwrap_err();
+                assert!(e.code.as_str() == "E_PLAN_INVALID" && e.message.contains("if_reversed"), "{}", e.to_json());
+            }
+        }
     }
+    assert!(switched > 5, "{switched}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

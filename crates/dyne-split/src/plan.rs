@@ -272,6 +272,17 @@ impl Form {
     }
 }
 
+/// An exchange both ways that is prepared for a change at run time: the units whose values are sent, as inclusive ranges,
+/// and their bytes. For a problem whose flow changes by a schedule these are all units next to the other part; otherwise
+/// the planned direction as it is, and back the units that read across.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    pub units_a_to_b: Vec<(u64, u64)>,
+    pub units_b_to_a: Vec<(u64, u64)>,
+    pub bytes_a_to_b: u64,
+    pub bytes_b_to_a: u64,
+}
+
 /// One interface of the plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanInterface {
@@ -294,11 +305,10 @@ pub struct PlanInterface {
     /// sending units, field of the receiving units, period)`, field numbers. `exchange.period_steps` is the
     /// shortest of them. In `plan.json` it is `exchange.field_periods`.
     pub field_periods: Vec<(u64, u64, u64)>,
-    /// For an interface whose values go one way: the bytes of the both-ways exchange to switch to when the
-    /// dependence turns round at run time (a flow that reverses, REQ-FLOW-3), as (a to b, b to a): the planned
-    /// direction as it is, and back one value per unit that reads across. `None` for a both-ways interface. In
-    /// `plan.json` it is `exchange.if_reversed`.
-    pub if_reversed: Option<(u64, u64)>,
+    /// The both-ways exchange to switch to when the dependence turns round at run time (a flow that reverses,
+    /// REQ-FLOW-3): the run takes it from here. `None` for an interface that exchanges both ways already and needs
+    /// nothing more. In `plan.json` it is `exchange.if_reversed`.
+    pub if_reversed: Option<Prepared>,
     /// One training step's traffic over the interface, when the plan is for training (REQ-AI-2): bytes of unit
     /// values and bytes of gradient terms, each both ways together. `None` for a plan that is not for training.
     /// In `plan.json` they are `forward_bytes` and `backward_bytes`.
@@ -446,20 +456,21 @@ pub struct Guarantees {
     pub fixed_point: Option<FixedPoint>,
 }
 
-/// The recorded bound of a run in fixed point (REQ-MAP-3): `steps * operations * 2^-(fraction bits + 1)`, for
-/// the format with the fewest fraction bits among the parts, and the magnitude the values were assumed to have.
+/// What a run in fixed point can differ by from 64-bit floating point (REQ-MAP-3), for the format with the fewest
+/// fraction bits among the parts, and the magnitude the values were assumed to have.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FixedPoint {
     pub format: String,
     pub steps: u64,
     pub operations: u64,
-    pub bound: Ratio,
+    /// The bound worked out from the equation and the formats, for the run's own arithmetic: the difference is never
+    /// larger ([`crate::fixed_run::MixedDiffusion::error_bound`]). `None` (`null`) where there is none: it is not
+    /// finite, the fixed-point run refuses the problem, or the plan was built without the problem.
+    pub bound: Option<Ratio>,
+    /// A guide value and no bound: `steps * operations * 2^-(fraction bits + 1)`. It leaves out the conversion of the
+    /// coefficients, and a run can be further off than it.
+    pub bound_guide: Ratio,
     pub magnitude: Ratio,
-    /// A bound worked out for the run's own arithmetic: the difference from 64-bit floating point is never larger
-    /// ([`crate::fixed_run::MixedDiffusion::error_bound`]). `bound` is the short form of the instructions, `steps x
-    /// operations x half a unit`; it leaves out the conversion of the coefficients, and a run can be further off
-    /// than it. Written only when present: a split problem with a run in fixed point has it.
-    pub bound_worked_out: Option<Ratio>,
 }
 
 /// The measure of a rebuilt model against its original, on data set aside ([`crate::sn`]).
@@ -542,6 +553,18 @@ pub(crate) fn follow_interfaces(decisions: &[Decision], old: &[PlanInterface], n
     out
 }
 
+/// How a field that is solved by iteration ends (REQ-EXC-1): a round is one exchange and one residual check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanSolver {
+    /// The residual, relative to the right-hand side (2-norms), at which the solve ends.
+    pub tolerance: Ratio,
+    /// The most rounds it may take.
+    pub max_rounds: u64,
+    /// The rounds of one step the plan's load, deadline, power and traffic are counted for (the setting
+    /// `solve_rounds`). `None`: one round; written only when present.
+    pub counted_rounds: Option<u64>,
+}
+
 /// The partition plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionPlan {
@@ -572,6 +595,9 @@ pub struct PartitionPlan {
     pub rounds: u64,
     /// The most small steps a place takes within one step (local time steps); 1 without, and then not written.
     pub substeps: u64,
+    /// For a plan with a field solved by iteration: how the solve ends, also when the plan has one part and no
+    /// interface. The interfaces' `per_step` says the same. `None` otherwise; written only when present.
+    pub solver: Option<PlanSolver>,
     pub global: Option<PlanGlobal>,
     pub guarantees: Guarantees,
     /// Failed device and the plan to switch to; empty until the fallback plans exist.
@@ -701,20 +727,27 @@ pub struct PlanOptions {
     /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
     /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
     pub fixed_point_run: Option<(u64, u64, Ratio)>,
-    /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (the
-    /// realtime run of a problem does): the plan of such a split then says so, and claims no conservation.
-    pub values_in_fixed_point: bool,
+    /// The realtime run exchanges values where the exact one exchanges fluxes (heat conduction, the exception to REQ-SP-3
+    /// decided on 2026-12-28): the plan of a realtime split counts values both ways and says that conservation is not
+    /// guaranteed.
+    pub values_in_realtime: bool,
     /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
     /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
     /// mode. The plan of a realtime split says so.
     pub weighted_mean: bool,
+    /// For a field solved by iteration: the rounds of one step that the load, the deadline, the power and the traffic are
+    /// counted for. `None`: one.
+    pub solve_rounds: Option<u64>,
+    /// For a problem whose flow changes by a schedule: the pairs of units next to each other, whichever way the flow
+    /// runs. The exchange prepared at an interface ([`Prepared`]) then covers every unit next to the other part.
+    pub next_to: Vec<(usize, usize)>,
     /// The parts on microcontrollers are modules that ask for this ([`crate::part_module`]); `None`: the model has
     /// no modules, and a part needs what its units need.
     pub modules: Option<crate::matching::ModuleSizes>,
     /// Parts in fixed point are modules too, on any kind of device, and can be on microcontrollers.
     pub fixed_point_modules: bool,
-    /// A bound worked out for that run's arithmetic, recorded beside the short form as `bound_worked_out`.
-    pub fixed_point_bound_worked_out: Option<Ratio>,
+    /// The bound of that run ([`FixedPoint::bound`]).
+    pub fixed_point_bound: Option<Ratio>,
     /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2). `None`: 1/100000, or 1/1000
     /// when a part's target is a fixed-point format.
     pub realtime_tolerance: Option<Ratio>,
@@ -752,9 +785,11 @@ impl Default for PlanOptions {
             model_dtype: None,
             train_guarantee: None,
             fixed_point_run: None,
-            fixed_point_bound_worked_out: None,
-            values_in_fixed_point: false,
+            fixed_point_bound: None,
+            values_in_realtime: false,
             weighted_mean: false,
+            solve_rounds: None,
+            next_to: Vec::new(),
             modules: None,
             fixed_point_modules: false,
             realtime_tolerance: None,
@@ -851,6 +886,37 @@ fn per_step_json(p: PerStep) -> J {
     }
 }
 
+/// The both-ways exchange prepared at interface `i` ([`Prepared`]).
+fn prepared(i: &crate::matching::InterfaceInfo, direction: Flow, m: &Matching, options: &PlanOptions) -> Option<Prepared> {
+    let ranges = |units: &[usize]| crate::suspend::ranges(units.iter().map(|&u| u as u64).collect());
+    // (nothing in a neural network can turn round)
+    if options.solver == "neural" {
+        return None;
+    }
+    if options.next_to.is_empty() {
+        return match direction {
+            Flow::AToB => Some(Prepared { units_a_to_b: ranges(&i.a_to_b.units), units_b_to_a: ranges(&i.a_to_b.readers), bytes_a_to_b: i.a_to_b.bytes, bytes_b_to_a: i.a_to_b.reader_bytes }),
+            Flow::BToA => Some(Prepared { units_a_to_b: ranges(&i.b_to_a.readers), units_b_to_a: ranges(&i.b_to_a.units), bytes_a_to_b: i.b_to_a.reader_bytes, bytes_b_to_a: i.b_to_a.bytes }),
+            Flow::Both => None,
+        };
+    }
+    // the flow has a schedule: every unit next to the other part, whichever way it comes to run
+    let border = |from: usize, to: usize| -> Vec<usize> {
+        let mut units: Vec<usize> = options.next_to.iter().flat_map(|&(u, w)| [(u, w), (w, u)]).filter(|&(u, w)| m.part[u] == from && m.part[w] == to).map(|x| x.0).collect();
+        units.sort_unstable();
+        units.dedup();
+        units
+    };
+    let (ab, ba) = (border(i.a, i.b), border(i.b, i.a));
+    if direction == Flow::Both && ab == i.a_to_b.units && ba == i.b_to_a.units {
+        return None;
+    }
+    // (one value per unit, of the size of those the plan sends)
+    let sent = if i.a_to_b.units.is_empty() { &i.b_to_a } else { &i.a_to_b };
+    let value = sent.bytes / (sent.units.len() as u64).max(1);
+    Some(Prepared { bytes_a_to_b: value * ab.len() as u64, bytes_b_to_a: value * ba.len() as u64, units_a_to_b: ranges(&ab), units_b_to_a: ranges(&ba) })
+}
+
 /// The plan and the files that go with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanFiles {
@@ -881,7 +947,7 @@ pub fn build_plan_with_means(
     let step = m.step_rate_hz;
     // interfaces
     let mut interfaces: Vec<PlanInterface> = Vec::with_capacity(m.interfaces.len());
-    let both_compute = options.values_in_fixed_point && m.parts.iter().any(|p| in_fixed_point(supply, p.device, options));
+    let both_compute = options.values_in_realtime && settings.mode == crate::matching::Mode::Realtime;
     for i in &m.interfaces {
         let direction = match (i.a_to_b.bytes > 0, i.b_to_a.bytes > 0) {
             (true, false) => Flow::AToB,
@@ -915,7 +981,7 @@ pub fn build_plan_with_means(
             a: i.a,
             b: i.b,
             kind: i.kind,
-            // (each side computes the flux for itself where a part is in fixed point: no owner)
+            // (where values are exchanged each side computes the flux for itself: no owner)
             owner: if both_compute { None } else { i.owner },
             variables: i.variables,
             bytes: i.a_to_b.bytes.max(i.b_to_a.bytes),
@@ -932,13 +998,7 @@ pub fn build_plan_with_means(
                 form: if i.kind == Kind::Flux && i.fields.iter().any(|&f| demand.fields[f].flux_form) { Form::Flux } else { Form::Values },
             },
             field_periods: i.field_periods.iter().map(|&(a, b, p)| (field_id(a), field_id(b), p)).collect(),
-            if_reversed: match direction {
-                // (nothing in a neural network can turn round)
-                _ if options.solver == "neural" => None,
-                Flow::AToB => Some((i.a_to_b.bytes, i.a_to_b.reader_bytes)),
-                Flow::BToA => Some((i.b_to_a.reader_bytes, i.b_to_a.bytes)),
-                Flow::Both => None,
-            },
+            if_reversed: prepared(i, direction, m, options),
             training: None,
             power_w,
             latency_s,
@@ -1134,9 +1194,9 @@ pub fn build_plan_with_means(
                 format,
                 steps,
                 operations,
-                bound: ratio(steps as u128 * operations as u128, 1u128 << (frac as u32 + 1).min(127)),
+                bound: options.fixed_point_bound,
+                bound_guide: ratio(steps as u128 * operations as u128, 1u128 << (frac as u32 + 1).min(127)),
                 magnitude,
-                bound_worked_out: options.fixed_point_bound_worked_out,
             })
         }),
     };
@@ -1172,6 +1232,7 @@ pub fn build_plan_with_means(
         part_order: parts_in_order,
         rounds: m.objective.rounds,
         substeps: options.substeps.max(1),
+        solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance: options.tolerance, max_rounds: options.max_exchanges, counted_rounds: options.solve_rounds }),
         global,
         guarantees,
         fallbacks: Vec::new(),
@@ -1230,33 +1291,37 @@ pub(crate) fn coarse_memory(parts: u64, summary: u64, value_bytes: u64) -> u64 {
     value_bytes * (parts * parts + parts + summary * parts)
 }
 
-/// The name of the basis of the figures of a plan whose field is solved by iteration (decision `REQ-TRAF-1`).
+/// The name of the basis of the figures of a plan whose field is solved by iteration (decision `REQ-TRAF-1`), and that
+/// of one that counts the rounds of the setting `solve_rounds`.
 pub const ONE_ITERATION: &str = "one_iteration_per_step";
+pub const COUNTED_ROUNDS: &str = "counted_rounds_per_step";
 
 /// For a plan with a field solved by iteration: states on what basis its figures per second are (one iteration per
-/// step), and what the traffic is at most, with the largest number of iterations its interfaces allow. A statement
+/// step, or as many as the setting `solve_rounds` says), and what the traffic is at most, with the largest number of rounds. A statement
 /// that is there already is replaced. Other plans stay as they are.
 pub(crate) fn state_iteration_basis(plan: &mut PartitionPlan) {
-    plan.decisions.retain(|d| !(d.rule == "REQ-TRAF-1" && d.evidence.first().is_some_and(|(k, v)| k == "basis" && v == ONE_ITERATION)));
-    let Some(most) = plan.interfaces.iter().find_map(|i| match i.exchange.per_step {
-        PerStep::UntilConverged { max_exchanges, .. } => Some(max_exchanges),
-        PerStep::Times(_) => None,
-    }) else {
-        return;
-    };
-    let at_most = |x: Ratio| x.checked_mul(Ratio::from_int(most)).map_or("too large to state".to_string(), |x| x.text());
+    plan.decisions.retain(|d| !(d.rule == "REQ-TRAF-1" && d.evidence.first().is_some_and(|(k, v)| k == "basis" && (v == ONE_ITERATION || v == COUNTED_ROUNDS))));
+    let Some(solver) = plan.solver.filter(|s| !plan.interfaces.is_empty() || s.counted_rounds.is_some()) else { return };
+    let (most, counted) = (solver.max_rounds, solver.counted_rounds);
+    let more = ratio(most as u128, counted.unwrap_or(1) as u128);
+    let at_most = |x: Ratio| x.checked_mul(more).map_or("too large to state".to_string(), |x| x.text());
+    let mut evidence = vec![("basis".to_string(), if counted.is_some() { COUNTED_ROUNDS } else { ONE_ITERATION }.to_string())];
+    evidence.extend(counted.map(|n| ("rounds_per_step".to_string(), n.to_string())));
+    evidence.extend([
+        ("max_iterations_per_step".to_string(), most.to_string()),
+        ("interface_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.interface)),
+        ("summary_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.summary)),
+    ]);
     plan.decisions.push(Decision {
         interface: None,
         rule: "REQ-TRAF-1".to_string(),
-        source: vec!["equation".to_string()],
-        evidence: vec![
-            ("basis".to_string(), ONE_ITERATION.to_string()),
-            ("max_iterations_per_step".to_string(), most.to_string()),
-            ("interface_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.interface)),
-            ("summary_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.summary)),
-        ],
+        source: vec![if counted.is_some() { "user" } else { "equation" }.to_string()],
+        evidence,
         alternatives: Vec::new(),
-        text: format!("A field is solved by iteration. The traffic, the networks' load, the power and the estimated step time in this plan are those of one iteration per step; a step takes as many as the tolerance needs, {most} at most, and each sends at most as much again."),
+        text: match counted {
+            Some(n) => format!("A field is solved by iteration. The traffic, the networks' load, the power and the deadline in this plan count {n} rounds per step, as the setting solve_rounds says; the bytes of an exchange, a part's work and the estimated step time are those of one round. The solve ends at its tolerance: it can take fewer rounds, or more, {most} at most."),
+            None => format!("A field is solved by iteration. The traffic, the networks' load, the power and the estimated step time in this plan are those of one iteration per step; a step takes as many as the tolerance needs, {most} at most, and each sends at most as much again."),
+        },
     });
 }
 
@@ -1615,10 +1680,10 @@ fn decisions(
             out.push(Decision {
                 interface: Some(pi.id),
                 rule: "REQ-SP-3".to_string(),
-                source: vec!["equation".to_string(), "device".to_string()],
-                evidence: vec![("faces".to_string(), pi.variables.to_string()), ("owner".to_string(), "none".to_string())],
+                source: vec!["equation".to_string()],
+                evidence: vec![("faces".to_string(), pi.variables.to_string()), ("owner".to_string(), "none".to_string()), ("conservation".to_string(), "not_guaranteed".to_string())],
                 alternatives: Vec::new(),
-                text: format!("Flux edges are cut here ({} faces) and a part computes in fixed point: values go both ways and each side works out the flux for itself, so conservation is not claimed.", pi.variables),
+                text: format!("Flux edges are cut here ({} faces). In realtime mode values go both ways, and each side works out the flux from the newest values it has: a value that is late or lost then cannot make the result grow. The two sides can use values of different ages, so conservation is not guaranteed.", pi.variables),
             });
         } else if pi.kind == Kind::Flux {
             out.push(Decision {
@@ -1809,7 +1874,15 @@ impl PartitionPlan {
                             ("form", J::s(i.exchange.form.name())),
                             (
                                 "if_reversed",
-                                i.if_reversed.map_or(J::Null, |(ab, ba)| J::Obj(vec![("direction", J::s("both")), ("bytes_a_to_b", J::Num(ab as u128)), ("bytes_b_to_a", J::Num(ba as u128))])),
+                                i.if_reversed.as_ref().map_or(J::Null, |r| {
+                                    J::Obj(vec![
+                                        ("direction", J::s("both")),
+                                        ("bytes_a_to_b", J::Num(r.bytes_a_to_b as u128)),
+                                        ("bytes_b_to_a", J::Num(r.bytes_b_to_a as u128)),
+                                        ("units_a_to_b", ranges_json(&r.units_a_to_b)),
+                                        ("units_b_to_a", ranges_json(&r.units_b_to_a)),
+                                    ])
+                                }),
                             ),
                             (
                                 "field_periods",
@@ -1933,12 +2006,10 @@ impl PartitionPlan {
                     ("format", J::s(f.format.clone())),
                     ("steps", J::Num(f.steps as u128)),
                     ("operations", J::Num(f.operations as u128)),
-                    ("bound", J::s(f.bound.text())),
+                    ("bound", f.bound.map_or(J::Null, |b| J::s(b.text()))),
+                    ("bound_guide", J::s(f.bound_guide.text())),
                     ("magnitude", J::s(f.magnitude.text())),
-                ]
-                .into_iter()
-                .chain(f.bound_worked_out.map(|b| ("bound_worked_out", J::s(b.text()))))
-                .collect()),
+                ]),
             ));
         }
         let guarantees = J::Obj(guarantees);
@@ -2000,6 +2071,11 @@ impl PartitionPlan {
         if self.substeps > 1 {
             let at = keys.iter().position(|k| k.0 == "global").expect("just written");
             keys.insert(at, ("substeps", J::Num(self.substeps as u128)));
+        }
+        if let Some(s) = &self.solver {
+            let at = keys.iter().position(|k| k.0 == "global").expect("just written");
+            let counted = s.counted_rounds.map(|n| ("counted_rounds", J::Num(n as u128)));
+            keys.insert(at, ("solver", J::Obj([("tolerance", J::s(s.tolerance.text())), ("max_rounds", J::Num(s.max_rounds as u128))].into_iter().chain(counted).collect())));
         }
         if !self.suspended.is_empty() {
             let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
@@ -2408,6 +2484,19 @@ fn partition_or_describe(
         // the graph's field says the form of its run; the option can only add to it (an older way to state it)
         f.flux_form = f.flux_form || options.flux_form;
     }
+    // a solve that takes `n` rounds in a step computes and exchanges at `n` times the step's rate, and has the `n`-th part
+    // of a deadline for each: so every figure per second counts them
+    let counted;
+    let settings_of_plan = settings;
+    let settings = match options.solve_rounds.filter(|&n| n > 1) {
+        Some(n) if demand.fields.iter().any(|f| f.iterative) => {
+            demand.count_rounds(n)?;
+            let share = |t: Ratio| t.checked_div(Ratio::from_int(n)).ok_or_else(|| SplitError::bad_input("--set solve_rounds", "the deadline of one round does not fit an exact 128-bit fraction"));
+            counted = Settings { deadline_s: settings.deadline_s.map(share).transpose()?, ..settings.clone() };
+            &counted
+        }
+        _ => settings,
+    };
     let direct = provenance.given_directly;
     if direct {
         demand.edges.edit(|e| e.span = 1);
@@ -2438,8 +2527,10 @@ fn partition_or_describe(
         }
         Ok((matching?, supply.clone()))
     };
-    if options.values_in_fixed_point && settings.given.as_ref().is_some_and(|g| g.iter().any(|&d| d < supply.devices.len() && in_fixed_point(&supply, d, options))) {
-        // (a split given with such a part: values from the start, for as fluxes it need not keep the limits)
+    // the built-in heat conduction, however it came here (`dyne verify` comes with its graph and its template's hash)
+    let mut options = options.clone();
+    options.values_in_realtime |= provenance.template_sha256.as_ref().is_some_and(|t| *t == crate::template::equations::heat().sha256_hex());
+    if options.values_in_realtime && settings.mode == crate::matching::Mode::Realtime {
         exchange_values(&mut demand);
     }
     // a device that no build of the module fits, or a problem too large for the modules: say so
@@ -2452,6 +2543,9 @@ fn partition_or_describe(
         .filter_map(|(d, m)| m.as_ref().filter(|m| d.alive && m.room(limit(d)) == 0).map(|m| format!("{} may use {} bytes and the smallest module needs {}", d.id, limit(d), least(m))))
         .collect();
     let explained = |mut e: SplitError| {
+        if let (crate::error::ErrorCode::InfeasibleCompute, Some(n)) = (e.code, options.solve_rounds.filter(|&n| n > 1)) {
+            e.message += &format!(" (each of the {n} rounds that are counted for a step, setting solve_rounds, has that part of its time)");
+        }
         if e.code == crate::error::ErrorCode::InfeasibleMemory && supply.modules.iter().any(Option::is_some) {
             let most = supply.modules.iter().flatten().flat_map(|m| m.builds.iter().map(|b| b.0)).max().unwrap_or(0);
             e.message = if too_small.is_empty() {
@@ -2472,21 +2566,7 @@ fn partition_or_describe(
     } else {
         (matched(&demand), String::new())
     };
-    let (mut matching, mut supply_used) = found.map_err(explained)?;
-    let computes_in_fixed = |m: &Matching| m.parts.iter().any(|p| in_fixed_point(&supply, p.device, options));
-    if options.values_in_fixed_point && computes_in_fixed(&matching) && demand.fields.iter().any(|f| f.flux_form) {
-        // with a part in fixed point the run exchanges values, not fluxes: matched again as what it is
-        exchange_values(&mut demand);
-        match matched(&demand) {
-            Ok((again, over)) if computes_in_fixed(&again) => (matching, supply_used) = (again, over),
-            // only a split without such a part is better now, and that one would exchange fluxes (or none is found):
-            // keep the first, with what was recorded about it
-            _ => {
-                let counted = crate::matching::describe_assignment(&demand, &supply_used, settings, &matching.device)?;
-                matching = Matching { label: matching.label, unreachable_devices: matching.unreachable_devices, ruled_out_devices: matching.ruled_out_devices, other_format_devices: matching.other_format_devices, refused: matching.refused, ..counted };
-            }
-        }
-    }
+    let (matching, supply_used) = found.map_err(explained)?;
     let supply = supply_used;
     let mut options = options.clone();
     options.input = PlanInput {
@@ -2495,7 +2575,7 @@ fn partition_or_describe(
         instance_sha256: provenance.instance_sha256.clone(),
         device_yaml_sha256: Some(devices.device_yaml_sha256.clone()),
         devices_sha256: resource.sha256(),
-        config_sha256: sha256_hex(settings.canonical().as_bytes()),
+        config_sha256: sha256_hex(settings_of_plan.canonical().as_bytes()),
         generated_device_yaml: devices.generated_from_nodes.map(|_| devices.yaml.clone()),
     };
     if !too_small.is_empty() {
@@ -2794,11 +2874,11 @@ pub(crate) fn in_fixed_point(supply: &Supply, d: usize, options: &PlanOptions) -
     matches!(crate::device_graph::target_numeric(supply.devices[d].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. })
 }
 
-/// The demand of a problem in realtime mode with a part in fixed point. Its run
-/// ([`crate::realtime_run::run_heat_realtime_fixed`]) sends values both ways, and each side works out the flux of a
-/// cut face from the newest value it has: a new value is then a weighted mean of values that were there, however
-/// late the messages are, which bounds the error of the conversion. The two sides can use values of different ages,
-/// so nothing is claimed to be conserved. (In exact mode the owner computes one flux per face, REQ-SP-3.)
+/// The demand of heat conduction in realtime mode. Its run ([`crate::realtime_run`]) sends values both ways, and each
+/// side works out the flux of a cut face from the newest value it has: for a stable step a new value is then a weighted
+/// mean of values that were there, however late the messages are. With one flux per face from its owner, late
+/// messages can make the values grow without bound. The two sides can use values of different ages, so nothing is
+/// claimed to be conserved. (In exact mode the owner computes one flux per face, REQ-SP-3.)
 pub(crate) fn exchange_values(demand: &mut Demand) {
     for f in demand.fields.iter_mut().filter(|f| f.flux_form) {
         f.flux_form = false;
@@ -2958,6 +3038,16 @@ impl PartitionPlan {
         fn list<'a>(v: &'a Value, place: &str, key: &'static str) -> Result<&'a [Value], SplitError> {
             get(v, place, key)?.as_arr().ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "a list is expected".to_string()))
         }
+        fn ranges_of(v: &Value, place: &str, key: &'static str) -> Result<Vec<(u64, u64)>, SplitError> {
+            let bad = |why: &str| SplitError::bad_input(format!("plan.json: {place}.{key}"), why.to_string());
+            list(v, place, key)?
+                .iter()
+                .map(|r| match r.as_arr() {
+                    Some([a, b]) => a.as_u64().zip(b.as_u64()).filter(|(a, b)| a <= b).ok_or_else(|| bad("a range is two whole numbers, first no larger than last")),
+                    _ => Err(bad("a range is a list of two numbers")),
+                })
+                .collect()
+        }
         fn strings(v: &Value, place: &str, key: &'static str) -> Result<Vec<String>, SplitError> {
             list(v, place, key)?
                 .iter()
@@ -2985,16 +3075,7 @@ impl PartitionPlan {
         let analysis = Analysis { method: text_of(analysis, "analysis", "method")?, notes: strings(analysis, "analysis", "notes")? };
         let mut parts = Vec::new();
         for p in list(&root, "", "parts")? {
-            let mut units = Vec::new();
-            for r in list(p, "parts[]", "units")? {
-                match r.as_arr() {
-                    Some([a, b]) => match (a.as_u64(), b.as_u64()) {
-                        (Some(a), Some(b)) if a <= b => units.push((a, b)),
-                        _ => return Err(bad("parts[].units", "a range is two whole numbers, first no larger than last")),
-                    },
-                    _ => return Err(bad("parts[].units", "a range is a list of two numbers")),
-                }
-            }
+            let units = ranges_of(p, "parts[]", "units")?;
             parts.push(PlanPart {
                 id: num(p, "parts[]", "id")? as usize,
                 device: text_of(p, "parts[]", "device")?,
@@ -3064,7 +3145,12 @@ impl PartitionPlan {
                 field_periods.push((num(fp, "interfaces[].exchange.field_periods[]", "from_field")?, num(fp, "interfaces[].exchange.field_periods[]", "to_field")?, num(fp, "interfaces[].exchange.field_periods[]", "period_steps")?));
             }
             let rev = get(x, place, "if_reversed")?;
-            let if_reversed = if rev.is_null() { None } else { Some((num(rev, "interfaces[].exchange.if_reversed", "bytes_a_to_b")?, num(rev, "interfaces[].exchange.if_reversed", "bytes_b_to_a")?)) };
+            let if_reversed = if rev.is_null() {
+                None
+            } else {
+                let place = "interfaces[].exchange.if_reversed";
+                Some(Prepared { units_a_to_b: ranges_of(rev, place, "units_a_to_b")?, units_b_to_a: ranges_of(rev, place, "units_b_to_a")?, bytes_a_to_b: num(rev, place, "bytes_a_to_b")?, bytes_b_to_a: num(rev, place, "bytes_b_to_a")? })
+            };
             let (fwd, bwd) = (get(i, "interfaces[]", "forward_bytes")?, get(i, "interfaces[]", "backward_bytes")?);
             let training = match (fwd.as_u64(), bwd.as_u64()) {
                 (Some(f), Some(b)) => Some((f, b)),
@@ -3222,17 +3308,23 @@ impl PartitionPlan {
             },
             fixed_point: match gu.get("fixed_point") {
                 None => None,
-                Some(f) => Some(FixedPoint {
-                    format: text_of(f, "guarantees.fixed_point", "format")?,
-                    steps: num(f, "guarantees.fixed_point", "steps")?,
-                    operations: num(f, "guarantees.fixed_point", "operations")?,
-                    bound: rational(f, "guarantees.fixed_point", "bound")?,
-                    magnitude: rational(f, "guarantees.fixed_point", "magnitude")?,
-                    bound_worked_out: match f.get("bound_worked_out") {
-                        None => None,
-                        Some(_) => Some(rational(f, "guarantees.fixed_point", "bound_worked_out")?),
-                    },
-                }),
+                Some(f) => {
+                    // a plan of before 2026-12-29 has the guide value as `bound`, and the bound, where it has one, as
+                    // `bound_worked_out`
+                    let (bound, guide) = if f.get("bound_guide").is_some() { ("bound", "bound_guide") } else { ("bound_worked_out", "bound") };
+                    Some(FixedPoint {
+                        format: text_of(f, "guarantees.fixed_point", "format")?,
+                        steps: num(f, "guarantees.fixed_point", "steps")?,
+                        operations: num(f, "guarantees.fixed_point", "operations")?,
+                        bound: match f.get(bound) {
+                            None if guide == "bound" => None,
+                            Some(b) if b.is_null() => None,
+                            _ => Some(rational(f, "guarantees.fixed_point", bound)?),
+                        },
+                        bound_guide: rational(f, "guarantees.fixed_point", guide)?,
+                        magnitude: rational(f, "guarantees.fixed_point", "magnitude")?,
+                    })
+                }
             },
         };
         let (mut fallbacks, mut single_points) = (Vec::new(), Vec::new());
@@ -3329,6 +3421,10 @@ impl PartitionPlan {
                 None => 1,
                 Some(_) => num(&root, "", "substeps")?,
             },
+            solver: match root.get("solver") {
+                None => None,
+                Some(s) => Some(PlanSolver { tolerance: rational(s, "solver", "tolerance")?, max_rounds: num(s, "solver", "max_rounds")?, counted_rounds: s.get("counted_rounds").map(|_| num(s, "solver", "counted_rounds")).transpose()? }),
+            },
             global,
             guarantees,
             fallbacks,
@@ -3394,19 +3490,18 @@ impl PartitionPlan {
     /// a run switches to, at the same step on both sides, when the dependence across an interface turns round.
     pub fn exchange_table_both_ways(&self, demand: &Demand) -> Result<crate::exec::ExchangeTable, SplitError> {
         let mut table = self.exchange_table(demand)?;
-        let mut extra: alloc::collections::BTreeMap<(usize, usize, usize, u64), alloc::collections::BTreeSet<usize>> = Default::default();
-        for f in &table.flows {
-            if self.interfaces[f.interface].exchange.direction == Flow::Both {
-                continue;
-            }
-            for e in &demand.edges {
-                if table.part[e.src] == f.from && table.part[e.dst] == f.to && f.units.binary_search(&e.src).is_ok() {
-                    extra.entry((f.interface, f.to, f.from, f.period_steps)).or_default().insert(e.dst);
+        for i in &self.interfaces {
+            let Some(r) = &i.if_reversed else { continue };
+            table.flows.retain(|f| f.interface != i.id);
+            for (from, to, units) in [(i.a, i.b, &r.units_a_to_b), (i.b, i.a, &r.units_b_to_a)] {
+                let units: Vec<usize> = units.iter().flat_map(|&(a, b)| a as usize..=b as usize).collect();
+                if let Some(&u) = units.iter().find(|&&u| table.part.get(u) != Some(&from)) {
+                    return Err(SplitError::plan_invalid("REQ-FLOW-3", format!("interfaces[{}].exchange.if_reversed", i.id), format!("unit {u} is not of part {from}, which is to send it")));
+                }
+                if !units.is_empty() {
+                    table.flows.push(crate::exec::Flow { interface: i.id, from, to, units, period_steps: i.exchange.period_steps, phase_steps: 0 });
                 }
             }
-        }
-        for ((interface, from, to, period), units) in extra {
-            table.flows.push(crate::exec::Flow { interface, from, to, units: units.into_iter().collect(), period_steps: period, phase_steps: 0 });
         }
         table.flows.sort_by_key(|f| (f.from, f.to));
         Ok(table)
