@@ -123,7 +123,7 @@ def _shapes(input_shape):
 def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_guarantee=None, input_shape=None,
               allow_unverified=False, allow_suspended=False, settings=None, grain=None, recurrent=False,
               fallback=None, batch=None, optimizer=None, actor=None, tolerance=None, recovery=None,
-              checkpoint_interval=None, replicas=None, global_replica=False,
+              checkpoint_interval=None, replicas=None, global_replica=False, fallback_plans=None,
               allow_no_fallback=False, recompute=None, parameters=None, **conversion):
     """`dyne partition <input> --devices <devices> -o <output>`: `devices` is the path of a device.yaml, or a whole
     number for that many identical devices on one wired network. `None` is passed on as "no device map", which the
@@ -136,6 +136,8 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
     - `fallback`: "auto" or "forbid", whether another runtime may run operators Dyne does not have.
     - `recovery`, `checkpoint_interval`, `replicas`, `global_replica`, `allow_no_fallback`: the split also prepares
       for the loss of every device. `global_replica=True` keeps a copy of the global component on a second device.
+    - `fallback_plans`: "always" or "never", whether plans for the loss of every device are made without those
+      settings (default: up to 100 devices).
     - `parameters`: with `task="train"`, the path of a file with the names of the stored tensors that are trained (the
       scripts of `dyne_export` write one, `parameters.txt`); without it all are.
     - `conversion`: with `ai_mode="structure-native"`, the options of the conversion (`CONVERSION`), for example
@@ -151,7 +153,7 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
                       ("optimizer", optimizer), ("recompute", recompute), ("parameters", parameters),
                       ("actor", actor), ("recovery", recovery),
                       ("checkpoint_interval", checkpoint_interval), ("replicas", replicas),
-                      ("global_replica", global_replica), ("allow_no_fallback", allow_no_fallback)])
+                      ("global_replica", global_replica), ("fallback_plans", fallback_plans), ("allow_no_fallback", allow_no_fallback)])
     for name in conversion:
         if name not in CONVERSION:
             raise TypeError("partition() got an unexpected keyword argument {!r}".format(name))
@@ -189,14 +191,15 @@ def _options(pairs):
 
 def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=None, train_guarantee=None,
           input_seed=None, target_seed=None, verify_single=False, settings=None, inputs=None, input_ranges=None, grain=None,
-          recompute=None, parameters=None):
+          recompute=None, parameters=None, weights_on_disk=False):
     """`dyne train <model.dynm> --devices <devices> -o <output>`: splits the network for training and runs
     training steps on the split (the mean of the squared errors on one batch drawn from the two seeds). Returns the
     output directory as a `Partitioned`; its `training.json` holds the losses and the hash of the parameters. With
     `verify_single`, a run that does not keep its guarantee, or is not finite, is a DyneError. For an ONNX model,
     `inputs` is a folder with the batch's `input_<i>.pb`; without it `input_ranges`, a dict `{name: (lo, hi)}`, gives
     the ranges its whole-number inputs are drawn from (0 without a range), and `recompute`, 2 or more, makes a step
-    compute values again in that many segments instead of keeping them."""
+    compute values again in that many segments instead of keeping them. `weights_on_disk=True` keeps the parameters of an
+    ONNX model in a file beside the output directory while the steps run, for a model that does not fit into memory."""
     args = ["train", model, "-o", output]
     if devices is not None:
         args += ["--devices", str(devices) if isinstance(devices, int) else devices]
@@ -204,7 +207,8 @@ def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=N
                         ("--train-guarantee", train_guarantee), ("--input-seed", input_seed), ("--target-seed", target_seed)):
         if value is not None:
             args += [name, str(value)]
-    args += _batch(inputs, input_ranges) + _options([("grain", grain), ("recompute", recompute), ("parameters", parameters)])
+    args += _batch(inputs, input_ranges) + _options([("grain", grain), ("recompute", recompute), ("parameters", parameters),
+                                                     ("weights_on_disk", weights_on_disk)])
     if verify_single:
         args += ["--verify-single"]
     for key, value in (settings or {}).items():

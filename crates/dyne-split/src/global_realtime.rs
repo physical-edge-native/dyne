@@ -127,10 +127,11 @@ pub fn solve_plan_realtime(
     };
     let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
     let mut deliveries: Vec<Delivery> =
-        table.flows.iter().map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 }).collect();
+        table.flows.iter().map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, values: 0, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 }).collect();
     let mut stale_run = vec![0u64; table.flows.len()];
-    let mut summaries: Vec<SummaryTraffic> = if plan.global.is_some() {
-        (0..np).map(|part| SummaryTraffic { part, summary_bytes: 16, correction_bytes: 8 * np as u64, summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 }).collect()
+    let mut summaries: Vec<SummaryTraffic> = if let Some(g) = &plan.global {
+        let number = g.bytes_per_number();
+        (0..np).map(|part| SummaryTraffic { part, summary_bytes: 2 * number, correction_bytes: number * np as u64, summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 }).collect()
     } else {
         Vec::new()
     };
@@ -147,13 +148,15 @@ pub fn solve_plan_realtime(
         for (i, f) in table.flows.iter().enumerate() {
             let (channel, d) = (&mut channels[i], &mut deliveries[i]);
             let at = after((options.arrival)(i, step), step)?;
+            let payload: Vec<f64> = f.units.iter().map(|&u| own[u]).collect();
             d.sent += 1;
+            d.values = payload.len() as u64;
             complete[f.to] = complete[f.to].zip(at).map(|(a, b)| a.max(b));
             match at {
                 None => d.lost += 1,
                 Some(at) => {
                     d.late += u64::from(at > step);
-                    channel.pending.push((at, step, f.units.iter().map(|&u| own[u]).collect()));
+                    channel.pending.push((at, step, payload));
                 }
             }
             let before = channel.latest.as_ref().map(|(sent, _)| *sent);

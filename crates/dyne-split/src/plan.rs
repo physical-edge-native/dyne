@@ -372,6 +372,14 @@ pub struct PlanGlobal {
 
 pub use crate::replica::add_global_replica;
 
+impl PlanGlobal {
+    /// Bytes of one number of a summary or a correction of a `coarse_space`: 8, or 4 when the parts and the
+    /// component's device compute in 32-bit floating point.
+    pub fn bytes_per_number(&self) -> u64 {
+        self.bytes_per_part / (self.summary_per_part + self.correction_per_part).max(1)
+    }
+}
+
 /// The replica of the global component (REQ-HEAL-4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalReplica {
@@ -425,14 +433,20 @@ impl Stability {
 }
 
 /// The plan's guarantees.
+/// What a plan with a global component says of its tolerance to the plain single-device solution. Two runs that both
+/// end at a relative residual of at most `r`, for the same right-hand side, have residuals that differ by at most
+/// `2r`; how far the solutions then differ depends on the problem.
+const TOLERANCE_IS_A_CRITERION: &str = "tolerance_to_plain_single_device is a criterion, not a bound: the solver bounds each run's residual, not the difference of the two solutions; `dyne run` with --verify-single measures that difference and compares it with this tolerance";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guarantees {
     /// `bit_exact` in exact mode; `tolerance` in realtime mode, with the relative L2 error allowed against one
     /// device in `equivalence_tolerance` and no reference (REQ-EX-2).
     pub equivalence: String,
     /// With a global component: what the split run equals bit for bit (`two_level_single_device`: the same
-    /// iteration with the same parts, summaries and coarse solve, run on one device), and the tolerance within
-    /// which it reaches the solution of the plain single-device iteration. With a part whose solver was replaced by
+    /// iteration with the same parts, summaries and coarse solve, run on one device), and the tolerance by which
+    /// its difference from the solution of the plain single-device iteration is judged: a criterion, not a bound,
+    /// because the solver bounds the residual of each run and not the difference of two solutions. With a part whose solver was replaced by
     /// a network: [`SAME_SOLVERS`], and no tolerance to the solver it had. `None` otherwise.
     pub equivalence_reference: Option<String>,
     pub equivalence_tolerance: Option<Ratio>,
@@ -731,6 +745,13 @@ pub struct PlanOptions {
     /// decided on 2026-12-28): the plan of a realtime split counts values both ways and says that conservation is not
     /// guaranteed.
     pub values_in_realtime: bool,
+    /// The model's values are in the format of the device that computes them, 8 bytes each in the graph (a problem's
+    /// are; [`partition_instance`] sets this): see [`Demand::values_in_device_format`]. With `model_dtype` as well,
+    /// every device computes in that format, whatever its own (`--set compute_format=f32`).
+    pub values_in_device_format: bool,
+    /// [`PlanOptions::tolerance`] for a plan whose parts all compute in 32-bit floating point, where rounding can keep
+    /// a residual above a smaller one however long the solve runs.
+    pub single_tolerance: Ratio,
     /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
     /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
     /// mode. The plan of a realtime split says so.
@@ -749,7 +770,7 @@ pub struct PlanOptions {
     /// The bound of that run ([`FixedPoint::bound`]).
     pub fixed_point_bound: Option<Ratio>,
     /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2). `None`: 1/100000, or 1/1000
-    /// when a part's target is a fixed-point format.
+    /// when a part's target is a fixed-point format, or for an iterative solve whose parts all compute in f32.
     pub realtime_tolerance: Option<Ratio>,
     /// The most small steps a place takes within one step (local time steps, REQ-ST-5); 1 without. The exchange
     /// stays once per whole step. Recorded as the plan's `substeps` when above 1.
@@ -787,6 +808,8 @@ impl Default for PlanOptions {
             fixed_point_run: None,
             fixed_point_bound: None,
             values_in_realtime: false,
+            values_in_device_format: false,
+            single_tolerance: ratio(1, 10_000),
             weighted_mean: false,
             solve_rounds: None,
             next_to: Vec::new(),
@@ -886,6 +909,22 @@ fn per_step_json(p: PerStep) -> J {
     }
 }
 
+impl PlanOptions {
+    /// Whether device `d` computes a problem's values in 32-bit floating point.
+    fn computes_single(&self, supply: &Supply, d: usize) -> bool {
+        self.values_in_device_format && crate::device_graph::target_numeric(supply.devices[d].numeric, self.model_dtype) == crate::device_map::Numeric::F32
+    }
+
+    /// The tolerance of an iterative solve over the parts of `m`.
+    pub(crate) fn tolerance_of(&self, supply: &Supply, m: &Matching) -> Ratio {
+        if m.parts.iter().all(|p| self.computes_single(supply, p.device)) {
+            self.single_tolerance
+        } else {
+            self.tolerance
+        }
+    }
+}
+
 /// The both-ways exchange prepared at interface `i` ([`Prepared`]).
 fn prepared(i: &crate::matching::InterfaceInfo, direction: Flow, m: &Matching, options: &PlanOptions) -> Option<Prepared> {
     let ranges = |units: &[usize]| crate::suspend::ranges(units.iter().map(|&u| u as u64).collect());
@@ -945,6 +984,7 @@ pub fn build_plan_with_means(
     let field_id = |f: usize| -> u64 { options.field_ids.as_ref().map_or(f as u64, |ids| ids[f]) };
     let dev_id = |d: usize| supply.devices[d].id.clone();
     let step = m.step_rate_hz;
+    let tolerance = options.tolerance_of(supply, m);
     // interfaces
     let mut interfaces: Vec<PlanInterface> = Vec::with_capacity(m.interfaces.len());
     let both_compute = options.values_in_realtime && settings.mode == crate::matching::Mode::Realtime;
@@ -965,7 +1005,7 @@ pub fn build_plan_with_means(
         }
         let period = period.max(1);
         let per_step = if i.iterative {
-            PerStep::UntilConverged { tolerance: options.tolerance, max_exchanges: options.max_exchanges }
+            PerStep::UntilConverged { tolerance, max_exchanges: options.max_exchanges }
         } else {
             PerStep::Times(1)
         };
@@ -1018,8 +1058,9 @@ pub fn build_plan_with_means(
         }
         // one device that reaches every part: the smallest worst path (time for one summary plus latency), then the
         // fastest, then the lowest number
-        let bytes = options.summary_value_bytes;
-        let memory = coarse_memory(m.parts.len() as u64, 2, bytes);
+        // (4 bytes per number when the parts and the component's device compute in 32 bits)
+        let single = m.parts.iter().all(|p| options.computes_single(supply, p.device));
+        let bytes_on = |d: usize| crate::matching::sent_bytes(options.summary_value_bytes, single && options.computes_single(supply, d));
         let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
         // the least that is needed on a device that reaches every part and has no room, with what it may use
         let mut no_room: Option<(u64, u64)> = None;
@@ -1027,6 +1068,8 @@ pub fn build_plan_with_means(
             if !dev.alive {
                 continue;
             }
+            let bytes = bytes_on(d);
+            let memory = coarse_memory(m.parts.len() as u64, 2, bytes);
             let mut worst = 0u128;
             let mut ok = true;
             for p in &m.parts {
@@ -1068,6 +1111,7 @@ pub fn build_plan_with_means(
                 None => SplitError::global_without_coarse(name(m.global_fields[0])),
             });
         };
+        let bytes = bytes_on(d);
         let mut links = Vec::new();
         for p in &m.parts {
             if p.device == d {
@@ -1168,9 +1212,11 @@ pub fn build_plan_with_means(
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
         equivalence_tolerance: if realtime {
             let fixed = m.parts.iter().any(|p| in_fixed_point(supply, p.device, options));
-            Some(options.realtime_tolerance.unwrap_or(if fixed { ratio(1, 1000) } else { ratio(1, 100_000) }))
+            // a solve in f32 ends at a larger residual, and two such solves agree to about that: ten times it, as in f64
+            let coarse = global.is_some() && m.parts.iter().all(|p| options.computes_single(supply, p.device));
+            Some(options.realtime_tolerance.unwrap_or(if fixed || coarse { ratio(1, 1000) } else { ratio(1, 100_000) }))
         } else {
-            global.as_ref().map(|_| options.tolerance)
+            global.as_ref().map(|_| tolerance)
         },
         task_metric: None,
         conversion: None,
@@ -1203,6 +1249,25 @@ pub fn build_plan_with_means(
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means);
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
+    if let (true, Some(format)) = (options.values_in_device_format, options.model_dtype) {
+        analysis.notes.push(format!("every device computes in {}, as the setting compute_format asks, whatever its own format", format.name()));
+    }
+    if !realtime && global.is_some() {
+        analysis.notes.push(TOLERANCE_IS_A_CRITERION.to_string());
+    }
+    // what the bytes of values in f32 are
+    let module = |p: usize| supply.modules.get(m.parts[p].device).is_some_and(Option::is_some);
+    let single: Vec<usize> = (0..m.parts.len()).filter(|&p| options.computes_single(supply, m.parts[p].device)).collect();
+    let between = |of: &dyn Fn(usize) -> bool| m.interfaces.iter().any(|i| [i.a, i.b].iter().all(|p| single.contains(p)) && of(i.a) | of(i.b));
+    if m.interfaces.iter().any(|i| [i.a, i.b].iter().all(|&p| single.contains(&p) && !module(p))) {
+        analysis.notes.push("values between two parts that both compute in f32 are sent and counted with 4 bytes each, all others with 8".to_string());
+    }
+    if between(&module) {
+        analysis.notes.push("a part that is a WebAssembly module sends and receives 64-bit numbers also where it computes in f32: 8 bytes per value are counted there".to_string());
+    }
+    if !single.is_empty() {
+        analysis.notes.push("memory_bytes counts a part's own values, saved states included, with 8 bytes each also where a part computes in f32: the runs of this library keep them in 64-bit numbers, rounded to f32".to_string());
+    }
     if demand.sends.chunk_by(|x, y| x.src == y.src).any(|of| of.iter().map(|x| x.passing).sum::<u64>() > crate::matching::PASSING_PIECE) {
         analysis.notes.push(format!(
             "memory_bytes counts gradient terms and updated numbers from other parts as they arrive, at most {} bytes at one time: a transport must hand them over in pieces of that size or smaller",
@@ -1232,7 +1297,7 @@ pub fn build_plan_with_means(
         part_order: parts_in_order,
         rounds: m.objective.rounds,
         substeps: options.substeps.max(1),
-        solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance: options.tolerance, max_rounds: options.max_exchanges, counted_rounds: options.solve_rounds }),
+        solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance, max_rounds: options.max_exchanges, counted_rounds: options.solve_rounds }),
         global,
         guarantees,
         fallbacks: Vec::new(),
@@ -1319,7 +1384,7 @@ pub(crate) fn state_iteration_basis(plan: &mut PartitionPlan) {
         evidence,
         alternatives: Vec::new(),
         text: match counted {
-            Some(n) => format!("A field is solved by iteration. The traffic, the networks' load, the power and the deadline in this plan count {n} rounds per step, as the setting solve_rounds says; the bytes of an exchange, a part's work and the estimated step time are those of one round. The solve ends at its tolerance: it can take fewer rounds, or more, {most} at most."),
+            Some(n) => format!("A field is solved by iteration. The traffic, the networks' load, the power and the deadline in this plan count {n} rounds per step, as the setting solve_rounds says; the bytes of an exchange, a part's work and the estimated step time are those of one round, and in realtime mode the latency is compared with the time scale of a whole step. The solve ends at its tolerance: it can take fewer rounds, or more, {most} at most."),
             None => format!("A field is solved by iteration. The traffic, the networks' load, the power and the estimated step time in this plan are those of one iteration per step; a step takes as many as the tolerance needs, {most} at most, and each sends at most as much again."),
         },
     });
@@ -2357,6 +2422,7 @@ impl PartitionPlan {
         for e in &demand.edges {
             value_bytes[e.src] = value_bytes[e.src].max(e.bytes);
         }
+        let full = |f: &crate::exec::Flow| -> u64 { f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u])).sum() };
         table
             .flows
             .iter()
@@ -2364,7 +2430,9 @@ impl PartitionPlan {
                 let i = &self.interfaces[f.interface];
                 let alone = table.flows.iter().filter(|g| (g.interface, g.from) == (f.interface, f.from)).count() == 1;
                 let bytes = if !alone {
-                    f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u])).sum()
+                    // (the interface states them together: with 4 bytes per value where both sides compute in f32)
+                    let single = demand.values_in_device_format && [f.from, f.to].iter().all(|&p| self.parts[p].target.1 == "f32" && self.parts[p].module.is_none());
+                    crate::matching::sent_bytes(full(f), single)
                 } else if f.from == i.a {
                     i.exchange.bytes_a_to_b
                 } else {
@@ -2456,6 +2524,15 @@ pub fn plan_division(
     partition_or_describe(graph, devices, settings, provenance, options, Some(division))
 }
 
+/// The devices as a problem that states one format for all of them sees them (`--set compute_format`): every device
+/// computes in that format, whatever its own.
+fn in_one_format(mut supply: Supply, options: &PlanOptions) -> Supply {
+    if let (true, Some(format)) = (options.values_in_device_format, options.model_dtype) {
+        supply.devices.iter_mut().for_each(|d| d.numeric = format);
+    }
+    supply
+}
+
 fn partition_or_describe(
     graph: &crate::coupling::CouplingGraph,
     devices: &crate::device_map::DeviceMapInput,
@@ -2477,9 +2554,10 @@ fn partition_or_describe(
     let resource = devices.resource()?.with_power_paths(power);
     let device_graph = resource.graph_with(&settings.sharing);
     let resource_yaml = resource.to_yaml_with(&device_graph);
-    let supply = with_modules(Supply::from_device_graph(&device_graph), options);
+    let supply = with_modules(in_one_format(Supply::from_device_graph(&device_graph), options), options);
     let mut demand = Demand::from_graph(graph);
     demand.received_in_units = options.received_in_units;
+    demand.values_in_device_format = options.values_in_device_format;
     for f in demand.fields.iter_mut() {
         // the graph's field says the form of its run; the option can only add to it (an older way to state it)
         f.flux_form = f.flux_form || options.flux_form;
@@ -2512,7 +2590,7 @@ fn partition_or_describe(
         if power {
             // the same matching over the paths of least power; the better of the two is taken (the fastest paths
             // when equal), and its failure is reported only if both fail
-            let frugal = with_modules(Supply::from_device_graph_least_power(&device_graph), options);
+            let frugal = with_modules(in_one_format(Supply::from_device_graph_least_power(&device_graph), options), options);
             if frugal != supply {
                 let other = split(demand, &frugal, settings);
                 let take = match (&matching, &other) {
@@ -2967,6 +3045,7 @@ pub fn partition_instance(
     };
     let mut options = options.clone();
     options.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
+    options.values_in_device_format = true;
     options.substeps = substeps;
     if substeps > 1 {
         options.unit_substeps = made.substeps.clone();

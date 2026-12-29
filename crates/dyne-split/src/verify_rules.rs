@@ -339,6 +339,11 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
             }
         }
     }
+    if plan.global_lost() {
+        // a plan for the time while the global component is away: the structure is the model's, which has one
+        want.structure_native.global_model = true;
+        want.kind = want.structure_native.kind(want.keeps_the_original()).to_string();
+    }
     want.task = plan.task.clone();
     want.guarantees.recovery = given.reconstructs.then(|| "approximate".to_string());
     // parts another runtime runs: the graph's units say so, and then no bit is promised
@@ -542,7 +547,8 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
     };
     // (without the settings: the solve ends as the plan's entry says, and its interfaces must say the same)
     if let (None, Some(s)) = (known, &plan.solver) {
-        (options.tolerance, options.max_exchanges, options.solve_rounds) = (s.tolerance, s.max_rounds, s.counted_rounds);
+        (options.tolerance, options.single_tolerance) = (s.tolerance, s.tolerance);
+        (options.max_exchanges, options.solve_rounds) = (s.max_rounds, s.counted_rounds);
     }
     // (the descriptions too: the files are compared with them)
     options.artifacts = !matches!(given.source, Source::Direct | Source::Rebuilt);

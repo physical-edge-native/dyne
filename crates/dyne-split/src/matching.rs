@@ -226,6 +226,22 @@ pub struct Demand {
     /// training step): a device then needs room for one value per sending unit, not for all of them. `false`: a
     /// device needs room for everything it is sent.
     pub received_in_units: bool,
+    /// The units' values are numbers in the format of the device that computes them (a problem's; a network has a
+    /// format of its own). The graph counts them with 8 bytes each. Where both sides of an exchange compute in 32-bit
+    /// floating point they travel as 4 bytes ([`sent_bytes`]); every other exchange is counted as the graph says, and
+    /// so is one with a part that is a module, whose messages hold 64-bit numbers. What a unit holds itself is counted
+    /// as the graph says too: the runs keep a value of 32 bits in 64.
+    pub values_in_device_format: bool,
+}
+
+/// What `bytes` of values of 8 bytes each take between two devices, `single` saying whether both compute in 32-bit
+/// floating point: 4 bytes per value then. (A number of bytes that is no number of such values stays.)
+pub fn sent_bytes(bytes: u64, single: bool) -> u64 {
+    if single && bytes % 8 == 0 {
+        bytes / 2
+    } else {
+        bytes
+    }
 }
 
 /// Values of one unit that are held from position `first` to position `last` of the run (the places of the operators
@@ -977,6 +993,8 @@ struct Ctx<'a> {
     /// `sends_start[u]..sends_start[u + 1]`: unit `u`'s entries in `Demand::sends`; empty without any
     sends_start: Vec<usize>,
     positions: usize,
+    /// per device: it computes in 32-bit floating point and the values are in the devices' formats; empty when no two do
+    single: Vec<bool>,
     /// a block's memory with all the shared weights it uses: what a device needs that holds only this block
     block_alone: Vec<u64>,
     /// the shared weights: their bytes and the blocks that use them, in increasing order
@@ -1249,6 +1267,22 @@ impl<'a> Ctx<'a> {
         e
     }
 
+    /// What `bytes` of the graph's values take from device `a` to device `b` ([`Demand::values_in_device_format`]).
+    fn wire(&self, bytes: u64, a: usize, b: usize) -> u64 {
+        sent_bytes(bytes, self.single.get(a) == Some(&true) && self.single.get(b) == Some(&true))
+    }
+
+    /// The first tie rule's figure of cut edge `i` between two devices: strength times bytes sent.
+    fn tie(&self, i: usize, a: usize, b: usize) -> u128 {
+        let full = self.edge_tie.get(i);
+        if self.single.is_empty() {
+            return full;
+        }
+        let e = self.demand.edges.get(i);
+        let iterative = [e.src, e.dst].iter().any(|&u| self.demand.fields[self.demand.units[u].field].iterative);
+        if iterative || self.wire(e.bytes, a, b) == e.bytes { full } else { full / 2 }
+    }
+
     /// Adds what unit `src` on device `ds` sends to the devices in `seen` (device, bytes, steps between
     /// exchanges): to the bytes per pair of devices, to their rate, and to the receivers' memory.
     fn count_sent(&self, src: usize, ds: usize, dev_of_block: &[usize], seen: &mut [(usize, u64, u64)], exchanged: &mut Exchanged, mem: &mut memory::Memory) {
@@ -1258,7 +1292,7 @@ impl<'a> Ctx<'a> {
         if !own.is_empty() {
             if self.demand.received_in_units {
                 for (dd, b, _) in seen.iter() {
-                    self.receive(mem, src, *dd, *b);
+                    self.receive(mem, src, *dd, self.wire(*b, ds, *dd));
                 }
             }
             for x in seen.iter_mut() {
@@ -1299,15 +1333,16 @@ impl<'a> Ctx<'a> {
             }
             if !self.demand.received_in_units {
                 for ((dd, b, _), p) in seen.iter().zip(&passing) {
-                    self.receive(mem, src, *dd, *b - p);
-                    mem.pass(*dd, *p);
+                    self.receive(mem, src, *dd, self.wire(*b - p, ds, *dd));
+                    mem.pass(*dd, self.wire(*p, ds, *dd));
                 }
             }
         }
         for (dd, b, p) in seen.iter() {
-            exchanged.add(nd, ds, *dd, *b, *b as u128 * (self.interval_lcm / *p) as u128);
+            let b = self.wire(*b, ds, *dd);
+            exchanged.add(nd, ds, *dd, b, b as u128 * (self.interval_lcm / *p) as u128);
             if own.is_empty() {
-                self.receive(mem, src, *dd, *b);
+                self.receive(mem, src, *dd, b);
             }
         }
     }
@@ -1394,7 +1429,7 @@ impl<'a> Ctx<'a> {
                 for i in own {
                     let dd = dev_of_block[self.edge_block[i] as usize];
                     if dd != ds {
-                        cut_sb = cut_sb.saturating_add(self.edge_tie.get(i));
+                        cut_sb = cut_sb.saturating_add(self.tie(i, ds, dd));
                         if !seen.iter().any(|x| x.0 == dd) {
                             seen.push((dd, edges.what(first).bytes, self.interval[src].max(self.interval[edges.dst(first)])));
                         }
@@ -1412,7 +1447,7 @@ impl<'a> Ctx<'a> {
                 let dd = dev_of_block[self.edge_block[i] as usize];
                 if dd != ds {
                     let e = &edges.get(i);
-                    cut_sb = cut_sb.saturating_add(self.edge_tie.get(i));
+                    cut_sb = cut_sb.saturating_add(self.tie(i, ds, dd));
                     if let Some(&k) = self.edge_link.get(i) {
                         if k != u32::MAX {
                             link_cut[k as usize] = true;
@@ -1430,8 +1465,9 @@ impl<'a> Ctx<'a> {
                     // read the face, the reading side's source otherwise. The owner's own value is not sent for
                     // it; the other side's value goes to the owner as any value does (below).
                     if self.sends_flux(i, ds, dd) {
-                        exchanged.add(nd, ds, dd, e.bytes, e.bytes as u128 * (self.interval_lcm / period) as u128);
-                        self.receive(&mut mem, src, dd, e.bytes);
+                        let bytes = self.wire(e.bytes, ds, dd);
+                        exchanged.add(nd, ds, dd, bytes, bytes as u128 * (self.interval_lcm / period) as u128);
+                        self.receive(&mut mem, src, dd, bytes);
                         continue;
                     }
                     match seen.iter_mut().find(|(d, _, _)| *d == dd) {
@@ -2938,6 +2974,12 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
                 })
         })
         .collect();
+    // (a module's messages hold 64-bit numbers, whatever it computes in)
+    let module = |d: usize| supply.modules.get(d).is_some_and(Option::is_some);
+    let mut single: Vec<bool> = supply.devices.iter().enumerate().map(|(d, x)| demand.values_in_device_format && x.numeric == crate::device_map::Numeric::F32 && !module(d)).collect();
+    if single.iter().filter(|&&x| x).count() < 2 {
+        single.clear();
+    }
     let mut block_fits: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for b in 0..nb {
         let fits = |d: usize| {
@@ -2985,6 +3027,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         spans: memory::Spans::of(demand),
         sends_start: if demand.sends.is_empty() { Vec::new() } else { (0..=n).map(|u| demand.sends.partition_point(|x| x.src < u)).collect() },
         positions: demand.held.iter().map(|h| h.last as usize + 1).max().unwrap_or(0),
+        single,
         shared,
         block_pin,
         block_sensors,
@@ -3568,7 +3611,7 @@ fn cut_strength(ctx: &Ctx, assign: &[usize]) -> Option<StepTime> {
         }
         let iterative = [e.src, e.dst].iter().any(|&u| ctx.demand.fields[ctx.demand.units[u].field].iterative);
         // the bytes in pieces that keep the product within 128 bits: one piece, but for a very fine fraction
-        let mut bytes = if iterative { 1 } else { e.bytes as u128 };
+        let mut bytes = if iterative { 1 } else { ctx.wire(e.bytes, assign[ctx.block_of[e.src]], assign[ctx.block_of[e.dst]]) as u128 };
         let piece = u128::MAX / e.strength.num().max(1);
         if bytes / piece > 64 {
             return None;
@@ -4119,13 +4162,14 @@ fn match_within<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings,
         if used.len() > 1 {
             let d0 = &supply.devices[used[0]];
             let n0 = supply.networks.first();
-            let flat = Supply::uniform(
+            let mut flat = Supply::uniform(
                 used.len(),
                 d0.flops,
                 d0.memory_bytes,
                 n0.map_or(100_000_000, |n| n.capacity_bps),
                 n0.map_or(1_000_000, |n| n.latency_ns),
             );
+            flat.devices.iter_mut().for_each(|d| d.numeric = d0.numeric);
             // (the model without fixed units and sensors: a copy only when it has some)
             let free;
             let d2: &Demand = if demand.units.iter().any(|u| u.pin.is_some() || u.sensor.is_some()) {
@@ -4141,17 +4185,19 @@ fn match_within<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings,
             };
             let mut p2 = plain.clone();
             p2.parts = Parts::All;
-            // When the device map already is that one (every device alive and used, all alike, one wired network
+            // When the device map already is that one (every alive device used, all of them alike, one wired network
             // joining them all, nothing in the model or the settings that tells devices apart), the second
             // matching would repeat the first: its answer is known without running it.
+            // (devices that do not answer take no part in either; the others keep their order)
+            let there: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
             let same_map = settings.parts == Parts::All
-                && used.len() == supply.devices.len()
+                && used == there
                 && supply.networks.len() == 1
                 && !supply.networks[0].wireless
-                && supply.devices.iter().all(|d| d.alive && !d.cloud && d.flops == d0.flops && d.memory_bytes == d0.memory_bytes)
-                && (0..supply.devices.len()).all(|a| (0..supply.devices.len()).all(|b| a == b || supply.paths[a][b].as_ref().is_some_and(|p| p.networks.len() == 1)))
+                && there.iter().map(|&d| &supply.devices[d]).all(|d| !d.cloud && d.flops == d0.flops && d.memory_bytes == d0.memory_bytes && d.numeric == d0.numeric && d.class == d0.class)
+                && there.iter().all(|&a| there.iter().all(|&b| a == b || supply.paths[a][b].as_ref().is_some_and(|p| p.networks.len() == 1)))
                 && demand.units.iter().all(|u| u.pin.is_none() && u.sensor.is_none())
-                && (supply.devices.iter().all(|d| d.pos.is_none()) || demand.units.iter().all(|u| u.pos.is_none()))
+                && (there.iter().all(|&d| supply.devices[d].pos.is_none()) || demand.units.iter().all(|u| u.pos.is_none()))
                 && settings.power_budget_w.is_none()
                 && settings.energy_weight.is_zero();
             m.device_dependent = Some(if same_map {
@@ -4353,18 +4399,19 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             rate: Ratio::ZERO,
         });
         let entry = a.dirs[dir].entry(e.src).or_insert((0, u32::MAX));
-        entry.0 = entry.0.max(e.bytes);
+        let bytes = ctx.wire(e.bytes, parts[ps].device, parts[pd].device);
+        entry.0 = entry.0.max(bytes);
         entry.1 = entry.1.min(e.span.max(1));
         // an edge between units of different rates is exchanged at the slower one's
         let p = ctx.interval[e.src].max(ctx.interval[e.dst]);
         if ctx.sends_flux(i, ps, pd) {
-            a.flux_bytes[dir] += e.bytes;
-            a.flux_rated[dir] += e.bytes as u128 * (ctx.interval_lcm / p) as u128;
+            a.flux_bytes[dir] += bytes;
+            a.flux_rated[dir] += bytes as u128 * (ctx.interval_lcm / p) as u128;
         } else {
             let up = a.unit_period[dir].entry(e.src).or_insert(p);
             *up = gcd(*up as u128, p as u128) as u64;
             let v = a.values[dir].entry(e.src).or_insert(0);
-            *v = (*v).max(e.bytes);
+            *v = (*v).max(bytes);
         }
         match ctx.edge_face[i] {
             1 => a.two_way_face = true,
@@ -4374,7 +4421,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         let (is, id) = (ctx.interval[e.src], ctx.interval[e.dst]);
         a.period[dir] = Some(a.period[dir].map_or(p, |q| gcd(q as u128, p as u128) as u64));
         let rd = a.readers[dir].entry(e.dst).or_insert(0);
-        *rd = (*rd).max(e.bytes);
+        *rd = (*rd).max(bytes);
         let pp = a.pair_period.entry((demand.units[e.src].field, demand.units[e.dst].field)).or_insert(p);
         *pp = gcd(*pp as u128, p as u128) as u64;
         a.fast_to_slow[dir] |= is < id;
@@ -4386,7 +4433,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
         a.fields.insert(demand.units[e.src].field);
         a.fields.insert(demand.units[e.dst].field);
         a.cut_edges += 1;
-        a.cut_sb = a.cut_sb.saturating_add(fixed(e.strength).saturating_mul(e.bytes as u128));
+        a.cut_sb = a.cut_sb.saturating_add(fixed(e.strength).saturating_mul(bytes as u128));
         widen(&mut a.strength, e.strength);
         if let Timescale::Seconds(t) = e.timescale_s {
             if a.timescale.is_none_or(|x| t < x) {
@@ -4412,7 +4459,7 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             for (dir, to) in [(0, b), (1, a)] {
                 for (&u, v) in x.values[dir].iter_mut() {
                     if let Some(bytes) = demand.listed_bytes(u, to, &|w| part[w]) {
-                        *v = bytes;
+                        *v = ctx.wire(bytes, parts[a].device, parts[b].device);
                     }
                 }
             }
@@ -4661,6 +4708,7 @@ impl Demand {
             held: graph.held().iter().map(|h| DemandHeld { unit: h.unit as usize, bytes: h.bytes, first: h.first, last: h.last }).collect(),
             sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect(), passing: x.passing, returned: x.returned }).collect(),
             received_in_units: false,
+            values_in_device_format: false,
         }
     }
 }

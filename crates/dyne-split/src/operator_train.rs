@@ -32,8 +32,8 @@ use crate::error::{SplitError, SplitResult};
 use crate::model_inputs::{drawn, drawn_inputs, float_of, given_batch};
 use crate::onnx_run::Tensor;
 use crate::opgraph::{Format, Kind, OpGraph, ValueId};
-use crate::numbers::Numbers;
-use crate::oprun::{advance, sgd_step, sgd_step_split_in, Advance, Kept, SplitStep, Step};
+use crate::numbers::{Numbers, NumbersFile};
+use crate::oprun::{advance, Storage, sgd_step, sgd_step_split_in, Advance, Kept, SplitStep, Step};
 use crate::plan::PartitionPlan;
 use crate::train::{Difference, Hyper, Optimizer, OptimizerState, TrainGuarantee};
 
@@ -115,19 +115,44 @@ pub fn train_step_split<'a>(
     Ok((split, next))
 }
 
-/// How far a step's result is from a reference step's: the relative difference of the loss and the relative L2
-/// difference of all updated parameters, as [`crate::train::difference`].
-pub fn difference(reference: &Advance, step: &Advance) -> Difference {
-    let (mut num, mut den) = (0.0f64, 0.0f64);
-    for (a, b) in reference.updated.iter().zip(&step.updated) {
-        let (mut of_a, mut of_b) = (a.reader(0), b.reader(0));
-        for (x, y) in (0..a.len()).map(|e| (of_a.get(e), of_b.get(e))) {
-            num += (y - x) * (y - x);
-            den += x * x;
-        }
-    }
+/// How far `step` is from the step `reference`, which was compared with the updated parameters of `step`
+/// ([`Advance::off`]): the relative difference of the loss and the relative L2 difference of all updated parameters, as
+/// [`crate::train::difference`].
+fn difference(reference: &Advance, step: &Advance) -> Difference {
     let rel = |d: f64, r: f64| if d == 0.0 { 0.0 } else { d / r };
-    Difference { loss_relative: rel((step.loss - reference.loss).abs(), reference.loss.abs()), parameters_relative_l2: rel(num.sqrt(), den.sqrt()) }
+    Difference { loss_relative: rel((step.loss - reference.loss).abs(), reference.loss.abs()), parameters_relative_l2: rel(reference.off.0.sqrt(), reference.off.1.sqrt()) }
+}
+
+/// The files of a training that keeps its parameters on disk ([`TrainSettings::weights_on_disk`]): one per step and run
+/// whose result another step or a comparison reads.
+struct Files<'a> {
+    base: Option<&'a std::path::Path>,
+    format: Format,
+    numbers: usize,
+    made: usize,
+}
+
+impl Files<'_> {
+    fn new<'a>(graph: &OpGraph, optimizer: Optimizer, run: &'a TrainSettings) -> Files<'a> {
+        Files { base: run.weights_on_disk.as_deref(), format: graph.format, numbers: Storage::numbers(graph, optimizer), made: 0 }
+    }
+
+    fn next(&mut self) -> SplitResult<Option<NumbersFile>> {
+        let Some(base) = self.base else { return Ok(None) };
+        self.made += 1;
+        let mut path = std::ffi::OsString::from(base);
+        path.push(format!(".weights-{}-{}.tmp", std::process::id(), self.made));
+        NumbersFile::create(std::path::Path::new(&path), self.format, self.numbers).map(Some)
+    }
+}
+
+/// Where a run leaves its parameters: in its file, or, on disk without one, nowhere.
+fn storage(on_disk: bool, file: &mut Option<NumbersFile>) -> Storage<'_> {
+    match file {
+        Some(file) => Storage::File(file),
+        None if on_disk => Storage::Nowhere,
+        None => Storage::Memory,
+    }
 }
 
 /// Which stored numbers a training step updates, for the plan's notes.
@@ -260,6 +285,8 @@ fn checked(graph: &OpGraph, settings: &PartitionSettings, run: &TrainSettings) -
         .find(|(name, _)| *name == settings.optimizer)
         .map(|x| x.1)
         .ok_or_else(|| SplitError::bad_input("--optimizer", format!("sgd, momentum or adam, not {:?}", settings.optimizer)))?;
+    // room on the disk is looked for now, too: splitting a large model takes minutes
+    drop(Files::new(graph, optimizer, run).next()?);
     Ok((guarantee, optimizer))
 }
 
@@ -296,8 +323,12 @@ fn take_steps(
     // (a run to compare with that is as the split run so far, bit for bit, has no copy of its own: `None`)
     let mut model = graph.clone();
     let mut state = Kept::new(&model, optimizer);
-    let mut single_run: Option<(OpGraph, Kept)> = None;
-    let mut again_run: Option<(OpGraph, Kept)> = None;
+    let mut single_run: Option<(OpGraph, Kept, Option<NumbersFile>)> = None;
+    let mut again_run: Option<(OpGraph, Kept, Option<NumbersFile>)> = None;
+    // with the parameters on disk: the file of `model` (none before the first step: they are the model's own)
+    let mut files = Files::new(graph, optimizer, run);
+    let mut model_file: Option<NumbersFile> = None;
+    let on_disk = run.weights_on_disk.is_some();
     let mut losses = Vec::new();
     let mut verified = run.verify_single.then_some(true);
     let mut finite = crate::commands::Finite::default();
@@ -306,35 +337,41 @@ fn take_steps(
     let mut worst = Difference { loss_relative: 0.0, parameters_relative_l2: 0.0 };
     let mut now = worst;
     let mut last: Option<SplitStep> = None;
-    for _ in 0..run.steps {
+    for step_number in 1..=run.steps {
         // the state before the step is kept only if another run is to start from it
         let before = measured.then(|| state.clone());
-        let (step, sent) = advance(&model, Some(part.into()), &inputs, &targets, rate, &hyper, &mut state, settings.recompute, guarantee)?;
-        let next = &state;
+        let mut file = files.next()?;
+        let (step, sent) = advance(&model, Some(part.into()), &inputs, &targets, rate, &hyper, &mut state, settings.recompute, guarantee, storage(on_disk, &mut file), None)?;
+        // what a run to compare with gives is read again only by its next step
+        let mut own_file = || if step_number < run.steps { files.next() } else { Ok(None) };
         losses.push(step.loss);
         let not_finite = |ok: bool| if ok { None } else { Some(&f64::NAN) }.into_iter();
         finite.look(losses.len(), step.loss, not_finite(step.gradients_finite), not_finite(step.updated_finite));
         if let Some(before) = &before {
             let (m, mut single_next) = single_run.as_ref().map_or((&model, before.clone()), |r| (&r.0, r.1.clone()));
-            let (single, _) = advance(m, None, &inputs, &targets, rate, &hyper, &mut single_next, settings.recompute, guarantee)?;
+            let mut single_file = own_file()?;
+            let to = storage(on_disk, &mut single_file);
+            let (single, _) = advance(m, None, &inputs, &targets, rate, &hyper, &mut single_next, settings.recompute, guarantee, to, Some(&step.updated))?;
             now = difference(&single, &step);
             worst = worst.or(&now);
-            let equal = single.same_bits(&step) && single_next == *next;
+            let equal = single.same_bits(&step);
             // its parameters go before the next step starts, unless they are to be kept
             single_run = match (single_run.take(), single.updated) {
                 (None, _) if equal => None,
-                (before, updated) => Some((advanced(before.map_or_else(|| model.clone(), |r| r.0), updated), single_next)),
+                (before, updated) => Some((advanced(before.map_or_else(|| model.clone(), |r| r.0), updated), single_next, single_file)),
             };
             let same = match guarantee {
                 TrainGuarantee::BitExact => equal,
                 TrainGuarantee::Deterministic if !run.verify_single => true,
                 TrainGuarantee::Deterministic => {
                     let (m, mut second_next) = again_run.as_ref().map_or((&model, before.clone()), |r| (&r.0, r.1.clone()));
-                    let (second, _) = advance(m, Some(part.into()), &inputs, &targets, rate, &hyper, &mut second_next, settings.recompute, guarantee)?;
-                    let same = second.same_bits(&step) && second_next == *next;
+                    let mut second_file = own_file()?;
+                    let to = storage(on_disk, &mut second_file);
+                    let (second, _) = advance(m, Some(part.into()), &inputs, &targets, rate, &hyper, &mut second_next, settings.recompute, guarantee, to, None)?;
+                    let same = second.same_bits(&step);
                     again_run = match again_run.take() {
                         None if same => None,
-                        before => Some((advanced(before.map_or_else(|| model.clone(), |r| r.0), second.updated), second_next)),
+                        before => Some((advanced(before.map_or_else(|| model.clone(), |r| r.0), second.updated), second_next, second_file)),
                     };
                     same
                 }
@@ -342,6 +379,8 @@ fn take_steps(
             verified = verified.map(|v| v && same);
         }
         model = advanced(model, step.updated);
+        // (the file of the step before goes here)
+        model_file = file;
         last = sent;
     }
 
@@ -359,6 +398,10 @@ fn take_steps(
     plan.guarantees.training = Some(guarantee.name().to_string());
 
     let parameters_sha256 = digest(&model)?;
+    if model_file.take().is_some() {
+        let bytes = files.numbers as u64 * graph.format.bytes();
+        text += &format!("the parameters were kept on disk while the steps ran: {bytes} bytes a file, {} file(s) made in turn and removed; one process stood for all devices, and their memory in the plan is that of devices that hold their parameters\n", files.made);
+    }
     for (k, loss) in losses.iter().enumerate() {
         text += &format!("step {}: loss before the step {loss:e}\n", k + 1);
     }

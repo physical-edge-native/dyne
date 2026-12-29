@@ -37,7 +37,9 @@
 //! not to the bits of the plain Jacobi iteration. What the split run then equals bit for bit is the same two-level
 //! iteration run on one device ([`solve_two_level_single`]: the same parts, summaries, coarse solve and order of
 //! sums, with every value in one array and nothing exchanged). The plan records both: the reference of the
-//! bit-exact equivalence and the tolerance to the plain single-device solve.
+//! bit-exact equivalence and the tolerance by which the difference from the plain single-device solve is judged. That
+//! tolerance is a criterion, not a bound: the solver bounds the residual of each run, not the difference of two
+//! solutions.
 //!
 //! One field only: a graph with more than one field is refused rather than solved as one system. The boundary is
 //! the graph's: a unit without a neighbour on some side simply has no term there, which for the Poisson template is
@@ -241,7 +243,9 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
             coarse[part[i]][part[j]] = ar.sub(coarse[part[i]][part[j]], wij);
         }
     }
-    let value_bytes: u64 = 8;
+    // (a value and a number of a summary: 4 bytes where both sides compute in f32, as the plan counts them)
+    let single = demand.values_in_device_format && ar == Arithmetic::F32;
+    let value_bytes = plan.global.as_ref().map_or(8, |g| g.bytes_per_number());
     let mut measured: Vec<Measured> = table
         .flows
         .iter()
@@ -249,7 +253,7 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
             interface: f.interface,
             from: f.from,
             to: f.to,
-            bytes_per_exchange: f.units.iter().map(|&v| demand.edges.iter().filter(|e| e.src == v).map(|e| e.bytes).max().unwrap_or(0)).sum(),
+            bytes_per_exchange: f.units.iter().map(|&v| crate::matching::sent_bytes(demand.edges.iter().filter(|e| e.src == v).map(|e| e.bytes).max().unwrap_or(0), single)).sum(),
             values_per_exchange: f.units.len() as u64,
             exchanges: 0,
             period_steps: f.period_steps,
