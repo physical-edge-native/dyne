@@ -289,7 +289,13 @@ impl<C: Clock> LiveRun<C> {
             self.all_gone = true;
             return Ok(());
         }
-        let moves = crate::heal::moves_of_parts(self.live.plan(), &self.placed, &resource, self.memory_share);
+        // (a model with a format of its own computes in it on every device: any free one can take a part)
+        let mut seen = resource.clone();
+        let c = self.live.converted();
+        if !c.settings.problem {
+            seen.devices.iter_mut().for_each(|d| d.numeric = crate::device_graph::numeric_of(c.model.format));
+        }
+        let moves = crate::heal::moves_of_parts(self.live.plan(), &self.placed, &seen, self.memory_share);
         // a part that had a device until now: its values since the first step are gone
         let lost = std::mem::take(&mut self.all_gone) || moves.iter().any(|(p, _)| self.placed[*p].is_some());
         let before = self.live.plan().clone();

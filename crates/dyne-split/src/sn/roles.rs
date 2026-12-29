@@ -488,7 +488,7 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
         "the small models do not talk to each other: neighbor_only is recorded as not met".to_string(),
         format!("bytes per second, network loads and power are for {} inferences per second (--rate-hz; 1/3600 unless it is given)", rate_hz.text()),
     ];
-    let mut part = crate::plan::plan_division(&coupling, devices, matcher, &Provenance { notes, ..Provenance::default() }, &tokens::options(), device_of_role)?;
+    let mut part = crate::plan::plan_division(&coupling, devices, matcher, &Provenance { notes, ..Provenance::default() }, &tokens::options(d.graph.format), device_of_role)?;
     let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
     let part_of_role = part.plan.part_of_units(d.roles.roles())?;
     let parts = device_of_part.len();
@@ -569,7 +569,7 @@ pub fn convert_file(model: &Path, text: &str, devices: &DeviceMapInput, settings
     let number = |id: &str| resource.devices.iter().position(|d| d.id == id).ok_or_else(|| SplitError::bad_input("roles", format!("the device map has no device {id:?}")));
     let named: Vec<usize> = d.roles.devices.iter().flatten().map(|id| number(id)).collect::<SplitResult<_>>()?;
     let device_of_role = if named.is_empty() {
-        let part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance::default(), &tokens::options())?;
+        let part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance::default(), &tokens::options(d.graph.format))?;
         part.plan.part_of_units(d.roles.roles())?.into_iter().map(|p| number(&part.plan.parts[p].device)).collect::<SplitResult<_>>()?
     } else {
         named
@@ -587,6 +587,7 @@ pub fn convert_file(model: &Path, text: &str, devices: &DeviceMapInput, settings
     inherit::copy_model(model, &staged)?;
     staged.commit_output()?;
     let mut text = format!("{}: kind {}, {} small models, global model on {}\n", out.display(), c.kind.name(), c.plan.parts.len(), c.plan.global.as_ref().map_or("no device", |g| &g.device));
+    text += &super::command::computes_in(c.divided.graph.format.name(), false);
     text += &format!("weights inherited, nothing trained; to agree with the original within {TOLERANCE:e} (1 + |expected|)\n");
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per picture and instruction: {} summaries, {} corrections; nothing per denoising step\n", t.summary, t.correction);

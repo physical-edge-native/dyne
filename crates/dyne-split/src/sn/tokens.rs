@@ -145,8 +145,10 @@ impl Ground {
 
 }
 
-pub(crate) fn options() -> PlanOptions {
-    PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() }
+/// What a plan says of a model that keeps its weights and computes in its own `format` on every device.
+pub(crate) fn options(format: crate::num::Format) -> PlanOptions {
+    let model_dtype = Some(crate::device_graph::numeric_of(format));
+    PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), model_dtype, ..PlanOptions::default() }
 }
 
 /// What one inference sends, from the bytes between the workers.
@@ -194,7 +196,7 @@ fn finish(ground: Ground, part_of_place: &[usize], device_of_part: &[String], de
         format!("Attention: in full to the tokens at most {} steps from the part and to those without a place; beyond, to means over {} places along every axis, whose keys and values the global model computes", reach.halo, reach.pool),
         format!("bytes per second, network loads and power are for {} uses of the model per second (--rate-hz; 1/3600 unless it is given)", rate_hz.text()),
     ];
-    let mut part = crate::plan::plan_division(&ground.coupling, devices, matcher, &Provenance { notes, ..Provenance::default() }, &options(), &device_of_unit)?;
+    let mut part = crate::plan::plan_division(&ground.coupling, devices, matcher, &Provenance { notes, ..Provenance::default() }, &options(ground.graph.format), &device_of_unit)?;
     if part.plan.parts.iter().map(|p| &p.device).ne(device_of_part) {
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", "the parts are not in the order of the split"));
     }
@@ -327,7 +329,7 @@ pub fn convert_file(model: &Path, places: Places, elements: Option<Elements>, de
     }
     let near = places.graph(&settings.neighbors)?;
     let ground = Ground::new(model, places, near, elements, settings.reach, settings.rate_hz)?;
-    let part = crate::plan::partition_graph(&ground.coupling, devices, &settings.matcher, &Provenance::default(), &options())?;
+    let part = crate::plan::partition_graph(&ground.coupling, devices, &settings.matcher, &Provenance::default(), &options(ground.graph.format))?;
     let part_of_place = part.plan.part_of_units(ground.places.len())?;
     let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
     let mut c = finish(ground, &part_of_place, &device_of_part, devices, &settings.matcher, settings.rate_hz)?;
@@ -357,6 +359,7 @@ fn summary(dir: &Path, c: &Converted) -> String {
         dir.display(), c.kind.name(), c.plan.parts.len(), c.plan.interfaces.len(),
         c.plan.global.as_ref().map_or("none".to_string(), |g| format!("on {}", g.device))
     );
+    text += &super::command::computes_in(c.ground.graph.format.name(), false);
     text += &format!("weights inherited, nothing trained; {} Attentions with a halo of {} and means over {} places along every axis\n", c.rewritten.attentions, c.ground.reach.halo, c.ground.reach.pool);
     text += &match &c.plan.guarantees.task_metric {
         Some(m) => m.groups.iter().fold(format!("an approximation: {} = {} on the given data\n", m.metric, m.value), |s, (output, value)| s + &format!("  of output {output:?}: {value}\n")),

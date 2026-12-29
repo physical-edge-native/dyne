@@ -520,6 +520,12 @@ fn first_difference(a: &J, b: &J, place: String) -> Option<(String, String, Stri
     }
 }
 
+/// The floating-point format that every part of a plan computes in, if it is one.
+fn one_format(plan: &PartitionPlan) -> Option<crate::device_map::Numeric> {
+    use crate::device_map::Numeric;
+    [Numeric::F32, Numeric::F64].into_iter().find(|n| plan.parts.iter().all(|p| p.target.1 == n.name()))
+}
+
 /// What the plan is built with, from the directory's inputs alone.
 fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&PartitionSettings>, graph: &CouplingGraph) -> Result<PlanOptions, SplitError> {
     let default = PartitionSettings { task: plan.task.clone(), allow_unverified: true, ..PartitionSettings::default() };
@@ -546,7 +552,9 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
             }
             o
         }
-        Source::Body | Source::Rebuilt => settings.plan_options("classical"),
+        Source::Body => settings.plan_options("classical"),
+        // (a converted model computes in one format of its own on devices of any; the plan made again from its files names it)
+        Source::Rebuilt => PlanOptions { model_dtype: given.from_files.and_then(one_format), ..settings.plan_options("classical") },
         Source::Direct => PlanOptions { stability: Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() }, ..PlanOptions::default() },
     };
     // (without the settings: the solve ends as the plan's entry says, and its interfaces must say the same)

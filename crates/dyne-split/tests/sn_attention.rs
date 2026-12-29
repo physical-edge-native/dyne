@@ -295,3 +295,13 @@ fn a_token_without_a_place_may_be_stored_or_given_and_stand_right_beside_the_oth
         }
     }
 }
+
+#[test]
+fn it_computes_in_the_models_own_format_on_every_device() {
+    let dir = scratch("format");
+    let args = prepared(&dir);
+    // (without its own devices and output)
+    let base: Vec<String> = args.iter().take_while(|a| *a != "--devices").cloned().collect();
+    common::computes_in_its_own_format(&dir, &base, 4, "f32");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
