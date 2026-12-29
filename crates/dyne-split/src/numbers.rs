@@ -23,7 +23,7 @@
 use std::borrow::Cow;
 use std::format;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::string::ToString;
 use std::string::String;
@@ -208,6 +208,67 @@ impl Numbers {
     }
 }
 
+/// A new file of numbers of one type, written while it is read elsewhere or before: what a computation keeps outside the
+/// memory. Its room is taken when it is made, and it is removed with this value, also when the computation stops with an
+/// error (not when the process is killed). It never is a file that was there before, so nothing that is read can be
+/// overwritten.
+#[derive(Debug)]
+pub struct NumbersFile {
+    path: Arc<PathBuf>,
+    file: File,
+    dtype: Format,
+    len: usize,
+    bytes: Vec<u8>,
+}
+
+impl Drop for NumbersFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&**self.path);
+    }
+}
+
+impl NumbersFile {
+    /// A file of `len` zeros at `path`, where nothing may be yet. The zeros are written, so that a disk that is too small is
+    /// an error now, saying how much is needed, and not in the middle of the computation.
+    pub fn create(path: &Path, dtype: Format, len: usize) -> SplitResult<NumbersFile> {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| SplitError::io(path, &e))?;
+        let mut out = NumbersFile { path: Arc::new(path.to_path_buf()), file, dtype, len, bytes: Vec::new() };
+        let (needed, mut there) = (len as u64 * dtype.bytes(), 0u64);
+        let zeros = vec![0u8; 1 << 20];
+        while there < needed {
+            let piece = (needed - there).min(zeros.len() as u64);
+            out.file.write_all(&zeros[..piece as usize]).map_err(|e| {
+                SplitError::io(path, &std::io::Error::new(e.kind(), format!("{e}: {needed} bytes are needed here for numbers kept on disk, and there was room for about {there}")))
+            })?;
+            there += piece;
+        }
+        Ok(out)
+    }
+
+    /// Numbers `first..first + len` of the file, as they are when they are read.
+    pub fn numbers(&self, first: usize, len: usize) -> Numbers {
+        assert!(first + len <= self.len, "numbers beyond the end of the file");
+        Numbers::Stored(Place { path: self.path.clone(), offset: first as u64 * self.dtype.bytes(), dtype: self.dtype, len })
+    }
+
+    /// Writes `x`, numbers of the file's type, from number `first` on.
+    pub fn write(&mut self, first: usize, x: &[f64]) -> SplitResult<()> {
+        assert!(first + x.len() <= self.len, "numbers beyond the end of the file");
+        self.bytes.clear();
+        put_numbers(self.dtype, x, &mut self.bytes);
+        let to = SeekFrom::Start(first as u64 * self.dtype.bytes());
+        self.file.seek(to).and_then(|_| self.file.write_all(&self.bytes)).map_err(|e| SplitError::io(&self.path, &e))
+    }
+}
+
+/// Adds the little-endian bytes of the numbers `x` in type `dtype`.
+pub(crate) fn put_numbers(dtype: Format, x: &[f64], bytes: &mut Vec<u8>) {
+    match dtype {
+        Format::F32 => x.iter().for_each(|&x| bytes.extend_from_slice(&(x as f32).to_le_bytes())),
+        Format::F64 => x.iter().for_each(|&x| bytes.extend_from_slice(&x.to_le_bytes())),
+    }
+}
+
 /// The bytes of an ONNX file in which every initializer of `min_bytes` or more of raw or packed floating-point numbers
 /// is replaced by a reference to where the numbers are in the file itself (ONNX's external data, with the file's
 /// own name as the location). The numbers are skipped, not read, so the result is small however large the file is.
@@ -384,8 +445,9 @@ impl Reader<'_> {
         }
     }
 
-    /// Gives back the memory of the kept pieces; the reader can go on.
+    /// Gives back the memory of the kept pieces, and the open file; the reader can go on.
     pub fn forget(&mut self) {
+        self.file = None;
         for b in self.blocks.iter_mut().filter(|b| b.0 != usize::MAX) {
             *b = (usize::MAX, Vec::new());
         }
@@ -415,6 +477,30 @@ mod tests {
 
     fn values(n: usize) -> Vec<f64> {
         (0..n).map(|k| f64::from(((k as f32) * 0.37).sin() * 1e3)).collect()
+    }
+
+    #[test]
+    fn a_new_file_of_numbers_is_written_read_and_removed_and_no_file_is_overwritten() {
+        for dtype in [Format::F32, Format::F64] {
+            let path = scratch(&format!("new-{}", dtype.bytes()));
+            let mut file = NumbersFile::create(&path, dtype, 300_000).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), 300_000 * dtype.bytes());
+            let x = values(100_000);
+            // out of order, and a reader made before the numbers were written
+            let (first, last) = (file.numbers(0, 100_000), file.numbers(200_000, 100_000));
+            file.write(200_000, &x).unwrap();
+            for (k, piece) in x.chunks(30_000).enumerate().rev() {
+                file.write(k * 30_000, piece).unwrap();
+            }
+            assert!(first.to_vec().unwrap() == x && last.to_vec().unwrap() == x);
+            assert!(file.numbers(100_000, 100_000).to_vec().unwrap().iter().all(|&v| v == 0.0));
+            // a file that is there is not touched, by an error either
+            let e = NumbersFile::create(&path, dtype, 1).unwrap_err();
+            assert_eq!(e.code, ErrorCode::BadInput, "{e:?}");
+            assert_eq!(first.to_vec().unwrap(), x);
+            drop(file);
+            assert!(!path.exists());
+        }
     }
 
     /// The same bits from the file as from memory: along it, by columns, back and forth, with one block and more.

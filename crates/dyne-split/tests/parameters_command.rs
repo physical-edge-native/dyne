@@ -158,3 +158,34 @@ fn the_list_goes_with_the_plan() {
     fails(&["partition", text(&model), "--task", "train", "--parameters", text(&list)], "names no parameter");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `--weights-on-disk` of `dyne train` and `dyne run`: the same parameters, a file beside the output directory while it
+/// runs, and nothing of it afterwards.
+#[test]
+fn parameters_are_kept_on_disk_when_asked() {
+    let dir = scratch("disk");
+    let model = dir.join("m.onnx");
+    std::fs::write(&model, network()).unwrap();
+    let end = |t: &str| t.lines().find_map(|l| l.strip_prefix("sha256 of the parameters after the last step ")).unwrap().to_string();
+    let train = |name: &str, more: &[&str]| dyne(&[&["train", text(&model), "--devices", "3", "--grain", "axis:2", "--steps", "2", "--optimizer", "adam", "--verify-single", "-o", text(&dir.join(name))], more].concat()).unwrap();
+    let (memory, disk) = (train("memory", &[]), train("disk", &["--weights-on-disk"]));
+    assert_eq!(end(&memory), end(&disk));
+    // three times the 338 numbers: Adam keeps two for each
+    assert!(disk.contains("the parameters were kept on disk while the steps ran: 4056 bytes a file"), "{disk}");
+    // how a run held its parameters is not the split's: the two directories are the same, and either can be run either way
+    for file in ["plan.json", "task.json", "training.json"] {
+        assert_eq!(std::fs::read(dir.join("memory").join(file)).unwrap(), std::fs::read(dir.join("disk").join(file)).unwrap(), "{file}");
+    }
+    let run = dyne(&["run", text(&dir.join("memory")), "--steps", "2", "--weights-on-disk"]).unwrap();
+    assert!(run.contains(&end(&memory)) && run.contains("kept on disk"), "{run}");
+    let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["disk", "m.onnx", "memory"]);
+    // not for inference, nor for a run with events
+    let plain = dir.join("plain");
+    dyne(&["partition", text(&model), "--devices", "2", "--grain", "axis:2", "-o", text(&plain)]).unwrap();
+    for args in [&["run", text(&plain), "--weights-on-disk"][..], &["partition", text(&model), "--devices", "2", "--task", "train", "--weights-on-disk", "-o", text(&dir.join("no"))]] {
+        assert_eq!(dyne(args).unwrap_err().code, ErrorCode::BadInput);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

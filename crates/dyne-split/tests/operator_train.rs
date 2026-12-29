@@ -194,3 +194,67 @@ fn a_split_for_training_refuses_another_batch_and_itemises_the_memory() {
     assert_eq!(bytes("batch"), 2);
     std::fs::remove_file(path).unwrap();
 }
+
+/// Parameters on disk: the bits, the report and the traffic of parameters in memory, for both guarantees, the three
+/// optimizers, with and without values computed again, on several devices; no file is left and the model's is as it was.
+#[test]
+fn parameters_on_disk_change_nothing_but_where_they_are() {
+    let dir = std::env::temp_dir().join(format!("dyne-operator-train-{}-disk", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.onnx");
+    // a matrix and a table that are left in the model's file (more than 1 MiB each), the matrix used by two nodes, one of
+    // them turned; a bias and a scale, tensors that stay in memory at the first step
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &numbers(seed, dims.iter().product()).iter().map(|v| v * 0.1).collect::<Vec<_>>(), false);
+    let constants = [w("table", &[4096, 80], 1), w("w", &[80, 4000], 2), w("b", &[4000], 3), w("s", &[80], 5), int_tensor("ids", &[1, 6], &[7, 4000, 7, 0, 4095, 12])];
+    let nodes = [
+        node("Gather", &["table", "ids"], "e", &[]),
+        node("Mul", &["e", "s"], "f", &[]),
+        node("Add", &["x", "f"], "h", &[]),
+        node("MatMul", &["h", "w"], "m", &[]),
+        node("Add", &["m", "b"], "n", &[]),
+        node("Tanh", &["n"], "t", &[]),
+        node("Transpose", &["w"], "wt", &[]),
+        node("MatMul", &["t", "wt"], "y", &[]),
+    ];
+    std::fs::write(&path, model_with(&nodes, &constants, &[Input { name: "x", int: false, dims: &[Some(1), Some(6), Some(80)] }], &["y"], false, 17)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let source = Source::read(&path).unwrap();
+    let mut cases = 0;
+    for (optimizer, guarantee, recompute, devices, steps) in [
+        ("sgd", "bit_exact", 0, 1, 1),
+        ("sgd", "deterministic", 2, 3, 2),
+        ("sgd", "bit_exact", 2, 3, 3),
+        ("momentum", "deterministic", 0, 3, 3),
+        ("momentum", "bit_exact", 2, 2, 2),
+        ("adam", "bit_exact", 0, 3, 2),
+        ("adam", "deterministic", 2, 2, 3),
+    ] {
+        let mut wanted = settings(optimizer, guarantee);
+        wanted.recompute = recompute;
+        wanted.grain = dyne_split::opgrain::GrainSetting::Along(1);
+        let source = wanted.read_input(&path).unwrap();
+        let run = |on_disk: bool| {
+            let weights_on_disk = on_disk.then(|| dir.join(".out"));
+            train(&source, &DeviceMapInput::from_nodes(devices).unwrap(), &wanted, &TrainSettings { steps, verify_single: true, weights_on_disk, ..TrainSettings::default() }).unwrap()
+        };
+        let (memory, disk) = (run(false), run(true));
+        let what = format!("{optimizer}, {guarantee}, {recompute} segments, {devices} devices, {steps} steps");
+        assert_eq!(disk.verified, Some(true), "{what}: {}", disk.text);
+        assert_eq!((&memory.losses, &memory.parameters_sha256), (&disk.losses, &disk.parameters_sha256), "{what}");
+        assert_eq!((memory.difference, memory.largest_difference), (disk.difference, disk.largest_difference), "{what}");
+        assert_eq!(memory.partitioned.plan, disk.partitioned.plan, "{what}");
+        // the one difference in the text
+        let lines = |t: &str| t.lines().filter(|l| !l.starts_with("the parameters were kept on disk")).map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(lines(&memory.text), lines(&disk.text), "{what}");
+        assert!(lines(&disk.text).len() + 1 == disk.text.lines().count() && !memory.text.contains("on disk"), "{}", disk.text);
+        cases += 1;
+    }
+    assert_eq!(cases, 7);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name()).collect();
+    assert_eq!(left, ["m.onnx"]);
+    // no room for the file: an error, and nothing left
+    let nowhere = TrainSettings { weights_on_disk: Some(dir.join("no-such-directory/.out")), ..TrainSettings::default() };
+    assert!(train(&source, &DeviceMapInput::from_nodes(1).unwrap(), &settings("sgd", "bit_exact"), &nowhere).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
