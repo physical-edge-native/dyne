@@ -727,6 +727,14 @@ pub fn target_numeric(device: Numeric, model: Option<Numeric>) -> Numeric {
     }
 }
 
+/// The number format of a model that computes in this one.
+pub(crate) fn numeric_of(format: crate::num::Format) -> Numeric {
+    match format {
+        crate::num::Format::F32 => Numeric::F32,
+        crate::num::Format::F64 => Numeric::F64,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

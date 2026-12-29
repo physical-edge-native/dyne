@@ -522,3 +522,16 @@ fn outputs_of_different_units_count_alike_and_each_has_its_measure() {
     run(&["verify", s(&out)]).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_trained_conversion_computes_in_the_models_own_format_on_every_device() {
+    let dir = scratch("format");
+    let nodes = [common::node("Tanh", &["x"], "y", &[])];
+    std::fs::write(dir.join("m.onnx"), common::model_with(&nodes, &[], &[common::Input { name: "x", int: false, dims: &[Some(1), Some(16)] }], &["y"], false, 17)).unwrap();
+    let pairs: String = common::numbers(3, 16 * 16).chunks_exact(16).map(|x| x.iter().copied().chain(x.iter().map(|v| v.tanh())).map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ") + "\n").collect();
+    std::fs::write(dir.join("pairs.txt"), pairs).unwrap();
+    let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    let base = ["partition", &path("m.onnx"), "--ai-mode", "structure-native", "--places", "4x4", "--data", &path("pairs.txt"), "--metric-threshold", "none", "--max-steps", "2"].map(|a| a.to_string());
+    common::computes_in_its_own_format(&dir, &base, 2, "f32");
+    let _ = std::fs::remove_dir_all(&dir);
+}

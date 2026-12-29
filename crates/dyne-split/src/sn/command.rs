@@ -291,7 +291,7 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
         Input::Operators { graph, .. } => graph.outputs.iter().map(|&v| (graph.values[v].name.clone(), graph.values[v].len())).collect(),
         _ => Vec::new(),
     };
-    let timed = Arguments { settings: Settings { outputs, rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
+    let timed = Arguments { settings: Settings { outputs, problem: matches!(input, Input::Problem { .. }), rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
     let mut converted = convert_given(&model, &places, solver, devices, &timed, matcher)?;
     if arguments.rate_hz.is_none() {
         let rate = timed.settings.rate_hz.text();
@@ -691,6 +691,14 @@ pub(crate) fn write_settings(staged: &StagedDir, matcher: &crate::matching::Sett
     }
 }
 
+/// The line that says in which number format a converted model computes.
+pub(crate) fn computes_in(format: &str, problem: bool) -> String {
+    if problem {
+        return format!("computes in {format}\n");
+    }
+    format!("computes in {format}, the model's own format, whatever the devices' numeric\n")
+}
+
 /// What `dyne partition` prints for a conversion.
 pub fn summary(dir: &Path, c: &Converted) -> String {
     let mut text = format!(
@@ -701,6 +709,7 @@ pub fn summary(dir: &Path, c: &Converted) -> String {
         c.plan.interfaces.len(),
         c.plan.global.as_ref().map_or("none".to_string(), |g| format!("on {}", g.device))
     );
+    text += &computes_in(c.model.format.name(), c.settings.problem);
     text += &format!(
         "{}: {} = {:?} on the data set aside (threshold {}), {} training steps\n",
         if c.direct { "weights cut out of the Jacobian" } else { "weights trained" },

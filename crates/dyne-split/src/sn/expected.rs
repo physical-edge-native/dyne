@@ -90,7 +90,7 @@ fn converted(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Setting
             v.get("solver").and_then(|s| s.as_str()).map(str::to_string).ok_or_else(|| SplitError::bad_input(&name, "\"solver\" is missing"))
         })
         .collect::<SplitResult<_>>()?;
-    let options = PlanOptions { solver: solvers.first().cloned().unwrap_or_default(), artifacts: false, stability: Stability::of_network("infer"), ..PlanOptions::default() };
+    let options = PlanOptions { solver: solvers.first().cloned().unwrap_or_default(), artifacts: false, stability: Stability::of_network("infer"), model_dtype: (!c.settings.problem).then_some(crate::device_graph::numeric_of(c.model.format)), ..PlanOptions::default() };
     let part = crate::plan::plan_division(&c.coupling, &devices, &matcher, &Provenance::default(), &options, &division)?;
     let mut base = part.plan;
     if base.parts.iter().map(|p| &p.device).ne(plan.parts.iter().map(|p| &p.device)) {

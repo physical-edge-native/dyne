@@ -269,7 +269,7 @@ impl Live {
             }
             if &p.device != id {
                 p.device = id.clone();
-                p.target = (device.class.name().to_string(), crate::device_graph::target_numeric(device.numeric, crate::plan::PlanOptions::default().model_dtype).name().to_string());
+                p.target = (device.class.name().to_string(), crate::device_graph::target_numeric(device.numeric, (!next.settings.problem).then_some(crate::device_graph::numeric_of(next.model.format))).name().to_string());
             }
         }
         let names: Vec<usize> = (0..stopped.len()).filter(|&p| stopped[p]).collect();

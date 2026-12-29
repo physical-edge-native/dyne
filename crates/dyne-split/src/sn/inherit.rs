@@ -246,8 +246,9 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
     Ok(out)
 }
 
+/// (a program of rows holds and sends its values in 32 bits)
 fn options() -> PlanOptions {
-    PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() }
+    super::tokens::options(crate::num::Format::F32)
 }
 
 /// What the model says of its vertices before anything is divided.
@@ -962,6 +963,7 @@ pub fn summary(dir: &Path, c: &Inherited) -> String {
         c.plan.interfaces.len(),
         g.map_or("none".to_string(), |g| format!("on {}, {} edges between {} vertices", g.device, g.representative.map_or(0, |r| r.edges), c.representatives.len()))
     );
+    text += &super::command::computes_in("f32", false);
     text += &format!("weights inherited, nothing trained; {} rounds; to agree with the original within {TOLERANCE:e} (1 + |expected|)\n", c.program.rounds());
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per inference: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);

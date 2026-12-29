@@ -468,6 +468,9 @@ pub struct Settings {
     /// differ: every error is divided by the standard deviation of its tensor over the training data, in the objective and
     /// in the measure, and the measure of every tensor is given too. Empty: one tensor.
     pub outputs: Vec<(String, usize)>,
+    /// The original is a physics problem, which has no number type of its own: the devices' format decides. Any other original
+    /// computes in its own type on every device, whatever the device's `numeric`, and the plan's targets name it.
+    pub problem: bool,
     /// The part of every place, given by hand instead of by the partitioner (`devices[k]` of the device map, in
     /// the order of its identifiers, gets part `k`). The result then does not meet the matching condition and is
     /// not a structure-native model.
@@ -499,6 +502,7 @@ impl Default for Settings {
             elements: None,
             uneven_places: false,
             outputs: Vec::new(),
+            problem: false,
             assignment: None,
         }
     }
@@ -939,7 +943,7 @@ fn layout(places: &Places, format: Format, devices: &DeviceMapInput, settings: &
     if !["neural", "classical", "hybrid"].contains(&settings.solver.as_str()) {
         return Err(SplitError::bad_input("solver", format!("neural, classical or hybrid, not {:?}", settings.solver)));
     }
-    let options = PlanOptions { solver: settings.solver.clone(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() };
+    let options = PlanOptions { solver: settings.solver.clone(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), model_dtype: (!settings.problem).then_some(crate::device_graph::numeric_of(format)), ..PlanOptions::default() };
     let mut matcher = settings.matcher.clone();
     if settings.assignment.is_some() {
         matcher.explain = false;
@@ -1289,6 +1293,7 @@ impl Converted {
             summary_dim: summary_limit,
             seed: equivalence.seed,
             outputs,
+            problem: dir.join("problem.toml").exists(),
             ..Settings::default()
         };
         let c = plan.structure_native;

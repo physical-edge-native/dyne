@@ -501,3 +501,15 @@ fn a_graph_of_another_form_is_refused_with_its_node() {
     refuse(&[node("Softmax", &["x"], "y", &[])], &[], "Softmax");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn it_computes_in_the_models_own_format_on_every_device() {
+    let dir = scratch("format");
+    let (path, places) = (dir.join("m.onnx"), dir.join("places.txt"));
+    let (bytes, positions) = with_points();
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::write(&places, positions.iter().enumerate().map(|(k, p)| format!("place {k} {} {} {}\n", p[0], p[1], p[2])).collect::<String>()).unwrap();
+    let base = ["partition", path.to_str().unwrap(), "--ai-mode", "structure-native", "--representatives", "18", "--places-file", places.to_str().unwrap()].map(str::to_string);
+    common::computes_in_its_own_format(&dir, &base, 4, "f32");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

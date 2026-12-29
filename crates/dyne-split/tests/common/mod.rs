@@ -526,3 +526,28 @@ pub fn decisions_as_interfaces(plan: &dyne_split::plan::PartitionPlan) -> usize 
     assert_eq!(count, plan.interfaces.len());
     count
 }
+
+/// Converts a model on `n` devices of mixed number formats, and on `n` 64-bit ones, and checks that the plan and the
+/// printed text name the model's own `format`, that every device has a part, and that the plan is verified. `base`: the
+/// arguments of `dyne partition` without the devices and the output.
+pub fn computes_in_its_own_format(dir: &std::path::Path, base: &[String], n: usize, format: &str) {
+    let dyne = |args: &[&str]| dyne_split::commands::main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+    for (name, formats) in [("mixed", ["f32", "f64"]), ("wide", ["f64", "f64"])] {
+        let (map, out) = (dir.join(format!("{name}.yaml")), dir.join(format!("out-{name}")));
+        let ids: Vec<String> = (0..n).map(|k| format!("d{k}")).collect();
+        let devices: String = ids.iter().enumerate().map(|(k, id)| format!("  - {{id: {id}, class: cpu, numeric: {}}}\n", formats[k % 2])).collect();
+        std::fs::write(&map, format!("version: 1\nnetworks:\n  - {{id: net, kind: wired, devices: [{}]}}\ndevices:\n{devices}", ids.join(", "))).unwrap();
+        let (map, out) = (map.to_str().unwrap(), out.to_str().unwrap());
+        let text = dyne(&[&base.iter().map(String::as_str).collect::<Vec<_>>()[..], &["--devices", map, "-o", out]].concat()).unwrap();
+        assert!(text.contains(&format!("computes in {format}, the model's own format")), "{name}: {text}");
+        let plan = dyne_split::json::parse(&std::fs::read_to_string(std::path::Path::new(out).join("plan.json")).unwrap()).unwrap();
+        let parts = plan.get("parts").unwrap().as_arr().unwrap();
+        assert_eq!(parts.len(), n, "{name}: a device is not used");
+        for (k, p) in parts.iter().enumerate() {
+            assert_eq!(p.get("target").unwrap().get("numeric").unwrap().as_str(), Some(format), "{name}, part {k}");
+            let own = dyne_split::json::parse(&std::fs::read_to_string(std::path::Path::new(out).join(format!("parts/part-{k:04}.json"))).unwrap()).unwrap();
+            assert_eq!(own.get("format").unwrap().as_str(), Some(format), "{name}, part {k}");
+        }
+        dyne(&["verify", out]).unwrap();
+    }
+}
