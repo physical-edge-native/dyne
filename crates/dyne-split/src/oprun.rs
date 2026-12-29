@@ -1772,6 +1772,25 @@ impl<'g> State<'g> {
         })
     }
 
+    /// Whether no element shows twice in one line of `line` elements of `v`; in different lines it may.
+    fn once_in_lines(&self, v: usize, line: usize) -> bool {
+        let len = self.g.values[v].len();
+        let mut of_line: Vec<(usize, usize, usize)> = Vec::new();
+        (0..len).step_by(line.max(1)).all(|first| {
+            let end = (first + line).min(len);
+            of_line.clear();
+            let mut at = first;
+            while at < end {
+                let (r, e, step, n) = self.g.root_stretch(v, None, at);
+                let n = if step == 1 { n.min(end - at) } else { 1 };
+                of_line.push((r, e, e + n));
+                at += n;
+            }
+            of_line.sort_unstable();
+            of_line.windows(2).all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1)
+        })
+    }
+
     /// The bytes of the terms that `count[d]` elements of every device `d` give to element `e` of value `v`, one term each.
     fn count_terms(&mut self, count: &[u64], v: usize, e: usize) {
         let (rv, re) = self.g.root(v, e);
@@ -1856,7 +1875,12 @@ impl<'g> State<'g> {
         // each sum is one side's or the other's
         let (ra, rb) = (self.roots(a), self.roots(b));
         let rc = c.as_ref().map_or(Vec::new(), |c| self.roots(c.0));
-        if [a, b].iter().any(|&v| g.values[v].int) || ra.iter().any(|r| rb.contains(r)) || rc.iter().any(|r| ra.contains(r) || rb.contains(r)) || !self.each_once(a) || !self.each_once(b) {
+        if [a, b].iter().any(|&v| g.values[v].int) || ra.iter().any(|r| rb.contains(r)) || rc.iter().any(|r| ra.contains(r) || rb.contains(r)) || !self.each_once(b) {
+            return false;
+        }
+        // a row of `a` may stand there several times (a node read by several edges): then row after row takes its terms
+        let apart = self.each_once(a);
+        if !apart && !self.once_in_lines(a, inner) {
             return false;
         }
         let takes = |st: &Self, roots: &[usize]| roots.iter().any(|&r| st.grad[r].len() > 0);
@@ -1908,11 +1932,17 @@ impl<'g> State<'g> {
                 }
                 if to_a {
                     // row r, column q of `a` sums over the columns c: b[q, c] * error[r, c]
-                    let at = |e: usize| a0 + of_rows[e / inner] * inner + e % inner;
+                    // (rows that share no element at once)
                     let right: Vec<T> = (0..nc * inner).map(|e| T::of(self.pk(b, b0 + e % inner * cols + of_cols[e / inner])).expect("a number of the format")).collect();
-                    let mut sums: Vec<T> = (0..nr * inner).map(|e| T::of(self.error_at(giver, a, at(e))).expect("a number of the format")).collect();
-                    add_products(&errors, nc, 0, &right, inner, &mut sums, inner, 0);
-                    sums.into_iter().enumerate().for_each(|(e, x)| self.set_error(giver, a, at(e), x.into()));
+                    let step = if apart { nr } else { 1 }.max(1);
+                    let mut sums: Vec<T> = Vec::new();
+                    for (of_rows, errors) in of_rows.chunks(step).zip(errors.chunks(step * nc.max(1))) {
+                        let at = |e: usize| a0 + of_rows[e / inner] * inner + e % inner;
+                        sums.clear();
+                        sums.extend((0..of_rows.len() * inner).map(|e| T::of(self.error_at(giver, a, at(e))).expect("a number of the format")));
+                        add_products(errors, nc, 0, &right, inner, &mut sums, inner, 0);
+                        sums.iter().enumerate().for_each(|(e, &x)| self.set_error(giver, a, at(e), x.into()));
+                    }
                 }
             }
         }

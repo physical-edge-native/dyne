@@ -174,6 +174,9 @@ fn products_convolutions_and_softmax_by_blocks_are_those_by_elements() {
             // a parameter on both sides, a side that shows elements twice, a side partly stored
             // every row a batch of its own, as in a graph network: one weight for all, then two weights in turn
             ("rows as batches", one(&[node("MatMul", &["x", "a"], "h", &[]), node("Tanh", &["h"], "t", &[]), node("MatMul", &["t", "c"], "y", &[])], &[w("a", &[4, 6], 1, wide), w("c", &[7, 6, 3], 2, wide)], &[7, 1, 4])),
+            // rows gathered several times, joined with rows gathered in another order; and a row that holds an element twice
+            ("rows read again", one(&[node("Mul", &["x", "k"], "h", &[]), node("Gather", &["h", "from"], "s", &[int_attr("axis", 0)]), node("Gather", &["h", "to"], "d", &[int_attr("axis", 0)]), node("Concat", &["s", "d"], "j", &[int_attr("axis", 2)]), node("MatMul", &["j", "a"], "y", &[])], &[w("k", &[4], 4, wide), int_tensor("from", &[6], &[0, 1, 1, 4, 3, 0]), int_tensor("to", &[6], &[1, 0, 2, 0, 4, 3]), w("a", &[8, 3], 1, wide)], &[5, 1, 4])),
+            ("a row twice in a row", one(&[node("Mul", &["x", "k"], "h", &[]), node("Gather", &["h", "from"], "s", &[int_attr("axis", 0)]), node("Concat", &["s", "s"], "j", &[int_attr("axis", 2)]), node("MatMul", &["j", "a"], "y", &[])], &[w("k", &[4], 4, wide), int_tensor("from", &[3], &[0, 1, 1]), w("a", &[8, 3], 1, wide)], &[5, 1, 4])),
             ("both sides", one(&[node("MatMul", &["x", "a"], "h", &[]), node("MatMul", &["a", "a"], "s", &[]), node("MatMul", &["h", "s"], "y", &[])], &[w("a", &[4, 4], 1, wide)], &[3, 4])),
             ("twice", one(&[node("Mul", &["x", "k"], "h", &[]), node("Concat", &["h", "h", "k2"], "j", &[int_attr("axis", 0)]), node("MatMul", &["j", "a"], "y", &[])], &[w("k", &[4], 4, wide), w("k2", &[2, 4], 5, wide), w("a", &[4, 3], 1, wide)], &[3, 4])),
             // rows of a Softmax that lie across the tensor
