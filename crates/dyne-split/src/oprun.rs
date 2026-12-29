@@ -672,8 +672,30 @@ struct Outside<'g> {
 /// The terms one device gives to elements of one value that another device has, added up where they are computed: per
 /// element the sum, and one bit for whether there is a term. For [`TrainGuarantee::Deterministic`].
 struct Given {
-    sum: Held<'static>,
+    /// by blocks of [`MARKED`] numbers, those with a term: of a large table only a few rows may have any
+    sums: Vec<Held<'static>>,
     any: Vec<u64>,
+}
+
+impl Given {
+    fn new(len: usize) -> Given {
+        Given { sums: vec![Held::NONE; len.div_ceil(MARKED)], any: vec![0; len.div_ceil(64)] }
+    }
+
+    #[inline]
+    fn get(&self, e: usize) -> f64 {
+        let block = &self.sums[e / MARKED];
+        if block.len() == 0 { 0.0 } else { block.get(e % MARKED) }
+    }
+
+    /// The sum of element `e`, which has a term ([`State::note_given`]), becomes `x`; of another one nothing is kept.
+    #[inline]
+    fn set(&mut self, e: usize, x: f64) {
+        let block = &mut self.sums[e / MARKED];
+        if block.len() > 0 {
+            block.set(e % MARKED, x);
+        }
+    }
 }
 
 struct State<'g> {
@@ -691,6 +713,9 @@ struct State<'g> {
     near: BTreeSet<usize>,
     /// a training step
     train: bool,
+    /// in a training step that keeps its parameters on disk ([`Storage`]), per node: the parameters (their places in
+    /// [`OpGraph::params`]) that no node after it in the backward pass reads. Empty: all of them stay to the end
+    last_of: Vec<Vec<usize>>,
     /// in a training step, per position ([`crate::optrain::Schedule`]): the values given back after it, and whether each is
     /// computed again later
     release: Vec<Vec<(usize, bool)>>,
@@ -857,15 +882,17 @@ impl<'g> State<'g> {
         self.number(rv, re)
     }
 
-    /// Makes room for the error terms of the computed values that `v` is or shows, where there is none yet. A value
+    /// Makes room for the error terms of the computed values (and of parameters kept on disk) that `v` is or shows, where
+    /// there is none yet. A value
     /// nothing gives a term to before its own node has zeros.
     fn open_errors(&mut self, v: usize) {
         let g = self.g;
         let mut open = |r: usize| {
             let value = &g.values[r];
-            if !value.int && matches!(value.kind, Kind::Node(_)) && self.grad[r].len() != value.len() {
+            let of_param = !self.last_of.is_empty() && matches!(value.kind, Kind::Const { param: true, .. });
+            if !value.int && (of_param || matches!(value.kind, Kind::Node(_))) && self.grad[r].len() != value.len() {
                 self.grad[r] = Held::zeros(self.f, value);
-                if let Some(s) = &mut self.split {
+                if let (Some(s), false) = (&mut self.split, of_param) {
                     s.unpack(r);
                     s.open_errors(r);
                 }
@@ -916,15 +943,19 @@ impl<'g> State<'g> {
         })
     }
 
-    fn given_sum(&mut self, d: u32, rv: usize) -> Option<&mut Held<'static>> {
-        self.given.as_mut()?[rv].get_mut(&d).map(|x| &mut x.sum)
+    fn given_sum(&mut self, d: u32, rv: usize) -> Option<&mut Given> {
+        self.given.as_mut()?[rv].get_mut(&d)
     }
 
     /// Device `d` has a sum for element `(rv, re)` of another device, from now on until [`State::gather`].
     fn note_given(&mut self, d: u32, rv: usize, re: usize) {
         let (f, value) = (self.f, &self.g.values[rv]);
         let Some(given) = &mut self.given else { return };
-        let own = given[rv].entry(d).or_insert_with(|| Given { sum: Held::zeros(f, value), any: vec![0; value.len().div_ceil(64)] });
+        let own = given[rv].entry(d).or_insert_with(|| Given::new(value.len()));
+        let block = &mut own.sums[re / MARKED];
+        if block.len() == 0 {
+            *block = if Held::narrow(f, value) { Held::Narrow(Cow::Owned(vec![0.0; MARKED])) } else { Held::Wide(Cow::Owned(vec![0.0; MARKED])) };
+        }
         let (word, bit) = (&mut own.any[re / 64], 1u64 << (re % 64));
         if *word & bit == 0 {
             *word |= bit;
@@ -950,7 +981,7 @@ impl<'g> State<'g> {
                     let to = s.takes_terms(rv, e) as usize;
                     s.backward[d as usize * s.nd + to] += s.bytes[rv];
                     sent += s.bytes[rv];
-                    let sum = f.a(self.grad[rv].get(e), own.sum.get(e));
+                    let sum = f.a(self.grad[rv].get(e), own.get(e));
                     self.grad[rv].set(e, sum);
                 }
             }
@@ -1772,7 +1803,7 @@ impl<'g> State<'g> {
             return 0.0;
         }
         match giver.filter(|&d| self.elsewhere(d, rv, re)) {
-            Some(d) => self.given.as_ref().and_then(|given| given[rv].get(&d)).map_or(0.0, |own| own.sum.get(re)),
+            Some(d) => self.given.as_ref().and_then(|given| given[rv].get(&d)).map_or(0.0, |own| own.get(re)),
             None => self.grad[rv].get(re),
         }
     }
@@ -2246,7 +2277,7 @@ fn last_readers(g: &OpGraph) -> Vec<Vec<usize>> {
 }
 
 /// What a run starts from. `step`: a training step, in that many segments ([`crate::optrain::schedule`]).
-fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Devices<'g>>, step: Option<usize>) -> SplitResult<State<'g>> {
+fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Devices<'g>>, step: Option<usize>, on_disk: bool) -> SplitResult<State<'g>> {
     if inputs.len() != g.inputs.len() {
         return Err(bad("inputs", format!("the model has {} inputs and {} were given", g.inputs.len(), inputs.len())));
     }
@@ -2255,9 +2286,9 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
     let mut val: Vec<Held<'g>> = Vec::with_capacity(g.values.len());
     let mut stored: Vec<Option<RefCell<Reader<'g>>>> = Vec::with_capacity(g.values.len());
     for value in &g.values {
-        // training changes and compares every number: they are in memory then
+        // (a training step has every number in memory, unless it is to keep them on disk)
         stored.push(match &value.kind {
-            Kind::Const { data, .. } if data.held().is_none() && !train => Some(RefCell::new(data.reader(KEPT_BYTES))),
+            Kind::Const { data, .. } if data.stored_type().is_some() && (!train || on_disk) => Some(RefCell::new(data.reader(KEPT_BYTES))),
             _ => None,
         });
         val.push(match &value.kind {
@@ -2280,7 +2311,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
         val[v] = Held::of(f, value, &t.data);
     }
     let mut grad: Vec<Held<'g>> = vec![Held::NONE; g.values.len()];
-    if train {
+    if train && !on_disk {
         for (v, value) in g.values.iter().enumerate() {
             // (those of computed values are there only while they are used: [`State::open_errors`])
             if !value.int && matches!(value.kind, Kind::Const { param: true, .. }) {
@@ -2325,7 +2356,28 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
         }
         tasks = step.tasks;
     }
-    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, release, tasks, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    // the backward pass goes from the last node to the first
+    let mut last_of = Vec::new();
+    if on_disk {
+        last_of = vec![Vec::new(); g.nodes.len()];
+        let mut first_reader: Vec<Option<usize>> = vec![None; g.values.len()];
+        for (k, node) in g.nodes.iter().enumerate() {
+            for v in node.op.operands() {
+                match &g.values[v].kind {
+                    Kind::View(map) => map.roots().for_each(|r| {
+                        first_reader[r].get_or_insert(k);
+                    }),
+                    _ => {
+                        first_reader[v].get_or_insert(k);
+                    }
+                }
+            }
+        }
+        for (j, &v) in g.params.iter().enumerate() {
+            last_of[first_reader[v].expect("a parameter is read by a node")].push(j);
+        }
+    }
+    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, last_of, release, tasks, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -2342,7 +2394,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -2358,7 +2410,7 @@ pub fn infer(g: &OpGraph, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
 
 /// [`infer`] of a model with fallback blocks ([`OpGraph::from_onnx_with_fallback`]): `runner` runs them.
 pub fn infer_with(g: &OpGraph, inputs: &[Tensor], runner: &dyn Runner) -> SplitResult<Vec<Tensor>> {
-    let mut st = prepare(g, inputs, None, None)?;
+    let mut st = prepare(g, inputs, None, None, false)?;
     st.runner = Some(runner);
     st.run_forward()?;
     Ok(st.outputs())
@@ -2399,7 +2451,7 @@ pub fn infer_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inp
 /// device (a block is not cut); with a block the result equals one device as far as the runner repeats itself,
 /// not by construction.
 pub fn infer_split_with<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], runner: &dyn Runner) -> SplitResult<SplitRun> {
-    let mut st = prepare(g, inputs, Some(device_of_point.into()), None)?;
+    let mut st = prepare(g, inputs, Some(device_of_point.into()), None, false)?;
     st.runner = Some(runner);
     if let Some(s) = &st.split {
         let mut device_of_block: Vec<Option<usize>> = vec![None; g.fallback.len()];
@@ -2449,8 +2501,9 @@ impl Step {
     }
 }
 
-/// The forward and the backward computation of a training step; returns the loss.
-fn run_backward(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResult<f64> {
+/// The forward and the backward computation of a training step; returns the loss. `done` is called for the parameters of
+/// [`State::last_of`], by their place in [`OpGraph::params`], as soon as their gradient is complete.
+fn run_backward<'g>(st: &mut State<'g>, targets: &[Tensor], rate: f64, done: &mut dyn FnMut(&mut State<'g>, usize) -> SplitResult<()>) -> SplitResult<f64> {
     let g = st.g;
     let f = st.f;
     if targets.len() != g.outputs.len() {
@@ -2488,6 +2541,11 @@ fn run_backward(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResul
             crate::optrain::Task::Backward(k) => {
                 loss.get_or_insert_with(|| start_backward(st, targets, count));
                 node_backward(st, k);
+                st.close_stored(k)?;
+                for j in st.last_of.get(k).cloned().unwrap_or_default() {
+                    st.gather(g.params[j]);
+                    done(st, j)?;
+                }
             }
         }
         st.release(at + 1);
@@ -2578,22 +2636,23 @@ pub struct Advance {
     pub loss: f64,
     /// The parameters after the step, one entry per entry of [`OpGraph::params`]: those of [`Step::updated`].
     pub updated: Vec<crate::numbers::Numbers>,
-    /// The SHA-256 of all gradients in that order, each number in eight bytes: equal for two steps whose gradients have
-    /// the same bits.
+    /// A SHA-256 of all gradients in that order: equal for two steps whose gradients have the same bits.
     pub gradients_sha256: String,
+    /// The same of the updated parameters, with what the optimizer keeps for them.
+    pub updated_sha256: String,
     /// Whether every gradient, and every updated parameter, is finite.
     pub gradients_finite: bool,
     pub updated_finite: bool,
+    /// How far the updated parameters are from given ones: the sums of the squares of the differences and of these
+    /// parameters ([`Storage`]).
+    pub(crate) off: (f64, f64),
 }
 
 impl Advance {
-    /// Whether every gradient, every updated parameter and the loss have the same bits as in `other`.
+    /// Whether every gradient, every updated parameter, the optimizer's state and the loss have the same bits as in `other`
+    /// (by their hashes).
     pub fn same_bits(&self, other: &Advance) -> bool {
-        let same = |a: &crate::numbers::Numbers, b: &crate::numbers::Numbers| {
-            let (mut x, mut y) = (a.reader(0), b.reader(0));
-            a.len() == b.len() && (0..a.len()).all(|e| x.get(e).to_bits() == y.get(e).to_bits())
-        };
-        self.loss.to_bits() == other.loss.to_bits() && self.gradients_sha256 == other.gradients_sha256 && self.updated.len() == other.updated.len() && self.updated.iter().zip(&other.updated).all(|(a, b)| same(a, b))
+        self.loss.to_bits() == other.loss.to_bits() && self.gradients_sha256 == other.gradients_sha256 && self.updated_sha256 == other.updated_sha256
     }
 }
 
@@ -2608,95 +2667,184 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
-    /// Before the first step: zeros.
+    /// Before the first step: zeros, which an empty entry stands for.
     pub fn new(g: &OpGraph, optimizer: crate::train::Optimizer) -> Kept {
-        use crate::numbers::Numbers;
-        let zeros = |yes: bool| {
-            let of = |&v: &usize| if g.format == Format::F32 { Numbers::Narrow(vec![0.0; g.values[v].len()]) } else { Numbers::Held(vec![0.0; g.values[v].len()]) };
-            if yes { g.params.iter().map(of).collect() } else { Vec::new() }
-        };
+        let zeros = |yes: bool| vec![crate::numbers::Numbers::Held(Vec::new()); if yes { g.params.len() } else { 0 }];
         let n = optimizer.state_per_weight();
         Kept { optimizer, powers: (1.0, 1.0), first: zeros(n >= 1), second: zeros(n >= 2) }
     }
 }
 
-/// One training step with the optimizer of `kept`, which moves on: on one device, or with the points spread over
-/// `devices` under `guarantee`; then the second value is what they sent and held, with an empty [`SplitStep::step`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn advance<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &crate::train::Hyper, kept: &mut Kept, segments: usize, guarantee: TrainGuarantee) -> SplitResult<(Advance, Option<SplitStep>)> {
-    let (rule, powers) = crate::train::Rule::new(kept.optimizer, g.format, rate, hyper, kept.powers)?;
-    kept.powers = powers;
-    let mut end = |st: &mut State<'a>, _: f64, loss: f64| finish_in_place(st, &rule, kept, loss);
-    match devices {
-        None => {
-            let mut st = prepare(g, inputs, None, Some(segments))?;
-            let loss = run_backward(&mut st, targets, rate)?;
-            Ok((end(&mut st, rate, loss), None))
-        }
-        Some(devices) => split_step_with(g, devices, inputs, targets, rate, segments, guarantee, &mut |_| {}, end).map(|(step, sent)| (step, Some(sent))),
+/// Where a training step has its parameters, and leaves the updated ones with the optimizer's state.
+pub(crate) enum Storage<'f> {
+    /// In memory, from the beginning to the end.
+    Memory,
+    /// On disk: a parameter is read while a node needs it, and as soon as its gradient is complete it is updated, written and
+    /// both are forgotten. The file has the updated parameters in the order of [`OpGraph::params`], each followed by its
+    /// state ([`Storage::numbers`]).
+    File(&'f mut crate::numbers::NumbersFile),
+    /// As `File`, and the updated numbers are not kept: only their hash, and how far they are from given ones.
+    Nowhere,
+}
+
+impl Storage<'_> {
+    /// How many numbers the file must have.
+    pub fn numbers(g: &OpGraph, optimizer: crate::train::Optimizer) -> usize {
+        g.params.iter().map(|&v| g.values[v].len()).sum::<usize>() * (1 + optimizer.state_per_weight() as usize)
     }
 }
 
-/// [`finish`] with the update of `rule`, every parameter's new numbers written over its gradient.
-fn finish_in_place(st: &mut State<'_>, rule: &crate::train::Rule, kept: &mut Kept, loss: f64) -> Advance {
-    use crate::numbers::Numbers;
-    fn open(all: &mut [Numbers], k: usize) -> Held<'static> {
-        match all.get_mut(k).map(|x| std::mem::replace(x, Numbers::Held(Vec::new()))) {
-            Some(Numbers::Narrow(x)) => Held::Narrow(Cow::Owned(x)),
-            Some(Numbers::Held(x)) => Held::Wide(Cow::Owned(x)),
-            _ => Held::NONE,
-        }
-    }
-    let numbers_of = |x: Held<'_>| match x {
-        Held::Wide(x) => Numbers::Held(x.into_owned()),
-        Held::Narrow(x) => Numbers::Narrow(x.into_owned()),
-    };
-    let g = st.g;
-    let mut hash = crate::sha256::Sha256::new();
-    let (mut gradients_finite, mut updated_finite, mut bytes) = (true, true, Vec::new());
-    let updated = g
-        .params
-        .iter()
-        .enumerate()
-        .map(|(k, &v)| {
-            let (mut first_kept, mut second_kept) = (open(&mut kept.first, k), open(&mut kept.second, k));
-            let (mut numbers, old) = (std::mem::replace(&mut st.grad[v], Held::NONE), std::mem::replace(&mut st.val[v], Held::NONE));
-            for first in (0..old.len()).step_by(4096) {
+/// How many numbers of a parameter are updated at one time.
+const UPDATED: usize = 1 << 15;
+
+/// One parameter after its update.
+struct One {
+    updated: crate::numbers::Numbers,
+    gradient_sha256: String,
+    updated_sha256: String,
+    finite: (bool, bool),
+    off: (f64, f64),
+}
+
+/// The end of a training step: parameter by parameter the update, wherever the numbers are.
+struct Ending<'a, 'f> {
+    rule: crate::train::Rule,
+    kept: &'a mut Kept,
+    to: Storage<'f>,
+    /// parameters to compare the updated ones with
+    against: Option<&'a [crate::numbers::Numbers]>,
+    /// per parameter: its first number in the file
+    first: Vec<usize>,
+    all: Vec<Option<One>>,
+}
+
+impl Ending<'_, '_> {
+    /// Parameter `j`, whose gradient is complete.
+    fn one(&mut self, st: &mut State<'_>, j: usize) -> SplitResult<()> {
+        use crate::numbers::{put_numbers, Numbers, BLOCK_BYTES};
+        let (v, f) = (st.g.params[j], st.f);
+        let len = st.g.values[v].len();
+        let gradient = std::mem::replace(&mut st.grad[v], Held::NONE);
+        let states = self.kept.optimizer.state_per_weight() as usize;
+        let (mut hash, mut hash_updated) = (crate::sha256::Sha256::new(), crate::sha256::Sha256::new());
+        let (mut finite, mut off) = ((true, true), (0.0f64, 0.0f64));
+        let mut bytes = Vec::new();
+        // the new numbers, and per number of the state its new one
+        let mut new: Vec<Vec<f64>> = vec![Vec::new(); 1 + states];
+        let mut in_memory: Vec<Held<'static>> = vec![Held::NONE; if matches!(self.to, Storage::Memory) { 1 + states } else { 0 }];
+        in_memory.iter_mut().for_each(|x| *x = Held::zeros(f, &st.g.values[v]));
+        {
+            let state: Vec<&Numbers> = [&self.kept.first, &self.kept.second].into_iter().take(states).map(|x| &x[j]).collect();
+            let mut state: Vec<_> = state.into_iter().map(|x| (x.len() > 0).then(|| x.reader(BLOCK_BYTES))).collect();
+            let mut against = self.against.map(|x| x[j].reader(BLOCK_BYTES));
+            for first in (0..len).step_by(UPDATED) {
+                let block = first..len.min(first + UPDATED);
+                new.iter_mut().for_each(Vec::clear);
                 bytes.clear();
-                for e in first..old.len().min(first + 4096) {
-                    let gradient = numbers.get(e);
-                    let (mut one, mut two) = (if first_kept.len() > 0 { first_kept.get(e) } else { 0.0 }, if second_kept.len() > 0 { second_kept.get(e) } else { 0.0 });
-                    let new = rule.each(old.get(e), gradient, &mut one, &mut two);
-                    if first_kept.len() > 0 {
-                        first_kept.set(e, one);
+                for e in block.clone() {
+                    let g = gradient.get(e);
+                    let mut of = |k: usize| state.get_mut(k).and_then(Option::as_mut).map_or(0.0, |r| r.get(e));
+                    let (mut one, mut two) = (of(0), of(1));
+                    let x = self.rule.each(st.number(v, e), g, &mut one, &mut two);
+                    finite = (finite.0 && g.is_finite(), finite.1 && x.is_finite());
+                    for (all, x) in new.iter_mut().zip([x, one, two]) {
+                        all.push(x);
                     }
-                    if second_kept.len() > 0 {
-                        second_kept.set(e, two);
+                    if let Some(r) = &mut against {
+                        let d = r.get(e) - x;
+                        off = (off.0 + d * d, off.1 + x * x);
                     }
-                    gradients_finite &= gradient.is_finite();
-                    updated_finite &= new.is_finite();
-                    bytes.extend_from_slice(&gradient.to_le_bytes());
-                    numbers.set(e, new);
+                    put_numbers(f, &[g], &mut bytes);
                 }
                 hash.update(&bytes);
-            }
-            for (all, x) in [(&mut kept.first, first_kept), (&mut kept.second, second_kept)] {
-                if let Some(slot) = all.get_mut(k) {
-                    *slot = numbers_of(x);
+                for (k, all) in new.iter().enumerate() {
+                    bytes.clear();
+                    put_numbers(f, all, &mut bytes);
+                    hash_updated.update(&bytes);
+                    match &mut self.to {
+                        Storage::Memory => all.iter().zip(block.clone()).for_each(|(&x, e)| in_memory[k].set(e, x)),
+                        Storage::File(file) => file.write(self.first[j] + k * len + first, all)?,
+                        Storage::Nowhere => {}
+                    }
                 }
             }
-            numbers_of(numbers)
-        })
-        .collect();
-    Advance { loss, updated, gradients_sha256: hash.finish_hex(), gradients_finite, updated_finite }
+            state.into_iter().flatten().chain(against).try_for_each(|r| r.finish())?;
+        }
+        // the old numbers go
+        st.val[v] = Held::NONE;
+        if let Some(Some(r)) = st.stored.get(v) {
+            r.borrow_mut().forget();
+            r.borrow().check()?;
+        }
+        let mut numbers: Vec<Numbers> = match &self.to {
+            Storage::Memory => in_memory.into_iter().map(|x| match x {
+                Held::Wide(x) => Numbers::Held(x.into_owned()),
+                Held::Narrow(x) => Numbers::Narrow(x.into_owned()),
+            }).collect(),
+            Storage::File(file) => (0..=states).map(|k| file.numbers(self.first[j] + k * len, len)).collect(),
+            Storage::Nowhere => vec![Numbers::Held(Vec::new()); 1 + states],
+        };
+        for (k, x) in numbers.drain(1..).enumerate() {
+            let all = if k == 0 { &mut self.kept.first } else { &mut self.kept.second };
+            all[j] = x;
+        }
+        self.all[j] = Some(One { updated: numbers.remove(0), gradient_sha256: hash.finish_hex(), updated_sha256: hash_updated.finish_hex(), finite, off });
+        Ok(())
+    }
+
+    fn end(&mut self, st: &mut State<'_>, loss: f64) -> SplitResult<Advance> {
+        for j in 0..self.all.len() {
+            if self.all[j].is_none() {
+                self.one(st, j)?;
+            }
+        }
+        let (mut hash, mut hash_updated) = (crate::sha256::Sha256::new(), crate::sha256::Sha256::new());
+        let mut out = Advance { loss, updated: Vec::with_capacity(self.all.len()), gradients_sha256: String::new(), updated_sha256: String::new(), gradients_finite: true, updated_finite: true, off: (0.0, 0.0) };
+        for one in self.all.drain(..).flatten() {
+            hash.update(one.gradient_sha256.as_bytes());
+            hash_updated.update(one.updated_sha256.as_bytes());
+            out.gradients_finite &= one.finite.0;
+            out.updated_finite &= one.finite.1;
+            out.off = (out.off.0 + one.off.0, out.off.1 + one.off.1);
+            out.updated.push(one.updated);
+        }
+        (out.gradients_sha256, out.updated_sha256) = (hash.finish_hex(), hash_updated.finish_hex());
+        Ok(out)
+    }
+}
+
+/// One training step with the optimizer of `kept`, which moves on: on one device, or with the points spread over
+/// `devices` under `guarantee`; then the second value is what they sent and held, with an empty [`SplitStep::step`]. The bits
+/// do not depend on `to`; `against`: parameters to compare the updated ones with ([`Advance::off`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &crate::train::Hyper, kept: &mut Kept, segments: usize, guarantee: TrainGuarantee, to: Storage<'_>, against: Option<&[crate::numbers::Numbers]>) -> SplitResult<(Advance, Option<SplitStep>)> {
+    let (rule, powers) = crate::train::Rule::new(kept.optimizer, g.format, rate, hyper, kept.powers)?;
+    kept.powers = powers;
+    let on_disk = !matches!(to, Storage::Memory);
+    let per_number = 1 + kept.optimizer.state_per_weight() as usize;
+    let first = g.params.iter().scan(0, |at, &v| Some(std::mem::replace(at, *at + g.values[v].len() * per_number))).collect();
+    let ending = RefCell::new(Ending { rule, kept, to, against, first, all: g.params.iter().map(|_| None).collect() });
+    let mut done = |st: &mut State<'a>, j: usize| ending.borrow_mut().one(st, j);
+    match devices {
+        None => {
+            let mut st = prepare(g, inputs, None, Some(segments), on_disk)?;
+            let loss = run_backward(&mut st, targets, rate, &mut done)?;
+            Ok((ending.borrow_mut().end(&mut st, loss)?, None))
+        }
+        Some(devices) => {
+            let end = |st: &mut State<'a>, _: f64, loss: f64| ending.borrow_mut().end(st, loss);
+            let (step, sent) = split_step_with(g, devices, inputs, targets, rate, segments, guarantee, on_disk, &mut |_| {}, &mut done, end)?;
+            Ok((step?, Some(sent)))
+        }
+    }
 }
 
 /// One step of stochastic gradient descent on one device, for the batch the inputs hold: the loss is the mean of
 /// the squared errors against `targets` (one tensor per model output), `rate` the learning rate. The order of the
 /// operations is in the module documentation.
 pub fn sgd_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<Step> {
-    let mut st = prepare(g, inputs, None, Some(0))?;
-    let loss = run_backward(&mut st, targets, rate)?;
+    let mut st = prepare(g, inputs, None, Some(0), false)?;
+    let loss = run_backward(&mut st, targets, rate, &mut |_, _| Ok(()))?;
     Ok(finish(&mut st, rate, loss))
 }
 
@@ -2704,13 +2852,13 @@ pub fn sgd_step(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -
 /// ([`crate::optrain::schedule`]): the same bits and messages, in less memory and with more work.
 pub fn sgd_advance_in<'a>(g: &'a OpGraph, devices: Option<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, segments: usize) -> SplitResult<(Advance, Option<SplitStep>)> {
     let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
-    advance(g, devices, inputs, targets, rate, &crate::train::Hyper::default(), &mut none, segments, TrainGuarantee::BitExact)
+    advance(g, devices, inputs, targets, rate, &crate::train::Hyper::default(), &mut none, segments, TrainGuarantee::BitExact, Storage::Memory, None)
 }
 
 /// [`sgd_step`] without its gradients, in less memory.
 pub fn sgd_advance(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<Advance> {
     let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
-    advance(g, None, inputs, targets, rate, &crate::train::Hyper::default(), &mut none, 0, TrainGuarantee::BitExact).map(|x| x.0)
+    advance(g, None, inputs, targets, rate, &crate::train::Hyper::default(), &mut none, 0, TrainGuarantee::BitExact, Storage::Memory, None).map(|x| x.0)
 }
 
 /// The result of one training step of a split model.
@@ -2751,14 +2899,14 @@ pub fn sgd_step_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, 
 /// [`TrainGuarantee::Deterministic`] every device adds up its terms for an element and sends one number, so the bits are
 /// those of the assignment, not of one device, and far fewer bytes go back.
 pub fn sgd_step_split_in<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, segments: usize, guarantee: TrainGuarantee) -> SplitResult<SplitStep> {
-    split_step_with(g, device_of_point.into(), inputs, targets, rate, segments, guarantee, &mut |_| {}, finish).map(|(step, sent)| SplitStep { step, ..sent })
+    split_step_with(g, device_of_point.into(), inputs, targets, rate, segments, guarantee, false, &mut |_| {}, &mut |_, _| Ok(()), finish).map(|(step, sent)| SplitStep { step, ..sent })
 }
 
 /// [`sgd_step_split`] without its gradients, in less memory. The second value is what the devices sent and held, with an
 /// empty [`SplitStep::step`].
 pub fn sgd_advance_split<'a>(g: &'a OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64) -> SplitResult<(Advance, SplitStep)> {
     let mut none = Kept::new(g, crate::train::Optimizer::Sgd);
-    advance(g, Some(device_of_point.into()), inputs, targets, rate, &crate::train::Hyper::default(), &mut none, 0, TrainGuarantee::BitExact).map(|x| (x.0, x.1.expect("a split")))
+    advance(g, Some(device_of_point.into()), inputs, targets, rate, &crate::train::Hyper::default(), &mut none, 0, TrainGuarantee::BitExact, Storage::Memory, None).map(|x| (x.0, x.1.expect("a split")))
 }
 
 /// [`sgd_step_split_in`] in no segments with every product and `Softmax` computed element by element, which is slow: the definition the
@@ -2766,17 +2914,17 @@ pub fn sgd_advance_split<'a>(g: &'a OpGraph, device_of_point: impl Into<Devices<
 #[doc(hidden)]
 pub fn sgd_step_split_by_element<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, guarantee: TrainGuarantee) -> SplitResult<SplitStep> {
     let mut by_element = |st: &mut State<'_>| st.by_element = true;
-    split_step_with(g, device_of_point.into(), inputs, targets, rate, 0, guarantee, &mut by_element, finish).map(|(step, sent)| SplitStep { step, ..sent })
+    split_step_with(g, device_of_point.into(), inputs, targets, rate, 0, guarantee, false, &mut by_element, &mut |_, _| Ok(()), finish).map(|(step, sent)| SplitStep { step, ..sent })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: &[Tensor], targets: &[Tensor], rate: f64, segments: usize, guarantee: TrainGuarantee, set: &mut dyn FnMut(&mut State<'_>), finish: impl FnOnce(&mut State<'a>, f64, f64) -> T) -> SplitResult<(T, SplitStep)> {
-    let mut st = prepare(g, inputs, Some(device_of_point), Some(segments))?;
+fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: &[Tensor], targets: &[Tensor], rate: f64, segments: usize, guarantee: TrainGuarantee, on_disk: bool, set: &mut dyn FnMut(&mut State<'_>), done: &mut dyn FnMut(&mut State<'a>, usize) -> SplitResult<()>, finish: impl FnOnce(&mut State<'a>, f64, f64) -> T) -> SplitResult<(T, SplitStep)> {
+    let mut st = prepare(g, inputs, Some(device_of_point), Some(segments), on_disk)?;
     if guarantee == TrainGuarantee::Deterministic {
         st.given = Some((0..g.values.len()).map(|_| BTreeMap::new()).collect());
     }
     set(&mut st);
-    let loss = run_backward(&mut st, targets, rate)?;
+    let loss = run_backward(&mut st, targets, rate, done)?;
     let result = finish(&mut st, rate, loss);
     let s = st.split.expect("a split");
     let mut update_bytes = vec![0u64; s.nd * s.nd];
@@ -2831,7 +2979,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 
@@ -3029,8 +3177,8 @@ mod tests {
                 let len = g.values[4].len();
                 let devices: Vec<usize> = (0..g.points()).map(|p| p * p % 7 % 3).collect();
                 for split in [None, Some(Devices::from(&devices))] {
-                    let mut by_element = prepare(&g, &x, split, None).unwrap();
-                    let mut by_rows = prepare(&g, &x, split, None).unwrap();
+                    let mut by_element = prepare(&g, &x, split, None, false).unwrap();
+                    let mut by_rows = prepare(&g, &x, split, None, false).unwrap();
                     for st in [&mut by_element, &mut by_rows] {
                         if let Some(s) = &mut st.split {
                             s.open(4, len);
