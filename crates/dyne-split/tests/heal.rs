@@ -161,8 +161,8 @@ fn a_device_without_a_fallback_plan_stops_the_split_or_is_recorded() {
     assert!(prepared.fallbacks.is_empty() && prepared.partitioned.plan.fallbacks.is_empty());
     assert_eq!(prepared.single_points.len(), 1);
     assert_eq!(prepared.single_points[0].device, "only");
-    let d = prepared.partitioned.plan.decisions.iter().find(|d| d.rule == "REQ-HEAL-1").unwrap();
-    assert!(d.evidence.contains(&("single_point_of_failure".to_string(), "only".to_string())));
+    let d = prepared.partitioned.plan.decisions.iter().find(|d| d.rule == "W_NO_FALLBACK").unwrap();
+    assert!(d.evidence.contains(&("devices".to_string(), "only".to_string())));
 }
 
 #[test]

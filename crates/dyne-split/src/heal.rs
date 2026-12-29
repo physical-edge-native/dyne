@@ -184,8 +184,8 @@ pub struct Fallback {
     pub failed_device: String,
     /// Where the plan is written, relative to the output directory: `fallback/without-<device>.json`.
     pub path: String,
-    /// The ordinary result of splitting over the remaining devices. Its `resource_yaml` and `supply` are
-    /// empty: they are those of the device map with the lost device not alive ([`resource_without`]), and a copy per
+    /// The ordinary result of splitting over the remaining devices. The tables of its `matching`
+    /// per unit and interface are empty, and so are its `resource_yaml` and `supply`: they are those of the device map with the lost device not alive ([`resource_without`]), and a copy per
     /// device would take room that grows with the cube of their number.
     pub partitioned: Partitioned,
     /// Remaining devices the plan does not use because they cannot reach the group of devices it runs on.
@@ -971,16 +971,26 @@ type Observed = Result<(Partitioned, Vec<String>), SplitError>;
 /// Ordinary splits for several observed states, side by side: how many at a time for a graph of so many units, and
 /// the splits, in the order of the states.
 struct SideBySide<'a> {
-    threads: &'a dyn Fn(usize) -> usize,
+    threads: &'a dyn Fn(&crate::matching::Demand, usize) -> usize,
     #[allow(clippy::type_complexity)]
     split: &'a dyn Fn(&[Resource]) -> Vec<Observed>,
 }
 
-/// How many splits of a graph of `units` units are made at the same time: one per processor, and fewer for a large
-/// graph, so that they take about 2 GB together (a split takes about 1 KB per unit).
-fn splits_at_once(units: usize) -> usize {
+/// The memory that splits made at the same time may take together, by [`split_bytes`].
+const AT_ONCE_BYTES: u128 = 2_000_000_000;
+
+/// About what one more split of the graph takes while it is made: the matcher's tables per unit (1 KB), per coupling
+/// (80 bytes) and per pair of devices (150 bytes: the way between them). Measured: a grid of 1 million places, and
+/// convolutions split by single values with 9 million couplings.
+fn split_bytes(demand: &crate::matching::Demand, devices: usize) -> u128 {
+    1000 * demand.units.len() as u128 + 80 * demand.edges.len() as u128 + 150 * (devices as u128).pow(2)
+}
+
+/// How many splits of the graph are made at the same time: one per processor, and fewer for a large graph, down to
+/// one, so that they take no more than [`AT_ONCE_BYTES`] together. The plans are the same however many it is.
+fn splits_at_once(demand: &crate::matching::Demand, devices: usize) -> usize {
     let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
-    processors.min((2_000_000 / units.max(1)).max(1))
+    processors.min((AT_ONCE_BYTES / split_bytes(demand, devices).max(1)).max(1) as usize)
 }
 
 /// Lets `part` use the matcher's view of the graph that `main` has, if it is the same: one copy for all plans.
@@ -1027,7 +1037,7 @@ fn prepare(
     for (n, lost) in lost_ones.iter().enumerate() {
         let without = state_without(&lost.id)?;
         if let Some(a) = ahead.as_ref().filter(|_| n == seen_to && lost_ones.len() > 1) {
-            let threads = (a.threads)(partitioned.demand.units.len()).max(1);
+            let threads = (a.threads)(&partitioned.demand, base.devices.len()).max(1);
             let (mut which, mut states) = (Vec::new(), Vec::new());
             while seen_to < lost_ones.len() && states.len() < threads {
                 let state = state_without(&lost_ones[seen_to].id)?;
@@ -1069,6 +1079,8 @@ fn prepare(
             // ([`resource_without`] gives the text again)
             part.resource_yaml = String::new();
             part.supply = Default::default();
+            // (nor what the matcher says of every unit and every value sent: the plan has it)
+            (part.matching.device, part.matching.part, part.matching.interfaces) = Default::default();
             Ok(Fallback { failed_device: lost.id.clone(), path: fallback_path(&lost.id), partitioned: part, unreachable, checkpoint_on })
         };
         let made = if let Some(part) = same_without(&partitioned, &without, &lost.id) {
@@ -1105,18 +1117,23 @@ fn prepare(
     if recovery == Recovery::Reconstruct {
         partitioned.plan.guarantees.recovery = Some("approximate".to_string());
     }
-    for s in &single_points {
-        partitioned.plan.decisions.push(Decision {
-            interface: None,
-            rule: "REQ-HEAL-1".to_string(),
-            source: alloc::vec!["device".to_string()],
-            evidence: alloc::vec![("single_point_of_failure".to_string(), s.device.clone()), ("code".to_string(), s.code.clone())],
-            alternatives: Vec::new(),
-            text: alloc::format!("device {} is a single point of failure: there is no plan without it ({})", s.device, s.reason),
-        });
-    }
+    partitioned.plan.decisions.extend(no_fallback_decision(&single_points));
     let suspended = partitioned.plan.suspended.iter().map(|(unit, reason, text)| Suspended { unit: *unit, reason: reason.clone(), text: text.clone() }).collect();
     Ok(Prepared { partitioned, fallbacks, single_points, recovery, checkpoint_on, suspended, matcher: any_suspend.map(|s| s.matcher.clone()) })
+}
+
+/// The warning about the devices whose loss leaves no plan; `None` without any. Why there is none for each is in the
+/// plan's `fallbacks`.
+fn no_fallback_decision(single_points: &[SinglePoint]) -> Option<Decision> {
+    let devices = single_points.iter().map(|s| s.device.as_str()).collect::<Vec<_>>().join(", ");
+    (!single_points.is_empty()).then(|| Decision {
+        interface: None,
+        rule: "W_NO_FALLBACK".to_string(),
+        source: alloc::vec!["device".to_string()],
+        evidence: alloc::vec![("devices".to_string(), devices.clone()), ("count".to_string(), single_points.len().to_string())],
+        alternatives: Vec::new(),
+        text: alloc::format!("single points of failure: there is no plan to go on with when one of these devices is lost: {devices} (`fallbacks` says why for each)"),
+    })
 }
 
 /// Puts a copy of the global component on the device that carries the component in the fallback plan for the loss of
@@ -1205,11 +1222,27 @@ impl Prepared {
             let plan = &mut self.partitioned.plan;
             plan.single_points.retain(|s| s.0 != f.failed_device);
             plan.fallbacks.push((f.failed_device.clone(), f.path.clone()));
-            plan.decisions.retain(|d| !(d.rule == "REQ-HEAL-1" && d.evidence.first().is_some_and(|e| e.0 == "single_point_of_failure" && e.1 == f.failed_device)));
             taken.push(f.failed_device.clone());
             self.fallbacks.push(f);
         }
+        let decisions = &mut self.partitioned.plan.decisions;
+        decisions.retain(|d| d.rule != "W_NO_FALLBACK");
+        decisions.extend(no_fallback_decision(&self.single_points));
         taken
+    }
+
+    /// Takes the fallback plans out and gives their files as [`Prepared::fallback_files`] and
+    /// [`Prepared::fallback_modules`] do, without a second copy of them in memory.
+    pub fn into_files(&mut self) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for f in core::mem::take(&mut self.fallbacks) {
+            let stem = f.path.strip_suffix(".json").unwrap_or(&f.path).to_string();
+            let part = f.partitioned;
+            out.extend(part.artifacts.into_iter().map(|(name, text)| (alloc::format!("{stem}/{name}"), text.into_bytes())));
+            out.extend(part.modules.into_iter().map(|(name, bytes)| (alloc::format!("{stem}/{name}"), bytes)));
+            out.push((f.path, part.plan.to_json().into_bytes()));
+        }
+        out
     }
 
     /// The files of the fallback plans, `(relative path, content)`: each plan at its [`Fallback::path`], and its

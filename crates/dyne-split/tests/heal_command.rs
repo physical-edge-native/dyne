@@ -718,7 +718,7 @@ fn a_run_uses_the_settings_the_directory_was_split_with() {
     ] {
         std::fs::write(dir.join("problem.toml"), problem).unwrap();
         let out = dir.join(name);
-        ok(&[&["partition", s(&dir.join("problem.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&out)][..], options].concat());
+        ok(&[&["partition", s(&dir.join("problem.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&out), "--fallback-plans", "never"][..], options].concat());
         assert!(out.join("settings.txt").exists() && !out.join("healing.yaml").exists());
         let plain = ok(&["run", s(&out)]);
         let healed = ok(&["run", s(&out), "--runtime", s(&dir.join("clock.yaml"))]);
@@ -907,6 +907,56 @@ fn an_overflow_under_events_is_an_error_of_its_own() {
     std::fs::write(&file, "inputs:\n  - {unit: 20, add: 1.0e308}\n").unwrap();
     let e = fails(&["run", s(&out), "--runtime", s(&file), "--verify-single"], "E_MODE_UNSUPPORTED");
     assert!(e.contains("the run gave a value that is not finite") && !e.contains("the run does not equal"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Without a word about self-healing a split comes with a plan for the loss of every device and saves nothing; a device
+/// whose loss leaves no plan is a warning then, and an error once self-healing is asked for. Above 100 devices, or
+/// with `never`, the plan and the text say that none were made.
+#[test]
+fn fallback_plans_are_made_without_being_asked() {
+    let dir = scratch("default");
+    let (heat, map, out) = (dir.join("heat.toml"), dir.join("device.yaml"), dir.join("out"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&map, MAP).unwrap();
+    let split = |devices: &str, more: &[&str]| {
+        let _ = std::fs::remove_dir_all(&out);
+        let o = dyne(&[&["partition", s(&heat), "--devices", devices, "-o", s(&out)][..], more].concat());
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        ok(&["verify", s(&out)]);
+        let plan = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap();
+        (plan, text(&o.stdout), text(&o.stderr))
+    };
+    let made = |plan: &dyne_split::plan::PartitionPlan| plan.decisions.iter().filter(|d| d.rule == "REQ-HEAL-1").map(|d| d.evidence[0].1.clone()).collect::<Vec<_>>();
+    let (plan, said, warned) = split(s(&map), &[]);
+    assert_eq!(plan.fallbacks.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert!(plan.checkpoint.is_none() && plan.parts.iter().all(|p| p.checkpoint_on.is_empty() && p.saved_states_bytes == 0));
+    assert!(said.contains("3 of 3, in fallback/; no state is saved") && !warned.contains("W_NO_FALLBACK"), "{said} {warned}");
+    assert_eq!(made(&plan), ["3"]);
+    ok(&["verify", s(&out), "--plan", "fallback/without-b.json"]);
+    // it runs as any other plan, and goes on after a loss from the start, since nothing was saved
+    std::fs::write(dir.join("loss.yaml"), "step_s: 0.05\nevents:\n  - {step: 12, stop_device: b}\n").unwrap();
+    assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"));
+    assert!(ok(&["run", s(&out), "--runtime", s(&dir.join("loss.yaml")), "--verify-single", "--stats", s(&dir.join("s.json"))]).contains("bit for bit: yes"));
+    assert!(read(&dir.join("s.json")).contains("\"to_step\":0}"));
+    // the same split with the plans left out
+    let (bare, said, _) = split(s(&map), &["--fallback-plans", "never"]);
+    assert!(bare.same_split(&plan) && bare.fallbacks.is_empty() && bare.single_points.is_empty() && !out.join("fallback").exists());
+    assert!(said.contains("no fallback plans were made (--fallback-plans never)") && made(&bare) == ["0"], "{said}");
+    // one device: a warning, and with a setting of self-healing the error
+    let (one, said, warned) = split("1", &[]);
+    assert_eq!(one.single_points.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["node0"]);
+    assert!(warned.contains("W_NO_FALLBACK") && warned.contains("\"devices\":\"node0\"") && said.contains("without a plan for node0"), "{said} {warned}");
+    fails(&["partition", s(&heat), "--devices", "1", "--recovery", "rollback", "-o", s(&dir.join("no"))], "E_NO_FALLBACK");
+    // many devices
+    std::fs::write(&heat, HEAT.replace("[18, 12]", "[6]")).unwrap();
+    let (many, said, warned) = split("101", &["--set", "parts=auto"]);
+    assert!(many.fallbacks.is_empty() && made(&many) == ["0"] && said.contains("101 devices") && !warned.contains("W_NO_FALLBACK"), "{said} {warned}");
+    let (asked, _, _) = split("101", &["--set", "parts=auto", "--fallback-plans", "always"]);
+    assert_eq!(asked.fallbacks.len(), 101);
+    assert_eq!(split("100", &["--set", "parts=auto"]).0.fallbacks.len(), 100);
+    assert!(fails(&["partition", s(&heat), "--devices", s(&map), "--fallback-plans", "never", "--recovery", "none", "-o", s(&dir.join("no"))], "E_BAD_INPUT").contains("--fallback-plans"));
+    assert!(fails(&["partition", s(&heat), "--devices", s(&map), "--fallback-plans", "maybe", "-o", s(&dir.join("no"))], "E_BAD_INPUT").contains("maybe"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

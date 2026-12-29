@@ -53,9 +53,12 @@ Choices marked *provisional* wait for the maintainer.
    Such a device must not take a plan away from the others: where none is possible with it (now, or for the next
    loss), the plan is made without it, and that is reported. *Not taken:* guessing a class for a device that says
    nothing.
-10. **Fallback plans are made only when a self-healing option is given** (`--recovery`, `--checkpoint-interval`,
-    `--replicas`, `--allow-no-fallback`). *Provisional:* made at every split, a split for one device would stop
-    with `E_NO_FALLBACK`.
+10. **Fallback plans are made at every split for up to 100 devices** (decided 2026-12-29; before, only with a
+    self-healing option). Without such an option nothing is saved, and a device whose loss leaves no plan is the
+    warning `W_NO_FALLBACK`; with one it is `E_NO_FALLBACK`. The directory gets a `healing.yaml` with
+    `recovery: none`, so that `dyne run` and `dyne verify` need no second way. Above 100 devices, or with
+    `--fallback-plans never` (provisional), none are made, and the plan says so; that is no warning, since nobody
+    examined whether a loss could be survived. The price is one more split per device.
 
 11. **Losing the global component's device is degraded operation** (*provisional*). If no other device can hold it,
     the fallback plan has no global component, lists its units as suspended (reason `global`) and says so in a

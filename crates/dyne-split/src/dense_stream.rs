@@ -126,6 +126,17 @@ pub struct StreamLayer {
     pub weights: WeightSource,
 }
 
+/// What was read from a model's weights once ([`DenseStream::analysed`]), for the settings it was read with. It says
+/// nothing that the model does not, so two models are the same whatever either has read.
+#[derive(Clone, Debug, Default)]
+pub struct Once(alloc::sync::Arc<std::sync::Mutex<Option<((bool, bool), alloc::sync::Arc<Analysed>)>>>);
+
+impl PartialEq for Once {
+    fn eq(&self, _: &Once) -> bool {
+        true
+    }
+}
+
 /// A dense network whose weights stay in their file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DenseStream {
@@ -140,6 +151,8 @@ pub struct DenseStream {
     /// `prune_zero_weights`: a weight of exactly zero gives no coupling, and no run, on one device or split, reads the
     /// value it would multiply. `false` after reading a file.
     pub prune_zero_weights: bool,
+    /// See [`DenseStream::analysed`]; shared by the clones of a model.
+    pub once: Once,
 }
 
 fn bad(at: &str, reason: impl Into<String>) -> SplitError {
@@ -518,7 +531,7 @@ impl DenseStream {
         let mut files = files.into_inner();
         files.sort();
         files.dedup();
-        let net = DenseStream { layers, weights_f32: all_f32, arithmetic: Arithmetic::of(if all_f32 { Format::F32 } else { Format::F64 }), files, prune_zero_weights: false };
+        let net = DenseStream { layers, weights_f32: all_f32, arithmetic: Arithmetic::of(if all_f32 { Format::F32 } else { Format::F64 }), files, prune_zero_weights: false, once: Once::default() };
         net.check()?;
         Ok(net)
     }
@@ -716,7 +729,7 @@ struct Pair {
 #[derive(Clone, Debug)]
 pub struct Analysed {
     /// The coupling graph with one block per layer and no single coupling.
-    pub graph: CouplingGraph,
+    pub graph: alloc::sync::Arc<CouplingGraph>,
     /// Whether the model is above [`Limits::edge_limit`], so that the matcher works on runs of rows.
     pub coarse: bool,
     /// For every level (the inputs, then each layer): the number of rows in each run. One run of one row each
@@ -772,6 +785,18 @@ impl DenseStream {
             out.push(marks);
         }
         Ok(Some(out))
+    }
+
+    /// [`DenseStream::analyse`] for one evaluation per second and the default limits, made once: the splits for the loss
+    /// of every device need the same.
+    pub fn analysed(&self) -> SplitResult<alloc::sync::Arc<Analysed>> {
+        let mut kept = self.once.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, a)) = kept.as_ref().filter(|k| k.0 == (self.prune_zero_weights, self.weights_f32)) {
+            return Ok(a.clone());
+        }
+        let made = alloc::sync::Arc::new(self.analyse(Rational::ONE, &Limits::default())?);
+        *kept = Some(((self.prune_zero_weights, self.weights_f32), made.clone()));
+        Ok(made)
     }
 
     /// The model's coupling graph in block form, from one pass over the weights (see the module documentation).
@@ -904,7 +929,7 @@ impl DenseStream {
             }
         }
         let graph = CouplingGraph::with_blocks(fields, units, Vec::new(), blocks)?;
-        Ok(Analysed { graph, coarse, runs, pairs, edges, senders, mean_strength: mean })
+        Ok(Analysed { graph: alloc::sync::Arc::new(graph), coarse, runs, pairs, edges, senders, mean_strength: mean })
     }
 }
 
