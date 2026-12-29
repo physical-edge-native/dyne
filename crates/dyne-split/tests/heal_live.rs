@@ -129,13 +129,19 @@ fn a_part_without_a_free_device_waits_and_goes_on_later() {
 /// again. Settings without a meaning here are refused by name.
 #[test]
 fn a_model_with_an_input_per_step_loses_no_answer() {
-    use dyne_split::num::Format;
+    // (a model in f32 too: it computes so on these 64-bit devices, and its part moves to a free one of them)
+    for format in [dyne_split::num::Format::F64, dyne_split::num::Format::F32] {
+        an_input_per_step(format);
+    }
+}
+
+fn an_input_per_step(format: dyne_split::num::Format) {
     use dyne_split::sn::{self, Data, Distribution, LinearModel, Original, Places, Settings};
-    let dir = scratch("inputs");
+    let dir = scratch(&format!("inputs-{}", format.name()));
     let n = 12;
     // every place takes two numbers and gives one
-    let rows = (0..n).map(|i: usize| [i.checked_sub(1), Some(i), Some(i + 1).filter(|&j| j < n)].into_iter().flatten().flat_map(|j| [(2 * j, 0.3), (2 * j + 1, -0.1)]).collect()).collect();
-    let step = LinearModel { format: Format::F64, inputs: 2 * n, rows, constant: vec![0.0; n] };
+    let rows = (0..n).map(|i: usize| [i.checked_sub(1), Some(i), Some(i + 1).filter(|&j| j < n)].into_iter().flatten().flat_map(|j| [(2 * j, format.round(0.3)), (2 * j + 1, format.round(-0.1))]).collect()).collect();
+    let step = LinearModel { format, inputs: 2 * n, rows, constant: vec![0.0; n] };
     let devices = dyne_split::device_map::DeviceMapInput::from_yaml(MAP).unwrap();
     let settings = Settings { allow_unverified: true, metric_threshold: None, data: Data::generated(4, 16, Distribution::Uniform), ..Settings::default() };
     let c = sn::convert(&Original::Linear(step), &Places::sequence(n).unwrap(), &devices, &settings).unwrap();
@@ -155,7 +161,8 @@ fn a_model_with_an_input_per_step_loses_no_answer() {
     let (fine, lost, e) = go(&format!("{JOIN}\n  - {{step: 10, stop_device: b}}"), &[]);
     assert!(fine && lost.contains("bit for bit: yes") && lost.contains("30 steps computed"), "{lost} {e}");
     assert_eq!(hash(&lost), hash(&calm));
-    assert!(std::fs::read_to_string(&stats).unwrap().contains("\"rollbacks\":[]"));
+    let said = std::fs::read_to_string(&stats).unwrap();
+    assert!(said.contains("\"rollbacks\":[]") && said.contains("\"degraded\":[]"), "{said}");
     // a device that is back at once had nothing to lose: the step it did not finish is computed again, and nothing else
     let (fine, quick, e) = go("\n  - {at_s: 0.5, stop_device: b}\n  - {at_s: 0.6, start_device: b}", &[]);
     assert!(fine && quick.contains("bit for bit: yes") && quick.contains("30 steps computed") && quick.contains("0 switches"), "{quick} {e}");

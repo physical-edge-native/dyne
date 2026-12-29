@@ -282,7 +282,13 @@ impl<C: Clock> LiveRun<C> {
         let Some(of) = rewrites.iter().find(uses).or(rewrites.first()).cloned() else { return Ok(()) };
         self.stats.rewrites.extend(rewrites.iter().cloned());
         let resource = self.keeper.resource().clone();
-        let moves = crate::heal::moves_of_parts(self.live.plan(), &self.placed, &resource, self.memory_share);
+        // (a model with a format of its own computes in it on every device: any free one can take a part)
+        let mut seen = resource.clone();
+        let c = self.live.converted();
+        if !c.settings.problem {
+            seen.devices.iter_mut().for_each(|d| d.numeric = crate::device_graph::numeric_of(c.model.format));
+        }
+        let moves = crate::heal::moves_of_parts(self.live.plan(), &self.placed, &seen, self.memory_share);
         // a part that had a device until now: its values since the first step are gone
         let lost = moves.iter().any(|(p, _)| self.placed[*p].is_some());
         let before = self.live.plan().clone();
