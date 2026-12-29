@@ -51,8 +51,16 @@ fn a_plan_with_values_computed_again_needs_less_memory_and_trains_with_the_same_
     write_model(&model);
     let split = |out: &Path, more: &[&str]| dyne(&[&["partition", text(&model), "--devices", "2", "--task", "train", "--grain", "axis:2", "-o", text(out)], more].concat());
     let (kept, again) = (dir.join("kept"), dir.join("again"));
-    split(&kept, &[]).unwrap();
-    split(&again, &["--recompute", "4"]).unwrap();
+    let said = [split(&kept, &[]).unwrap(), split(&again, &["--recompute", "4"]).unwrap()];
+    // the split says whether a run under self-healing can go on with it, and gives no advice that would be refused
+    let runtime = dir.join("runtime.yaml");
+    std::fs::write(&runtime, "version: 1\n").unwrap();
+    for (out, said) in [&kept, &again].into_iter().zip(&said) {
+        let run = dyne(&["run", text(out), "--runtime", text(&runtime), "--steps", "1"]);
+        assert_eq!(said.contains("note: `dyne run --runtime` cannot go on"), run.is_err(), "{said}\n{run:?}");
+        assert_eq!(said.contains("(--recovery rollback saves it)"), run.is_ok(), "{said}");
+    }
+    assert!(said[1].contains("cannot go on"));
     let most = |p: &PartitionPlan| p.parts.iter().map(|x| x.memory_bytes).max().unwrap();
     let (a, b) = (plan(&kept), plan(&again));
     assert!(most(&b) * 10 < most(&a) * 9, "{} and {}", most(&b), most(&a));

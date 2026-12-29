@@ -265,7 +265,7 @@ fn unasked() -> HealSettings {
 }
 
 /// What was done for the loss of a device, for the text of `dyne partition`; the same is a decision of the plan.
-fn prepared_note(plan: &PartitionPlan) -> String {
+fn prepared_note(plan: &PartitionPlan, input: &Input, settings: &PartitionSettings) -> String {
     let (n, single) = (plan.fallbacks.len(), plan.single_points.len());
     let mut s = std::format!("fallback plans for the loss of a device: {n} of {}{}", n + single, if n > 0 { ", in fallback/" } else { "" });
     if single > 0 {
@@ -274,6 +274,9 @@ fn prepared_note(plan: &PartitionPlan) -> String {
     s += &match &plan.checkpoint {
         Some(c) => std::format!("; the state is saved every {} steps", c.interval_steps),
         None if plan.guarantees.recovery.is_some() => "; the state of a lost part is made up from its neighbours".to_string(),
+        None if settings.task != "train" && matches!(input, Input::Network { .. } | Input::Onnx { .. } | Input::Operators { .. }) => "; one inference leaves no state to save for the next".to_string(),
+        // (advice only where the option would be taken and was not refused already)
+        None if settings.heal.is_some() || settings.recompute != 0 => "; no state is saved".to_string(),
         None => "; no state is saved (--recovery rollback saves it)".to_string(),
     };
     s
@@ -286,7 +289,7 @@ fn note_decision(text: String, evidence: Vec<(String, String)>) -> crate::plan::
 /// Writes into the plan of a split without fallback plans that it has none, and why.
 fn note_unprepared(plan: &mut PartitionPlan, devices: usize, choice: Option<bool>) {
     let why = if choice.is_some() { "--fallback-plans never".to_string() } else { std::format!("{devices} devices, and they are made without being asked for up to {ALWAYS_UP_TO}") };
-    let text = std::format!("no fallback plans were made ({why}): if a device is lost, there is no plan to go on with. --fallback-plans always makes one per device");
+    let text = std::format!("no fallback plans were made beforehand ({why}): `dyne run --runtime` makes its own when it starts, where it can. --fallback-plans always makes one per device");
     plan.decisions.push(note_decision(text, std::vec![("fallback_plans".to_string(), "0".to_string()), ("devices".to_string(), devices.to_string())]));
 }
 
@@ -309,14 +312,20 @@ fn problem_goes_on(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile
     crate::formats::one_float(plan, &what).map(|_| ())
 }
 
-/// What `dyne partition` says when the fallback plans of a problem are for other programs only, because
+/// What `dyne partition` says when the fallback plans are for other programs only, because
 /// `dyne run --runtime` cannot go on with this plan after a loss; empty otherwise, and when `dyne run` refuses the
 /// plan altogether, which [`crate::formats::note`] says.
-pub fn run_note(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile) -> String {
-    if plan.fallbacks.is_empty() || crate::formats::problem_run(plan, &file.kind).is_err() {
+pub fn run_note(plan: &PartitionPlan, input: &Input, settings: &PartitionSettings) -> String {
+    if plan.fallbacks.is_empty() {
         return String::new();
     }
-    let Err(e) = problem_goes_on(plan, file) else { return String::new() };
+    let goes_on = match input {
+        Input::Problem { file, .. } if crate::formats::problem_run(plan, &file.kind).is_ok() => problem_goes_on(plan, file),
+        Input::Network { .. } if plan.mode == "realtime" => Err(SplitError::mode_unsupported(plan.mode.clone(), "inferences under --runtime are for a plan of the exact mode")),
+        _ if settings.task == "train" && settings.recompute != 0 => Err(SplitError::mode_unsupported("--recompute", "training under self-healing keeps every value: split without --recompute")),
+        _ => Ok(()),
+    };
+    let Err(e) = goes_on else { return String::new() };
     let reason = match &e.details {
         crate::error::Json::Object(o) => match o.get("reason") {
             Some(crate::error::Json::Str(s)) => s.clone(),
@@ -380,7 +389,7 @@ pub fn partition_into(input: &Input, devices: &DeviceMapInput, settings: &Partit
     let mut part = crate::heal::partition_with_fallback_files(input, devices, settings, &heal, files)?;
     let plan = &mut part.plan;
     let (made, devices_in_all) = (plan.fallbacks.len().to_string(), (plan.fallbacks.len() + plan.single_points.len()).to_string());
-    plan.decisions.push(note_decision(prepared_note(plan), std::vec![("fallback_plans".to_string(), made), ("devices".to_string(), devices_in_all)]));
+    plan.decisions.push(note_decision(prepared_note(plan, input, settings), std::vec![("fallback_plans".to_string(), made), ("devices".to_string(), devices_in_all)]));
     Ok(part)
 }
 
@@ -1500,6 +1509,8 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     if file.instance.boundary != crate::template::Boundary::Fixed {
         return Err(SplitError::mode_unsupported("exact", "a poisson problem is solved with the boundary \"fixed\" only (the value outside the grid is 0)"));
     }
+    // (a right-hand side that vanishes in 64 bits would end at once, with zeros)
+    crate::solvers::check_poisson_source(file)?;
     let mut heal = HealSettings::default();
     let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
     // what this run cannot do is refused by its name
@@ -1569,6 +1580,9 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
         solved.sweeps,
         if solved.converged { "yes" } else { "NO" }
     );
+    if !solved.converged {
+        text += &std::format!("{}\n", crate::global::why_not_converged(&demand, plan, &rhs, &solved.values, solved.residual_max)?);
+    }
     if let Some(k) = lost {
         text += &std::format!("the global component's actor stopped after iteration {k}; the parts went on without its correction\n");
     }
@@ -1690,6 +1704,10 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
         stats.steps_computed,
         if converged { "yes" } else { "NO" }
     );
+    if let (false, Some(&residual)) = (converged, residuals.last()) {
+        let demand = Demand::from_graph(&crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?);
+        text += &std::format!("{}\n", crate::global::why_not_converged(&demand, &last, &crate::solvers::poisson_rhs(file), &state, residual)?);
+    }
     text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len());
     for e in &unreached {
         text += &std::format!("did not happen, the solve ended before it: {e}\n");

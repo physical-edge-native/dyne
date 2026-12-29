@@ -942,7 +942,7 @@ fn fallback_plans_are_made_without_being_asked() {
     // the same split with the plans left out
     let (bare, said, _) = split(s(&map), &["--fallback-plans", "never"]);
     assert!(bare.same_split(&plan) && bare.fallbacks.is_empty() && bare.single_points.is_empty() && !out.join("fallback").exists());
-    assert!(said.contains("no fallback plans were made (--fallback-plans never)") && made(&bare) == ["0"], "{said}");
+    assert!(said.contains("no fallback plans were made beforehand (--fallback-plans never)") && made(&bare) == ["0"], "{said}");
     // one device: a warning, and with a setting of self-healing the error
     let (one, said, warned) = split("1", &[]);
     assert_eq!(one.single_points.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["node0"]);
@@ -957,6 +957,35 @@ fn fallback_plans_are_made_without_being_asked() {
     assert_eq!(split("100", &["--set", "parts=auto"]).0.fallbacks.len(), 100);
     assert!(fails(&["partition", s(&heat), "--devices", s(&map), "--fallback-plans", "never", "--recovery", "none", "-o", s(&dir.join("no"))], "E_BAD_INPUT").contains("--fallback-plans"));
     assert!(fails(&["partition", s(&heat), "--devices", s(&map), "--fallback-plans", "maybe", "-o", s(&dir.join("no"))], "E_BAD_INPUT").contains("maybe"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A solve under self-healing that does not converge says why, as one without it does, and a source that vanishes in
+/// 64-bit numbers is refused before the solve, with and without events.
+#[test]
+fn a_solve_that_fails_under_self_healing_says_why() {
+    let dir = scratch("solve-why");
+    let file = |spacing: &str, source: &str| format!("[problem]\nkind = \"poisson\"\ngrid = [12, 10]\nspacing = {spacing}\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n{source}");
+    let (problem, out) = (dir.join("poisson.toml"), dir.join("out"));
+    std::fs::write(dir.join("calm.yaml"), "version: 1\n").unwrap();
+    std::fs::write(dir.join("loss.yaml"), "events:\n  - {step: 3, stop_device: node1}\n").unwrap();
+    std::fs::write(&problem, file("0.05", "")).unwrap();
+    ok(&["partition", s(&problem), "--devices", "3", "--set", "solve_max_exchanges=5", "-o", s(&out)]);
+    let plain = fails(&["run", s(&out)], "E_MODE_UNSUPPORTED");
+    let why = "the residual was still larger than what rounding can make";
+    assert!(plain.contains(why), "{plain}");
+    for runtime in ["calm.yaml", "loss.yaml"] {
+        let e = fails(&["run", s(&out), "--runtime", s(&dir.join(runtime))], "E_MODE_UNSUPPORTED");
+        assert!(e.contains(why), "{runtime}: {e}");
+    }
+    // spacing squared times the source is below what 64 bits hold
+    let source: Vec<u8> = std::iter::repeat_n(1e-310f64.to_le_bytes(), 120).flatten().collect();
+    std::fs::write(dir.join("source.f64"), &source).unwrap();
+    std::fs::write(&problem, file("1e-10", &format!("\n[initial]\nfile = \"source.f64\"\nsha256 = \"{}\"\n", dyne_split::sha256::sha256_hex(&source)))).unwrap();
+    ok(&["partition", s(&problem), "--devices", "3", "-o", s(&out)]);
+    for runtime in ["calm.yaml", "loss.yaml"] {
+        fails(&["run", s(&out), "--runtime", s(&dir.join(runtime))], "E_BAD_INPUT");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -175,7 +175,8 @@
 //! is that of `partition` with the task `train` in the plan, the interfaces carrying the last step's forward and
 //! backward bytes, and `training.json` ([`TrainReport::to_json`]: the loss before every step and the SHA-256 of
 //! the parameters after the last). `--verify-single` takes every step on one device too and compares as the
-//! guarantee says; a step with a loss, a gradient or a parameter that is not finite never passes.
+//! guarantee says; a step with a loss, a gradient or a parameter that is not finite never passes. It makes no plans for the
+//! loss of a device, since the steps are taken at once; `dyne partition --task train` makes them, for `dyne run --runtime`.
 //!
 //! The settings are the matcher's ([`crate::matching::Settings::set`], which also has `memory_share`).
 //!
@@ -3665,7 +3666,6 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                     text += &format!("note: {n}\n");
                 }
                 text += &crate::formats::note(&part.plan, &file.kind);
-                text += &crate::heal_cmd::run_note(&part.plan, file);
             } else if matches!(input, Input::Graph { .. }) {
                 if part.plan.mode == "exact" {
                     text += "note: `dyne run` cannot compute this plan: a coupling graph given directly has no arithmetic (with --runtime, or in the realtime mode, it runs with a provisional update that shows the messages)\n";
@@ -3681,6 +3681,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                     text += &format!("note: the parts on microcontrollers ({}) are written as descriptions, not as WebAssembly modules: only built-in problems have modules\n", small.join(", "));
                 }
             }
+            text += &crate::heal_cmd::run_note(&part.plan, &input, &settings);
             Ok(text + &crate::part_module::modules_text(&part))
         }
         "train" => {
@@ -3709,7 +3710,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             if report.verified == Some(false) {
                 return Err(SplitError::mode_unsupported("task train", format!("the split training does not keep its guarantee ({})", report.text.trim_end().replace('\n', "; "))));
             }
-            Ok(format!("{}: {} parts, {} interfaces\n{}", out.display(), report.partitioned.plan.parts.len(), report.partitioned.plan.interfaces.len(), report.text))
+            Ok(format!("{}: {} parts, {} interfaces\nnote: no plans for the loss of a device are made here; `dyne partition --task train` makes them\n{}", out.display(), report.partitioned.plan.parts.len(), report.partitioned.plan.interfaces.len(), report.text))
         }
         "resource" => {
             allowed(&["-o"])?;
