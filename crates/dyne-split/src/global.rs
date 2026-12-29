@@ -242,7 +242,9 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
             coarse[part[i]][part[j]] = ar.sub(coarse[part[i]][part[j]], wij);
         }
     }
-    let value_bytes: u64 = 8;
+    // (a value and a number of a summary: 4 bytes where both sides compute in f32, as the plan counts them)
+    let single = demand.values_in_device_format && ar == Arithmetic::F32;
+    let value_bytes = plan.global.as_ref().map_or(8, |g| g.bytes_per_number());
     let mut measured: Vec<Measured> = table
         .flows
         .iter()
@@ -250,7 +252,7 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
             interface: f.interface,
             from: f.from,
             to: f.to,
-            bytes_per_exchange: f.units.iter().map(|&v| demand.edges.iter().filter(|e| e.src == v).map(|e| e.bytes).max().unwrap_or(0)).sum(),
+            bytes_per_exchange: f.units.iter().map(|&v| crate::matching::sent_bytes(demand.edges.iter().filter(|e| e.src == v).map(|e| e.bytes).max().unwrap_or(0), single)).sum(),
             values_per_exchange: f.units.len() as u64,
             exchanges: 0,
             period_steps: f.period_steps,

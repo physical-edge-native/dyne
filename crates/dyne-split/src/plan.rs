@@ -362,6 +362,14 @@ pub struct PlanGlobal {
 
 pub use crate::replica::add_global_replica;
 
+impl PlanGlobal {
+    /// Bytes of one number of a summary or a correction of a `coarse_space`: 8, or 4 when the parts and the
+    /// component's device compute in 32-bit floating point.
+    pub fn bytes_per_number(&self) -> u64 {
+        self.bytes_per_part / (self.summary_per_part + self.correction_per_part).max(1)
+    }
+}
+
 /// The replica of the global component (REQ-HEAL-4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalReplica {
@@ -701,6 +709,9 @@ pub struct PlanOptions {
     /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (the
     /// realtime run of a problem does): the plan of such a split then says so, and claims no conservation.
     pub values_in_fixed_point: bool,
+    /// The model's values are in the format of the device that computes them, 8 bytes each in the graph (a problem's
+    /// are; [`partition_instance`] sets this): see [`Demand::values_in_device_format`].
+    pub values_in_device_format: bool,
     /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
     /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
     /// mode. The plan of a realtime split says so.
@@ -751,6 +762,7 @@ impl Default for PlanOptions {
             fixed_point_run: None,
             fixed_point_bound_worked_out: None,
             values_in_fixed_point: false,
+            values_in_device_format: false,
             weighted_mean: false,
             modules: None,
             fixed_point_modules: false,
@@ -845,6 +857,13 @@ fn per_step_json(p: PerStep) -> J {
             ("tolerance", J::s(tolerance.text())),
             ("max_exchanges", J::Num(max_exchanges as u128)),
         ]),
+    }
+}
+
+impl PlanOptions {
+    /// Whether device `d` computes a problem's values in 32-bit floating point.
+    fn computes_single(&self, supply: &Supply, d: usize) -> bool {
+        self.values_in_device_format && crate::device_graph::target_numeric(supply.devices[d].numeric, self.model_dtype) == crate::device_map::Numeric::F32
     }
 }
 
@@ -955,8 +974,9 @@ pub fn build_plan_with_means(
         }
         // one device that reaches every part: the smallest worst path (time for one summary plus latency), then the
         // fastest, then the lowest number
-        let bytes = options.summary_value_bytes;
-        let memory = coarse_memory(m.parts.len() as u64, 2, bytes);
+        // (4 bytes per number when the parts and the component's device compute in 32 bits)
+        let single = m.parts.iter().all(|p| options.computes_single(supply, p.device));
+        let bytes_on = |d: usize| crate::matching::sent_bytes(options.summary_value_bytes, single && options.computes_single(supply, d));
         let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
         // the least that is needed on a device that reaches every part and has no room, with what it may use
         let mut no_room: Option<(u64, u64)> = None;
@@ -964,6 +984,8 @@ pub fn build_plan_with_means(
             if !dev.alive {
                 continue;
             }
+            let bytes = bytes_on(d);
+            let memory = coarse_memory(m.parts.len() as u64, 2, bytes);
             let mut worst = 0u128;
             let mut ok = true;
             for p in &m.parts {
@@ -1005,6 +1027,7 @@ pub fn build_plan_with_means(
                 None => SplitError::global_without_coarse(name(m.global_fields[0])),
             });
         };
+        let bytes = bytes_on(d);
         let mut links = Vec::new();
         for p in &m.parts {
             if p.device == d {
@@ -1140,6 +1163,9 @@ pub fn build_plan_with_means(
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means);
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
+    if m.interfaces.iter().any(|i| [i.a, i.b].iter().all(|&p| options.computes_single(supply, m.parts[p].device))) {
+        analysis.notes.push("values between two parts that both compute in f32 are sent and counted with 4 bytes each, all others with 8".to_string());
+    }
     if demand.sends.chunk_by(|x, y| x.src == y.src).any(|of| of.iter().map(|x| x.passing).sum::<u64>() > crate::matching::PASSING_PIECE) {
         analysis.notes.push(format!(
             "memory_bytes counts gradient terms and updated numbers from other parts as they arrive, at most {} bytes at one time: a transport must hand them over in pieces of that size or smaller",
@@ -2282,7 +2308,8 @@ impl PartitionPlan {
                 let i = &self.interfaces[f.interface];
                 let alone = table.flows.iter().filter(|g| (g.interface, g.from) == (f.interface, f.from)).count() == 1;
                 let bytes = if !alone {
-                    f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u])).sum()
+                    let single = demand.values_in_device_format && [f.from, f.to].iter().all(|&p| self.parts[p].target.1 == "f32");
+                    f.units.iter().map(|&u| crate::matching::sent_bytes(demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u]), single)).sum()
                 } else if f.from == i.a {
                     i.exchange.bytes_a_to_b
                 } else {
@@ -2398,6 +2425,7 @@ fn partition_or_describe(
     let supply = with_modules(Supply::from_device_graph(&device_graph), options);
     let mut demand = Demand::from_graph(graph);
     demand.received_in_units = options.received_in_units;
+    demand.values_in_device_format = options.values_in_device_format;
     for f in demand.fields.iter_mut() {
         // the graph's field says the form of its run; the option can only add to it (an older way to state it)
         f.flux_form = f.flux_form || options.flux_form;
@@ -2881,6 +2909,7 @@ pub fn partition_instance(
     };
     let mut options = options.clone();
     options.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
+    options.values_in_device_format = true;
     options.substeps = substeps;
     if substeps > 1 {
         options.unit_substeps = made.substeps.clone();

@@ -228,6 +228,7 @@ pub fn exchange_table(plan: &PartitionPlan, demand: &Demand) -> Result<ExchangeT
         sends: Vec::new(),
         held: Vec::new(),
         received_in_units: false,
+        values_in_device_format: demand.values_in_device_format,
     };
     let mut reduced_plan = plan.clone();
     reduced_plan.suspended.clear();

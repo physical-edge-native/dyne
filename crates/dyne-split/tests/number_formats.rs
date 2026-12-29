@@ -606,3 +606,94 @@ fn a_missing_coefficient_and_an_axis_of_two_points_are_named() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Where both sides of an interface compute in `f32`, a value travels as 4 bytes: the plan's bytes, the time to send
+/// them, the traffic, the room for what is received and the run's own count, for every problem in both modes. The
+/// same split on devices in `f64` has twice of each.
+#[test]
+fn values_between_two_parts_in_32_bits_are_4_bytes() {
+    let all = [
+        ("heat", problem("heat")),
+        ("wave", problem("wave")),
+        ("vibration", problem("vibration")),
+        ("lbm", problem("lbm")),
+        ("poisson", problem("poisson") + "\n"),
+        ("advection_upwind", problem("advection_upwind")),
+        ("flow", problem("advection_upwind").replace("[coefficients]\nu_x = 1.0\nu_y = 0.5\n", "[flow]\nvelocity_schedule = [[0, 1.0, 0.5], [10, -1.0, 0.5]]\n")),
+        ("anisotropic_diffusion", problem("heat").replace("\"heat\"", "\"anisotropic_diffusion\"").replace("alpha = 0.5", "alpha_x = 0.5\nalpha_y = 0.2")),
+        ("fourth_order", problem("heat").replace("\"heat\"", "\"fourth_order\"").replace("alpha = 0.5", "kappa = 0.0001")),
+    ];
+    for (name, text_of) in all {
+        for mode in ["exact", "realtime"] {
+            // (these have no realtime run)
+            if mode == "realtime" && ["flow", "anisotropic_diffusion", "fourth_order"].contains(&name) {
+                continue;
+            }
+            let dir = scratch(&format!("four-bytes-{name}-{mode}"));
+            let model = dir.join("problem.toml");
+            std::fs::write(&model, &text_of).unwrap();
+            let made: Vec<_> = ["f64", "f32"]
+                .map(|format| {
+                    let (map, out) = (dir.join("device.yaml"), dir.join(format));
+                    std::fs::write(&map, devices("gpu", [Some(format), Some(format)])).unwrap();
+                    runs(&["partition", s(&model), "--devices", s(&map), "--mode", mode, "-o", s(&out)]);
+                    runs(&["verify", s(&out)]);
+                    let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+                    // (the run compares what it sent with the plan, byte for byte)
+                    let ran = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap();
+                    assert_eq!(ran.equal_to_single, Some(true), "{name} {mode} {format}: {}", ran.text);
+                    (plan, ran)
+                })
+                .into();
+            let [(wide, wide_ran), (single, single_ran)] = &made[..] else { unreachable!() };
+            assert_eq!(wide.parts.iter().map(|p| &p.units).collect::<Vec<_>>(), single.parts.iter().map(|p| &p.units).collect::<Vec<_>>(), "{name} {mode}");
+            assert_eq!(wide.interfaces.len(), single.interfaces.len());
+            assert!(!wide.interfaces.is_empty(), "{name} {mode}");
+            let double = |x: dyne_split::rational::Rational| x.checked_add(x).unwrap();
+            for (w, x) in wide.interfaces.iter().zip(&single.interfaces) {
+                assert_eq!((w.exchange.bytes_a_to_b, w.exchange.bytes_b_to_a), (2 * x.exchange.bytes_a_to_b, 2 * x.exchange.bytes_b_to_a), "{name} {mode}");
+                assert_eq!((w.bytes, w.transfer_s), (2 * x.bytes, double(x.transfer_s)), "{name} {mode}");
+            }
+            assert_eq!(wide.traffic.total.interface, double(single.traffic.total.interface), "{name} {mode}");
+            assert_eq!(wide.traffic.total.summary, double(single.traffic.total.summary), "{name} {mode}");
+            // the units' own memory is the graph's; what a part receives is halved
+            for (w, x) in wide.parts.iter().zip(&single.parts) {
+                let received: u64 = single.interfaces.iter().map(|i| if i.b == x.id { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a }).sum();
+                assert_eq!(w.memory_bytes, x.memory_bytes + received, "{name} {mode}");
+            }
+            // per exchange, the runs sent what the plans say
+            let of = |r: &dyne_split::commands::RunReport| r.measured.iter().map(|&(i, from, to, bytes, _)| (i, from, to, bytes)).collect::<Vec<_>>();
+            assert_eq!(of(wide_ran), of(single_ran).into_iter().map(|(i, a, b, bytes)| (i, a, b, 2 * bytes)).collect::<Vec<_>>(), "{name} {mode}");
+            assert!(single.analysis.notes.iter().any(|n| n.contains("4 bytes each")) && !wide.analysis.notes.iter().any(|n| n.contains("4 bytes each")));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// With devices of both formats in realtime mode, only the values between two parts in `f32` are 4 bytes.
+#[test]
+fn an_interface_with_one_side_in_64_bits_keeps_8_bytes_per_value() {
+    let dir = scratch("one-side");
+    let formats = [("a", "f32"), ("b", "f32"), ("c", "f64")];
+    let list: String = formats.iter().map(|(id, f)| format!("  - {{id: {id}, class: cpu, flops: 1000000, numeric: {f}}}\n")).collect();
+    let map = format!("version: 1\nnetworks:\n  - {{id: lan, kind: wired, latency_s: 0.0001, devices: [a, b, c]}}\ndevices:\n{list}");
+    let out = split(&dir, "lbm", &map, &["--mode", "realtime"]);
+    runs(&["verify", s(&out)]);
+    runs(&["run", s(&out)]);
+    let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    let graph = dyne_split::dcg::read_file(&out.join("graph.dcg")).unwrap();
+    let mut demand = dyne_split::matching::Demand::from_graph(&graph);
+    demand.values_in_device_format = true;
+    let table = plan.exchange_table(&demand).unwrap();
+    let mut seen = [0, 0];
+    for f in &table.flows {
+        let i = &plan.interfaces[f.interface];
+        let single = [f.from, f.to].iter().all(|&p| plan.parts[p].target.1 == "f32");
+        // nineteen populations per cell
+        let bytes = f.units.len() as u64 * 19 * if single { 4 } else { 8 };
+        assert_eq!(if f.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a }, bytes);
+        seen[usize::from(single)] += 1;
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

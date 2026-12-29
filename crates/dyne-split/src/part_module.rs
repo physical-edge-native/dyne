@@ -798,9 +798,16 @@ pub fn add_modules(made: &mut crate::plan::Partitioned, file: &ProblemFile, acto
 fn state_what_modules_send(made: &mut crate::plan::Partitioned, chosen: &[usize]) {
     for (i, info) in made.plan.interfaces.iter().zip(&made.matching.interfaces) {
         let ends: Vec<String> = [i.a, i.b].iter().filter(|p| chosen.contains(p)).map(|p| p.to_string()).collect();
-        if i.exchange.form != crate::plan::Form::Flux || ends.is_empty() {
+        // (in f32 the plan counts 4 bytes per value; a module's messages hold 64-bit numbers only)
+        let single = [i.a, i.b].iter().all(|&p| made.plan.parts[p].target.1 == "f32");
+        if (i.exchange.form != crate::plan::Form::Flux && !single) || ends.is_empty() {
             continue;
         }
+        let what = if i.exchange.form == crate::plan::Form::Flux {
+            "Each side then works out the flux of a cut face from the same two values. The interface's form and bytes are those of `dyne run`, where the owner sends the flux."
+        } else {
+            "The interface's bytes are those of `dyne run`."
+        };
         let bytes = |values: usize| (8 * values as u64).to_string();
         made.plan.decisions.push(crate::plan::Decision {
             interface: Some(i.id),
@@ -814,12 +821,13 @@ fn state_what_modules_send(made: &mut crate::plan::Partitioned, chosen: &[usize]
             ],
             alternatives: Vec::new(),
             text: format!(
-                "Part(s) {} have a WebAssembly module, and modules send values both ways: {} from part {} and {} from part {} per exchange. Each side then works out the flux of a cut face from the same two values. The interface's form and bytes are those of `dyne run`, where the owner sends the flux.",
+                "Part(s) {} have a WebAssembly module, and modules send values both ways: {} from part {} and {} from part {} per exchange, as 64-bit numbers{}. {what}",
                 ends.join(", "),
                 info.a_to_b.units.len(),
                 i.a,
                 info.b_to_a.units.len(),
-                i.b
+                i.b,
+                if single { " also between two parts in f32, for which the plan counts 4 bytes" } else { "" }
             ),
         });
     }

@@ -34,9 +34,11 @@ impl Incoming {
         }
         let mut at = start.clone();
         let mut from = vec![(0u32, 0u64); edges.len()];
+        let all_single = !ctx.single.is_empty() && ctx.used.iter().all(|&d| ctx.single[d]);
         for i in 0..edges.len() {
             let u = edges.dst(i);
-            from[at[u]] = (edges.src(i) as u32, edges.what(i).bytes);
+            // (counted full where devices of several formats are in use: which two exchange is not known yet)
+            from[at[u]] = (edges.src(i) as u32, sent_bytes(edges.what(i).bytes, all_single));
             at[u] += 1;
         }
         let mut entries = Vec::new();

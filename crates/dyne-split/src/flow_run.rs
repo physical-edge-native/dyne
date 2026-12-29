@@ -381,7 +381,7 @@ pub fn run_advection_tables_in(
             for &u in units {
                 halo[to].insert(u, cur[u]);
             }
-            let bytes = 8 * units.len() as u64;
+            let bytes = arithmetic.value_bytes() * units.len() as u64;
             let m = measured.entry((from, to)).or_insert(FlowMeasured {
                 from,
                 to,

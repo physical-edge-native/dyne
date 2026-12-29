@@ -717,6 +717,7 @@ impl PartitionSettings {
         // itself, and the largest magnitude of an initial value
         let fixed_point_run = crate::fixed_run::assumed_magnitude(file)?.map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
         let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: self.mode == "realtime" || self.matcher.mode == crate::matching::Mode::Realtime, ..self.plan_options("classical") };
+        plan_options.values_in_device_format = true;
         plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
         plan_options.fixed_point_modules = file.kind == "heat";
         plan_options.weighted_mean = file.kind == "heat" || file.kind == "advection_upwind";
@@ -1261,7 +1262,9 @@ fn read_output(dir: &Path) -> Result<Output, SplitError> {
     // a network's graph holds blocks; the demand is counted on the single couplings
     let model_path = dir.join("model.dynm");
     let model = if graph.blocks().is_empty() { None } else { std::fs::read(&model_path).ok() };
-    let demand = if graph.blocks().is_empty() { Demand::from_graph(&graph) } else { Demand::from_graph(&expanded(&graph, model.as_deref())?) };
+    let mut demand = if graph.blocks().is_empty() { Demand::from_graph(&graph) } else { Demand::from_graph(&expanded(&graph, model.as_deref())?) };
+    // (a problem's values are in the devices' formats)
+    demand.values_in_device_format = dir.join("problem.toml").is_file();
     Ok(Output { plan, graph, demand, blocks_only: false })
 }
 
@@ -2539,7 +2542,8 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
         return run_operators(plan, g, units.as_ref(), path, settings);
     }
     let network = if let Model::Network(bytes) = model { Some(bytes.as_slice()) } else { None };
-    let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(&expanded(graph, network)?), blocks_only: false };
+    let mut out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(&expanded(graph, network)?), blocks_only: false };
+    out.demand.values_in_device_format = matches!(model, Model::Problem(_));
     match plan.mode.as_str() {
         "exact" => {}
         "realtime" => return run_realtime(plan, &out, model, resource_yaml, settings),
@@ -2704,7 +2708,10 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
             }
             _ => {
                 let model = GridSolver::new(pf)?.in_arithmetic(arithmetic);
-                let problem = out.demand.problem();
+                let mut problem = out.demand.problem();
+                // (an exact run has one format on all parts)
+                let single = arithmetic == crate::builtin_run::Arithmetic::F32;
+                problem.vertices.iter_mut().for_each(|v| v.out_bytes = crate::matching::sent_bytes(v.out_bytes, single));
                 let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;
                 equal = if settings.verify_single {
                     let single = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
