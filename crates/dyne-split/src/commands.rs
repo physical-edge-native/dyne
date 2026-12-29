@@ -1645,6 +1645,23 @@ fn prepared_for_every_loss(dir: &Path, plan: &PartitionPlan, resource: &crate::r
             return invalid(format!("the plan without {device} is not {file}"));
         }
     }
+    // what the plan says of it in its decisions: a warning exactly when a device has no plan, and how many were made
+    let figures = |rule: &str, first: &str| -> Vec<Vec<(&str, String)>> {
+        let of = plan.decisions.iter().filter(|d| d.rule == rule && (rule.starts_with("W_") || d.evidence.first().is_some_and(|e| e.0 == first)));
+        of.map(|d| d.evidence.iter().map(|(k, v)| (k.as_str(), v.clone())).collect()).collect()
+    };
+    let single: Vec<&str> = plan.single_points.iter().map(|p| p.0.as_str()).collect();
+    let warned = figures("W_NO_FALLBACK", "devices");
+    let expected = if single.is_empty() { Vec::new() } else { vec![vec![("devices", single.join(", ")), ("count", single.len().to_string())]] };
+    if warned != expected {
+        return Err(SplitError::plan_invalid("REQ-HEAL-1", "decisions", format!("the warning W_NO_FALLBACK is not the one for the devices without a plan ({})", if single.is_empty() { "none".to_string() } else { single.join(", ") })));
+    }
+    // (a plan that a program made without the command says nothing of the number)
+    let counted = figures("REQ-HEAL-1", "fallback_plans");
+    let devices = if named.is_empty() { resource.devices.len() } else { named.len() };
+    if counted.len() > 1 || counted.iter().any(|c| *c != [("fallback_plans", plan.fallbacks.len().to_string()), ("devices", devices.to_string())]) {
+        return Err(SplitError::plan_invalid("REQ-HEAL-1", "decisions", format!("the reason about fallback plans does not state the {} there are, for {devices} devices", plan.fallbacks.len())));
+    }
     match plan.single_points.iter().find(|(d, _)| dir.join(crate::heal::fallback_path(d)).exists()) {
         Some((d, _)) => invalid(format!("{d} is named as a single point of failure, and there is a plan without it")),
         None => Ok(()),
