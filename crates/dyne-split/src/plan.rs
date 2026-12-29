@@ -710,7 +710,8 @@ pub struct PlanOptions {
     /// realtime run of a problem does): the plan of such a split then says so, and claims no conservation.
     pub values_in_fixed_point: bool,
     /// The model's values are in the format of the device that computes them, 8 bytes each in the graph (a problem's
-    /// are; [`partition_instance`] sets this): see [`Demand::values_in_device_format`].
+    /// are; [`partition_instance`] sets this): see [`Demand::values_in_device_format`]. With `model_dtype` as well,
+    /// every device computes in that format, whatever its own (`--set compute_format=f32`).
     pub values_in_device_format: bool,
     /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
     /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
@@ -1163,6 +1164,9 @@ pub fn build_plan_with_means(
     let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means);
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
+    if let (true, Some(format)) = (options.values_in_device_format, options.model_dtype) {
+        analysis.notes.push(format!("every device computes in {}, as the setting compute_format asks, whatever its own format", format.name()));
+    }
     if m.interfaces.iter().any(|i| [i.a, i.b].iter().all(|&p| options.computes_single(supply, m.parts[p].device))) {
         analysis.notes.push("values between two parts that both compute in f32 are sent and counted with 4 bytes each, all others with 8".to_string());
     }
@@ -1508,7 +1512,7 @@ fn decisions(
             source: vec!["device".to_string()],
             evidence: vec![("other_format_devices".to_string(), ids.join(","))],
             alternatives: Vec::new(),
-            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and an exact run over both would not give the bits of one device.", ids.join(", ")),
+            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and an exact run over both would not give the bits of one device. To use them all, let every device compute in f32 (--set compute_format=f32).", ids.join(", ")),
         });
     }
     for (code, message, evidence) in &m.refused {
@@ -2401,6 +2405,15 @@ pub fn plan_division(
     partition_or_describe(graph, devices, settings, provenance, options, Some(division))
 }
 
+/// The devices as a problem that states one format for all of them sees them (`--set compute_format`): every device
+/// computes in that format, whatever its own.
+fn in_one_format(mut supply: Supply, options: &PlanOptions) -> Supply {
+    if let (true, Some(format)) = (options.values_in_device_format, options.model_dtype) {
+        supply.devices.iter_mut().for_each(|d| d.numeric = format);
+    }
+    supply
+}
+
 fn partition_or_describe(
     graph: &crate::coupling::CouplingGraph,
     devices: &crate::device_map::DeviceMapInput,
@@ -2422,7 +2435,7 @@ fn partition_or_describe(
     let resource = devices.resource()?.with_power_paths(power);
     let device_graph = resource.graph_with(&settings.sharing);
     let resource_yaml = resource.to_yaml_with(&device_graph);
-    let supply = with_modules(Supply::from_device_graph(&device_graph), options);
+    let supply = with_modules(in_one_format(Supply::from_device_graph(&device_graph), options), options);
     let mut demand = Demand::from_graph(graph);
     demand.received_in_units = options.received_in_units;
     demand.values_in_device_format = options.values_in_device_format;
@@ -2445,7 +2458,7 @@ fn partition_or_describe(
         if power {
             // the same matching over the paths of least power; the better of the two is taken (the fastest paths
             // when equal), and its failure is reported only if both fail
-            let frugal = with_modules(Supply::from_device_graph_least_power(&device_graph), options);
+            let frugal = with_modules(in_one_format(Supply::from_device_graph_least_power(&device_graph), options), options);
             if frugal != supply {
                 let other = split(demand, &frugal, settings);
                 let take = match (&matching, &other) {

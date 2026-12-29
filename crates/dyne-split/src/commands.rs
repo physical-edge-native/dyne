@@ -117,6 +117,7 @@
 //! | `power_budget_w` | watts | none | the most power the exchange may take |
 //! | `energy_weight` | a number, 0 or more | `0` | the weight of energy in the objective |
 //! | `solve_tolerance` | above 0, below 1 | `1/1000000` | a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which it ends |
+//! | `compute_format` | `f32` | every device's own `numeric` | a problem file: all devices compute in this format, so that devices of different formats take part in one exact split; the bits are those of one device in `f32` |
 //! | `solve_max_exchanges` | a whole number | `10000` | the same: the most exchanges it may take |
 //! | `prune_zero_weights` | `true` or `false` | `false` | a dense network: a weight of exactly zero gives no coupling, and the run (split and on one device) does not read the value it would multiply |
 //! | `tolerance` | above 0, below 1 | `1/100000`, with a fixed-point device `1/1000` | realtime mode: the criterion for the relative L2 difference from one device, which the plan records and `run` reports against |
@@ -189,7 +190,7 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::coupling::CouplingGraph;
-use crate::device_map::DeviceMapInput;
+use crate::device_map::{DeviceMapInput, Numeric};
 use crate::entries::BodyCosts;
 use crate::error::{Json, SplitError, StagedDir, Warning, WarningCode};
 use crate::fixed::Q;
@@ -526,6 +527,10 @@ pub struct PartitionSettings {
     /// For a dense network (`--set prune_zero_weights=true`): a weight of exactly zero gives no coupling, and no run
     /// reads the value it would multiply. The plan says so ([`crate::entries::PRUNED_NOTE`]) and the run goes by it.
     pub prune_zero_weights: bool,
+    /// For a problem: the format every device computes in, whatever its own (`--set compute_format=f32`), so that
+    /// devices of different formats take part in one exact split, whose bits are those of one device in that format.
+    /// `None`: every device computes in its own.
+    pub compute_format: Option<Numeric>,
     /// Realtime mode: the criterion for the relative L2 difference from one device (`--set tolerance`, REQ-EX-2);
     /// `None`: 1/100000, or 1/1000 when a part computes in fixed point. The plan records it.
     pub tolerance: Option<Rational>,
@@ -558,6 +563,7 @@ impl Default for PartitionSettings {
             solve_tolerance: None,
             solve_max_exchanges: None,
             prune_zero_weights: false,
+            compute_format: None,
             tolerance: None,
             actor: None,
             given: Vec::new(),
@@ -663,6 +669,9 @@ impl PartitionSettings {
                 let n = value.parse::<u64>().ok().filter(|&n| n > 0);
                 self.solve_max_exchanges = Some(n.ok_or_else(|| SplitError::bad_input(place, format!("a whole number above 0, not {value:?}")))?);
             }
+            "compute_format" => {
+                self.compute_format = Some(Numeric::from_name(value).filter(|f| *f == Numeric::F32).ok_or_else(|| SplitError::bad_input(place, format!("f32, not {value:?}")))?);
+            }
             "prune_zero_weights" => {
                 self.prune_zero_weights = match value {
                     "true" => true,
@@ -693,8 +702,17 @@ impl PartitionSettings {
     /// hash of the settings does not contain them: the plan's `config_sha256` is the hash of that hash and this
     /// text, and [`crate::verify_rules::SETTINGS_FILE`] keeps it.
     pub(crate) fn beyond_the_matchers(&self) -> Option<String> {
-        let prune = self.prune_zero_weights.then(|| "prune_zero_weights=true\n".to_string());
-        self.solve_text().or(self.tolerance.map(|t| format!("tolerance={}\n", t.text()))).or(prune)
+        let mut text = self.solve_text().unwrap_or_default();
+        if let Some(t) = self.tolerance {
+            text += &format!("tolerance={}\n", t.text());
+        }
+        if self.prune_zero_weights {
+            text += "prune_zero_weights=true\n";
+        }
+        if let Some(f) = self.compute_format {
+            text += &format!("compute_format={}\n", f.name());
+        }
+        (!text.is_empty()).then_some(text)
     }
 
     /// What the plan of a split with these settings is built with.
@@ -718,6 +736,7 @@ impl PartitionSettings {
         let fixed_point_run = crate::fixed_run::assumed_magnitude(file)?.map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
         let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: self.mode == "realtime" || self.matcher.mode == crate::matching::Mode::Realtime, ..self.plan_options("classical") };
         plan_options.values_in_device_format = true;
+        plan_options.model_dtype = self.compute_format;
         plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
         plan_options.fixed_point_modules = file.kind == "heat";
         plan_options.weighted_mean = file.kind == "heat" || file.kind == "advection_upwind";
@@ -861,6 +880,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
     settings.refuse_unimplemented(realtime)?;
     if settings.tolerance.is_some() && (!realtime || !matches!(input, Input::Problem { .. })) {
         return Err(SplitError::bad_input("--set tolerance", "it is the realtime mode's criterion for the difference from one device, for a problem file"));
+    }
+    if settings.compute_format.is_some() && !matches!(input, Input::Problem { .. }) {
+        return Err(SplitError::bad_input("--set compute_format", "it is for a problem file, which computes in its devices' formats; this input has a format of its own"));
     }
     if settings.solve_text().is_some() && !matches!(input, Input::Problem { file, .. } if file.kind == "poisson") {
         return Err(SplitError::bad_input("--set", "solve_tolerance and solve_max_exchanges are for a problem solved by iteration (poisson)"));
@@ -2225,12 +2247,12 @@ impl<'a> Ways<'a> {
     }
 }
 
-/// The fixed-point format of every unit's device (`None`: floating point); a problem has no data type of its own,
-/// so the device's counts.
+/// The fixed-point format of every unit's device (`None`: floating point). The plan's part says whether the device
+/// computes in its own format here: with `compute_format` it does not.
 fn unit_formats(plan: &PartitionPlan, units: usize, fixed: &[(String, Q)]) -> Vec<Option<Q>> {
     let mut formats = vec![None; units];
     for part in &plan.parts {
-        if let Some((_, q)) = fixed.iter().find(|(id, _)| *id == part.device) {
+        if let Some((_, q)) = fixed.iter().find(|(id, _)| *id == part.device && part.target.1.starts_with('q')) {
             for unit in part.units.iter().flat_map(|&(a, b)| a..=b) {
                 formats[unit as usize] = Some(*q);
             }

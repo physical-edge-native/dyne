@@ -697,3 +697,69 @@ fn an_interface_with_one_side_in_64_bits_keeps_8_bytes_per_value() {
     assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `--set compute_format=f32`: devices of every format take part in one exact split, and its bits are those of one
+/// device in `f32`. Without it one format's devices are used, and the plan names the setting.
+#[test]
+fn every_device_can_compute_in_32_bits_whatever_its_own_format() {
+    let own = [("a", "f64"), ("b", "f32"), ("c", "q15.16")];
+    let map = |list: &[(&str, &str)]| {
+        let ids: Vec<&str> = list.iter().map(|x| x.0).collect();
+        let devices: String = list.iter().map(|(id, f)| format!("  - {{id: {id}, class: cpu, flops: 1000000, numeric: {f}}}\n")).collect();
+        format!("version: 1\nnetworks:\n  - {{id: lan, kind: wired, latency_s: 0.0001, devices: [{}]}}\ndevices:\n{devices}", ids.join(", "))
+    };
+    for kind in ["heat", "wave", "vibration", "lbm", "poisson", "advection_upwind"] {
+        let dir = scratch(&format!("all-32-{kind}"));
+        // one device in f32, on the same problem
+        let alone = split(&dir, kind, &map(&[("b", "f32")]), &["--allow-no-fallback"]);
+        let alone = dyne_split::commands::run(&alone, &Default::default()).unwrap();
+        for mode in ["exact", "realtime"] {
+            let dir = scratch(&format!("all-32-{kind}-{mode}"));
+            let mut more = vec!["--mode", mode, "--set", "compute_format=f32"];
+            if kind == "poisson" {
+                more.extend(["--set", "solve_tolerance=1e-4"]);
+            }
+            if kind == "poisson" && mode == "realtime" {
+                // (both solves end at that residual, so they agree no better)
+                more.extend(["--set", "tolerance=1e-2"]);
+            }
+            let out = split(&dir, kind, &map(&own), &more);
+            runs(&["verify", s(&out)]);
+            let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+            assert_eq!(plan.parts.iter().map(|p| (p.device.as_str(), p.target.1.as_str())).collect::<Vec<_>>(), [("a", "f32"), ("b", "f32"), ("c", "f32")], "{kind} {mode}");
+            assert!(plan.guarantees.fixed_point.is_none() && plan.analysis.notes.iter().any(|n| n.contains("compute_format")), "{kind} {mode}");
+            let ran = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap();
+            assert_eq!(ran.equal_to_single, Some(true), "{kind} {mode}: {}", ran.text);
+            // (a solve over parts has a global component, which one device has not; it is compared by the run itself)
+            if mode == "exact" && kind != "poisson" {
+                assert_eq!(ran.values_sha256, alone.values_sha256, "{kind}");
+            }
+            // self-healing: a device is lost on the way, and the bits stay
+            if mode == "exact" && ["heat", "lbm"].contains(&kind) {
+                let runtime = dir.join("runtime.yaml");
+                std::fs::write(&runtime, "version: 1\nevents:\n  - {step: 9, stop_device: c}\n").unwrap();
+                let healed = runs(&["run", s(&out), "--runtime", s(&runtime), "--verify-single"]);
+                assert!(healed.contains("equal to one device bit for bit: yes") && healed.contains(&ran.values_sha256), "{kind}: {healed}");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // without the setting one group of formats is used, and the reason says how to use them all
+        let out = split(&scratch(&format!("all-32-{kind}-own")), kind, &map(&own[..2]), &[]);
+        let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+        assert!(plan.matches("\"numeric\":").count() == 1 && plan.contains("compute_format=f32"), "{kind}: {plan}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // for problems only, and f32 only
+    let dir = scratch("all-32-refused");
+    let (model, devices) = (dir.join("problem.toml"), dir.join("device.yaml"));
+    std::fs::write(&model, problem("heat")).unwrap();
+    std::fs::write(&devices, map(&own)).unwrap();
+    let mut args = vec!["partition", s(&model), "--devices", s(&devices), "-o", "never", "--set", "compute_format=f16"];
+    assert!(text(&dyne(&args).stderr).contains("compute_format"));
+    let body = dir.join("body.xml");
+    std::fs::write(&body, "<mujoco><worldbody><body name=\"a\"><joint name=\"j\"/><geom size=\"1\"/><body name=\"b\"><joint name=\"k\"/><geom size=\"1\"/></body></body></worldbody></mujoco>").unwrap();
+    (args[1], args[7]) = (s(&body), "compute_format=f32");
+    let o = dyne(&args);
+    assert!(!o.status.success() && text(&o.stderr).contains("compute_format"), "{}", text(&o.stderr));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
