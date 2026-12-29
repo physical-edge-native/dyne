@@ -1238,43 +1238,81 @@ fn run_onnx_inputs(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream,
 /// What `dyne partition` and `dyne run` read back from an output directory.
 struct Output {
     plan: PartitionPlan,
-    graph: CouplingGraph,
+    graph: GraphOf,
     demand: Demand,
     /// The graph's couplings are blocks of an ONNX model too large to write out one by one: `demand` has no
     /// edges, and the plan is checked on the blocks ([`crate::dense_stream::verify_plan`]).
     blocks_only: bool,
 }
 
+/// The coupling graph of an output directory: read from `graph.dcg`, or made from the model beside it and found to be
+/// what the file holds.
+enum GraphOf {
+    Read(CouplingGraph),
+    Made(std::sync::Arc<crate::opcoupling::OpCoupling>),
+}
+
+impl std::ops::Deref for GraphOf {
+    type Target = CouplingGraph;
+    fn deref(&self) -> &CouplingGraph {
+        match self {
+            GraphOf::Read(g) => g,
+            GraphOf::Made(c) => &c.graph,
+        }
+    }
+}
+
+/// For a directory with a split of a model of operators for training: the coupling graph of the model with the settings the
+/// directory keeps, if `graph.dcg` holds it byte for byte. A check needs that graph anyway ([`training_traffic_of`]), and
+/// of a large one there is no room for two. `None` otherwise, also where something is wrong: the check then says what.
+fn made_for_training(dir: &Path, plan: &PartitionPlan) -> Option<std::sync::Arc<crate::opcoupling::OpCoupling>> {
+    if plan.task != "train" || !dir.join(TASK_FILE).exists() || !dir.join("model.shapes").exists() {
+        return None;
+    }
+    let (_, input, _, split) = training_of(dir).ok()?;
+    let Input::Operators { graph, grain, .. } = input else { return None };
+    let training = split.training().ok()?;
+    crate::opgrain::candidates(&graph, grain).ok()?.into_iter().find_map(|grain| {
+        let c = crate::opgrain::Made::default().coupling(&graph, grain, training).ok()?;
+        crate::dcg::file_is(&dir.join("graph.dcg"), &c.graph).then_some(c)
+    })
+}
+
 fn read_output(dir: &Path) -> Result<Output, SplitError> {
     let plan = PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?;
+    if let Some(made) = made_for_training(dir, &plan).filter(|c| c.graph.blocks().is_empty()) {
+        let demand = Demand::from_graph(&made.graph);
+        return Ok(Output { plan, graph: GraphOf::Made(made), demand, blocks_only: false });
+    }
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
     if let (false, Some(onnx)) = (graph.blocks().is_empty(), onnx_of(dir)?) {
         let net = crate::dense_stream::DenseStream::from_onnx_file(&onnx)?;
         if graph.blocks().iter().map(|b| b.edges()).sum::<u128>() > crate::dense_stream::DEFAULT_EDGE_LIMIT as u128 {
             let demand = Demand::from_graph(&graph);
-            return Ok(Output { plan, graph, demand, blocks_only: true });
+            return Ok(Output { plan, graph: GraphOf::Read(graph), demand, blocks_only: true });
         }
         let full = net.to_network()?;
         let demand = Demand::from_graph(&crate::blocks::expand(&graph, &|block, row, col| full.weight(block, row as usize, col as usize))?);
-        return Ok(Output { plan, graph, demand, blocks_only: false });
+        return Ok(Output { plan, graph: GraphOf::Read(graph), demand, blocks_only: false });
     }
     // a network's graph holds blocks; the demand is counted on the single couplings
     let model_path = dir.join("model.dynm");
     let model = if graph.blocks().is_empty() { None } else { std::fs::read(&model_path).ok() };
     let demand = if graph.blocks().is_empty() { Demand::from_graph(&graph) } else { Demand::from_graph(&expanded(&graph, model.as_deref())?) };
-    Ok(Output { plan, graph, demand, blocks_only: false })
+    Ok(Output { plan, graph: GraphOf::Read(graph), demand, blocks_only: false })
 }
 
 /// The graph of an output directory with every coupling written out.
-fn expanded_of(dir: &Path, out: &Output) -> Result<CouplingGraph, SplitError> {
+fn expanded_of<'a>(dir: &Path, out: &'a Output) -> Result<std::borrow::Cow<'a, CouplingGraph>, SplitError> {
+    use std::borrow::Cow;
     if out.graph.blocks().is_empty() {
-        return Ok(out.graph.clone());
+        return Ok(Cow::Borrowed(&out.graph));
     }
     if let Some(onnx) = onnx_of(dir)? {
         let full = crate::dense_stream::DenseStream::from_onnx_file(&onnx)?.to_network()?;
-        return crate::blocks::expand(&out.graph, &|block, row, col| full.weight(block, row as usize, col as usize));
+        return crate::blocks::expand(&out.graph, &|block, row, col| full.weight(block, row as usize, col as usize)).map(Cow::Owned);
     }
-    expanded(&out.graph, std::fs::read(dir.join("model.dynm")).ok().as_deref())
+    expanded(&out.graph, std::fs::read(dir.join("model.dynm")).ok().as_deref()).map(Cow::Owned)
 }
 
 /// What an output directory's plan was made of, for [`verify`].
@@ -1402,13 +1440,13 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
     };
     let devices = DeviceMapInput::from_yaml(&read_text(&dir.join("device.yaml"))?)?;
     let saves = crate::heal_cmd::saves_of(dir, &out.plan)?;
-    let traffic = if out.plan.task == "train" && dir.join(TASK_FILE).exists() { Some(training_traffic_of(dir, &out.plan.input.graph_sha256)?) } else { None };
+    let traffic = if out.plan.task == "train" && dir.join(TASK_FILE).exists() { Some(training_traffic_of(dir, out)?) } else { None };
     let from_files = match &source {
         crate::verify_rules::Source::Rebuilt => Some(crate::sn::expected::expected_plan(dir, &out.plan)?),
         crate::verify_rules::Source::Problem { replaced: true, .. } => Some(crate::sn::replace::claims_from_files(dir, &out.plan)?),
         _ => None,
     };
-    let given = crate::verify_rules::Given { graph: expanded_graph.as_ref(), resource: &resource, settings: settings.as_deref(), received_in_units, source: &source, reconstructs, training: training.as_deref(), devices: &devices, saves: saves.as_ref(), training_traffic: traffic.as_deref(), from_files: from_files.as_ref(), files: &files };
+    let given = crate::verify_rules::Given { graph: expanded_graph.as_deref(), resource: &resource, settings: settings.as_deref(), received_in_units, source: &source, reconstructs, training: training.as_deref(), devices: &devices, saves: saves.as_ref(), training_traffic: traffic.as_deref(), from_files: from_files.as_ref(), files: &files };
     let rules = crate::verify_rules::check(&out.plan, &given)?;
     // (a converted model's parts move as they are: there are no plans for a loss)
     prepared_for_every_loss(dir, &out.plan, &resource, saves.is_some() && !matches!(source, crate::verify_rules::Source::Rebuilt))?;
@@ -1509,7 +1547,18 @@ fn prepared_for_every_loss(dir: &Path, plan: &PartitionPlan, resource: &crate::r
 
 /// For [`verify`] on a directory for training: what a step sends for a given division ([`PartitionPlan::set_training`]).
 #[allow(clippy::type_complexity)]
-fn training_traffic_of(dir: &Path, graph_sha256: &str) -> Result<std::boxed::Box<crate::verify_rules::TrainingTraffic<'static>>, SplitError> {
+fn training_traffic_of(dir: &Path, out: &Output) -> Result<std::boxed::Box<crate::verify_rules::TrainingTraffic<'static>>, SplitError> {
+    // `dyne train` wrote what its steps sent, which for a model of operators is not always what a split can count
+    let of_operators = |c: std::sync::Arc<crate::opcoupling::OpCoupling>| -> std::boxed::Box<crate::verify_rules::TrainingTraffic<'static>> {
+        if dir.join("training.json").exists() {
+            return std::boxed::Box::new(|_: &[usize], _| Ok(None));
+        }
+        std::boxed::Box::new(move |part: &[usize], parts| Ok(Some(crate::train_traffic::both_directions(&c, part, parts))))
+    };
+    if let GraphOf::Made(c) = &out.graph {
+        return Ok(of_operators(c.clone()));
+    }
+    let graph_sha256 = &out.plan.input.graph_sha256;
     let (_, input, _, split) = training_of(dir)?;
     let guarantee = split.train_guarantee.as_deref().and_then(crate::train::TrainGuarantee::from_name).unwrap_or(crate::train::TrainGuarantee::BitExact);
     // graph.dcg is the training graph of the model with the settings in the task's file
@@ -1517,7 +1566,7 @@ fn training_traffic_of(dir: &Path, graph_sha256: &str) -> Result<std::boxed::Box
     match input {
         Input::Network { bytes } => {
             let net = crate::dense::Network::from_mlp(&*load_network(&bytes, "model")?)?;
-            if crate::dcg::sha256_hex(&crate::train::training_graph(&net, Rational::ONE, split.batch, split.optimizer()?)?) != graph_sha256 {
+            if crate::dcg::sha256_hex(&crate::train::training_graph(&net, Rational::ONE, split.batch, split.optimizer()?)?) != *graph_sha256 {
                 return Err(other());
             }
             Ok(std::boxed::Box::new(move |part: &[usize], _| Ok(Some(crate::train::step_traffic(&net, part, split.batch, guarantee)))))
@@ -1527,17 +1576,12 @@ fn training_traffic_of(dir: &Path, graph_sha256: &str) -> Result<std::boxed::Box
             let mut found = None;
             for g in crate::opgrain::candidates(&graph, grain)? {
                 let c = made.coupling(&graph, g, training)?;
-                if crate::dcg::sha256_hex(&c.graph) == graph_sha256 {
+                if crate::dcg::sha256_hex(&c.graph) == *graph_sha256 {
                     found = Some(c);
                     break;
                 }
             }
-            let units = found.ok_or_else(other)?;
-            // `dyne train` wrote what its steps sent, which for a model of operators is not always what a split can count
-            if dir.join("training.json").exists() {
-                return Ok(std::boxed::Box::new(|_: &[usize], _| Ok(None)));
-            }
-            Ok(std::boxed::Box::new(move |part: &[usize], parts| Ok(Some(crate::train_traffic::both_directions(&units, part, parts)))))
+            Ok(of_operators(found.ok_or_else(other)?))
         }
         _ => Ok(std::boxed::Box::new(|_: &[usize], _| Ok(None))),
     }
@@ -1913,21 +1957,32 @@ fn run_training(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitEr
         return Err(SplitError::mode_unsupported("task train", "--outputs is for inference; a training step gives losses and parameters (--stats)"));
     }
     let (plan, input, devices, split) = training_of(dir)?;
-    let steps = TrainSettings { steps: settings.steps.unwrap_or(1), rate: settings.rate, input_seed: settings.input_seed, target_seed: settings.target_seed, verify_single: settings.verify_single, inputs: settings.inputs.clone(), input_ranges: settings.input_ranges.clone() };
-    let report = train(&input, &devices, &split, &steps)?;
     // the hashes of the graph, the devices and the settings determine a plan; its interfaces are not compared,
     // because `dyne train` writes on them what a step sent
     // (where a part's state is saved is not the split's: a plan prepared for the loss of a device names it)
     let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| x.without_saves()).collect::<Vec<_>>();
-    if split_only(&report.partitioned.plan) != split_only(&plan) || report.partitioned.plan.input != plan.input {
-        return Err(SplitError::plan_invalid("REQ-DET-1", "plan.json", format!("splitting the directory's model again with the options of {TASK_FILE} does not give it")));
-    }
+    let is_the_plan = |made: &PartitionPlan| {
+        if split_only(made) != split_only(&plan) || made.input != plan.input {
+            return Err(SplitError::plan_invalid("REQ-DET-1", "plan.json", format!("splitting the directory's model again with the options of {TASK_FILE} does not give it")));
+        }
+        Ok(())
+    };
+    let steps = TrainSettings { steps: settings.steps.unwrap_or(1), rate: settings.rate, input_seed: settings.input_seed, target_seed: settings.target_seed, verify_single: settings.verify_single, inputs: settings.inputs.clone(), input_ranges: settings.input_ranges.clone() };
+    let (report, made, step_rate) = if let Input::Operators { .. } = input {
+        // (the split is compared before the steps, and of it only what they need stays in memory)
+        crate::operator_train::train_as_planned(input, &devices, &split, &steps, is_the_plan)?
+    } else {
+        let report = train(&input, &devices, &split, &steps)?;
+        is_the_plan(&report.partitioned.plan)?;
+        let rate = crate::traffic::step_rate(&report.partitioned.demand);
+        (report.steps(), report.partitioned.plan, rate)
+    };
     let mut text = report.text.clone();
     text += &format!("{} parts ran {} steps; sha256 of the final values {}\n", plan.parts.len(), steps.steps, report.parameters_sha256);
     if let Some(v) = report.verified {
         text += &if split.train_guarantee.as_deref() == Some("deterministic") { format!("the same bits when the split run is repeated: {}\n", yes(v)) } else { format!("equal to one device bit for bit: {}\n", yes(v)) };
     }
-    let traffic = Some(crate::traffic::training_traffic(&report.partitioned.plan, crate::traffic::step_rate(&report.partitioned.demand))?);
+    let traffic = Some(crate::traffic::training_traffic(&made, step_rate)?);
     Ok(RunReport { values_sha256: report.parameters_sha256.clone(), steps: steps.steps, equal_to_single: report.verified, text, traffic, training: Some(report.to_json(&split)), ..RunReport::default() })
 }
 
@@ -2539,7 +2594,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
         return run_operators(plan, g, units.as_ref(), path, settings);
     }
     let network = if let Model::Network(bytes) = model { Some(bytes.as_slice()) } else { None };
-    let out = Output { plan: plan.clone(), graph: graph.clone(), demand: Demand::from_graph(&expanded(graph, network)?), blocks_only: false };
+    let out = Output { plan: plan.clone(), graph: GraphOf::Read(graph.clone()), demand: Demand::from_graph(&expanded(graph, network)?), blocks_only: false };
     match plan.mode.as_str() {
         "exact" => {}
         "realtime" => return run_realtime(plan, &out, model, resource_yaml, settings),
@@ -2978,12 +3033,34 @@ pub struct TrainReport {
     pub text: String,
 }
 
+/// What training steps gave, without the split they ran on: the fields of [`TrainReport`].
+#[derive(Clone, Debug)]
+pub(crate) struct TrainSteps {
+    pub losses: Vec<f64>,
+    pub parameters_sha256: String,
+    pub verified: Option<bool>,
+    pub difference: Option<crate::train::Difference>,
+    pub largest_difference: Option<crate::train::Difference>,
+    pub text: String,
+}
+
 impl TrainReport {
+    pub(crate) fn steps(&self) -> TrainSteps {
+        TrainSteps { losses: self.losses.clone(), parameters_sha256: self.parameters_sha256.clone(), verified: self.verified, difference: self.difference, largest_difference: self.largest_difference, text: self.text.clone() }
+    }
+
     /// The run as one line of JSON (`training.json` in the output directory): `batch`, `difference` (from one
     /// device after the last step: `loss_relative` and `parameters_relative_l2`, or null when it was not measured),
     /// `guarantee`, `largest_difference` (the same over all steps), `losses`, `optimizer`,
     /// `parameters_sha256`, `steps`, `verified` (true, false or null), keys in alphabetical order.
     pub fn to_json(&self, settings: &PartitionSettings) -> String {
+        self.steps().to_json(settings)
+    }
+}
+
+impl TrainSteps {
+    /// See [`TrainReport::to_json`].
+    pub(crate) fn to_json(&self, settings: &PartitionSettings) -> String {
         let number = |x: f64| if x.is_finite() { format!("{x:?}") } else { "null".to_string() };
         let of = |d: &Option<crate::train::Difference>| d.as_ref().map_or("null".to_string(), |d| format!("{{\"loss_relative\":{},\"parameters_relative_l2\":{}}}", number(d.loss_relative), number(d.parameters_relative_l2)));
         let (difference, largest) = (of(&self.difference), of(&self.largest_difference));

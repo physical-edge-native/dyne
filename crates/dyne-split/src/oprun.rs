@@ -411,8 +411,8 @@ struct Split<'g> {
     /// per value given or computed: for each element, one bit per device that holds a copy without owning it (bit
     /// `element * nd + device`; empty until there is a copy)
     held: Vec<Vec<u64>>,
-    /// in a training step, `owner` and `held` of the values of which there are neither numbers nor error terms at the moment:
-    /// as runs, since neighbours mostly belong to one device ([`Split::pack`])
+    /// `owner` and `held` of the values that the node being computed has nothing to do with: as runs, since neighbours
+    /// mostly belong to one device ([`Split::pack`], [`State::attend`]). The two are here or there, not in both places
     packed: Vec<(RunList<u32>, RunList<u64>)>,
     /// per stored value: the elements every device has read
     marks: Vec<Marks>,
@@ -501,16 +501,24 @@ impl Split<'_> {
     }
 
     /// Keeps who has value `v` in little memory until [`Split::unpack`].
+    /// (A list that would not be shorter as runs stays as it is: a run takes 16 bytes.)
     fn pack(&mut self, v: usize) {
-        if !self.owner[v].is_empty() {
-            self.packed[v] = (std::mem::take(&mut self.owner[v]).into_iter().collect(), std::mem::take(&mut self.held[v]).into_iter().collect());
+        let (owner, held) = (&mut self.owner[v], &mut self.held[v]);
+        if let Some(runs) = RunList::of_slice(owner, owner.len() / 8).filter(|r| !r.is_empty()) {
+            (self.packed[v].0, *owner) = (runs, Vec::new());
+        }
+        if let Some(runs) = RunList::of_slice(held, held.len() / 4).filter(|r| !r.is_empty()) {
+            (self.packed[v].1, *held) = (runs, Vec::new());
         }
     }
 
     fn unpack(&mut self, v: usize) {
-        if !self.packed[v].0.is_empty() {
-            let (owner, held) = std::mem::take(&mut self.packed[v]);
-            (self.owner[v], self.held[v]) = (owner.iter().copied().collect(), held.iter().copied().collect());
+        let (owner, held) = std::mem::take(&mut self.packed[v]);
+        if !owner.is_empty() {
+            self.owner[v] = owner.to_vec();
+        }
+        if !held.is_empty() {
+            self.held[v] = held.to_vec();
         }
     }
 
@@ -537,6 +545,7 @@ impl Split<'_> {
                 out[o as usize] += self.bytes[v];
             }
         }
+        self.packed[v].0.runs().filter(|r| *r.0 != FREE).for_each(|(&o, n)| out[o as usize] += n as u64 * self.bytes[v]);
         if self.marks[v].len > 0 {
             for (d, bytes) in out.iter_mut().enumerate() {
                 *bytes += self.marks[v].count(d) * self.bytes[v];
@@ -547,10 +556,10 @@ impl Split<'_> {
 
     /// Adds to `out` the bytes of the elements of `v` that every device holds without owning them.
     fn count_copies(&self, v: usize, out: &mut [u64]) {
-        self.count_marks(self.held[v].iter().copied(), v, out);
+        self.count_marks(self.held[v].iter().chain(self.packed[v].1.iter()).copied(), v, out);
     }
 
-    /// [`Split::count_copies`] with the marks given (as [`Split::held`] has them).
+    /// [`Split::count_copies`] with the marks written out (as [`Split::held`] has them).
     fn count_marks(&self, marks: impl Iterator<Item = u64>, v: usize, out: &mut [u64]) {
         for (w, word) in marks.enumerate() {
             let mut bits = word;
@@ -568,7 +577,7 @@ impl Split<'_> {
         let mut kept = std::mem::take(&mut self.kept);
         self.count(v, &mut kept);
         self.kept = kept;
-        (self.owner[v], self.held[v]) = (Vec::new(), Vec::new());
+        (self.owner[v], self.held[v], self.packed[v]) = (Vec::new(), Vec::new(), Default::default());
     }
 
     #[inline]
@@ -632,6 +641,8 @@ struct State<'g> {
     /// elements of others and not sent yet. `None`: every term is sent and added by itself, in the order of one device
     given: Option<Vec<BTreeMap<u32, Given>>>,
     split: Option<Split<'g>>,
+    /// The values whose tables in `split` are written out ([`State::attend`]).
+    near: BTreeSet<usize>,
     /// a training step
     train: bool,
     /// in a training step, per position ([`crate::optrain::Schedule`]): the values given back after it, and whether each is
@@ -1407,8 +1418,9 @@ impl<'g> State<'g> {
             s.weigh(g.inputs.iter().copied());
         }
         for k in 0..g.nodes.len() {
+            self.attend(self.of_node(k));
             self.compute(k, true)?;
-            self.weigh(k);
+            self.weigh();
             self.give_back(&done[k]);
         }
         Ok(())
@@ -1465,20 +1477,46 @@ impl<'g> State<'g> {
         self.close_stored(k)
     }
 
-    /// What the devices hold after node `k` ([`Split::weigh`]).
-    fn weigh(&mut self, k: usize) {
+    /// The values that are given or computed and that `values` are or show.
+    fn computed(&self, values: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
         let g = self.g;
-        let Some(s) = self.split.as_mut() else { return };
-        let mut values: std::collections::BTreeSet<usize> = [g.nodes[k].out].into();
-        for v in g.nodes[k].op.operands() {
+        let mut out = BTreeSet::new();
+        for v in values {
             match &g.values[v].kind {
-                Kind::View(map) => values.extend(map.roots()),
+                Kind::View(map) => out.extend(map.roots()),
                 _ => {
-                    values.insert(v);
+                    out.insert(v);
                 }
             }
         }
-        s.weigh(values.into_iter().filter(|&v| !matches!(g.values[v].kind, Kind::Const { .. })));
+        out.retain(|&v| !matches!(g.values[v].kind, Kind::Const { .. }));
+        out
+    }
+
+    /// Before something that reads or computes elements of `values` only: who has them is written out, and packed for the
+    /// values before ([`Split::pack`]). Written out for all values these tables would take more than the numbers.
+    fn attend(&mut self, values: impl IntoIterator<Item = usize>) {
+        if self.split.is_none() {
+            return;
+        }
+        let values = self.computed(values);
+        let before = std::mem::replace(&mut self.near, values);
+        let Some(s) = self.split.as_mut() else { return };
+        before.difference(&self.near).for_each(|&v| s.pack(v));
+        self.near.iter().for_each(|&v| s.unpack(v));
+    }
+
+    /// The result and the operands of node `k`.
+    fn of_node(&self, k: usize) -> Vec<usize> {
+        let node = &self.g.nodes[k];
+        node.op.operands().into_iter().chain([node.out]).collect()
+    }
+
+    /// What the devices hold after a node ([`Split::weigh`]), which had to do with the values `near` only.
+    fn weigh(&mut self) {
+        if let Some(s) = self.split.as_mut() {
+            s.weigh(self.near.iter().copied());
+        }
     }
 
     /// Gives back the numbers last used at position `at` of a training step. (Who has them stays known: their error terms
@@ -2233,7 +2271,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
         }
         tasks = step.tasks;
     }
-    Ok(State { g, f, val, stored, grad, given: None, split, train, release, tasks, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, release, tasks, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -2250,7 +2288,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -2293,10 +2331,6 @@ fn memory(g: &OpGraph, s: &Split<'_>) -> Vec<u64> {
     let mut out = s.kept.clone();
     for v in 0..g.values.len() {
         s.count(v, &mut out);
-        // (or packed: a value is one or the other)
-        let (owner, held) = &s.packed[v];
-        owner.runs().filter(|r| *r.0 != FREE).for_each(|(&o, n)| out[o as usize] += n as u64 * s.bytes[v]);
-        s.count_marks(held.iter().copied(), v, &mut out);
     }
     out
 }
@@ -2389,10 +2423,13 @@ fn run_backward(st: &mut State<'_>, targets: &[Tensor], rate: f64) -> SplitResul
     }
     let mut loss = None;
     for (at, task) in std::mem::take(&mut st.tasks).into_iter().enumerate() {
+        let (crate::optrain::Task::Forward(k) | crate::optrain::Task::Again(k) | crate::optrain::Task::Backward(k)) = task;
+        let of_loss = if loss.is_none() && matches!(task, crate::optrain::Task::Backward(_)) { &g.outputs[..] } else { &[] };
+        st.attend(st.of_node(k).into_iter().chain(of_loss.iter().copied()));
         match task {
             crate::optrain::Task::Forward(k) | crate::optrain::Task::Again(k) => {
                 st.compute(k, matches!(task, crate::optrain::Task::Forward(_)))?;
-                st.weigh(k);
+                st.weigh();
             }
             crate::optrain::Task::Backward(k) => {
                 loss.get_or_insert_with(|| start_backward(st, targets, count));
@@ -2739,7 +2776,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 

@@ -50,6 +50,34 @@ impl<T: PartialEq> RunList<T> {
         }
     }
 
+    /// The list of these entries, if they are at most `most` runs.
+    pub(crate) fn of_slice(entries: &[T], most: usize) -> Option<RunList<T>>
+    where
+        T: Copy,
+    {
+        let mut runs: Vec<(T, usize)> = Vec::new();
+        let mut end = 0;
+        for run in entries.chunk_by(|a, b| a == b) {
+            if runs.len() == most {
+                return None;
+            }
+            end += run.len();
+            runs.push((run[0], end));
+        }
+        runs.shrink_to_fit();
+        Some(RunList { runs })
+    }
+
+    /// Every entry in order, written out.
+    pub(crate) fn to_vec(&self) -> Vec<T>
+    where
+        T: Copy,
+    {
+        let mut out = Vec::with_capacity(self.len());
+        self.runs().for_each(|(&x, n)| out.resize(out.len() + n, x));
+        out
+    }
+
     /// The list with every entry replaced; equal neighbours become one run.
     pub fn map<U: PartialEq>(&self, f: impl Fn(&T) -> U) -> RunList<U> {
         let mut out = RunList::new();
@@ -256,7 +284,10 @@ mod tests {
             assert_eq!(r.iter().copied().collect::<Vec<_>>(), *v);
             assert_eq!(alloc::format!("{r:?}"), alloc::format!("{v:?}"));
             assert!((0..v.len()).all(|i| r[i] == v[i]) && r.get(v.len()).is_none());
-            assert_eq!(r.runs().count(), v.chunk_by(|a, b| a == b).count());
+            let runs = v.chunk_by(|a, b| a == b).count();
+            assert_eq!(r.runs().count(), runs);
+            assert_eq!((r.to_vec(), RunList::of_slice(v, runs)), (v.clone(), Some(r.clone())));
+            assert!(runs == 0 || RunList::of_slice(v, runs - 1).is_none());
             for a in 0..=v.len() {
                 for b in a..=v.len() {
                     let part: Vec<u64> = r.runs_in(a..b).flat_map(|(&x, n)| vec![x; n]).collect();
