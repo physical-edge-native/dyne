@@ -168,20 +168,12 @@ fn in_the_format(plan: &PartitionPlan, what: &str, arithmetic: Arithmetic) -> Re
     crate::formats::check(plan, what, arithmetic.name(), &|n| n.name() == arithmetic.name())
 }
 
-/// A shape from a voxel file leaves grid points without a unit, which the steppers do not handle.
-fn no_voxels(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
-    if file.voxel.is_some() {
-        return Err(SplitError::mode_unsupported("self-healing run", "a problem with a voxel file cannot yet be run under self-healing"));
-    }
-    Ok(())
-}
-
 /// Whether the problem's built-in solver has a run that goes on from a saved step.
 pub(crate) fn builtin_goes_on(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
     if !["heat", "wave", "vibration", "lbm"].contains(&file.kind.as_str()) {
         return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" has no run that goes on from a saved step; heat, wave, vibration and lbm have", file.kind)));
     }
-    no_voxels(file)
+    Ok(())
 }
 
 /// A problem solved by iteration (`poisson`) as a [`Stepper`]: a step is one round, the correction of the global
@@ -247,7 +239,9 @@ pub struct AdvectionStepper {
 impl AdvectionStepper {
     /// From a problem file, with its initial values (the file's, which must have been loaded, or the pattern's).
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<AdvectionStepper, SplitError> {
-        no_voxels(file)?;
+        if file.voxel.is_some() {
+            return Err(SplitError::mode_unsupported("self-healing run", "the transport by a flow has no run around the solid cells of a voxel file"));
+        }
         let initial = file.initial_state().map_err(SplitError::from)?;
         Ok(AdvectionStepper { instance: file.instance.clone(), schedule: file.velocity_schedule.clone(), initial, arithmetic: Arithmetic::F64 })
     }
@@ -310,13 +304,11 @@ pub struct BuiltinStepper {
 }
 
 impl BuiltinStepper {
-
     /// From a problem file: its solver, its values and its initial pattern.
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
         builtin_goes_on(file)?;
-        let given = file.initial_state().map_err(SplitError::from)?;
-        // the same initial values as `dyne run`: for lbm the values given are a small change of the density 1
-        let initial = if file.kind == "lbm" { given.iter().map(|x| 1.0 + 0.01 * x).collect() } else { given };
+        // the same initial values as `dyne run`, one per unit: a solid cell of a voxel file is none
+        let initial = file.start().map_err(SplitError::from)?;
         Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial, arithmetic: Arithmetic::F64 })
     }
 

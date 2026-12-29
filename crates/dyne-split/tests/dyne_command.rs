@@ -1010,16 +1010,15 @@ fn a_shape_with_walls_goes_with_the_problem_and_runs() {
             }
         }
     }
-    // a solver without a run around walls, and self-healing, say it
+    // a solver without a run around walls says it, also under self-healing (tests/heal_walls.rs has those with one)
     std::fs::write(dir.join("room.vox"), &flat).unwrap();
     problem("advection_upwind", "[12, 9]", "u_x = 1\nu_y = 0.5", &flat, "room.vox");
     ok(&["partition", s(&toml), "--devices", s(&devices), "-o", s(&out)]);
     assert!(fails(&["run", s(&out)], "E_MODE_UNSUPPORTED").contains("solid cells"));
-    problem("heat", "[12, 9]", "alpha = 0.3", &flat, "room.vox");
     std::fs::write(dir.join("runtime.yaml"), "events:\n  - {step: 3, stop_device: b}\n").unwrap();
     let said = ok(&["partition", s(&toml), "--devices", s(&devices), "--fallback-plans", "always", "-o", s(&out)]);
-    assert!(said.contains("note: `dyne run --runtime` cannot go on"), "{said}");
-    assert!(fails(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml"))], "E_MODE_UNSUPPORTED").contains("voxel file"));
+    assert!(!said.contains("note: `dyne run --runtime` cannot go on"), "{said}");
+    assert!(fails(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml"))], "E_MODE_UNSUPPORTED").contains("solid cells"));
     // named by its whole path the file stays where it is; a path upwards is refused
     problem("heat", "[12, 9]", "alpha = 0.3", &flat, &s(&dir.join("room.vox")).replace('\\', "/"));
     let _ = std::fs::remove_dir_all(&out);

@@ -167,6 +167,7 @@ impl ProblemFile {
     /// The values the built-in solver of the problem starts from, one per unit: those of [`ProblemFile::initial_state`]
     /// where the shape leaves a unit (a solid cell has none), as densities `1 + 0.01 x` for `lbm`.
     pub fn start(&self) -> Result<Vec<f64>, GraphError> {
+        self.shape_is_loaded()?;
         let solid = self.instance.solid.as_deref();
         let open = self.initial_state()?.into_iter().enumerate().filter(|(p, _)| !solid.is_some_and(|s| s[*p])).map(|(_, x)| x);
         Ok(if self.kind == "lbm" { open.map(|x| 1.0 + 0.01 * x).collect() } else { open.collect() })
@@ -256,10 +257,15 @@ impl ProblemFile {
 
     /// The problem's coupling graph: [`instantiate`] of the template and the instance.
     pub fn graph(&self) -> Result<Instantiated, GraphError> {
+        self.shape_is_loaded()?;
+        instantiate(&self.template(), &self.instance)
+    }
+
+    fn shape_is_loaded(&self) -> Result<(), GraphError> {
         if self.voxel.is_some() && self.instance.voxel_sha256.is_none() {
             return Err(GraphError::new("[geometry]", "the voxel file is named but was not loaded: read the problem with read_file, or give its bytes to apply_voxels"));
         }
-        instantiate(&self.template(), &self.instance)
+        Ok(())
     }
 }
 

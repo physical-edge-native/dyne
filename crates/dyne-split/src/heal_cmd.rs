@@ -888,6 +888,54 @@ const ENDED_BEFORE: &str = "the run ended before the loss of device ";
 /// The first line of a record's model when its devices computed the problem in `f32`.
 const PROBLEM_F32: &str = "problem f32";
 
+/// The word before a voxel file's cells in the first line of a record's model.
+const WALLS: &str = " walls ";
+
+/// The model of a problem as a record holds it: a line that names the format and, with a voxel file, its cells
+/// ([`cells_text`]), so that a replay needs no other file; then the problem file's text.
+fn problem_model(file: &crate::problem_file::ProblemFile, text: &str, arithmetic: Arithmetic) -> String {
+    let tag = if arithmetic == Arithmetic::F32 { PROBLEM_F32 } else { "problem" };
+    let walls = file.voxel_bytes.as_ref().map_or(String::new(), |b| std::format!("{WALLS}{}", cells_text(b)));
+    std::format!("{tag}{walls}\n{text}")
+}
+
+/// The problem and the format of a record's model; `None` when it is no problem.
+fn problem_of(model: &str) -> Result<Option<(crate::problem_file::ProblemFile, Arithmetic)>, SplitError> {
+    let Some((first, text)) = model.split_once('\n') else { return Ok(None) };
+    let (tag, walls) = first.split_once(WALLS).map_or((first, None), |(tag, cells)| (tag, Some(cells)));
+    let arithmetic = match tag {
+        "problem" => Arithmetic::F64,
+        PROBLEM_F32 => Arithmetic::F32,
+        _ => return Ok(None),
+    };
+    let mut file = crate::problem_file::parse(text).map_err(SplitError::from)?;
+    if let Some(cells) = walls {
+        let points = file.instance.grid.iter().map(|&n| n as usize).product();
+        let bytes = cells_from(cells, points).ok_or_else(|| bad("record", "the cells of the voxel file are not one byte per grid point, as runs COUNTxBYTE"))?;
+        file.apply_voxels(&bytes).map_err(SplitError::from)?;
+    }
+    Ok(Some((file, arithmetic)))
+}
+
+/// The bytes of a voxel file as runs of equal ones: `COUNTxBYTE`, separated by commas.
+fn cells_text(bytes: &[u8]) -> String {
+    bytes.chunk_by(|a, b| a == b).map(|run| std::format!("{}x{}", run.len(), run[0])).collect::<Vec<_>>().join(",")
+}
+
+/// The bytes [`cells_text`] wrote, if there are `points` of them.
+fn cells_from(text: &str, points: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for run in text.split(',') {
+        let (count, byte) = run.split_once('x')?;
+        let (count, byte) = (count.parse::<usize>().ok()?, byte.parse::<u8>().ok()?);
+        if count > points - out.len() {
+            return None;
+        }
+        out.resize(out.len() + count, byte);
+    }
+    (out.len() == points).then_some(out)
+}
+
 /// The stepper of a problem file: a built-in solver, or the transport by a flow.
 /// `arithmetic` is the format of the devices.
 fn problem_stepper(file: &crate::problem_file::ProblemFile, arithmetic: Arithmetic) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
@@ -906,7 +954,7 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
     let problem = dir.join("problem.toml");
     if problem.exists() {
         let text = read(&problem)?;
-        // read_file also loads the file of initial values the problem names
+        // read_file also loads the files of initial values and of the shape that the problem names
         let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
         let plan = PartitionPlan::from_json(&read(&dir.join("plan.json"))?)?;
         let arithmetic = match file.kind.as_str() {
@@ -915,7 +963,8 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
         };
         let stepper = problem_stepper(&file, arithmetic)?;
         let steps = file.steps;
-        return Ok((Input::Problem { file, text: text.clone() }, stepper, std::format!("{}\n{text}", if arithmetic == Arithmetic::F32 { PROBLEM_F32 } else { "problem" }), Some(steps)));
+        let model = problem_model(&file, &text, arithmetic);
+        return Ok((Input::Problem { file, text }, stepper, model, Some(steps)));
     }
     // what has a computation of its own is not a graph given directly, whose units only count their steps
     let other = [
@@ -1758,14 +1807,13 @@ fn record_of(path: &Path) -> Result<Record, SplitError> {
 }
 
 fn stepper_of(record: &Record) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
+    if let Some((mut file, arithmetic)) = problem_of(&record.model)? {
+        // the record holds the state the run started from, so the replay does not need the file of initial
+        // values, only the model
+        file.initial_file = None;
+        return problem_stepper(&file, arithmetic);
+    }
     match record.model.split_once('\n') {
-        Some((tag @ ("problem" | PROBLEM_F32), text)) => {
-            let mut file = crate::problem_file::parse(text).map_err(SplitError::from)?;
-            // the record holds the state the run started from, so the replay does not need the file of initial
-            // values, only the model
-            file.initial_file = None;
-            problem_stepper(&file, if tag == PROBLEM_F32 { Arithmetic::F32 } else { Arithmetic::F64 })
-        }
         Some(("counting", list)) => {
             let interval: Option<Vec<u64>> = list.trim().split(',').map(|x| x.parse().ok()).collect();
             Ok(std::boxed::Box::new(CountingStepper { interval: interval.ok_or_else(|| bad("record", "the model's intervals are whole numbers"))? }))

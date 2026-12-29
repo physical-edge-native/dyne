@@ -88,7 +88,9 @@ Choices marked *provisional* wait for the maintainer.
 - In the realtime mode the built-in solvers (heat, wave, vibration, lattice Boltzmann) use the last value that has
   arrived, with the latency of each way; a carried quantity (`advection_upwind`) and the stand-in update of a graph
   still take every message as in time.
-- A problem with a voxel file does not run under self-healing.
+- A problem with a voxel file runs under self-healing with heat, wave, vibration and the lattice Boltzmann method. The
+  record holds the cells of the file, so that a replay needs no other file. The transport by a flow and `poisson` refuse
+  solid cells.
 - One loss at a time is prepared for. After a second loss a plan is made at that moment, which only a coupling graph
   given directly can do with units left waiting; otherwise the run stops with `E_NO_FALLBACK`.
 

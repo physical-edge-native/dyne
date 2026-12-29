@@ -116,7 +116,8 @@ impl StepRecord {
 pub struct Record {
     pub units: usize,
     pub width: usize,
-    /// What computes the steps, for a replay from the file alone: `heat` followed by the problem file's text, or
+    /// What computes the steps, for a replay from the file alone: `problem` (`problem f32`), with ` walls ` and the
+    /// cells of a voxel file when there is one, followed by the problem file's text, or
     /// `counting` followed by the units' intervals. Empty if the caller knows.
     pub model: String,
     /// The state before step 0.
