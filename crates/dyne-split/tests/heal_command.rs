@@ -778,6 +778,93 @@ fn a_loss_on_devices_that_compute_in_32_bits() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A device that stops and is up again before anyone noticed has lost its part's state all the same: the loss is noticed
+/// then, and the run goes on, whether it waits for its devices, goes on without them, or runs in real time.
+#[test]
+fn a_device_that_is_back_before_its_loss_was_noticed() {
+    let dir = scratch("quick");
+    std::fs::write(dir.join("device.yaml"), "networks:\n  - {id: cable, kind: wired, devices: [a, b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n  - {id: c, class: cpu}\n").unwrap();
+    // (a loss is noticed after 0.3 s)
+    std::fs::write(dir.join("quick.yaml"), "events:\n  - {at_s: 0.12, stop_device: b}\n  - {at_s: 0.2, start_device: b}\n").unwrap();
+    let poisson = "[problem]\nkind = \"poisson\"\ngrid = [12, 10]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n";
+    let long = HEAT.replace("steps = 40", "steps = 200");
+    assert_ne!(long, HEAT);
+    let (file, out, stats) = (dir.join("problem.toml"), dir.join("out"), dir.join("stats.json"));
+    for (name, problem, more) in [("heat", long.as_str(), &["--recovery", "rollback", "--checkpoint-interval", "5"][..]), ("solve", poisson, &[]), ("realtime", long.as_str(), &["--mode", "realtime", "--set", "latency_factor=1"])] {
+        std::fs::write(&file, problem).unwrap();
+        ok(&[&["partition", s(&file), "--devices", s(&dir.join("device.yaml")), "-o", s(&out)][..], more].concat());
+        let verify: &[&str] = if name == "heat" { &["--verify-single"] } else { &[] };
+        let ran = ok(&[&["run", s(&out), "--runtime", s(&dir.join("quick.yaml")), "--stats", s(&stats)][..], verify].concat());
+        assert!(name != "heat" || ran.contains("bit for bit: yes"), "{name}: {ran}");
+        assert!(name != "solve" || ran.contains("within the plan's tolerance: yes"), "{name}: {ran}");
+        let stats = read(&stats);
+        assert!(stats.contains("\"cause\":\"device_lost\"") && stats.contains("\"cause\":\"device_returned\"") && !stats.contains("\"until_step\":null"), "{name}: {stats}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The transport and the solve by iteration on devices that compute in 32 bits: under self-healing, with every message
+/// in time, they have the bits of the run without it, whose reference is one such device; and a solve that cannot
+/// succeed is refused, or says why, in this format as well.
+#[test]
+fn the_transport_and_the_solve_in_32_bits() {
+    let dir = scratch("narrow-solve");
+    let map: String = ["a", "b", "c"].iter().map(|d| format!("  - {{id: {d}, class: cpu, numeric: f32}}\n")).collect();
+    std::fs::write(dir.join("device.yaml"), format!("networks:\n  - {{id: cable, kind: wired, devices: [a, b, c]}}\ndevices:\n{map}")).unwrap();
+    std::fs::write(dir.join("calm.yaml"), "version: 1\nclock: mock\n").unwrap();
+    std::fs::write(dir.join("loss.yaml"), "events:\n  - {step: 12, stop_device: b}\n  - {step: 30, start_device: b}\n").unwrap();
+    let (stats, out, file) = (dir.join("stats.json"), dir.join("out"), dir.join("problem.toml"));
+    let list = |path: &Path, key: &str| -> Vec<f64> { read(path).split(&format!("\"{key}\":[")).nth(1).unwrap().split(']').next().unwrap().split(',').map(|x| x.parse().unwrap()).collect() };
+    let split = |more: &[&str]| ok(&[&["partition", s(&file), "--devices", s(&dir.join("device.yaml")), "--recovery", "rollback", "--checkpoint-interval", "5", "-o", s(&out)][..], more].concat());
+    let run = |runtime: &str, more: &[&str]| ok(&[&["run", s(&out), "--runtime", s(&dir.join(runtime)), "--stats", s(&stats)][..], more].concat());
+    let hash = |t: &str| t.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    // a flow that turns round half way, so that the interfaces switch direction too
+    std::fs::write(&file, "[problem]\nkind = \"advection_upwind\"\ngrid = [18, 12]\nspacing = 0.05\ndt = 0.01\nsteps = 40\n\n[flow]\nvelocity = [1.1, 0.3]\nvelocity_schedule = [[20, -1.1, 0.3]]\n").unwrap();
+    split(&[]);
+    let plain = ok(&["run", s(&out), "--verify-single"]);
+    assert!(plain.contains("bit for bit: yes"), "{plain}");
+    for runtime in ["calm.yaml", "loss.yaml"] {
+        let ran = run(runtime, &["--verify-single", "--record", s(&dir.join("rec"))]);
+        assert!(ran.contains("bit for bit: yes") && hash(&ran) == hash(&plain), "{runtime}: {ran}");
+        assert!(list(&stats, "values").iter().all(|&v| f64::from(v as f32) == v), "{runtime}");
+        assert!(ok(&["replay", s(&dir.join("rec"))]).contains("\"first_difference\":null"), "{runtime}");
+    }
+    // the solve: the same values and the same residuals at every check, with the global component
+    let poisson = |spacing: &str, source: &str| format!("[problem]\nkind = \"poisson\"\ngrid = [12, 10]\nspacing = {spacing}\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n{source}");
+    std::fs::write(&file, poisson("0.05", "")).unwrap();
+    split(&[]);
+    let plain = ok(&["run", s(&out)]);
+    // (without a clock or an event it is the plan's own solve, which also lists its residuals)
+    std::fs::write(dir.join("still.yaml"), "version: 1\n").unwrap();
+    assert_eq!(hash(&run("still.yaml", &[])), hash(&plain));
+    let residuals = list(&stats, "residual_norm");
+    assert!(residuals.len() > 12 && residuals.iter().all(|&r| f64::from(r as f32) == r));
+    let calm = run("calm.yaml", &[]);
+    assert!(hash(&calm) == hash(&plain) && calm.contains("within the plan's tolerance: yes"), "{calm}\n{plain}");
+    assert_eq!(list(&stats, "residual_norm"), residuals);
+    // with a loss the rounds are others; the solve still ends within the tolerance
+    let lost = run("loss.yaml", &[]);
+    assert!(lost.contains("within the plan's tolerance: yes") && list(&stats, "values").iter().all(|&v| f64::from(v as f32) == v), "{lost}");
+    // a tolerance that 32 bits cannot reach: the reason is the one of the run without self-healing
+    split(&["--set", "solve_tolerance=1e-12", "--set", "solve_max_exchanges=400"]);
+    let reason = |more: &[&str]| fails(&[&["run", s(&out)][..], more].concat(), "E_MODE_UNSUPPORTED").split("the residual that is left").nth(1).unwrap_or_else(|| panic!("{more:?}: no reason")).split(')').next().unwrap().to_string();
+    let why = reason(&[]);
+    assert!(why.contains("rounding in f32"), "{why}");
+    assert_eq!(reason(&["--runtime", s(&dir.join("calm.yaml"))]), why);
+    assert!(reason(&["--runtime", s(&dir.join("loss.yaml"))]).contains("rounding in f32"));
+    // a source that 64 bits hold and 32 do not
+    let source: Vec<u8> = std::iter::repeat_n(1e-45f64.to_le_bytes(), 120).flatten().collect();
+    std::fs::write(dir.join("source.f64"), &source).unwrap();
+    std::fs::write(&file, poisson("0.05", &format!("\n[initial]\nfile = \"source.f64\"\nsha256 = \"{}\"\n", dyne_split::sha256::sha256_hex(&source)))).unwrap();
+    split(&[]);
+    let refused = |more: &[&str]| fails(&[&["run", s(&out)][..], more].concat(), "E_BAD_INPUT");
+    let plain = refused(&[]);
+    for runtime in ["calm.yaml", "loss.yaml"] {
+        assert_eq!(refused(&["--runtime", s(&dir.join(runtime))]), plain, "{runtime}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The settings of a solve hold for a plan of one part as well, so two devices can stand in for each other: the
 /// fallback plan is one part, and it ends the solve by the same settings.
 #[test]

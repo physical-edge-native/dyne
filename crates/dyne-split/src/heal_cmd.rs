@@ -302,13 +302,12 @@ pub fn loss_line(plan: &PartitionPlan) -> Option<String> {
 /// number formats decide it.
 fn problem_goes_on(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
     if file.kind == "poisson" {
-        return crate::formats::check_f64(plan, "the self-healing solve of \"poisson\"");
+        return crate::formats::one_float(plan, "the self-healing solve of \"poisson\"").map(|_| ());
     }
     let what = std::format!("the self-healing run of \"{}\"", file.kind);
-    if file.kind == "advection_upwind" {
-        return crate::formats::check_f64(plan, &what);
+    if file.kind != "advection_upwind" {
+        crate::heal_run::builtin_goes_on(file)?;
     }
-    crate::heal_run::builtin_goes_on(file)?;
     crate::formats::one_float(plan, &what).map(|_| ())
 }
 
@@ -875,10 +874,10 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
 const PROBLEM_F32: &str = "problem f32";
 
 /// The stepper of a problem file: a built-in solver, or the transport by a flow.
-/// `arithmetic` is the format of the devices; the transport computes in `f64` only and refuses a plan with another.
+/// `arithmetic` is the format of the devices.
 fn problem_stepper(file: &crate::problem_file::ProblemFile, arithmetic: Arithmetic) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
     if file.kind == "advection_upwind" {
-        return Ok(std::boxed::Box::new(crate::heal_run::AdvectionStepper::from_problem(file)?));
+        return Ok(std::boxed::Box::new(crate::heal_run::AdvectionStepper { arithmetic, ..crate::heal_run::AdvectionStepper::from_problem(file)? }));
     }
     Ok(std::boxed::Box::new(BuiltinStepper { arithmetic, ..BuiltinStepper::from_problem(file)? }))
 }
@@ -896,7 +895,7 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
         let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
         let plan = PartitionPlan::from_json(&read(&dir.join("plan.json"))?)?;
         let arithmetic = match file.kind.as_str() {
-            "heat" | "wave" | "vibration" | "lbm" => crate::formats::one_float(&plan, &std::format!("the self-healing run of \"{}\"", file.kind))?,
+            "heat" | "wave" | "vibration" | "lbm" | "advection_upwind" => crate::formats::one_float(&plan, &std::format!("the self-healing run of \"{}\"", file.kind))?,
             _ => Arithmetic::F64,
         };
         let stepper = problem_stepper(&file, arithmetic)?;
@@ -1617,7 +1616,7 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     if !(prepared.partitioned.plan.same_split(plan) && (!prepared_with_healing || prepared.partitioned.plan.fallbacks == plan.fallbacks)) {
         return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "splitting the directory's input again does not give its plan; make the directory with `dyne partition` and its self-healing options"));
     }
-    let iteration = crate::global::Iteration::new(&prepared.partitioned.demand, crate::solvers::poisson_rhs(file))?;
+    let iteration = crate::global::Iteration::new_in(crate::formats::one_float(plan, "the self-healing solve of \"poisson\"")?, &prepared.partitioned.demand, crate::solvers::poisson_rhs(file))?;
     let units = iteration.units();
     let mut named = rt;
     let global_until = named.global_until.take(); // (checked by the caller: the plan has the component)
