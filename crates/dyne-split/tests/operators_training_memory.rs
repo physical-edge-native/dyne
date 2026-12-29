@@ -230,6 +230,10 @@ fn values_computed_again_give_the_same_step_in_less_memory() {
                     let (run, plain_run) = (run.unwrap(), plain_run.unwrap());
                     assert!(step.same_bits(&whole), "{what}, {grain:?}, {parts} parts");
                     assert_eq!((&run.forward_bytes, &run.backward_bytes, &run.update_bytes), (&plain_run.forward_bytes, &plain_run.backward_bytes, &plain_run.update_bytes));
+                    // the other guarantee: with and without values computed again the same bits and messages too
+                    let sums = |segments| sgd_step_split_in(&g, &devices, &inputs, &targets, 0.1, segments, TrainGuarantee::Deterministic).unwrap();
+                    let (with, without) = (sums(segments), sums(0));
+                    assert!(with.step.same_bits(&without.step) && with.backward_bytes == without.backward_bytes, "{what}, {grain:?}, {parts} parts, sums");
                     let planned = demand.part_memory(&of_unit, parts);
                     if parts == 1 {
                         assert_eq!(run.stored_bytes[0] + run.most_held_bytes[0] + memory.gradients, planned[0], "{what}, {grain:?}");

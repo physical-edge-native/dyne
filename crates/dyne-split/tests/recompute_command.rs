@@ -64,17 +64,23 @@ fn a_plan_with_values_computed_again_needs_less_memory_and_trains_with_the_same_
         let run = dyne(&["run", text(out), "--steps", "2", "--verify-single"]).unwrap();
         assert!(run.contains("equal to one device bit for bit (gradients, parameters, optimizer state, every step): yes"), "{run}");
     }
-    // the same parameters after the same steps, whatever is computed again and with every optimizer
-    for optimizer in ["sgd", "adam"] {
-        let parameters: Vec<String> = ["0", "2", "5"]
+    // the same parameters after the same steps, whatever is computed again, with every optimizer, on one device and on two.
+    // Under `deterministic` the bits are those of a split, and the split may be another one when less memory is needed: so
+    // the same parameters for the same split
+    let cases = ["bit_exact", "deterministic"].into_iter().flat_map(|g| ["1", "2"].map(|n| (g, n))).flat_map(|(g, n)| ["sgd", "adam"].map(|o| (g, n, o)));
+    for (guarantee, devices, optimizer) in cases {
+        let ends: Vec<(String, Vec<_>)> = ["0", "2", "5"]
             .iter()
             .map(|n| {
-                let out = dir.join(format!("train-{optimizer}-{n}"));
-                let said = dyne(&["train", text(&model), "--devices", "2", "--grain", "axis:2", "--steps", "2", "--optimizer", optimizer, "--recompute", n, "--verify-single", "-o", text(&out)]).unwrap();
-                said.lines().find(|l| l.starts_with("sha256 of the parameters")).unwrap().to_string()
+                let out = dir.join(format!("train-{guarantee}-{devices}-{optimizer}-{n}"));
+                let said = dyne(&["train", text(&model), "--devices", devices, "--train-guarantee", guarantee, "--grain", "axis:2", "--steps", "2", "--optimizer", optimizer, "--recompute", n, "--verify-single", "-o", text(&out)]).unwrap();
+                let split = plan(&out).parts.iter().map(|p| p.units.clone()).collect();
+                (said.lines().find(|l| l.starts_with("sha256 of the parameters")).unwrap().to_string(), split)
             })
             .collect();
-        assert!(parameters.iter().all(|p| *p == parameters[0]), "{parameters:?}");
+        for (a, b) in ends.iter().zip(&ends[1..]).chain([(&ends[0], &ends[2])]) {
+            assert!(a.0 == b.0 || guarantee == "deterministic" && a.1 != b.1, "{guarantee}, {devices} devices, {optimizer}: {ends:?}");
+        }
     }
     // there are no more segments than the operators give room for, and the plan says how many
     let many = dir.join("many");
@@ -109,4 +115,43 @@ fn the_option_is_refused_where_it_has_no_meaning() {
     assert_eq!(split(&["--task", "train", "--recompute", "4", "--recovery", "rollback"]), Err(ErrorCode::ModeUnsupported));
     assert!(!dir.join("out").exists());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The check of a directory for training makes the graph from the model and compares `graph.dcg` with it. A file that says
+/// the same in another form is the same graph; one that says something else, and a model that is another one, are refused.
+#[test]
+fn a_directory_for_training_is_checked_against_its_model() {
+    let dir = scratch("checked");
+    let model = dir.join("m.onnx");
+    write_model(&model);
+    let out = dir.join("out");
+    dyne(&["partition", text(&model), "--devices", "2", "--task", "train", "--grain", "axis:2", "-o", text(&out)]).unwrap();
+    let verify = || dyne(&["verify", text(&out)]);
+    let said = verify().unwrap();
+    let path = out.join("graph.dcg");
+    let graph = std::fs::read_to_string(&path).unwrap();
+    // other white space, and a line more at the end: not the same bytes, the same graph
+    for same in [graph.replace("\"src\":", "\"src\": "), format!("{graph}\n")] {
+        assert_ne!(same, graph);
+        std::fs::write(&path, same).unwrap();
+        assert_eq!(verify().unwrap(), said);
+    }
+    // one unit's work is another, and a file that ends early
+    let at = graph.find("\"compute\":").unwrap() + "\"compute\":".len();
+    let other = format!("{}9{}", &graph[..at], &graph[at..]);
+    for (wrong, code) in [(other, ErrorCode::PlanInvalid), (graph[..graph.len() / 2].to_string(), ErrorCode::BadInput)] {
+        std::fs::write(&path, wrong).unwrap();
+        assert_eq!(verify().unwrap_err().code, code);
+        assert_eq!(dyne(&["run", text(&out)]).unwrap_err().code, code);
+    }
+    std::fs::write(&path, &graph).unwrap();
+    // a model with one weight changed: graph.dcg is not its graph
+    let kept = out.join("model").join("m.onnx");
+    let mut bytes = std::fs::read(&kept).unwrap();
+    let weight = (numbers(3, 36)[5] * 0.4) as f32;
+    let place = bytes.windows(4).position(|w| w == weight.to_le_bytes()).expect("a weight of the model");
+    bytes[place..place + 4].copy_from_slice(&(weight * 2.0).to_le_bytes());
+    std::fs::write(&kept, bytes).unwrap();
+    assert_eq!(verify().unwrap_err().code, ErrorCode::PlanInvalid);
+    let _ = std::fs::remove_dir_all(&dir);
 }
