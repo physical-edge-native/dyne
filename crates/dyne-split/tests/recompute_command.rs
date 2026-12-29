@@ -64,17 +64,23 @@ fn a_plan_with_values_computed_again_needs_less_memory_and_trains_with_the_same_
         let run = dyne(&["run", text(out), "--steps", "2", "--verify-single"]).unwrap();
         assert!(run.contains("equal to one device bit for bit (gradients, parameters, optimizer state, every step): yes"), "{run}");
     }
-    // the same parameters after the same steps, whatever is computed again and with every optimizer
-    for optimizer in ["sgd", "adam"] {
-        let parameters: Vec<String> = ["0", "2", "5"]
+    // the same parameters after the same steps, whatever is computed again, with every optimizer, on one device and on two.
+    // Under `deterministic` the bits are those of a split, and the split may be another one when less memory is needed: so
+    // the same parameters for the same split
+    let cases = ["bit_exact", "deterministic"].into_iter().flat_map(|g| ["1", "2"].map(|n| (g, n))).flat_map(|(g, n)| ["sgd", "adam"].map(|o| (g, n, o)));
+    for (guarantee, devices, optimizer) in cases {
+        let ends: Vec<(String, Vec<_>)> = ["0", "2", "5"]
             .iter()
             .map(|n| {
-                let out = dir.join(format!("train-{optimizer}-{n}"));
-                let said = dyne(&["train", text(&model), "--devices", "2", "--grain", "axis:2", "--steps", "2", "--optimizer", optimizer, "--recompute", n, "--verify-single", "-o", text(&out)]).unwrap();
-                said.lines().find(|l| l.starts_with("sha256 of the parameters")).unwrap().to_string()
+                let out = dir.join(format!("train-{guarantee}-{devices}-{optimizer}-{n}"));
+                let said = dyne(&["train", text(&model), "--devices", devices, "--train-guarantee", guarantee, "--grain", "axis:2", "--steps", "2", "--optimizer", optimizer, "--recompute", n, "--verify-single", "-o", text(&out)]).unwrap();
+                let split = plan(&out).parts.iter().map(|p| p.units.clone()).collect();
+                (said.lines().find(|l| l.starts_with("sha256 of the parameters")).unwrap().to_string(), split)
             })
             .collect();
-        assert!(parameters.iter().all(|p| *p == parameters[0]), "{parameters:?}");
+        for (a, b) in ends.iter().zip(&ends[1..]).chain([(&ends[0], &ends[2])]) {
+            assert!(a.0 == b.0 || guarantee == "deterministic" && a.1 != b.1, "{guarantee}, {devices} devices, {optimizer}: {ends:?}");
+        }
     }
     // there are no more segments than the operators give room for, and the plan says how many
     let many = dir.join("many");

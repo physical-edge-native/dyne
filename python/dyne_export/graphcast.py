@@ -58,7 +58,7 @@ import os
 import shutil
 import sys
 
-from . import common, reference
+from . import common, parameters as learned, reference
 
 #: The element-wise operators that broadcast their inputs.
 BROADCASTING = {'Add', 'Sub', 'Mul', 'Div', 'Where', 'Greater', 'Less', 'Equal', 'Max', 'Min', 'Pow', 'And', 'Or'}
@@ -238,6 +238,7 @@ def main():
     common.widen_float16(proto)
     common.save_with_external_weights(proto, a.out)
     del proto
+    names = learned.write(a.out, ((f'{module}/{name}', np.asarray(v)) for module, of in params.items() for name, v in of.items()))
     shutil.rmtree(raw_dir)
     # the mesh the message passing runs on, as places and edges (no weights in it)
     vertices, edges = write_mesh_places(icosahedral_mesh.get_hierarchy_of_triangular_meshes_for_sphere(splits=model_config.mesh_size), os.path.join(a.out, 'mesh_places.txt'))
@@ -252,7 +253,7 @@ def main():
         [f"jax2onnx {importlib.metadata.version('jax2onnx')}, jax {jax.__version__}, dm-haiku {hk.__version__}, opset {a.opset}",
          f'part: {a.part}' + (f', {a.samples} sample pairs, noise {a.noise}, seed {a.seed}' if a.part == 'processor' else ''),
          f'{shrunk} constants reduced to the form that broadcasts', f'mesh_places.txt: {vertices} mesh vertices and {edges} directed mesh edges', f'{parameters} learned parameters',
-         'the weights are for non-commercial use: this file is not to be passed on'])
+         'the weights are for non-commercial use: this file is not to be passed on'], parameters=names)
     sys.exit(common.report(record))
 
 
