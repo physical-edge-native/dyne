@@ -3,7 +3,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
-use dyne_split::commands::{partition, Input, PartitionSettings};
+use dyne_split::commands::{partition, partition_alone, Input, PartitionSettings};
 use dyne_split::device_map::DeviceMapInput;
 use dyne_split::error::ErrorCode;
 use dyne_split::heal::{fallback_path, partition_with_fallbacks, resource_without, HealSettings, Recovery};
@@ -57,7 +57,7 @@ fn every_device_has_a_fallback_plan_equal_to_the_split_without_it() {
     // two devices have a fallback plan each but none for a second loss
     let allow = HealSettings { allow_no_fallback: true, ..HealSettings::default() };
     // the plan itself is the ordinary one, with where its states are saved and the fallback plans named
-    let plain = partition(&heat(), &devices(THREE), &settings).unwrap();
+    let plain = partition_alone(&heat(), &devices(THREE), &settings).unwrap();
     assert!(prepared.partitioned.plan.parts.iter().all(|p| p.checkpoint_on.len() == 1));
     let parts: Vec<_> = prepared.partitioned.plan.parts.iter().map(|p| p.without_saves()).collect();
     assert_eq!(parts, plain.plan.parts);
@@ -292,7 +292,7 @@ fn fallback_plans_made_side_by_side_are_the_ones_made_in_turn() {
             settings.matcher.latency_factor = 1;
             let heal = HealSettings { recovery: Some(recovery), allow_no_fallback: true, ..HealSettings::default() };
             let at_once = partition_with_fallbacks(&input, &map, &settings, &heal);
-            let in_turn = dyne_split::heal::prepare_with(&map, settings.matcher.memory_share, &heal, &|d| dyne_split::commands::partition(&input, d, &settings), None);
+            let in_turn = dyne_split::heal::prepare_with(&map, settings.matcher.memory_share, &heal, &|d| partition_alone(&input, d, &settings), None);
             match (at_once, in_turn) {
                 (Ok(a), Ok(b)) => {
                     assert_eq!(a.partitioned.plan.to_json(), b.partitioned.plan.to_json());

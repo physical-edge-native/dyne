@@ -115,7 +115,7 @@ fn run_problem(file: &str, map: &DeviceMapInput, out_dir: Option<&str>, plan_onl
     let Input::Problem { file: pf, .. } = &input else {
         return Err(SplitError::bad_input(file, "--problem takes a problem file (.toml)"));
     };
-    let part = commands::partition(&input, map, &PartitionSettings::default())?;
+    let part = commands::partition_alone(&input, map, &PartitionSettings::default())?;
     commands::report_warnings(&part.plan);
     let grid: Vec<String> = pf.instance.grid.iter().map(|g| g.to_string()).collect();
     println!(
@@ -211,7 +211,7 @@ fn main() {
             let Input::Graph { graph: cg } = &input else {
                 return Err(SplitError::bad_input(file.clone(), "--from-graph takes a coupling graph file (.dcg)"));
             };
-            let part = commands::partition(&input, &map, &PartitionSettings::default())?;
+            let part = commands::partition_alone(&input, &map, &PartitionSettings::default())?;
             commands::report_warnings(&part.plan);
             let m = &part.matching;
             println!("graph {file}: {} units, {} couplings; {n} devices of the device map; matched ({}):", cg.len(), cg.couplings().len(), m.label);

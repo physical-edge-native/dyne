@@ -251,20 +251,16 @@ pub fn heal_of(recovery: Option<&str>, checkpoint_interval: Option<u64>, replica
 /// Up to so many devices, a split comes with a plan for the loss of each without being asked.
 pub const ALWAYS_UP_TO: usize = 100;
 
-/// Whether a split for `devices` devices gets fallback plans when no option of self-healing is given: always up to
-/// [`ALWAYS_UP_TO`] devices, above only if `choice` (`--fallback-plans`) says so, since there is one plan per device.
-pub fn plans_by_default(choice: Option<&str>, devices: usize) -> Result<bool, SplitError> {
-    match choice {
-        None => Ok(devices <= ALWAYS_UP_TO),
-        Some("always") => Ok(true),
-        Some("never") => Ok(false),
-        Some(v) => Err(bad("--fallback-plans", std::format!("always or never, not {v:?}"))),
-    }
+/// The settings of self-healing a split with `settings` over so many devices is prepared with; `None`: no plans for
+/// the loss of a device are made. Always up to [`ALWAYS_UP_TO`] devices, above only on request, since there is one plan
+/// per device.
+pub fn prepares_with(settings: &PartitionSettings, devices: usize) -> Option<HealSettings> {
+    settings.heal.clone().or_else(|| settings.fallback_plans.unwrap_or(devices <= ALWAYS_UP_TO).then(unasked))
 }
 
 /// The settings of a split that nobody asked to prepare for a loss: plans, nothing saved, and a device whose loss
 /// leaves no plan is a warning (`W_NO_FALLBACK`).
-pub fn unasked() -> HealSettings {
+fn unasked() -> HealSettings {
     HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, ..HealSettings::default() }
 }
 
@@ -288,7 +284,7 @@ fn note_decision(text: String, evidence: Vec<(String, String)>) -> crate::plan::
 }
 
 /// Writes into the plan of a split without fallback plans that it has none, and why.
-pub fn note_unprepared(plan: &mut PartitionPlan, devices: usize, choice: Option<&str>) {
+fn note_unprepared(plan: &mut PartitionPlan, devices: usize, choice: Option<bool>) {
     let why = if choice.is_some() { "--fallback-plans never".to_string() } else { std::format!("{devices} devices, and they are made without being asked for up to {ALWAYS_UP_TO}") };
     let text = std::format!("no fallback plans were made ({why}): if a device is lost, there is no plan to go on with. --fallback-plans always makes one per device");
     plan.decisions.push(note_decision(text, std::vec![("fallback_plans".to_string(), "0".to_string()), ("devices".to_string(), devices.to_string())]));
@@ -331,17 +327,21 @@ pub fn run_note(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile) -
     std::format!("note: `dyne run --runtime` cannot go on with this split after the loss of a device: {reason}\n")
 }
 
+/// The files that say how a split was prepared, for a directory the library writes: `healing.yaml` without the options of
+/// a command, and the split's settings where they are not the defaults.
+pub(crate) fn kept_files(settings: &PartitionSettings, devices: usize) -> Vec<(String, Vec<u8>)> {
+    let Some(heal) = prepares_with(settings, devices) else { return Vec::new() };
+    let mut files = std::vec![("healing.yaml".to_string(), healing_part(&heal).into_bytes())];
+    files.extend(crate::verify_rules::settings_file(settings).map(|(name, text)| (name, text.into_bytes())));
+    files
+}
+
 /// The text of `healing.yaml`: the settings a later `dyne run` needs to make the same plans again. Where the directory
 /// and the device map were is not among them: the same split gives the same bytes anywhere.
 pub(crate) fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> String {
     let q = |s: &str| std::format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let options: Vec<&(&str, &str)> = options.iter().filter(|(k, v)| crate::sn::kept::keeps(k, v)).collect();
-    let mut s = String::from("version: 1\n");
-    s += &std::format!("recovery: {}\n", heal.recovery.map_or("default", Recovery::name));
-    s += &std::format!("checkpoint_interval: {}\nreplicas: {}\nallow_no_fallback: {}\n", heal.checkpoint_interval, heal.replicas, heal.allow_no_fallback);
-    if heal.global_replica {
-        s += "global_replica: true\n";
-    }
+    let mut s = healing_part(heal);
     s += if options.is_empty() { "partition_options: []\n" } else { "partition_options:\n" };
     for (k, v) in options {
         s += &std::format!("  - [{}, {}]\n", q(k), q(v));
@@ -350,35 +350,50 @@ pub(crate) fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags:
     s
 }
 
-/// `dyne partition` with self-healing: splits, prepares the fallback plans and writes the output directory with
-/// them and with `healing.yaml`. `options` and `flags` are the command's own (the ones
-/// [`crate::commands::partition_settings`] reads), kept for `dyne run`.
-pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> Result<Partitioned, SplitError> {
-    let mut prepared = partition_with_fallbacks(input, devices, settings, heal)?;
-    let plan = &mut prepared.partitioned.plan;
+/// The settings of self-healing in `healing.yaml`.
+fn healing_part(heal: &HealSettings) -> String {
+    let mut s = String::from("version: 1\n");
+    s += &std::format!("recovery: {}\n", heal.recovery.map_or("default", Recovery::name));
+    s += &std::format!("checkpoint_interval: {}\nreplicas: {}\nallow_no_fallback: {}\n", heal.checkpoint_interval, heal.replicas, heal.allow_no_fallback);
+    if heal.global_replica {
+        s += "global_replica: true\n";
+    }
+    s
+}
+
+/// [`crate::commands::partition`]: the split and, where the settings or the default ask for it, the plans for the loss of
+/// each device. Their files go to `files`, `(relative path, content)`, one plan after the other as they are made, so
+/// that none has to be held ([`crate::heal::Files`]).
+pub fn partition_into(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, files: crate::heal::Files) -> Result<Partitioned, SplitError> {
+    if settings.heal.is_some() && settings.fallback_plans == Some(false) {
+        return Err(bad("--fallback-plans", "never, and the options of self-healing ask for the plans"));
+    }
+    if settings.heal.is_some() && settings.recompute != 0 {
+        return Err(SplitError::mode_unsupported("--recompute", "training under self-healing keeps every value: give --recompute without the options of self-healing"));
+    }
+    let count = devices.map.devices.len();
+    let Some(heal) = prepares_with(settings, count) else {
+        let mut part = partition_plain(input, devices, settings)?;
+        note_unprepared(&mut part.plan, count, settings.fallback_plans);
+        return Ok(part);
+    };
+    let mut part = crate::heal::partition_with_fallback_files(input, devices, settings, &heal, files)?;
+    let plan = &mut part.plan;
     let (made, devices_in_all) = (plan.fallbacks.len().to_string(), (plan.fallbacks.len() + plan.single_points.len()).to_string());
     plan.decisions.push(note_decision(prepared_note(plan), std::vec![("fallback_plans".to_string(), made), ("devices".to_string(), devices_in_all)]));
-    let mut more = prepared.into_files();
-    more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags).into_bytes()));
-    if settings.task == "train" {
-        // the options its split was counted with, by which `dyne run` also knows a directory for training
-        more.push((crate::commands::TASK_FILE.to_string(), crate::sn::kept::options_text(options, flags).into_bytes()));
-    }
-    more.extend(crate::verify_rules::settings_file(settings).map(|(name, text)| (name, text.into_bytes())));
-    crate::commands::write_output_files(out, input, devices, &prepared.partitioned, &more, crate::commands::graph_of(input, settings, &prepared.partitioned)?.as_ref())?;
-    Ok(prepared.partitioned)
+    Ok(part)
 }
 
 /// `dyne partition` without fallback plans: the ordinary split, except that with `--allow-suspended` a graph
 /// given directly leaves out the units no device can take ([`crate::suspend`]) in place of the usual error.
-pub fn partition_plain(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Partitioned, SplitError> {
+fn partition_plain(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Partitioned, SplitError> {
     match input {
         Input::Graph { graph } if settings.allow_suspended => {
-            let split_graph = |g: &crate::coupling::CouplingGraph, d: &DeviceMapInput| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings);
+            let split_graph = |g: &crate::coupling::CouplingGraph, d: &DeviceMapInput| crate::commands::partition_alone(&Input::Graph { graph: g.clone() }, d, settings);
             let suspend = crate::heal::Suspend { graph, matcher: crate::heal::matcher_of(settings), split: &split_graph };
-            Ok(crate::heal::partition_observed(devices, &devices.resource()?, &|d| crate::commands::partition(input, d, settings), Some(&suspend))?.0)
+            Ok(crate::heal::partition_observed(devices, &devices.resource()?, &|d| crate::commands::partition_alone(input, d, settings), Some(&suspend))?.0)
         }
-        _ => crate::commands::partition(input, devices, settings),
+        _ => crate::commands::partition_alone(input, devices, settings),
     }
 }
 
@@ -736,14 +751,16 @@ fn healing_of(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, Partiti
 
 fn healing_stated(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, PartitionSettings, bool), SplitError> {
     let path = dir.join("healing.yaml");
-    if !path.exists() {
-        // the settings of the split, kept beside the plan when they are not the defaults
+    // the settings of the split, kept beside the plan when they are not the defaults
+    let beside_the_plan = || -> Result<PartitionSettings, SplitError> {
         let kept = dir.join(crate::verify_rules::SETTINGS_FILE);
         let text = if kept.exists() { Some(read(&kept)?) } else { None };
-        let settings = crate::verify_rules::split_settings(plan, text.as_deref())?.ok_or_else(|| {
+        crate::verify_rules::split_settings(plan, text.as_deref())?.ok_or_else(|| {
             SplitError::plan_invalid("REQ-HEAL-5", "input.config_sha256", std::format!("the plan was made with other settings than the defaults, and the directory does not say which ({} is missing); make it again with `dyne partition`", crate::verify_rules::SETTINGS_FILE))
-        })?;
-        return Ok((HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, ..HealSettings::default() }, settings, false));
+        })
+    };
+    if !path.exists() {
+        return Ok((HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, ..HealSettings::default() }, beside_the_plan()?, false));
     }
     let place = path.display().to_string();
     let root = yaml(&path)?;
@@ -760,6 +777,10 @@ fn healing_stated(dir: &Path, plan: &PartitionPlan) -> Result<(HealSettings, Par
     heal.replicas = number(&root, "replicas", &place)?.unwrap_or(heal.replicas);
     heal.allow_no_fallback = key(&root, "allow_no_fallback").and_then(text) == Some("true");
     heal.global_replica = key(&root, "global_replica").and_then(text) == Some("true");
+    if key(&root, "partition_options").is_none() {
+        // written by the library, which has no command line to keep
+        return Ok((heal, beside_the_plan()?, true));
+    }
     let mut options: Vec<(String, String)> = Vec::new();
     for pair in key(&root, "partition_options").map(items).unwrap_or(&[]) {
         match items(pair) {
@@ -1040,10 +1061,10 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     };
     let mut turn = flow.as_ref().map(|(f, _)| crate::flow_turn::FlowTurn::new(velocity_f64(&f.velocity(0)), &heal));
     let mut watched: Option<u64> = None;
-    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(&splits.borrow(), d, settings_ref)))?;
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition_alone(&splits.borrow(), d, settings_ref)))?;
     // a graph given directly can leave units out while running
     if let Input::Graph { graph } = &input {
-        run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition(&Input::Graph { graph: g.clone() }, d, settings_ref)));
+        run = run.with_suspension(graph.clone(), std::boxed::Box::new(move |g, d| crate::commands::partition_alone(&Input::Graph { graph: g.clone() }, d, settings_ref)));
     }
     let source = Rc::new(RefCell::new(device_yaml));
     let reads = source.clone();
@@ -1344,7 +1365,7 @@ fn infer_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resu
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let (input_ref, settings_ref) = (&input, &settings);
-    let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?;
+    let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition_alone(input_ref, d, settings_ref)))?;
     run.set_drops(rt.drops.clone());
     let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
     let parts = run.plan().parts.len();
@@ -1420,7 +1441,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let (input_ref, settings_ref) = (&input, &settings);
-    let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?;
+    let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition_alone(input_ref, d, settings_ref)))?;
     run.set_drops(rt.drops.clone());
     let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
     let partitioned = run.prepared().partitioned.clone();
@@ -1596,7 +1617,7 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let settings_ref = &settings;
     let input_ref = &input;
-    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition(input_ref, d, settings_ref)))?;
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition_alone(input_ref, d, settings_ref)))?;
     let source = Rc::new(RefCell::new(device_yaml));
     let reads = source.clone();
     run.keeper().set_source(std::boxed::Box::new(move || {

@@ -58,7 +58,10 @@ Choices marked *provisional* wait for the maintainer.
     warning `W_NO_FALLBACK`; with one it is `E_NO_FALLBACK`. The directory gets a `healing.yaml` with
     `recovery: none`, so that `dyne run` and `dyne verify` need no second way. Above 100 devices, or with
     `--fallback-plans never`, none are made, and the plan says so; that is no warning, since nobody
-    examined whether a loss could be survived. The price is one more split per device.
+    examined whether a loss could be survived. The price is one more split per device. The default is decided in the
+    library's split (`commands::partition`, settings `heal` and `fallback_plans`); the command passes its options on and
+    writes the same bytes. Every fallback plan is written as soon as it is made, and a model whose weights stay in
+    their file is split for one lost device after the other, so the plans take no more memory than the split.
 
 11. **Losing the global component's device is degraded operation** (*provisional*). If no other device can hold it,
     the fallback plan has no global component, lists its units as suspended (reason `global`) and says so in a
