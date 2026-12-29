@@ -1564,6 +1564,8 @@ fn the_rounds_of_a_solve_are_counted_as_often_as_the_setting_says() {
     let taken: u64 = between(&read(&stats), "\"iterations\":", ",").parse().unwrap();
     let (out, many) = split("many", &["--set", &format!("solve_rounds={taken}")]);
     assert_eq!(many.solver.unwrap().counted_rounds, Some(taken));
+    let text = &many.decisions.iter().find(|d| d.rule == "REQ-TRAF-1").unwrap().text;
+    assert!(text.contains("estimated step time are those of one round") && text.contains("latency is compared with the time scale of a whole step"), "{text}");
     assert_eq!((basis(&many)[0].1.as_str(), basis(&many)[1].1.clone()), ("counted_rounds_per_step", taken.to_string()));
     // the same parts and exchanges, and `taken` times as much of them per second
     let times = |x: Rational| x.checked_mul(Rational::from_int(taken)).unwrap();

@@ -1315,7 +1315,7 @@ pub(crate) fn state_iteration_basis(plan: &mut PartitionPlan) {
         evidence,
         alternatives: Vec::new(),
         text: match counted {
-            Some(n) => format!("A field is solved by iteration. The traffic, the networks' load, the power and the deadline in this plan count {n} rounds per step, as the setting solve_rounds says; the bytes of an exchange, a part's work and the estimated step time are those of one round. The solve ends at its tolerance: it can take fewer rounds, or more, {most} at most."),
+            Some(n) => format!("A field is solved by iteration. The traffic, the networks' load, the power and the deadline in this plan count {n} rounds per step, as the setting solve_rounds says; the bytes of an exchange, a part's work and the estimated step time are those of one round, and in realtime mode the latency is compared with the time scale of a whole step. The solve ends at its tolerance: it can take fewer rounds, or more, {most} at most."),
             None => format!("A field is solved by iteration. The traffic, the networks' load, the power and the estimated step time in this plan are those of one iteration per step; a step takes as many as the tolerance needs, {most} at most, and each sends at most as much again."),
         },
     });
