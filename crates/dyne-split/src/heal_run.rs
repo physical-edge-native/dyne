@@ -1594,7 +1594,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         for (device, from) in std::mem::take(&mut self.standing) {
             let units: Vec<u64> = (0..self.owner.len()).filter(|&u| self.frozen[u] && self.owner[u] == device).map(|u| u as u64).collect();
             if from < self.step && !units.is_empty() {
-                self.report("W_DEGRADED", std::format!("the run ended before the loss of device {device} was answered: its {} units have the values they had at step {from}", units.len()));
+                let part = self.plan().parts.iter().find(|p| p.device == device).map_or("the global component".to_string(), |p| std::format!("part {}", p.id));
+                self.report("W_DEGRADED", std::format!("the run ended before the loss of device {device} was answered: {part} reached step {from}, and the values of its {} units are old", units.len()));
                 self.stats.degraded.push(Degraded { from_step: from, until_step: None, reason: "ended_before_switch".to_string(), units });
             }
         }

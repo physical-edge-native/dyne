@@ -827,7 +827,8 @@ fn losses_near_the_end_and_returns_before_the_switch() {
     for recovery in ["reconstruct", "rollback", "none"] {
         split(&heat, &[&realtime[..], &["--recovery", recovery]].concat());
         // the run ends before the loss is noticed
-        let (t, e, _) = run("step_s: 0.05\nheartbeat_timeout_s: 0.35", &[("at_s: 2.81", "stop", "b")], &[]);
+        let (t, e, said) = run("step_s: 0.05\nheartbeat_timeout_s: 0.35", &[("at_s: 2.81", "stop", "b")], &[]);
+        assert!(said.contains("3 of 4 parts ran 60 steps") && said.contains("part 1 reached step 57"), "{said}");
         assert!(t.contains("\"reason\":\"ended_before_switch\"") && t.contains("\"from_step\":57") && e.contains("W_DEGRADED") && e.contains("device b"), "{recovery}: {t} {e}");
         // nothing stands still any more in a run that ends in good time
         let (t, _, _) = run("step_s: 0.05\nheartbeat_timeout_s: 0.35", &[("at_s: 1", "stop", "b")], &[]);

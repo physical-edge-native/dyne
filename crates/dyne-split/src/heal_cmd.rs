@@ -870,6 +870,9 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out
 }
 
+/// How the report of a part that is behind at the end of a run begins ([`HealRun::finish`]).
+const ENDED_BEFORE: &str = "the run ended before the loss of device ";
+
 /// The first line of a record's model when its devices computed the problem in `f32`.
 const PROBLEM_F32: &str = "problem f32";
 
@@ -1151,7 +1154,12 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         crate::error::write_file_atomic(path, stats_json(&stats, &record, &values, &plans).as_bytes())?;
     }
     let sha = crate::sha256::sha256_hex(&values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
-    let mut text = std::format!("{parts} parts ran {steps} steps; sha256 of the final values {sha}\n");
+    // (a part whose device was lost too late for an answer did not run to the end)
+    let behind: Vec<&str> = stats.warnings.iter().filter(|w| w.message.starts_with(ENDED_BEFORE)).map(|w| w.message.as_str()).collect();
+    let mut text = if behind.is_empty() { std::format!("{parts} parts ran {steps} steps; sha256 of the final values {sha}\n") } else { std::format!("{} of {parts} parts ran {steps} steps; sha256 of the values at the end, some of them old, {sha}\n", parts - behind.len().min(parts)) };
+    for w in &behind {
+        text += &std::format!("{w}\n");
+    }
     for (id, n) in &stats.strangers {
         text += &std::format!("{n} heartbeats of {id}, which the device map does not list: ignored\n");
     }
@@ -1180,7 +1188,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         // two runs that blew up in the same way are equal and wrong: that is never a yes
         let (line, finite) = crate::commands::largest_line(&state);
         text += &line;
-        let equal = equal && finite;
+        let equal = equal && finite && behind.is_empty();
         text += &std::format!("equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });
     }
     Ok(text)
