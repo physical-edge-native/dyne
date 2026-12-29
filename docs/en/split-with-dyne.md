@@ -108,6 +108,35 @@ step time is an estimate from the figures in `resource.yaml`.
 
 To get the values themselves, add `--stats stats.json`: `values` in that file has one number per point.
 
+### A problem that is solved by iteration
+
+A `poisson` problem is solved by iteration until the residual, relative to the right-hand side, is at most
+`solve_tolerance` (`--set solve_tolerance=...`; by default 1e-6, and 1e-4 when all devices compute in f32). On several
+devices the plan adds a coarse component that saves iterations. The split run then equals **the same iteration on one
+device** bit for bit. The plain iteration on one device ends at slightly different numbers, because each of the two
+stops as soon as its own residual is small enough. `dyne run --verify-single` prints that difference, and the run fails
+if it is above the bound in the plan (`guarantees.equivalence.tolerance_to_plain_single_device`):
+
+    2 x condition number x solve tolerance, with an allowance for rounding
+
+The bound holds for every right-hand side, so it is usually far above the difference. The condition number grows with
+the square of the grid's side. Where the bound would not be below 1 the plan records `null` and says why; a smaller
+`solve_tolerance`, or f64, then gives a bound.
+
+Measured: the relative L2 difference divided by `solve_tolerance`, with 4 / 16 parts, f64 at 1e-6 and f32 at 1e-4.
+The point source is 1 at one point in the middle; the smooth one is half a sine wave along each axis.
+
+| Grid | Point source, f64 | Point source, f32 | Smooth, f64 | Smooth, f32 |
+|---|---|---|---|---|
+| 12 x 12 | 4.23 / 4.23 | 4.21 / 4.21 | 0.48 / 0.99 | 0.49 / 0.98 |
+| 20 x 20 | 6.90 / 6.90 | 6.90 / 6.90 | 0.48 / 0.99 | 0.48 / 0.99 |
+| 32 x 32 | 10.93 / 10.93 | 10.95 / 10.96 | 0.47 / 1.00 | 0.46 / 0.98 |
+| 64 x 64 | 21.60 / 21.60 | 21.64 / 21.66 | 0.46 / 1.00 | 0.38 / 0.76 |
+
+In realtime mode the figure in the plan (`guarantees.equivalence.tolerance`, set with `--set tolerance=...`; by default
+1e-5, and 1e-3 in f32) is a **criterion**, not a bound: a run is compared with it, and can miss it without a fault in the
+split. As the table shows, a large grid may need a smaller `solve_tolerance` to meet it.
+
 ## 6. Put a part on a microcontroller
 
 `with-board.yaml` is the same map with a microcontroller in place of the third computer:
