@@ -299,6 +299,38 @@ pub fn loss_line(plan: &PartitionPlan) -> Option<String> {
     plan.decisions.iter().find(|d| d.rule == "REQ-HEAL-1" && d.evidence.first().is_some_and(|e| e.0 == "fallback_plans")).map(|d| std::format!("{}\n", d.text))
 }
 
+/// Whether `dyne run --runtime` can go on with a problem's plan after a loss, as far as the solver and the devices'
+/// number formats decide it.
+fn problem_goes_on(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
+    if file.kind == "poisson" {
+        return crate::formats::check_f64(plan, "the self-healing solve of \"poisson\"");
+    }
+    let what = std::format!("the self-healing run of \"{}\"", file.kind);
+    if file.kind == "advection_upwind" {
+        return crate::formats::check_f64(plan, &what);
+    }
+    crate::heal_run::builtin_goes_on(file)?;
+    crate::formats::one_float(plan, &what).map(|_| ())
+}
+
+/// What `dyne partition` says when the fallback plans of a problem are for other programs only, because
+/// `dyne run --runtime` cannot go on with this plan after a loss; empty otherwise, and when `dyne run` refuses the
+/// plan altogether, which [`crate::formats::note`] says.
+pub fn run_note(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile) -> String {
+    if plan.fallbacks.is_empty() || crate::formats::problem_run(plan, &file.kind).is_err() {
+        return String::new();
+    }
+    let Err(e) = problem_goes_on(plan, file) else { return String::new() };
+    let reason = match &e.details {
+        crate::error::Json::Object(o) => match o.get("reason") {
+            Some(crate::error::Json::Str(s)) => s.clone(),
+            _ => e.message.clone(),
+        },
+        _ => e.message.clone(),
+    };
+    std::format!("note: `dyne run --runtime` cannot go on with this split after the loss of a device: {reason}\n")
+}
+
 /// The text of `healing.yaml`: the settings a later `dyne run` needs to make the same plans again. Where the directory
 /// and the device map were is not among them: the same split gives the same bytes anywhere.
 pub(crate) fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> String {

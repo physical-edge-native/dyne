@@ -3565,6 +3565,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             if let Input::Problem { file, .. } = &input {
                 text += &crate::formats::note(&part.plan, &file.kind);
+                text += &crate::heal_cmd::run_note(&part.plan, file);
             } else if matches!(input, Input::Graph { .. }) {
                 if part.plan.mode == "exact" {
                     text += "note: `dyne run` cannot compute this plan: a coupling graph given directly has no arithmetic (with --runtime, or in the realtime mode, it runs with a provisional update that shows the messages)\n";

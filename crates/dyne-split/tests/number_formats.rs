@@ -143,6 +143,28 @@ fn a_self_healing_run_checks_the_formats_too() {
     }
 }
 
+/// The split says at once when `dyne run --runtime` cannot go on after a loss, and says it only then.
+#[test]
+fn a_split_says_when_a_loss_cannot_be_run_through() {
+    for kind in KINDS {
+        for (name, formats, mode) in [("f64", [None, None], "exact"), ("f32", [Some("f32"), Some("f32")], "exact"), ("both", [None, Some("f32")], "realtime")] {
+            let dir = scratch(&format!("loss-{kind}-{name}"));
+            let (model, map, out, runtime) = (dir.join("problem.toml"), dir.join("device.yaml"), dir.join("out"), dir.join("runtime.yaml"));
+            std::fs::write(&model, problem(kind)).unwrap();
+            std::fs::write(&map, devices("cpu", formats)).unwrap();
+            let made = dyne(&["partition", s(&model), "--devices", s(&map), "--recovery", "rollback", "--mode", mode, "-o", s(&out)]);
+            assert!(made.status.success(), "{kind}, {name}: {}", text(&made.stderr));
+            let said = text(&made.stdout);
+            std::fs::write(&runtime, format!("version: 1\nclock: mock\nevents:\n  - {{step: 3, stop_device: right}}\n")).unwrap();
+            let run = dyne(&["run", s(&out), "--runtime", s(&runtime)]);
+            let error = text(&run.stderr);
+            assert!(run.status.success() || error.contains("E_MODE_UNSUPPORTED"), "{kind}, {name}: {error}");
+            assert_eq!(said.contains("note: `dyne run"), !run.status.success(), "{kind}, {name}: {said}\n{error}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
 #[test]
 fn the_library_runs_of_a_plan_check_the_formats() {
     use dyne_split::{commands::{self, Input, PartitionSettings}, device_map::DeviceMapInput, error::ErrorCode};
