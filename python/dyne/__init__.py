@@ -189,14 +189,15 @@ def _options(pairs):
 
 def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=None, train_guarantee=None,
           input_seed=None, target_seed=None, verify_single=False, settings=None, inputs=None, input_ranges=None, grain=None,
-          recompute=None, parameters=None):
+          recompute=None, parameters=None, weights_on_disk=False):
     """`dyne train <model.dynm> --devices <devices> -o <output>`: splits the network for training and runs
     training steps on the split (the mean of the squared errors on one batch drawn from the two seeds). Returns the
     output directory as a `Partitioned`; its `training.json` holds the losses and the hash of the parameters. With
     `verify_single`, a run that does not keep its guarantee, or is not finite, is a DyneError. For an ONNX model,
     `inputs` is a folder with the batch's `input_<i>.pb`; without it `input_ranges`, a dict `{name: (lo, hi)}`, gives
     the ranges its whole-number inputs are drawn from (0 without a range), and `recompute`, 2 or more, makes a step
-    compute values again in that many segments instead of keeping them."""
+    compute values again in that many segments instead of keeping them. `weights_on_disk=True` keeps the parameters of an
+    ONNX model in a file beside the output directory while the steps run, for a model that does not fit into memory."""
     args = ["train", model, "-o", output]
     if devices is not None:
         args += ["--devices", str(devices) if isinstance(devices, int) else devices]
@@ -204,7 +205,8 @@ def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=N
                         ("--train-guarantee", train_guarantee), ("--input-seed", input_seed), ("--target-seed", target_seed)):
         if value is not None:
             args += [name, str(value)]
-    args += _batch(inputs, input_ranges) + _options([("grain", grain), ("recompute", recompute), ("parameters", parameters)])
+    args += _batch(inputs, input_ranges) + _options([("grain", grain), ("recompute", recompute), ("parameters", parameters),
+                                                     ("weights_on_disk", weights_on_disk)])
     if verify_single:
         args += ["--verify-single"]
     for key, value in (settings or {}).items():

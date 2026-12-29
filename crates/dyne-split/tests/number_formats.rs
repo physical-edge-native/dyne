@@ -836,3 +836,38 @@ fn modules_in_32_bits_are_counted_with_the_8_bytes_they_send() {
         }
     }
 }
+
+/// A realtime run counts the values in its messages by itself: a plan that states other bytes than the run sends does
+/// not get through it, in either format and with a solver on a microcontroller, whose messages hold 64-bit numbers.
+#[test]
+fn a_realtime_run_does_not_repeat_the_plans_bytes() {
+    let cases = ["heat", "wave", "vibration", "lbm", "poisson", "advection_upwind"].into_iter().flat_map(|kind| [(kind, "gpu", ["f64", "f64"]), (kind, "gpu", ["f32", "f32"]), (kind, "mcu", ["f32", "f32"])]);
+    let mut with_solver = 0;
+    for (kind, class, formats) in cases.chain([("lbm", "gpu", ["f32", "f64"]), ("heat", "mcu", ["q15.16", "f64"])]) {
+        let name = format!("{kind}-{class}-{}", formats.join("-"));
+        let dir = scratch(&format!("own-count-{name}"));
+        let out = split(&dir, kind, &devices(class, formats.map(Some)), &["--mode", "realtime"]);
+        let run = || dyne_split::commands::run(&out, &Default::default());
+        let ran = run().unwrap();
+        let path = out.join("plan.json");
+        let written = std::fs::read_to_string(&path).unwrap();
+        let plan = dyne_split::plan::PartitionPlan::from_json(&written).unwrap();
+        with_solver += plan.parts.iter().filter(|p| p.module.is_some()).count();
+        // (a flow along the axes sends downstream only)
+        assert_eq!(ran.measured.len(), if kind == "advection_upwind" { 1 } else { 2 }, "{name}");
+        for (field, stated) in [("bytes_a_to_b", plan.interfaces[0].exchange.bytes_a_to_b), ("bytes_b_to_a", plan.interfaces[0].exchange.bytes_b_to_a)] {
+            if stated == 0 {
+                continue;
+            }
+            let old = format!("\"{field}\":{stated}");
+            assert!(written.contains(&old), "{name}: {old}");
+            for other in [stated / 2, 2 * stated, stated + 8] {
+                std::fs::write(&path, written.replacen(&old, &format!("\"{field}\":{other}"), 1)).unwrap();
+                let error = run().unwrap_err().to_string();
+                assert!(error.contains("E_PLAN_INVALID") && error.contains(field) && error.contains("the run sent"), "{name}: {error}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    assert!(with_solver > 0, "no plan had a solver on a microcontroller");
+}
