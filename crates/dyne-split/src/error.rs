@@ -256,6 +256,8 @@ pub enum WarningCode {
     /// A part of the model has no implementation of Dyne's own and is run by ONNX Runtime: the split is equal to
     /// one device within a tolerance, not bit for bit.
     Fallback,
+    /// There are devices whose loss no fallback plan is prepared for.
+    NoFallback,
     /// The stability of the split's run was not verified although the split was made.
     StabilityUnverified,
 }
@@ -269,6 +271,7 @@ impl WarningCode {
             WarningCode::LatencyMargin => "W_LATENCY_MARGIN",
             WarningCode::Imbalance => "W_IMBALANCE",
             WarningCode::Fallback => "W_FALLBACK",
+            WarningCode::NoFallback => "W_NO_FALLBACK",
             WarningCode::StabilityUnverified => "W_STABILITY_UNVERIFIED",
         }
     }

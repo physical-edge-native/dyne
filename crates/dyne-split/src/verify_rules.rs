@@ -425,12 +425,12 @@ fn every_field(plan: &PartitionPlan, want: &PartitionPlan) -> Result<(), SplitEr
 
 /// The warnings, and the figures in the reasons of every interface, are those of `made`: they are how a plan says that
 /// something is wrong with it, and none may be missing, changed or added. The words are not compared, nor what is added
-/// after the split: that a part's module sends values (`REQ-EXC-2`), that a running plan is
-/// degraded, and that ONNX Runtime runs a part (that is compared with the plan's own list of those parts).
+/// after the split: that a part's module sends values (`REQ-EXC-2`), that a running plan is degraded, that ONNX Runtime
+/// runs a part (compared with the plan's own list of those parts), and that a device has no fallback plan.
 pub(crate) fn same_reasons(plan: &PartitionPlan, made: &PartitionPlan) -> Result<(), SplitError> {
     let figures = |p: &PartitionPlan| -> Vec<(String, Vec<(String, String)>)> {
         let at = |d: &crate::plan::Decision| d.interface.map_or(d.rule.clone(), |i| format!("{} at interface {i}", d.rule));
-        p.decisions.iter().filter(|d| (d.interface.is_some() && d.rule != "REQ-EXC-2") || (d.rule.starts_with("W_") && d.rule != "W_DEGRADED" && d.rule != "W_FALLBACK")).map(|d| (at(d), d.evidence.clone())).collect()
+        p.decisions.iter().filter(|d| (d.interface.is_some() && d.rule != "REQ-EXC-2") || (d.rule.starts_with("W_") && d.rule != "W_DEGRADED" && d.rule != "W_FALLBACK" && d.rule != "W_NO_FALLBACK")).map(|d| (at(d), d.evidence.clone())).collect()
     };
     let (says, gives) = (figures(plan), figures(made));
     let k = says.iter().zip(&gives).take_while(|(a, b)| a == b).count();
