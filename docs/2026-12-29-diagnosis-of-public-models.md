@@ -120,6 +120,7 @@ changed one by one; and the same with one of them alone.
 | model | sample | all at once | pictures | words | filling values of the noisy action | time |
 |---|---:|---:|---:|---:|---:|---:|
 | Depth Anything 3 small | | 0 % (none) | | | | |
+| GraphCast | | 0 % (none) | | | | |
 | SmolVLA | 0 | 77.1 % | 42.4 % | 3.3 % | 68.8 % | 41.0 % |
 | SmolVLA | 3 | 78.7 % | 53.2 % | 18.1 % | 62.0 % | 43.4 % |
 | pi0 | 0 | 82.1 % | 37.5 % | 7.0 % | 76.3 % | 52.5 % |
@@ -153,6 +154,9 @@ inputs are the same as above to the digits shown (they count the joints only in 
 - **ONNX Runtime with several threads must not be used for GraphCast.** Version 1.29.0 loses terms when several threads add
   into the same rows of a `ScatterND` with addition: the same input then gives other outputs every time, by up to 4
   where the values are of the order of 6 (one such node alone, random numbers). `dyne_export.serve` runs such a model with one thread.
+  Of GraphCast's 201 runs the first 63 were made so with the exported file, the other 138 with 4 threads and a copy of the file in
+  which `ScatterElements` (axis 0, the indices expanded to the shape of the updates) stands in place of the 18 nodes. On the
+  measured input the copy gave the exported file's bits; the other runs were not made twice.
 - The response to a change of this size is not quite linear in Depth Anything 3: at a tenth of the change the squares
   fall by 26 to 880 times, not by 100 (three patches).
 
@@ -169,5 +173,9 @@ dyne sn-diagnose smolvla_base/model.safetensors --places-file robot/places.txt -
     --devices 6 --data robot/samples -o smolvla.json \
     --run-with "python -m dyne_export.serve_robot run --policy smolvla --checkpoint smolvla_base --shapes robot/shapes.json"
 ```
+
+For GraphCast the call was made with `--keep FOLDER` behind `dyne_export.serve graphcast/model.onnx`, so that it could be stopped and
+go on, and from the 64th run on with the copy named under Limits in place of `graphcast/model.onnx`; the file given to
+`sn-diagnose` itself, whose SHA-256 is in the output, was the exported one.
 
 No weights and no data are in the repository.
