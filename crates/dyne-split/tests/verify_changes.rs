@@ -187,6 +187,13 @@ fn a_problem_in_realtime_mode() {
     check("realtime", "p.toml", &problem("heat", "alpha = 0.2"), &["--mode", "realtime", "--set", "latency_factor=5"]);
 }
 
+/// The exchange prepared for a flow that turns round is part of the plan.
+#[test]
+fn a_problem_whose_flow_turns_round() {
+    let flow = "[problem]\nkind = \"advection_upwind\"\ngrid = [12, 4]\nspacing = 1\ndt = 0.05\nsteps = 40\n\n[flow]\nvelocity_schedule = [[0, 5, 2], [20, -5, 2]]\n";
+    check("flow", "p.toml", flow.as_bytes(), &["--fallback-plans", "never"]);
+}
+
 #[test]
 fn a_problem_solved_by_iteration() {
     check("poisson", "p.toml", &problem("poisson", ""), &[]);
