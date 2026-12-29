@@ -1457,7 +1457,8 @@ fn likely_mistakes_are_answered_shortly() {
         assert!(help.lines().any(|l| l.starts_with(&format!("dyne {command} "))), "{command}: {help}");
     }
     let words = |t: &str| -> Vec<String> { t.split_whitespace().filter(|w| !["dyne", "|"].contains(w)).map(str::to_string).collect() };
-    let (own, conversion) = help.split_once("\nWith --ai-mode structure-native").unwrap();
+    let (own, conversion) = help.split_once("\nWithout --ai-mode, or with --ai-mode exact, dyne partition is model parallelism").unwrap();
+    assert!(conversion.contains("deterministic does not give that guarantee") && conversion.contains("\nWith --ai-mode structure-native"));
     assert_eq!(words(own), words(commands::USAGE));
     assert!(conversion.contains("--representatives"), "{conversion}");
     // devices without a part are named, with the plan's reason

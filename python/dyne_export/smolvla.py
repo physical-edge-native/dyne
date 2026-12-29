@@ -46,7 +46,7 @@ import os
 import sys
 import tempfile
 
-from . import common
+from . import common, parameters
 
 
 def cast_boolean_cumsum_inputs(proto):
@@ -176,12 +176,13 @@ def main():
     common.save_with_external_weights(proto, a.out)
     used = {v.name for v in proto.graph.input}
     del proto
+    names = parameters.write(a.out, ((name, p.detach().numpy()) for name, p in wrapper.named_parameters()))
     # step 4: the check against PyTorch and the record
     record = common.check_and_record(
         a.out, a.name, 'checkpoint as downloaded', f"checkpoint {a.revision}, lerobot {importlib.metadata.version('lerobot')}", [expected],
         {k: v for k, v in feeds.items() if k in used}, f'PyTorch {torch.__version__}',
         [f'torch.onnx.export(dynamo=False), torch {torch.__version__}, opset {a.opset}', f'{cameras} cameras of {height} x {width}, {tokens} language tokens, {cfg.chunk_size} action steps of {cfg.max_action_dim} values',
-         f'Cast put in front of {casts} CumSum nodes with a boolean input', f'{sum(p.numel() for p in policy.parameters())} parameters in the policy'])
+         f'Cast put in front of {casts} CumSum nodes with a boolean input', f'{sum(p.numel() for p in policy.parameters())} parameters in the policy'], parameters=names)
     sys.exit(common.report(record))
 
 

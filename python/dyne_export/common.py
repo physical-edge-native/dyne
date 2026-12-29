@@ -9,6 +9,7 @@ import json
 import os
 import sys
 
+from . import parameters as learned
 from . import reference
 
 #: The name of the file that holds the weights, next to model.onnx.
@@ -216,7 +217,7 @@ def seeded_feeds(model, seed=1, int_ranges=None):
     return feeds
 
 
-def check_and_record(out_dir, name, source, version, expected, feeds, original_framework, notes=(), skip_check=False, piece_bytes=None):
+def check_and_record(out_dir, name, source, version, expected, feeds, original_framework, notes=(), skip_check=False, piece_bytes=None, parameters=None):
     """Step 4 of an export: runs out_dir/model.onnx in ONNX Runtime on `feeds`, compares every output with
     `expected` (the original framework's outputs on the same input, a list of arrays) by the rule of
     `dyne_export.reference`, and writes out_dir/export.json, the inputs and the expected outputs. Returns the
@@ -227,7 +228,8 @@ def check_and_record(out_dir, name, source, version, expected, feeds, original_f
     memory). The inputs and the expected outputs are still written, so that the comparison can be made on
     another computer with `python -m dyne_export.reference`; the record then says `passed: null` and the
     export counts as not checked. `piece_bytes`: the model is run in pieces (`run_onnx_in_pieces`) with at
-    most this many bytes of weights at a time, and the record says so."""
+    most this many bytes of weights at a time, and the record says so. `parameters`: what
+    `dyne_export.parameters` says of the list of parameters it wrote."""
     import numpy as np
     import onnx
     import onnxruntime as ort
@@ -285,6 +287,8 @@ def check_and_record(out_dir, name, source, version, expected, feeds, original_f
         'tools': {'onnx': onnx.__version__, 'numpy': np.__version__, 'python': '.'.join(str(v) for v in sys.version_info[:3])},
         'notes': list(notes),
     }
+    if parameters is not None:
+        record['parameters'] = parameters
     with open(os.path.join(out_dir, 'export.json'), 'w', encoding='utf-8', newline='\n') as f:
         json.dump(record, f, indent=1, sort_keys=True)
         f.write('\n')
@@ -298,6 +302,8 @@ def report(record):
     print(f"  weights {record['weights_bytes']} bytes in {record['weights_file']}; opset {record['opset']}; inputs "
           + ', '.join(f"{k} {v['shape']}" for k, v in record['inputs'].items()))
     print(f"  {record['nodes']} nodes: " + ', '.join(f'{k} {v}' for k, v in record['operators'].items()))
+    if 'parameters' in record:
+        print(learned.line(record['parameters']))
     c = record['check']
     if c['passed'] is None:
         print(f"  NOT CHECKED: the exported model was not run in ONNX Runtime; compare on another computer against {c['against']}")
