@@ -222,6 +222,12 @@ fn the_command_writes_a_plan_that_is_verified_and_run() {
     let (fine, coarse) = (traffic(&exact), traffic(&plan(out)));
     assert!(coarse.0 < fine.0 && coarse.1 < fine.1, "{fine:?} {coarse:?}");
 
+    // the measure names every output of the model: another name is found
+    let whole = plan(out);
+    std::fs::write(std::path::Path::new(out).join("plan.json"), whole.replace(r#""output":"c""#, r#""output":"d""#)).unwrap();
+    assert_ne!(plan(out), whole);
+    assert!(dyne(&["verify", out]).unwrap_err().message.contains("every output"));
+    std::fs::write(std::path::Path::new(out).join("plan.json"), whole).unwrap();
     // a changed file is found
     let part = std::path::Path::new(out).join("elements.txt");
     let text = std::fs::read_to_string(&part).unwrap();
@@ -239,4 +245,53 @@ fn what_the_conversion_cannot_do_is_named() {
     assert!(with(&["--hidden", "8"]).message.contains("--hidden"));
     assert!(with(&["--pool", "0"]).message.contains("--pool"));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// One Attention whose keys are computed straight from the joined tokens: `extra`, a stored token or an input of the
+/// model, beside the patches.
+fn joined(extra_is_input: bool) -> Vec<u8> {
+    let w = |name: &str, dims: &[usize], seed: u64| tensor(name, dims, &common::numbers(seed, dims.iter().product()).iter().map(|v| v * 0.6).collect::<Vec<_>>(), false);
+    let mut constants = vec![w("embed", &[3, C], 1), w("wq", &[C, C], 2), w("wk", &[C, C], 3), w("wv", &[C, C], 4), w("read", &[C, 2], 5), int_tensor("from1", &[1], &[1]), int_tensor("end", &[1], &[T as i64]), int_tensor("axis", &[1], &[1])];
+    let mut inputs = vec![common::Input { name: "x", int: false, dims: &[Some(1), Some(N), Some(3)] }];
+    if extra_is_input {
+        inputs.push(common::Input { name: "extra", int: false, dims: &[Some(1), Some(1), Some(C)] });
+    } else {
+        constants.push(w("extra", &[1, 1, C], 6));
+    }
+    let nodes = [
+        node("MatMul", &["x", "embed"], "e", &[]),
+        node("Concat", &["extra", "e"], "t", &[int_attr("axis", 1)]),
+        node("MatMul", &["t", "wq"], "q", &[]),
+        node("MatMul", &["t", "wk"], "k", &[]),
+        node("MatMul", &["t", "wv"], "v", &[]),
+        node("Transpose", &["k"], "kt", &[ints_attr("perm", &[0, 2, 1])]),
+        node("MatMul", &["q", "kt"], "a", &[]),
+        node("Softmax", &["a"], "p", &[int_attr("axis", -1)]),
+        node("MatMul", &["p", "v"], "o", &[]),
+        node("Slice", &["o", "from1", "end", "axis"], "placed", &[]),
+        node("MatMul", &["placed", "read"], "y", &[]),
+    ];
+    common::model_with(&nodes, &constants, &inputs, &["y"], false, 17)
+}
+
+#[test]
+fn a_token_without_a_place_may_be_stored_or_given_and_stand_right_beside_the_others() {
+    let places = Places::grid([SIDE, SIDE, 1], 1.0).unwrap();
+    let graph = places.graph(&Neighbors::Coupling).unwrap();
+    for given in [false, true] {
+        let g = OpGraph::from_onnx(&joined(given), &[]).unwrap();
+        let mut of_input: Vec<Option<usize>> = (0..3 * N).map(|e| Some(e / 3)).collect();
+        let mut x = x();
+        if given {
+            of_input.extend([None; C]);
+            x.push(common::input(&[1, 1, C], 12, false));
+        }
+        let expected = infer(&g, &x).unwrap();
+        for (pool, near) in [(1, true), (2, false)] {
+            let r = rewrite(&g, &of_input, &places, &graph, &quarters(), Reach { halo: 1, pool }).unwrap().unwrap();
+            assert_eq!((r.attentions, r.free_tokens), (1, 1));
+            let d = worst(&infer_split(&r.graph, &r.worker, &x).unwrap().outputs, &expected);
+            assert_eq!(d < 1e-5, near, "given {given}, pool {pool}: {d}");
+        }
+    }
 }

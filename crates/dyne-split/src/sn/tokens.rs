@@ -210,10 +210,12 @@ fn finish(ground: Ground, part_of_place: &[usize], device_of_part: &[String], de
     }
     let planned = sent(&run.bytes, run.devices, parts);
     // the numbers of two parts that are not neighbours have no way
-    if let Some(&(a, b)) = planned.between.keys().find(|&&(a, b)| !decided.parts.iter().any(|p| (p.a, p.b) == (a.min(b), a.max(b)))) {
+    let apart: std::collections::BTreeSet<(usize, usize)> = planned.between.keys().map(|&(a, b)| (a.min(b), a.max(b))).filter(|&(a, b)| !decided.parts.iter().any(|p| (p.a, p.b) == (a, b))).collect();
+    if !apart.is_empty() {
+        let pairs = apart.iter().map(|&(a, b)| format!("{a} ({}) and {b} ({})", device_of_part[a], device_of_part[b])).collect::<Vec<_>>().join(", ");
         return Err(SplitError::mode_unsupported(
             "--convert-mode inherit",
-            format!("part {a} on {} sends numbers to part {b} on {}, and the two are not neighbours: either no two of their places are neighbours by the rule of --neighbors (a convolution on a grid also reads diagonally: radius:1.5), or their devices are not joined directly", device_of_part[a], device_of_part[b]),
+format!("these pairs of parts exchange numbers and are not neighbours: {pairs}. Either no two of their places are neighbours: give a wider rule, on a grid `--neighbors radius:1.5` (a convolution also reads diagonally) or a larger radius; or their devices are not joined directly in the device map"),
         ));
     }
     let facts = Facts { decided: &decided, planned: &planned, part_of_place, rounds: rewritten.attentions as u64, has_global: !planned.corrections.is_empty(), representative: None };
@@ -396,6 +398,12 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
     super::expected::same_files(dir, &made.artifacts)?;
     if made.ground.reach.pool > 1 {
         // the data are not in the directory: the measure is what the conversion found
+        // (but which outputs it is given for follows from the model)
+        let graph = &made.ground.graph;
+        let outputs: Vec<&String> = if graph.outputs.len() > 1 { graph.outputs.iter().map(|&v| &graph.values[v].name).collect() } else { Vec::new() };
+        if plan.guarantees.task_metric.as_ref().is_none_or(|m| m.groups.iter().map(|g| &g.0).ne(outputs.iter().copied())) {
+            return Err(SplitError::plan_invalid("REQ-SN-1", "guarantees.equivalence.groups", format!("the measure is given for every output of the model, in its order: {outputs:?}")));
+        }
         made.plan.guarantees.task_metric.clone_from(&plan.guarantees.task_metric);
     }
     Ok(made.plan)

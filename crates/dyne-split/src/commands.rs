@@ -221,7 +221,7 @@ use crate::sha256::sha256_hex;
 use crate::solvers::GridSolver;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: the options at the end of `dyne --help`)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] [--weights-on-disk] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | sn-diagnose <model> (--places-file F | --places AxBxC) [--elements-file F] --devices device.yaml|N --data FILE|FOLDER [--neighbors RULE] [--seed S] [--sample K] [--halo H] [--probes N] [--directions N] [--run-with COMMAND] [-o out.json] | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--global-replica] [--allow-no-fallback] [--fallback-plans always|never] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
+pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: the options at the end of `dyne --help`)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] [--weights-on-disk] -o out/ | resource device.yaml -o resource.yaml | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | sn-diagnose <model> (--places-file F | --places AxBxC) [--elements-file F] --devices device.yaml|N --data FILE|FOLDER [--division AxB[xC]|FILE] [--neighbors RULE] [--seed S] [--sample K] [--halo H] [--probes N] [--directions N] [--run-with COMMAND] [-o out.json] | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--global-replica] [--allow-no-fallback] [--fallback-plans always|never] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// The file of an output directory of the task `train` with the options the split was made with.
 pub const TASK_FILE: &str = "task.json";
@@ -816,6 +816,7 @@ impl PartitionSettings {
         plan_options.model_dtype = self.compute_format;
         plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
         plan_options.fixed_point_modules = file.kind == "heat";
+        plan_options.condition_bound = (file.kind == "poisson" && file.instance.boundary == crate::template::Boundary::Fixed).then(|| crate::solvers::poisson_condition(&file.instance.grid)).flatten();
         plan_options.weighted_mean = file.kind == "heat" || file.kind == "advection_upwind";
         if let Some(t) = self.solve_tolerance {
             plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
@@ -1653,6 +1654,23 @@ fn prepared_for_every_loss(dir: &Path, plan: &PartitionPlan, resource: &crate::r
         if *file != crate::heal::fallback_path(device) {
             return invalid(format!("the plan without {device} is not {file}"));
         }
+    }
+    // what the plan says of it in its decisions: a warning exactly when a device has no plan, and how many were made
+    let figures = |rule: &str, first: &str| -> Vec<Vec<(&str, String)>> {
+        let of = plan.decisions.iter().filter(|d| d.rule == rule && (rule.starts_with("W_") || d.evidence.first().is_some_and(|e| e.0 == first)));
+        of.map(|d| d.evidence.iter().map(|(k, v)| (k.as_str(), v.clone())).collect()).collect()
+    };
+    let single: Vec<&str> = plan.single_points.iter().map(|p| p.0.as_str()).collect();
+    let warned = figures("W_NO_FALLBACK", "devices");
+    let expected = if single.is_empty() { Vec::new() } else { vec![vec![("devices", single.join(", ")), ("count", single.len().to_string())]] };
+    if warned != expected {
+        return Err(SplitError::plan_invalid("REQ-HEAL-1", "decisions", format!("the warning W_NO_FALLBACK is not the one for the devices without a plan ({})", if single.is_empty() { "none".to_string() } else { single.join(", ") })));
+    }
+    // (a plan that a program made without the command says nothing of the number)
+    let counted = figures("REQ-HEAL-1", "fallback_plans");
+    let devices = if named.is_empty() { resource.devices.len() } else { named.len() };
+    if counted.len() > 1 || counted.iter().any(|c| *c != [("fallback_plans", plan.fallbacks.len().to_string()), ("devices", devices.to_string())]) {
+        return Err(SplitError::plan_invalid("REQ-HEAL-1", "decisions", format!("the reason about fallback plans does not state the {} there are, for {devices} devices", plan.fallbacks.len())));
     }
     match plan.single_points.iter().find(|(d, _)| dir.join(crate::heal::fallback_path(d)).exists()) {
         Some((d, _)) => invalid(format!("{d} is named as a single point of failure, and there is a plan without it")),
@@ -2846,27 +2864,26 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     // with a global component: the same two-level iteration on one device; without: the plain one
                     let (single, sweeps_or_rounds, single_ok) = if global { crate::global::solve_two_level_single(&out.demand, &out.plan, &rhs)? } else { crate::global::solve_single_in(arithmetic, &out.demand, &rhs, tolerance, max_exchanges) };
                     let same = single_ok == solved.converged && same_bits(&single, &solved.values);
+                    let mut within = true;
                     if global {
                         let plain = crate::global::solve_plan(&out.demand, &out.plan, &rhs, false)?;
                         stats.without_global = Some((plain.iterations, plain.converged));
                         text += &format!("equal to the same iteration on one device ({sweeps_or_rounds} iterations) bit for bit: {}\n", yes(same));
                         text += &format!("iterations with the global component: {}; without its correction: {}{}\n", solved.iterations, plain.iterations, if plain.converged { "" } else { " (not converged)" });
                         // without the correction it is the plain iteration, bit for bit the one of one device
-                        if let Some(criterion) = out.plan.guarantees.equivalence_tolerance {
-                            let error = crate::realtime_run::relative_l2(&solved.values, &plain.values);
-                            let within = error <= criterion.to_f64();
-                            text += &format!(
-                                "relative L2 difference from the plain solve on one device{}: {error:e}; within the plan's criterion {:e}: {}\n",
-                                if plain.converged { "" } else { " (not converged)" },
-                                criterion.to_f64(),
-                                yes(within)
-                            );
-                            if !within && solved.converged && plain.converged {
-                                text += "the solver bounds each solve's residual, not this difference: a smaller tolerance (--set solve_tolerance) brings the two closer, and makes this criterion smaller with it\n";
+                        let error = crate::realtime_run::relative_l2(&solved.values, &plain.values);
+                        text += &format!("relative L2 difference from the plain solve on one device: {error:e}; ");
+                        match out.plan.guarantees.equivalence_tolerance {
+                            // (a solve cut short has no residual to rest a bound on)
+                            _ if !(solved.converged && plain.converged) => text += "not compared with the plan's bound: a solve did not converge\n",
+                            None => text += "the plan has no bound for it (analysis.notes says why)\n",
+                            Some(bound) => {
+                                within = error <= bound.to_f64();
+                                text += &format!("within the plan's bound {:e}: {}\n", bound.to_f64(), yes(within));
                             }
                         }
                     }
-                    Some(solved.converged && same)
+                    Some(solved.converged && same && within)
                 } else {
                     None
                 };
@@ -3464,7 +3481,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("a command is missing: {}; {HELP}", COMMANDS.join(", ")));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--set", "--stats", "--recovery", "--fallback-plans", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range", "--sample", "--probes", "--directions", "--run-with"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--set", "--stats", "--recovery", "--fallback-plans", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range", "--sample", "--probes", "--directions", "--division", "--run-with"];
     let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--global-replica", "--skip-verify", "--weights-on-disk"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
@@ -3769,7 +3786,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
         }
         "sn-diagnose" => {
-            allowed(&["-o", "--output", "--devices", "--nodes", "--places-file", "--places", "--elements-file", "--neighbors", "--data", "--seed", "--sample", "--halo", "--probes", "--directions", "--run-with"])?;
+            allowed(&["-o", "--output", "--devices", "--nodes", "--places-file", "--places", "--elements-file", "--neighbors", "--division", "--data", "--seed", "--sample", "--halo", "--probes", "--directions", "--division", "--run-with"])?;
             let devices = devices_of(option("--devices"), option("--nodes"))?;
             crate::sn::diagnose::command(&one("model")?, &|name| option(name).map(str::to_string), &devices)
         }
