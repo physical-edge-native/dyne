@@ -296,6 +296,16 @@ enum Mark {
     All,
 }
 
+/// The devices that add the gradients of [`MARKED`] neighbouring numbers of a parameter: of each the device that read it
+/// first.
+#[derive(Clone)]
+enum Home {
+    None,
+    /// Of every number of the block that anyone has read this device was the first: those it has read ([`Marks`]).
+    One(u32),
+    Several(Box<[u32; MARKED]>),
+}
+
 /// Which elements of a stored tensor every device has read. A device mostly reads whole rows, so nearly all marks are
 /// `None` or `All`, a few bytes for 4096 elements; at worst it is one bit per element and device.
 #[derive(Clone, Default)]
@@ -416,8 +426,8 @@ struct Split<'g> {
     packed: Vec<(RunList<u32>, RunList<u64>)>,
     /// per stored value: the elements every device has read
     marks: Vec<Marks>,
-    /// per parameter: the device that adds each element's gradient
-    home: Vec<Vec<u32>>,
+    /// per parameter: who adds its numbers' gradients, by blocks ([`Split::home_of`])
+    home: Vec<Vec<Home>>,
     forward: Vec<u64>,
     backward: Vec<u64>,
     /// per device: the bytes it kept of the values already given back
@@ -534,7 +544,45 @@ impl Split<'_> {
     fn takes_terms(&self, rv: usize, re: usize) -> u32 {
         match self.owner[rv].get(re) {
             Some(&o) => o,
-            None => self.home[rv].get(re).copied().unwrap_or(FREE),
+            None => self.home_of(rv, re),
+        }
+    }
+
+    /// The device that adds the gradient of number `e` of parameter `v`; `FREE` if none has read it, or `v` is none.
+    #[inline]
+    fn home_of(&self, v: usize, e: usize) -> u32 {
+        match self.home[v].get(e / MARKED) {
+            Some(Home::One(d)) if self.marks[v].has(*d as usize, e) => *d,
+            Some(Home::Several(each)) => each[e % MARKED],
+            _ => FREE,
+        }
+    }
+
+    /// Device `d` has just read number `e` of stored tensor `v` for the first time (it is marked): it adds the gradient if
+    /// `v` is a parameter and nobody read the number before.
+    fn settle(&mut self, d: u32, v: usize, e: usize) {
+        let block = e / MARKED;
+        let Some(home) = self.home[v].get_mut(block) else { return };
+        match home {
+            Home::None => *home = Home::One(d),
+            Home::One(h) if *h == d || self.marks[v].has(*h as usize, e) => {}
+            Home::One(h) => {
+                let (h, first) = (*h, block * MARKED);
+                let mut each = Box::new([FREE; MARKED]);
+                for (k, of) in each.iter_mut().enumerate().take(self.marks[v].len - first) {
+                    if self.marks[v].has(h as usize, first + k) {
+                        *of = h;
+                    }
+                }
+                each[e - first] = d;
+                *home = Home::Several(each);
+            }
+            Home::Several(each) => {
+                let of = &mut each[e - block * MARKED];
+                if *of == FREE {
+                    *of = d;
+                }
+            }
         }
     }
 
@@ -589,9 +637,7 @@ impl Split<'_> {
             // a stored number is nobody's: every device that reads it keeps it; in training the first one that
             // reads a parameter adds its gradient
             if self.marks[rv].set(d, re) {
-                if let Some(h) = self.home[rv].get_mut(re).filter(|h| **h == FREE) {
-                    *h = d;
-                }
+                self.settle(d, rv, re);
             }
             return;
         }
@@ -1789,8 +1835,16 @@ impl<'g> State<'g> {
             return false;
         }
         let f = self.f;
-        for t in 0..ba.len() {
-            let (a0, b0, i0) = (ba[t] as usize * rows * inner, bb[t] as usize * inner * cols, t * rows * cols);
+        // batches one after the other that multiply matrices of `a` one after the other by one matrix of `b` are one product
+        // with the rows of all: the sums of `b` have the same terms in the same order, and are read and written once (as
+        // many rows at a time as fit in a piece)
+        let most = (PIECE_BYTES / core::mem::size_of::<T>() / (rows * inner.max(cols)).max(1)).max(1);
+        let (one, mut next) = (rows, 0);
+        while next < ba.len() {
+            let t = next;
+            next += (t..ba.len()).take(most).take_while(|&u| bb[u] == bb[t] && ba[u] as usize == ba[t] as usize + (u - t)).count();
+            let (a0, b0, i0) = (ba[t] as usize * one * inner, bb[t] as usize * inner * cols, t * one * cols);
+            let rows = one * (next - t);
             let error = |st: &Self, i: usize| {
                 let gi = st.grad[out].get(i0 + i);
                 T::of(if *alpha != 1.0 { f.m(gi, *alpha) } else { gi }).expect("a number of the format")
@@ -2252,7 +2306,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
                 points[r.value] = Some(r.first);
             }
             let marks = g.values.iter().map(|value| if matches!(value.kind, Kind::Const { .. }) { Marks::new(value.len(), nd) } else { Marks::default() }).collect();
-            let home = g.values.iter().map(|value| if train && matches!(value.kind, Kind::Const { param: true, .. }) { vec![FREE; value.len()] } else { Vec::new() }).collect();
+            let home = g.values.iter().map(|value| if train && matches!(value.kind, Kind::Const { param: true, .. }) { vec![Home::None; value.len().div_ceil(MARKED)] } else { Vec::new() }).collect();
             let bytes = g.values.iter().map(|value| if value.int { 8 } else { f.bytes() }).collect();
             let empty = g.values.len();
             let mut split = Split { nd, device_of_point: devices, points, bytes, owner: vec![Vec::new(); empty], held: vec![Vec::new(); empty], packed: vec![Default::default(); empty], marks, home, forward: vec![0; nd * nd], backward: vec![0; nd * nd], kept: vec![0; nd], now: vec![Vec::new(); empty], held_now: vec![0; nd], most: vec![0; nd], errors_now: vec![0; nd], most_errors: vec![0; nd] };
@@ -2727,7 +2781,8 @@ fn split_step_with<'a, T>(g: &'a OpGraph, device_of_point: Devices<'a>, inputs: 
     let s = st.split.expect("a split");
     let mut update_bytes = vec![0u64; s.nd * s.nd];
     for &v in &g.params {
-        for (e, &h) in s.home[v].iter().enumerate() {
+        for e in 0..g.values[v].len() {
+            let h = s.home_of(v, e);
             if h == FREE {
                 continue;
             }
