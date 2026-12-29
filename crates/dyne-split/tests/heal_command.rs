@@ -966,7 +966,9 @@ fn a_realtime_run_without_events_is_the_plain_run() {
         (file("lbm", 30, "periodic", "[coefficients]\ntau = 0.8"), within_a_step("300000")),
         (file("poisson", 1, "fixed", ""), within_a_step("40000")),
         // around walls: a voxel file with a wall that has an opening
+        (file("heat", 30, "periodic", "[coefficients]\nalpha = 0.05") + &walls, late_enough),
         (file("wave", 30, "fixed", "[coefficients]\nc = 1") + &walls, late_enough),
+        (file("vibration", 30, "periodic", "[coefficients]\nk = 100\nm = 1") + &walls, late_enough),
         (file("lbm", 30, "periodic", "[coefficients]\ntau = 0.8") + &walls, within_a_step("300000")),
     ];
     let mut verdicts = std::collections::BTreeSet::new();
