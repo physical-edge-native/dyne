@@ -263,6 +263,11 @@ From the step on one device the loss does not differ and the updated parameters 
 small rate of 0.0001, with which the parameters hardly move). Making the split and running the three steps took 52 minutes
 and at most 10,029 MiB in one process.
 
+With `--weights-on-disk` the same command held at most 2,415 MiB, and ended with the same parameters, bit for bit. The one
+process stands for all four devices; each parameter is in memory only while an operator needs it, and the updated ones go
+to a file of 1.6 GB beside the output directory, which is removed at the end. It took 60 minutes, with other programs
+running.
+
 In the run on one device the targets were the model's own outputs, each moved by 0.125: the run shows that a step fits and is finite, not that the
 model learns. That computing values again gives the same bits is checked on Depth Anything 3 small and on small models; the
 step of SmolVLA that keeps every value does not fit the computer used (15 GiB).

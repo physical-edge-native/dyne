@@ -843,6 +843,24 @@ impl OpGraph {
         self.params.iter().map(|&v| self.values[v].len() as u64).sum()
     }
 
+    /// Per value: whether a training step computes the gradient of the loss by some of it. A parameter has one, and a computed
+    /// value of the model's format that a parameter has a part in. What only inputs and constants go into has none: nothing
+    /// would use it.
+    pub fn graded(&self) -> Vec<bool> {
+        let mut out: Vec<bool> = self.values.iter().map(|v| matches!(v.kind, Kind::Const { param: true, .. })).collect();
+        let of = |out: &[bool], v: ValueId| match &self.values[v].kind {
+            Kind::View(map) => map.roots().any(|r| out[r]),
+            _ => out[v],
+        };
+        for node in &self.nodes {
+            out[node.out] = !self.values[node.out].int && node.op.operands().into_iter().any(|v| of(&out, v));
+        }
+        for v in 0..out.len() {
+            out[v] = of(&out, v);
+        }
+        out
+    }
+
     /// Trains only the stored tensors named in `names`; the others keep their numbers. A name is an initializer's name in
     /// the ONNX file. One that is there and that no node reads by itself any more (a normalisation folded into the layer
     /// before it) is taken note of and changes nothing, except that a folded normalisation's bias stands for the bias that
