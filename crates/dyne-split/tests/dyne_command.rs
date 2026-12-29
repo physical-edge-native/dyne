@@ -40,7 +40,16 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// Runs `dyne` with these arguments. The tests here are not about the plans for the loss of a device, which
+/// `dyne partition` makes without being asked and which take one more split per device, so they turn them off.
 fn dyne(args: &[&str]) -> Output {
+    let asked = ["--fallback-plans", "--recovery", "--replicas", "--checkpoint-interval", "--global-replica", "--allow-no-fallback"];
+    let never: &[&str] = if args.first() == Some(&"partition") && !args.iter().any(|a| asked.contains(a)) { &["--fallback-plans", "never"] } else { &[] };
+    Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).args(never).output().unwrap()
+}
+
+/// Runs `dyne` with these arguments and no others.
+fn as_typed(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).output().unwrap()
 }
 
@@ -69,6 +78,18 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+/// The plan in `text` without what `dyne partition` adds to the split for the loss of a device: the fallback plans it
+/// names, and the decisions about them.
+fn split_alone(text: &str) -> String {
+    let mut plan = dyne_split::plan::PartitionPlan::from_json(text).unwrap();
+    assert!(!plan.fallbacks.is_empty() || !plan.single_points.is_empty());
+    (plan.fallbacks, plan.single_points) = (Vec::new(), Vec::new());
+    let before = plan.decisions.len();
+    plan.decisions.retain(|d| d.rule != "W_NO_FALLBACK" && !d.evidence.iter().any(|e| e.0 == "fallback_plans"));
+    assert!(plan.decisions.len() < before);
+    plan.to_json()
+}
+
 fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap()
 }
@@ -80,23 +101,27 @@ fn a_problem_goes_from_file_to_plan_to_a_checked_run() {
     std::fs::write(&heat, HEAT).unwrap();
     std::fs::write(&map, MAP).unwrap();
 
-    let printed = ok(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    // (as it is typed, with the plans for the loss of a device)
+    let o = as_typed(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let printed = text(&o.stdout);
     assert!(printed.contains("3 parts") && printed.contains("part 0 on "), "{printed}");
     let mut names: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["device.yaml", "graph.dcg", "parts", "plan.json", "problem.toml", "resource.yaml"]);
+    assert_eq!(names, ["device.yaml", "fallback", "graph.dcg", "healing.yaml", "parts", "plan.json", "problem.toml", "resource.yaml"]);
     assert_eq!(read(&out.join("device.yaml")), MAP);
     assert_eq!(read(&out.join("problem.toml")), HEAT);
 
-    // the library gives the same bytes as the command
+    // the library gives the same split as the command, which adds the plans for the loss of a device
     let input = Input::read(&heat).unwrap();
     let devices = DeviceMapInput::from_yaml(MAP).unwrap();
     let part = commands::partition(&input, &devices, &PartitionSettings::default()).unwrap();
-    assert_eq!(part.plan.to_json(), read(&out.join("plan.json")));
+    assert_eq!(part.plan.to_json(), split_alone(&read(&out.join("plan.json"))));
     assert_eq!(part.resource_yaml, read(&out.join("resource.yaml")));
     let again = dir.join("again");
     commands::write_output(&again, &input, &devices, &part).unwrap();
-    for name in ["plan.json", "graph.dcg", "resource.yaml", "parts/part-0000.json"] {
+    assert_eq!(read(&again.join("plan.json")), split_alone(&read(&out.join("plan.json"))));
+    for name in ["graph.dcg", "resource.yaml", "parts/part-0000.json"] {
         assert_eq!(read(&again.join(name)), read(&out.join(name)), "{name}");
     }
     // and `analyze` writes the graph the plan was made from
@@ -152,12 +177,12 @@ fn a_network_a_graph_and_a_poisson_problem() {
     std::fs::write(&heat, HEAT).unwrap();
     let (graph, from_graph) = (dir.join("g.dcg"), dir.join("from-graph"));
     ok(&["analyze", s(&heat), "-o", s(&graph)]);
-    ok(&["partition", s(&graph), "--devices", "2", "-o", s(&from_graph)]);
+    ok(&["partition", s(&graph), "--devices", "2", "--fallback-plans", "always", "-o", s(&from_graph)]);
     assert!(!from_graph.join("parts").exists() && !from_graph.join("problem.toml").exists());
     assert!(read(&from_graph.join("plan.json")).contains("\"status\":\"not_applicable\""));
     // the graph's file as the option of that name gives the same plan; the option takes nothing else, and one input
     let by_option = dir.join("by-option");
-    ok(&["partition", "--from-graph", s(&graph), "--devices", "2", "-o", s(&by_option)]);
+    ok(&["partition", "--from-graph", s(&graph), "--devices", "2", "--fallback-plans", "always", "-o", s(&by_option)]);
     assert_eq!(read(&by_option.join("plan.json")), read(&from_graph.join("plan.json")));
     fails(&["partition", "--from-graph", s(&graph), "-o", s(&by_option)], "E_NO_DEVICE_MAP");
     fails(&["partition", "--from-graph", s(&heat), "--devices", "2", "-o", s(&dir.join("none"))], "E_BAD_INPUT");
@@ -174,7 +199,7 @@ fn a_network_a_graph_and_a_poisson_problem() {
         &dyne_split::plan::PlanOptions::default(),
     )
     .unwrap();
-    assert_eq!(read(&from_graph.join("plan.json")), direct.plan.to_json());
+    assert_eq!(split_alone(&read(&from_graph.join("plan.json"))), direct.plan.to_json());
     // a plan of a version this code does not read is refused as such
     let versioned = read(&from_graph.join("plan.json")).replacen("\"version\":1", "\"version\":99", 1);
     std::fs::write(from_graph.join("plan.json"), versioned).unwrap();
@@ -274,13 +299,14 @@ fn warnings_the_flux_form_and_a_flow_that_reverses() {
     let small = dir.join("small.yaml");
     std::fs::write(&small, "networks:\n  - {id: c, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu, memory_bytes: 600}\n").unwrap();
     let warned = dir.join("warned");
-    let o = dyne(&["partition", s(&heat), "--devices", s(&small), "-o", s(&warned)]);
+    let o = as_typed(&["partition", s(&heat), "--devices", s(&small), "-o", s(&warned)]);
     assert!(o.status.success(), "{}", text(&o.stderr));
     let err = text(&o.stderr);
-    assert_eq!(err.trim_end().lines().count(), 1, "{err}");
+    // (and b cannot hold everything when a is lost)
+    assert!(err.trim_end().lines().count() == 2 && err.contains("{\"code\":\"W_NO_FALLBACK\"") && err.contains("\"devices\":\"a\""), "{err}");
     assert!(err.starts_with("{\"code\":\"W_IMBALANCE\",\"message\":\"") && err.contains("\"balance_tolerance\":\"1/10\""), "{err}");
     let plan = dyne_split::plan::PartitionPlan::from_json(&read(&warned.join("plan.json"))).unwrap();
-    assert_eq!(commands::plan_warnings(&plan).len(), 1);
+    assert_eq!(commands::plan_warnings(&plan).len(), 2);
     assert!(read(&warned.join("plan.json")).contains("W_IMBALANCE"));
 
     // upwind advection whose flow reverses half way: every step equals one device
@@ -1007,6 +1033,40 @@ fn initial_values_from_a_file_go_with_the_problem() {
 /// The value of `key` in one line of JSON whose keys are in alphabetical order: the text up to the next key.
 fn between<'a>(json: &'a str, from: &str, to: &str) -> &'a str {
     json.split(from).nth(1).unwrap_or_else(|| panic!("{from} in {json}")).split(to).next().unwrap()
+}
+
+/// The tolerance to the plain single-device solution is a criterion: the plan says so, and a run measures the
+/// difference and says whether it meets it, also where it does not.
+#[test]
+fn an_exact_solve_measures_its_difference_from_the_plain_solve_against_the_plans_criterion() {
+    let dir = scratch("criterion");
+    let model = |n: usize| {
+        let file = dir.join(format!("poisson{n}.toml"));
+        std::fs::write(&file, format!("[problem]\nkind = \"poisson\"\ngrid = [{n}, {n}]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n")).unwrap();
+        file
+    };
+    let mut seen = Vec::new();
+    for n in [12, 20] {
+        let out = dir.join(format!("out{n}"));
+        ok(&["partition", s(&model(n)), "--devices", "4", "-o", s(&out)]);
+        assert!(read(&out.join("plan.json")).contains("tolerance_to_plain_single_device is a criterion, not a bound"));
+        // a missed criterion is reported, and does not make the run fail: its bits are those of the same iteration
+        let printed = ok(&["run", s(&out), "--verify-single"]);
+        let line = printed.lines().find(|l| l.starts_with("relative L2 difference from the plain solve on one device: ")).unwrap_or_else(|| panic!("{printed}"));
+        let error: f64 = between(line, "one device: ", ";").parse().unwrap();
+        let criterion: f64 = between(line, "criterion ", ":").parse().unwrap();
+        // both solves converged: the residuals differ by at most twice the tolerance, and the difference is of that size
+        assert!(error > 0.0 && error < 10.0 * criterion, "{line}");
+        assert_eq!(line.ends_with(": yes"), error <= criterion, "{line}");
+        assert_eq!(printed.contains("bounds each solve's residual, not this difference"), error > criterion, "{printed}");
+        seen.push(error <= criterion);
+    }
+    assert_eq!(seen, [true, false], "one of each, so that both answers are tested");
+    // one device has no global component, and its plan says nothing of such a tolerance
+    let out = dir.join("one");
+    ok(&["partition", s(&model(12)), "--devices", "1", "-o", s(&out)]);
+    assert!(!read(&out.join("plan.json")).contains("tolerance_to_plain_single_device"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

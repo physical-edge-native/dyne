@@ -123,7 +123,7 @@ def _shapes(input_shape):
 def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_guarantee=None, input_shape=None,
               allow_unverified=False, allow_suspended=False, settings=None, grain=None, recurrent=False,
               fallback=None, batch=None, optimizer=None, actor=None, tolerance=None, recovery=None,
-              checkpoint_interval=None, replicas=None, global_replica=False,
+              checkpoint_interval=None, replicas=None, global_replica=False, fallback_plans=None,
               allow_no_fallback=False, recompute=None, parameters=None, **conversion):
     """`dyne partition <input> --devices <devices> -o <output>`: `devices` is the path of a device.yaml, or a whole
     number for that many identical devices on one wired network. `None` is passed on as "no device map", which the
@@ -136,6 +136,8 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
     - `fallback`: "auto" or "forbid", whether another runtime may run operators Dyne does not have.
     - `recovery`, `checkpoint_interval`, `replicas`, `global_replica`, `allow_no_fallback`: the split also prepares
       for the loss of every device. `global_replica=True` keeps a copy of the global component on a second device.
+    - `fallback_plans`: "always" or "never", whether plans for the loss of every device are made without those
+      settings (default: up to 100 devices).
     - `parameters`: with `task="train"`, the path of a file with the names of the stored tensors that are trained (the
       scripts of `dyne_export` write one, `parameters.txt`); without it all are.
     - `conversion`: with `ai_mode="structure-native"`, the options of the conversion (`CONVERSION`), for example
@@ -151,7 +153,7 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
                       ("optimizer", optimizer), ("recompute", recompute), ("parameters", parameters),
                       ("actor", actor), ("recovery", recovery),
                       ("checkpoint_interval", checkpoint_interval), ("replicas", replicas),
-                      ("global_replica", global_replica), ("allow_no_fallback", allow_no_fallback)])
+                      ("global_replica", global_replica), ("fallback_plans", fallback_plans), ("allow_no_fallback", allow_no_fallback)])
     for name in conversion:
         if name not in CONVERSION:
             raise TypeError("partition() got an unexpected keyword argument {!r}".format(name))

@@ -4,6 +4,7 @@
 //! | Command | What it does |
 //! |---|---|
 //! | `dyne partition … --recovery rollback\|reconstruct\|none`, `--checkpoint-interval N`, `--replicas N`, `--global-replica`, `--allow-no-fallback` | Any of these makes the split prepare for the loss of every device ([`crate::heal::partition_with_fallbacks`]): the fallback plans are written under `fallback/`, and `healing.yaml` keeps the settings for `dyne run` |
+//! | `dyne partition …` without them | Up to 100 devices the fallback plans are made all the same, nothing is saved, and a device whose loss leaves no plan is a warning (`W_NO_FALLBACK`) and not an error. `--fallback-plans always\|never` chooses; above 100 devices they are made only on request |
 //! | `dyne verify out/ --plan fallback/without-<device>.json` | Checks one fallback plan: against the graph, against the `resource.yaml` that `device.yaml` gives without the device, and that it uses no device that is not alive there |
 //! | `dyne run out/ --runtime runtime.yaml [--stats stats.json] [--record folder]` (`--runtime` or `--record` selects this run) | Runs the plan under self-healing ([`crate::heal_run::HealRun`]) with the events of `runtime.yaml`; writes the statistics, the record (`folder/record.txt`), the rewritten `resource.yaml` and every plan made while running (`replans/`) |
 //! | `dyne replay <record> [--compare <record>] [--stats stats.json]` | Computes a recorded run again on one computer and reports the first step and part whose state differs from the record (or from the record given with `--compare`) |
@@ -247,9 +248,94 @@ pub fn heal_of(recovery: Option<&str>, checkpoint_interval: Option<u64>, replica
     Ok(Some(heal))
 }
 
-/// The text of `healing.yaml`: the settings a later `dyne run` needs to make the same plans again.
+/// Up to so many devices, a split comes with a plan for the loss of each without being asked.
+pub const ALWAYS_UP_TO: usize = 100;
+
+/// Whether a split for `devices` devices gets fallback plans when no option of self-healing is given: always up to
+/// [`ALWAYS_UP_TO`] devices, above only if `choice` (`--fallback-plans`) says so, since there is one plan per device.
+pub fn plans_by_default(choice: Option<&str>, devices: usize) -> Result<bool, SplitError> {
+    match choice {
+        None => Ok(devices <= ALWAYS_UP_TO),
+        Some("always") => Ok(true),
+        Some("never") => Ok(false),
+        Some(v) => Err(bad("--fallback-plans", std::format!("always or never, not {v:?}"))),
+    }
+}
+
+/// The settings of a split that nobody asked to prepare for a loss: plans, nothing saved, and a device whose loss
+/// leaves no plan is a warning (`W_NO_FALLBACK`).
+pub fn unasked() -> HealSettings {
+    HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, ..HealSettings::default() }
+}
+
+/// What was done for the loss of a device, for the text of `dyne partition`; the same is a decision of the plan.
+fn prepared_note(plan: &PartitionPlan) -> String {
+    let (n, single) = (plan.fallbacks.len(), plan.single_points.len());
+    let mut s = std::format!("fallback plans for the loss of a device: {n} of {}{}", n + single, if n > 0 { ", in fallback/" } else { "" });
+    if single > 0 {
+        s += &std::format!("; without a plan for {}", plan.single_points.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    s += &match &plan.checkpoint {
+        Some(c) => std::format!("; the state is saved every {} steps", c.interval_steps),
+        None if plan.guarantees.recovery.is_some() => "; the state of a lost part is made up from its neighbours".to_string(),
+        None => "; no state is saved (--recovery rollback saves it)".to_string(),
+    };
+    s
+}
+
+fn note_decision(text: String, evidence: Vec<(String, String)>) -> crate::plan::Decision {
+    crate::plan::Decision { interface: None, rule: "REQ-HEAL-1".to_string(), source: std::vec!["device".to_string()], evidence, alternatives: Vec::new(), text }
+}
+
+/// Writes into the plan of a split without fallback plans that it has none, and why.
+pub fn note_unprepared(plan: &mut PartitionPlan, devices: usize, choice: Option<&str>) {
+    let why = if choice.is_some() { "--fallback-plans never".to_string() } else { std::format!("{devices} devices, and they are made without being asked for up to {ALWAYS_UP_TO}") };
+    let text = std::format!("no fallback plans were made ({why}): if a device is lost, there is no plan to go on with. --fallback-plans always makes one per device");
+    plan.decisions.push(note_decision(text, std::vec![("fallback_plans".to_string(), "0".to_string()), ("devices".to_string(), devices.to_string())]));
+}
+
+/// The line of `dyne partition` about the loss of a device.
+pub fn loss_line(plan: &PartitionPlan) -> Option<String> {
+    plan.decisions.iter().find(|d| d.rule == "REQ-HEAL-1" && d.evidence.first().is_some_and(|e| e.0 == "fallback_plans")).map(|d| std::format!("{}\n", d.text))
+}
+
+/// Whether `dyne run --runtime` can go on with a problem's plan after a loss, as far as the solver and the devices'
+/// number formats decide it.
+fn problem_goes_on(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
+    if file.kind == "poisson" {
+        return crate::formats::check_f64(plan, "the self-healing solve of \"poisson\"");
+    }
+    let what = std::format!("the self-healing run of \"{}\"", file.kind);
+    if file.kind == "advection_upwind" {
+        return crate::formats::check_f64(plan, &what);
+    }
+    crate::heal_run::builtin_goes_on(file)?;
+    crate::formats::one_float(plan, &what).map(|_| ())
+}
+
+/// What `dyne partition` says when the fallback plans of a problem are for other programs only, because
+/// `dyne run --runtime` cannot go on with this plan after a loss; empty otherwise, and when `dyne run` refuses the
+/// plan altogether, which [`crate::formats::note`] says.
+pub fn run_note(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile) -> String {
+    if plan.fallbacks.is_empty() || crate::formats::problem_run(plan, &file.kind).is_err() {
+        return String::new();
+    }
+    let Err(e) = problem_goes_on(plan, file) else { return String::new() };
+    let reason = match &e.details {
+        crate::error::Json::Object(o) => match o.get("reason") {
+            Some(crate::error::Json::Str(s)) => s.clone(),
+            _ => e.message.clone(),
+        },
+        _ => e.message.clone(),
+    };
+    std::format!("note: `dyne run --runtime` cannot go on with this split after the loss of a device: {reason}\n")
+}
+
+/// The text of `healing.yaml`: the settings a later `dyne run` needs to make the same plans again. Where the directory
+/// and the device map were is not among them: the same split gives the same bytes anywhere.
 pub(crate) fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> String {
     let q = |s: &str| std::format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let options: Vec<&(&str, &str)> = options.iter().filter(|(k, v)| crate::sn::kept::keeps(k, v)).collect();
     let mut s = String::from("version: 1\n");
     s += &std::format!("recovery: {}\n", heal.recovery.map_or("default", Recovery::name));
     s += &std::format!("checkpoint_interval: {}\nreplicas: {}\nallow_no_fallback: {}\n", heal.checkpoint_interval, heal.replicas, heal.allow_no_fallback);
@@ -268,9 +354,11 @@ pub(crate) fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags:
 /// them and with `healing.yaml`. `options` and `flags` are the command's own (the ones
 /// [`crate::commands::partition_settings`] reads), kept for `dyne run`.
 pub fn partition(out: &Path, input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> Result<Partitioned, SplitError> {
-    let prepared = partition_with_fallbacks(input, devices, settings, heal)?;
-    let mut more: Vec<(String, Vec<u8>)> = prepared.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).collect();
-    more.extend(prepared.fallback_modules());
+    let mut prepared = partition_with_fallbacks(input, devices, settings, heal)?;
+    let plan = &mut prepared.partitioned.plan;
+    let (made, devices_in_all) = (plan.fallbacks.len().to_string(), (plan.fallbacks.len() + plan.single_points.len()).to_string());
+    plan.decisions.push(note_decision(prepared_note(plan), std::vec![("fallback_plans".to_string(), made), ("devices".to_string(), devices_in_all)]));
+    let mut more = prepared.into_files();
     more.push(("healing.yaml".to_string(), healing_yaml(heal, options, flags).into_bytes()));
     if settings.task == "train" {
         // the options its split was counted with, by which `dyne run` also knows a directory for training
@@ -1245,7 +1333,7 @@ fn infer_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resu
         return Err(bad("--steps", "at least one inference"));
     }
     let devices = DeviceMapInput::from_yaml(&read(&dir.join("device.yaml"))?)?;
-    let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?;
+    let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?.0;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
     let made = &prepared.partitioned.plan;
     if !made.same_split(plan) || (prepared_with_healing && made.fallbacks != plan.fallbacks) {
@@ -1319,7 +1407,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
     if steps == 0 {
         return Err(bad("--steps", "at least one step"));
     }
-    let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?;
+    let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?.0;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
     let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| x.without_saves()).collect::<Vec<_>>();
     let made = &prepared.partitioned.plan;
