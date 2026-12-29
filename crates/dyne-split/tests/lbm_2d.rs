@@ -87,7 +87,7 @@ fn the_split_run_and_the_realtime_run_without_delay_are_one_device_bit_for_bit()
                 let live = run_builtin_realtime_in(&formats, "lbm", &inst, &start(&inst), &table, STEPS, &RealtimeOptions { tolerance: 1e-9, arrival: &in_time }).unwrap();
                 assert!(same(&live.states, &one) && live.final_error == 0.0);
                 assert!(live.deliveries.iter().zip(&table.flows).all(|(d, f)| d.values == 9 * f.units.len() as u64));
-                // one step late: another result, near the exact one
+                // one step late: another result, near the synchronous one
                 let late = |_: usize, s: u64| Some(s + 1);
                 let live = run_builtin_realtime_in(&formats, "lbm", &inst, &start(&inst), &table, STEPS, &RealtimeOptions { tolerance: 1e-1, arrival: &late }).unwrap();
                 assert!(live.final_error > 0.0 && live.within, "{}", live.final_error);
