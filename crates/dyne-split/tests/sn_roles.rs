@@ -33,7 +33,9 @@ fn model() -> Vec<u8> {
         node("Concat", &["tokens0", "tokens1", "spoken", "state_token"], "prefix", &[int_attr("axis", 1)]),
         node("MatMul", &["prefix", "wq"], "q", &[]),
         node("MatMul", &["prefix", "wk"], "k", &[]),
-        node("MatMul", &["prefix", "wv"], "v", &[]),
+        // (computed from the tokens element by element: by the global model, not where the tokens are)
+        node("Mul", &["prefix", "prefix"], "squares", &[]),
+        node("MatMul", &["squares", "wv"], "v", &[]),
         node("Transpose", &["k"], "kt", &[ints_attr("perm", &[0, 2, 1])]),
         node("MatMul", &["q", "kt"], "a", &[]),
         node("Softmax", &["a"], "p", &[int_attr("axis", -1)]),

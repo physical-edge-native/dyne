@@ -1,7 +1,8 @@
 # Public models converted into small models that talk only to their neighbours
 
 Status: 2026-12-29. GraphCast as a whole is converted with its trained weights and agrees with the original computed
-in 64 bits within the rule on all six real inputs (first section). The conversions by
+in 64 bits within the rule on all six real inputs (first section). Depth Anything 3 small keeps its weights too, exactly or
+with far tokens as means, and SmolVLA is divided by roles. The conversions by
 training that follow it are not usable in place of their originals. Depth Anything 3 small, one denoising step each of SmolVLA and pi0, and the mesh processor of
 GraphCast (not the whole of GraphCast) were converted by training.
 Written by an AI assistant (Claude Code) for issue #561.
@@ -102,6 +103,91 @@ The measure is `1 - |converted - original| / |original|` (Euclidean norms) over 
 training never reads. Next to it stand answers that need no model of the input: every output's mean over the
 training pairs ("constant"), and for the weather the output of the pair before.
 
+## Depth Anything 3 small, with its weights kept
+
+A Transformer whose tokens have places, such as the patches of a picture, can keep its weights too
+(`--convert-mode inherit`, `dyne_split::sn::attention`). In each of its 12 Attentions a part's tokens refer in full to
+the part's own tokens, to those of other parts at most `--halo` steps away and to the class or camera token, which the
+global model holds. Everything farther away they see as means over `--pool` by `--pool` patches: every part sends its
+means, and the global model computes their keys and values with the original weights and returns them. A token inside the
+halo is not in a mean, and the logarithm of the number of tokens in a mean is added to its score. The convolutions
+behind the Transformer are computed as before and get what they need from the part beside. Nothing is trained.
+
+```
+dyne partition models/da3-small/model.onnx --ai-mode structure-native --convert-mode inherit --places 16x16 \
+    --elements-file elements.txt --neighbors radius:1.5 --devices 4 --halo 1 --pool 4 --data held-out.npy -o out/
+```
+
+224 by 224 pixels, 256 patches, 4 devices with a quarter of the picture each. The measure is 1 minus the relative L2
+distance from the original's recorded outputs (ONNX Runtime) on the 8 crops of 2 photographs that were set aside. The
+model has four outputs of different units: "all" divides every output by its standard deviation first. Megabytes (10^6 bytes) of
+one picture over the networks; the global model is on the device of part 0, whose exchange with it is not counted.
+
+| halo | pool | between small models | to the global model | back | together | all | depth | confidence | extrinsics | intrinsics |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | 1.36 | 3.54 | 21.34 | 26.25 | 1 (within 1e-4) | 1 (within 1e-4) | 1 (within 1e-4) | 1 (within 1e-4) | 1 (within 1e-4) |
+| 0 | 2 | 1.36 | 0.88 | 5.42 | 7.67 | 0.937 | 0.965 | 0.857 | 0.999 | 0.938 |
+| 0 | 4 | 1.36 | 0.22 | 1.44 | 3.02 | 0.898 | 0.940 | 0.775 | 0.999 | 0.912 |
+| 0 | 8 | 1.36 | 0.06 | 0.44 | 1.86 | 0.875 | 0.933 | 0.716 | 0.998 | 0.927 |
+| 1 | 1 | 2.62 | 3.54 | 19.46 | 25.62 | 1 (within 1e-4) | 1 (within 1e-4) | 1 (within 1e-4) | 1 (within 1e-4) | 1 (within 1e-4) |
+| 1 | 2 | 2.62 | 1.38 | 5.42 | 9.42 | 0.941 | 0.966 | 0.869 | 0.999 | 0.946 |
+| 1 | 4 | 2.62 | 0.50 | 1.44 | 4.55 | 0.903 | 0.952 | 0.774 | 0.999 | 0.925 |
+| 1 | 8 | 2.62 | 0.22 | 0.44 | 3.28 | 0.877 | 0.940 | 0.712 | 0.998 | 0.932 |
+| 2 | 1 | 4.02 | 3.54 | 17.36 | 24.92 | 1 (within 1e-4) | 1 (within 1e-4) | 1 (within 1e-4) | 1 (within 1e-4) | 1 (within 1e-4) |
+| 2 | 2 | 4.02 | 0.88 | 4.42 | 9.33 | 0.943 | 0.969 | 0.872 | 0.999 | 0.946 |
+| 2 | 4 | 4.02 | 0.50 | 1.44 | 5.95 | 0.908 | 0.954 | 0.787 | 0.999 | 0.925 |
+| 2 | 8 | 4.02 | 0.22 | 0.44 | 4.68 | 0.887 | 0.949 | 0.733 | 0.998 | 0.934 |
+| 4 | 2 | 7.26 | 0.88 | 3.21 | 11.35 | 0.952 | 0.975 | 0.889 | 0.999 | 0.954 |
+| 4 | 4 | 7.26 | 0.22 | 0.88 | 8.37 | 0.920 | 0.960 | 0.814 | 0.999 | 0.940 |
+| 4 | 8 | 7.26 | 0.22 | 0.44 | 7.92 | 0.914 | 0.960 | 0.798 | 0.999 | 0.950 |
+| | | | | | | | | | | |
+| baseline: a constant (mean over the 56 other crops) | | | | | | 0.705 | 0.738 | 0.560 | 0.999 | 0.892 |
+| baseline: the mean picture of the 56 other crops | | | | | | 0.651 | 0.668 | 0.566 | 0.999 | 0.892 |
+| baseline: the output for the crop before | | | | | | 0.705 | 0.705 | 0.704 | 0.999 | 0.854 |
+
+- **`pool` = 1 is the check of the method**: nothing is lost, and the result must agree with the original within
+  1e-4 (1 + |expected|). It does for the halos 0, 1 and 2 on all 8 crops and all four outputs: the largest difference is
+  8.2e-6 from the original run by Dyne on one device and 8.6e-6 from its recorded outputs (ONNX Runtime).
+- With larger groups the result is an approximation. It is neither passed nor failed here. Every row is above every
+  baseline in depth and in "all". The confidence at `pool` = 8 is close to the baseline "the crop before", and the
+  extrinsics say nothing: any constant reaches 0.999.
+- **Means help more per byte than a wider halo.** From halo 0 to 4 at `pool` = 4 the depth goes from 0.940 to 0.960 for 5.3 MB
+  more; from `pool` = 4 to 2 at halo 0 it goes to 0.965 for 4.6 MB more.
+- 1.36 MB of what the small models send each other is for the convolutions behind the Transformer; no setting changes it.
+- Limits: 8 crops of 2 photographs, one model size, one division. Dyne ran all workers on one computer and counted the bytes;
+  no run over a network was made, and time was not measured.
+
+## SmolVLA divided by roles, with its weights kept
+
+A vision-language-action model can be divided by what its parts are for (`--roles-file`, `dyne_split::sn::roles`): an
+encoder beside every camera, the global model, and the action computation beside the robot. The file names the inputs;
+which number belongs where follows from the model's graph.
+
+```
+encoder camera1 images 0 786432
+encoder camera2 images 786432 786432
+encoder camera3 images 1572864 786432
+action x_t
+action timestep
+loop x_t v_t timestep 10
+```
+
+- An **encoder** computes what depends on its own picture alone. Its summary is the picture's 64 tokens of 960 numbers,
+  245,760 bytes.
+- The **global model** computes what depends on several pictures, the words or the robot's state: 16 layers of the language
+  model. Its correction is what the action computation reads of it, the keys and values of all layers: 10,178,560 bytes.
+- The **action computation** depends on the noisy action or the time. It is on one device, runs for every denoising step
+  and sends nothing. Summaries and corrections are sent once per picture and instruction and used in all steps.
+
+Nothing in the model changes, and every worker computes its own graph from what it is given and what it received. On one real
+frame of an SO-100 arm (two camera pictures, the third slot filled with -1, the task's words) the result of all 10 steps
+has the bits of the original run by Dyne on one device, which computes everything in every step. All workers ran on
+one computer.
+
+The kind is `distributed`: three of the four conditions of a structure-native plan hold, and "small models talk to
+their neighbours" does not, because the encoders and the action computation do not talk to each other. Dividing the
+action computation by joints would need training on a robot's data and was not done.
+
 ## While devices change
 
 A model converted by training, or from the coefficients of a problem, can be used while devices are lost, come back or
@@ -155,7 +241,7 @@ has no form for a step from one set of places to another.
 
 The weights are published for non-commercial use: the pairs and the converted model are not passed on.
 
-## Depth Anything 3 small
+## Depth Anything 3 small, by training
 
 One view of 224 x 224 pixels: 256 places (patches of 14 x 14 pixels), 588 values in and 392 out per place (depth
 and confidence); the camera's 21 numbers have no place and come from the global model. Four devices. The pairs
@@ -177,7 +263,7 @@ outputs. That is why the example also reports groups of outputs (`--report`). In
 fixed step never reached such values; for recorded models the output layers now start at the training mean and
 step in proportion to the deviation (`sn::train::OutputScale`).
 
-## SmolVLA: what a place can be
+## SmolVLA, by training: what a place can be
 
 Read from the published configuration and the shapes of the weights (`lerobot/smolvla_base`, revision `5e8d12a6`):
 
@@ -240,7 +326,7 @@ cargo run --release -p dyne-split --example convert_recorded -- --devices 8 --pl
 The words are read as plain numbers (their position in the vocabulary), scaled by their deviation. A number says
 nothing about a word's meaning, so the converted model cannot follow an instruction.
 
-## pi0
+## pi0, by training
 
 One denoising step of `lerobot/pi0_base` (revision `6e245399`, about 3.3 billion parameters), with places by the same
 rule: 768 patches of 14 x 14 pixels in three images and 6 joints. Of the 32 state and action values the first six
