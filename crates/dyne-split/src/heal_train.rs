@@ -132,6 +132,7 @@ impl TrainStepper {
             }
             Input::Operators { graph, .. } => {
                 crate::operator_train::check_batch(graph, settings.batch)?;
+                crate::operator_train::are_finite(graph)?;
                 let coupling = part.operators.clone().ok_or_else(|| SplitError::bad_input("input", "a split of a model of operators is expected"))?;
                 let inputs = match &run.inputs {
                     Some(folder) => crate::model_inputs::given_batch(graph, folder)?,

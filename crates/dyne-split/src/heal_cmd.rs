@@ -379,6 +379,10 @@ pub fn partition_into(input: &Input, devices: &DeviceMapInput, settings: &Partit
     if settings.heal.is_some() && settings.recompute != 0 {
         return Err(SplitError::mode_unsupported("--recompute", "training under self-healing keeps every value: give --recompute without the options of self-healing"));
     }
+    if let (Input::Operators { graph, .. }, "train") = (input, settings.task.as_str()) {
+        // (once, before the first split: the file is read for it)
+        crate::operator_train::are_finite(graph)?;
+    }
     let count = devices.map.devices.len();
     let Some(heal) = prepares_with(settings, count) else {
         let mut part = partition_plain(input, devices, settings)?;
