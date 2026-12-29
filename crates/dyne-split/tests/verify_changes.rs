@@ -187,6 +187,35 @@ fn a_problem_in_realtime_mode() {
     check("realtime", "p.toml", &problem("heat", "alpha = 0.2"), &["--mode", "realtime", "--set", "latency_factor=5"]);
 }
 
+/// The tolerance of a solve to one device is a bound, a criterion or absent, and the plan's note says which: another
+/// note is refused, and so is every other value.
+#[test]
+fn what_the_tolerance_of_a_solve_is_cannot_be_changed() {
+    let dir = scratch("tolerance");
+    let (input, out) = (dir.join("p.toml"), dir.join("out"));
+    let is = [("fixed", "1e-6", "is a bound on"), ("fixed", "1e-1", "is null:"), ("insulated", "1e-6", "is a criterion, not a bound")];
+    let mut notes = Vec::new();
+    for (boundary, tolerance, says) in is {
+        std::fs::write(&input, format!("[problem]\nkind = \"poisson\"\ngrid = [12, 8]\nspacing = 1\ndt = 1\nsteps = 1\n\n[boundary]\nkind = \"{boundary}\"\n")).unwrap();
+        dyne(&["partition", input.to_str().unwrap(), "--devices", "3", "--fallback-plans", "never", "--set", &format!("solve_tolerance={tolerance}"), "-o", out.to_str().unwrap()]);
+        let bad = accepted(&out, "plan.json");
+        assert!(bad.is_empty(), "{boundary} {tolerance}: {}", bad.join("\n"));
+        let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+        let from = plan.find("\"tolerance_to_plain_single_device is ").unwrap_or_else(|| panic!("{plan}"));
+        let note = plan[from..from + 1 + plan[from + 1..].find('"').unwrap() + 1].to_string();
+        assert!(note.contains(says), "{note}");
+        notes.push((note, plan));
+    }
+    // (the last directory's plan with the note of each of the others, and without one)
+    let (own, plan) = notes.pop().unwrap();
+    for note in notes.iter().map(|n| n.0.as_str()).chain(["\"nothing is known of the tolerance\""]) {
+        std::fs::write(out.join("plan.json"), plan.replace(&own, note)).unwrap();
+        let e = verify(&out).expect_err(note).to_json();
+        assert!(e.contains("REQ-EX-2"), "{e}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The exchange prepared for a flow that turns round is part of the plan.
 #[test]
 fn a_problem_whose_flow_turns_round() {

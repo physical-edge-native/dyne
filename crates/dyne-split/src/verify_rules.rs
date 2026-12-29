@@ -385,6 +385,11 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
     } else {
         not_compared.push("the warnings and the figures of the reasons, which depend on the settings");
     }
+    // whether that tolerance is a bound, a criterion or absent for a reason stands in a note
+    let of_tolerance = |p: &PartitionPlan| -> Vec<String> { p.analysis.notes.iter().filter(|n| n.starts_with("tolerance_to_plain_single_device ")).cloned().collect() };
+    if known {
+        differs("REQ-EX-2", "analysis.notes (tolerance_to_plain_single_device)".to_string(), &of_tolerance(plan), &of_tolerance(&want))?;
+    }
     // the words
     (want.decisions, want.analysis.notes) = (plan.decisions.clone(), plan.analysis.notes.clone());
     claims(plan, &want)?;
