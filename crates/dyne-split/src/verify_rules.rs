@@ -339,6 +339,11 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
             }
         }
     }
+    if plan.global_lost() {
+        // a plan for the time while the global component is away: the structure is the model's, which has one
+        want.structure_native.global_model = true;
+        want.kind = want.structure_native.kind(want.keeps_the_original()).to_string();
+    }
     want.task = plan.task.clone();
     want.guarantees.recovery = given.reconstructs.then(|| "approximate".to_string());
     // parts another runtime runs: the graph's units say so, and then no bit is promised

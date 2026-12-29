@@ -962,7 +962,7 @@ pub fn prepare_with(
     split: &dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError>,
     suspend: Option<&Suspend>,
 ) -> Result<Prepared, SplitError> {
-    prepare(devices, memory_share, heal, split, suspend, None)
+    prepare(devices, memory_share, heal, split, suspend, None, None)
 }
 
 /// The split for one observed state, with the devices left out ([`partition_observed`]).
@@ -1000,7 +1000,7 @@ fn share_demand(part: &mut Partitioned, main: &Partitioned) {
     }
 }
 
-/// [`prepare_with`]; `ahead`: the ordinary splits of the fallback plans are made side by side. The result is the
+/// [`prepare_with`]; `first`: the ordinary split, if it was made already; `ahead`: the ordinary splits of the fallback plans are made side by side. The result is the
 /// same: every split depends on its own observed state only, and they are looked at in the order of the devices.
 fn prepare(
     devices: &DeviceMapInput,
@@ -1009,6 +1009,7 @@ fn prepare(
     split: &dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError>,
     suspend: Option<&Suspend>,
     ahead: Option<SideBySide>,
+    first: Option<Partitioned>,
 ) -> Result<Prepared, SplitError> {
     // units are left out only where the settings allow it (a first split: only on request)
     let any_suspend = suspend;
@@ -1016,7 +1017,14 @@ fn prepare(
     let base = devices.resource()?;
     // a running system goes on without a global component that no device can hold
     let go_on = |resource: &Resource, e: SplitError| suspend.and_then(|s| split_without_global(devices, resource, s, None, &e)).ok_or(e);
-    let (mut partitioned, _) = partition_observed(devices, &base, split, suspend).or_else(|e| go_on(&base, e))?;
+    // the plan itself is the ordinary split. (While running, a part of the devices may be out of reach: then the plan is
+    // for the group that goes on.)
+    let first = match first {
+        Some(p) => Ok((p, Vec::new())),
+        None if devices.observed.is_none() && suspend.is_none() => split(devices).map(|p| (p, Vec::new())),
+        None => partition_observed(devices, &base, split, suspend),
+    };
+    let (mut partitioned, _) = first.or_else(|e| go_on(&base, e))?;
     // the plan says its mode, whichever setting asked for it (`--mode` or `--set mode=`)
     let recovery = heal.recovery_in(&partitioned.plan.mode);
     let saves = recovery != Recovery::None;
@@ -1164,7 +1172,8 @@ pub fn partition_with_fallbacks(
     heal: &HealSettings,
 ) -> Result<Prepared, SplitError> {
     // the fallback plans are plans over the same units as the plan
-    let input = &crate::commands::with_fixed_grain(input, devices, settings)?;
+    let (input, first) = crate::commands::with_fixed_grain(input, devices, settings)?;
+    let input = &input;
     // a graph given directly can leave units out (`--allow-suspended`, or the setting)
     let heal = HealSettings { allow_suspended: heal.allow_suspended || settings.allow_suspended, ..heal.clone() };
     let split_graph = |g: &crate::coupling::CouplingGraph, d: &DeviceMapInput| crate::commands::partition(&crate::commands::Input::Graph { graph: g.clone() }, d, settings);
@@ -1187,7 +1196,7 @@ pub fn partition_with_fallbacks(
     };
     // (a split that may leave units out goes through `suspend`, one after the other)
     let ahead = (!heal.allow_suspended).then_some(SideBySide { threads: &splits_at_once, split: &side_by_side });
-    let mut prepared = prepare(devices, settings.matcher.memory_share, &heal, &split, suspend.as_ref(), ahead)?;
+    let mut prepared = prepare(devices, settings.matcher.memory_share, &heal, &split, suspend.as_ref(), ahead, first)?;
     let matcher = matcher_of(settings);
     if heal.global_replica {
         let Some(global) = prepared.partitioned.plan.global.as_ref().map(|g| g.device.clone()) else {

@@ -421,9 +421,11 @@ pub(crate) fn part_of_points(part: &Partitioned) -> Result<RunList<usize>, Split
 }
 
 /// `input` with the grain a split of it over `devices` takes, so that the splits made for other devices (the
-/// fallback plans) have the same units. Any input but a model of operators that decides by itself is left as it is.
-pub(crate) fn with_fixed_grain(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Input, SplitError> {
+/// fallback plans) have the same units, and that split. Any input but a model of operators that decides by itself is
+/// left as it is, without a split.
+pub(crate) fn with_fixed_grain(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<(Input, Option<Partitioned>), SplitError> {
     let mut input = input.clone();
+    let mut first = None;
     if let Input::Operators { graph, grain, made, .. } = &input {
         let all = crate::opgrain::candidates(graph, *grain)?;
         if all.len() > 1 {
@@ -441,9 +443,10 @@ pub(crate) fn with_fixed_grain(input: &Input, devices: &DeviceMapInput, settings
                     break;
                 }
             }
+            first = Some(part);
         }
     }
-    Ok(input)
+    Ok((input, first))
 }
 
 /// The number format of an operator graph as a device map names it.

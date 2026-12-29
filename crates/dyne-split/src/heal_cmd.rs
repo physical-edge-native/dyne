@@ -299,9 +299,11 @@ pub fn loss_line(plan: &PartitionPlan) -> Option<String> {
     plan.decisions.iter().find(|d| d.rule == "REQ-HEAL-1" && d.evidence.first().is_some_and(|e| e.0 == "fallback_plans")).map(|d| std::format!("{}\n", d.text))
 }
 
-/// The text of `healing.yaml`: the settings a later `dyne run` needs to make the same plans again.
+/// The text of `healing.yaml`: the settings a later `dyne run` needs to make the same plans again. Where the directory
+/// and the device map were is not among them: the same split gives the same bytes anywhere.
 pub(crate) fn healing_yaml(heal: &HealSettings, options: &[(&str, &str)], flags: &[&str]) -> String {
     let q = |s: &str| std::format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let options: Vec<&(&str, &str)> = options.iter().filter(|(k, v)| crate::sn::kept::keeps(k, v)).collect();
     let mut s = String::from("version: 1\n");
     s += &std::format!("recovery: {}\n", heal.recovery.map_or("default", Recovery::name));
     s += &std::format!("checkpoint_interval: {}\nreplicas: {}\nallow_no_fallback: {}\n", heal.checkpoint_interval, heal.replicas, heal.allow_no_fallback);
@@ -1299,7 +1301,7 @@ fn infer_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resu
         return Err(bad("--steps", "at least one inference"));
     }
     let devices = DeviceMapInput::from_yaml(&read(&dir.join("device.yaml"))?)?;
-    let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?;
+    let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?.0;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
     let made = &prepared.partitioned.plan;
     if !made.same_split(plan) || (prepared_with_healing && made.fallbacks != plan.fallbacks) {
@@ -1373,7 +1375,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
     if steps == 0 {
         return Err(bad("--steps", "at least one step"));
     }
-    let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?;
+    let input = crate::commands::with_fixed_grain(&input, &devices, &settings)?.0;
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal)?;
     let split_only = |p: &PartitionPlan| p.parts.iter().map(|x| x.without_saves()).collect::<Vec<_>>();
     let made = &prepared.partitioned.plan;
