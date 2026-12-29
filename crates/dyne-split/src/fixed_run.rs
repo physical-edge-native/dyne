@@ -58,10 +58,10 @@
 //! number of steps. `crates/dyne-split/tests/fixed_run.rs` measures the real difference on grids of one to three
 //! dimensions and checks that it is within the bound.
 //!
-//! The instructions (24.1 item 13) also name a short form that a plan records: `steps × operations of one update ×
-//! 2^-(fraction bits + 1)` with the assumed magnitude next to it. [`MixedDiffusion::recorded_bound`] gives that
-//! number (operations: one product per face and one for the unit itself). It leaves out the conversion of the
-//! coefficient, so it can be below the bound above; a comparison is judged by [`MixedDiffusion::error_bound`].
+//! A plan records this bound (`bound`) with the assumed magnitude, and next to it a guide value (`bound_guide`):
+//! `steps × operations of one update × 2^-(fraction bits + 1)`, [`MixedDiffusion::bound_guide`] (operations: one
+//! product per face and one for the unit itself). The guide value leaves out the conversion of the coefficient, so a
+//! run can be further off than it: it is no bound, and no comparison is judged by it.
 //!
 //! Needs the `std` feature, as [`crate::fixed`] does.
 //!
@@ -317,10 +317,10 @@ impl MixedDiffusion {
         Ok(fixed + floating)
     }
 
-    /// The short form a plan records (24.1 item 13 of the instructions): `steps × operations of one update ×
-    /// 2^-(fraction bits + 1)`, for the coarsest format; the operations are one product per face and one for the
-    /// unit itself. `0` if no unit is in fixed point.
-    pub fn recorded_bound(&self, steps: u64) -> f64 {
+    /// The guide value a plan records beside the bound: `steps × operations of one update × 2^-(fraction bits + 1)`,
+    /// for the coarsest format; the operations are one product per face and one for the unit itself. A run can be
+    /// further off. `0` if no unit is in fixed point.
+    pub fn bound_guide(&self, steps: u64) -> f64 {
         self.coarsest().map_or(0.0, |q| steps as f64 * (self.faces() as f64 + 1.0) * q.half_unit())
     }
 

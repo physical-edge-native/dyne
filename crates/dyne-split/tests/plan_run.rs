@@ -44,7 +44,7 @@ fn edge(src: usize, dst: usize, kind: Kind, span: u32) -> DemandEdge {
 }
 
 fn chain(n: usize, upwind: bool, wide: bool) -> Demand {
-    let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, units: vec![unit(0, 1000); n], edges: Default::default(), fields: vec![field("field 0")] };
+    let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false, units: vec![unit(0, 1000); n], edges: Default::default(), fields: vec![field("field 0")] };
     for i in 0..n {
         for (off, span) in [(1usize, 1u32), (2, 2)] {
             if (span == 2 && !wide) || i + off >= n {
@@ -115,8 +115,8 @@ fn neighbours_both_ways_one_way_and_a_wide_stencil() {
     assert_eq!(PartitionPlan::from_json(&up.to_json()).unwrap(), up);
     assert_eq!(run_and_check(&d, &up, 50), [(0, 1, 1, 8, 50)]);
     // the both-ways exchange prepared for a flow that turns round: the planned value down, one value back
-    assert_eq!(up.interfaces[0].if_reversed, Some((8, 8)));
-    assert!(up.to_json().contains(r#""if_reversed":{"direction":"both","bytes_a_to_b":8,"bytes_b_to_a":8}"#));
+    assert_eq!(up.interfaces[0].if_reversed, Some(dyne_split::plan::Prepared { units_a_to_b: vec![(15, 15)], units_b_to_a: vec![(16, 16)], bytes_a_to_b: 8, bytes_b_to_a: 8 }));
+    assert!(up.to_json().contains(r#""if_reversed":{"direction":"both","bytes_a_to_b":8,"bytes_b_to_a":8,"units_a_to_b":[[15,15]],"units_b_to_a":[[16,16]]}"#));
     let both = up.exchange_table_both_ways(&d).unwrap();
     assert_eq!(both.flows.iter().map(|f| (f.from, f.to, f.units.clone())).collect::<Vec<_>>(), [(0, 1, vec![15]), (1, 0, vec![16])]);
     // a training step's traffic recorded on the interface
@@ -151,7 +151,7 @@ fn one_way_pair(n: usize, pinned: bool) -> Demand {
         units[..n].iter_mut().for_each(|u| u.pin = Some("node0".into()));
         units[n..].iter_mut().for_each(|u| u.pin = Some("node1".into()));
     }
-    let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, units, edges: Default::default(), fields: vec![field("field 0"), DemandField { id: 1, ..field("field 1") }] };
+    let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false, units, edges: Default::default(), fields: vec![field("field 0"), DemandField { id: 1, ..field("field 1") }] };
     for i in 0..n {
         d.edges.push(edge(i, n + i, Kind::Info, 1));
         if i + 1 < n {
@@ -255,7 +255,7 @@ fn a_cut_flux_edge_gives_one_shared_flux_computed_by_the_lower_part() {
     use dyne_split::exec::run_flux;
     // an 8 by 6 grid of heat cells
     let (nx, ny) = (8usize, 6usize);
-    let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, units: vec![unit(0, 1000); nx * ny], edges: Default::default(), fields: vec![field("field 0")] };
+    let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false, units: vec![unit(0, 1000); nx * ny], edges: Default::default(), fields: vec![field("field 0")] };
     for j in 0..ny {
         for i in 0..nx {
             let k = j * nx + i;
@@ -298,7 +298,7 @@ fn units_of_different_rates_exchange_at_the_slower_rate() {
     for (u, x) in units.iter_mut().enumerate() {
         x.pin = Some(["node0", "node1"][u / 3].into());
     }
-    let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, units, edges: Default::default(), fields: vec![field("field 0")] };
+    let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false, units, edges: Default::default(), fields: vec![field("field 0")] };
     // 0 and 3 both ways every step, and 0 to the slow 4 as well (served by the same message); 1 to the slow 5 only;
     // the slow 2 to the fast 3 and to the slow 4
     for (s, t) in [(0, 3), (3, 0), (0, 4), (1, 5), (2, 3), (2, 4)] {

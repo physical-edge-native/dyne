@@ -35,9 +35,11 @@
 use std::prelude::v1::*;
 use std::{format, vec};
 
+pub mod attention;
 pub mod check;
 pub mod command;
 pub mod data;
+pub mod diagnose;
 pub mod direct;
 pub mod expected;
 pub mod inherit;
@@ -47,9 +49,11 @@ pub mod model;
 pub mod neighbors;
 pub mod places;
 pub mod replace;
+pub mod roles;
 pub mod rows;
 pub mod run;
 pub mod stability;
+pub mod tokens;
 pub mod train;
 
 pub use check::Structure;
@@ -163,6 +167,12 @@ pub struct Elements {
 }
 
 impl Elements {
+    /// The same count of numbers at every one of `n` places, place by place; `None` if they do not divide evenly.
+    pub fn even(n: usize, inputs: usize, outputs: usize) -> Option<Elements> {
+        let of = |numbers: usize| (n > 0 && numbers % n == 0).then(|| (0..numbers).map(|e| Some(e / (numbers / n))).collect());
+        Some(Elements { inputs: of(inputs)?, outputs: of(outputs)? })
+    }
+
     /// The places of an image stored as `channels × height × width` (rows of pixels, colour by colour), cut into
     /// square patches of `patch` pixels: the patch of a pixel, patches numbered row by row. `E_BAD_INPUT` if the
     /// patches do not tile the image.
@@ -454,6 +464,10 @@ pub struct Settings {
     /// Places may hold different numbers of elements, and some of them no input or no output at all
     /// ([`Arrangement::new`]). `false` (the default): that is `E_BAD_INPUT`.
     pub uneven_places: bool,
+    /// The model's output tensors, by name and how many numbers each has, in their order. With two or more, their units
+    /// differ: every error is divided by the standard deviation of its tensor over the training data, in the objective and
+    /// in the measure, and the measure of every tensor is given too. Empty: one tensor.
+    pub outputs: Vec<(String, usize)>,
     /// The part of every place, given by hand instead of by the partitioner (`devices[k]` of the device map, in
     /// the order of its identifiers, gets part `k`). The result then does not meet the matching condition and is
     /// not a structure-native model.
@@ -484,6 +498,7 @@ impl Default for Settings {
             matcher: crate::matching::Settings::default(),
             elements: None,
             uneven_places: false,
+            outputs: Vec::new(),
             assignment: None,
         }
     }
@@ -570,6 +585,8 @@ pub struct Equivalence {
     pub batch: Option<u64>,
     /// The number of training steps (0 for a conversion without training).
     pub steps: u64,
+    /// The measure of every output tensor, when there are several ([`Settings::outputs`]).
+    pub by_output: Vec<(String, f64)>,
 }
 
 /// How the weights came to be shared or not, for the plan.
@@ -826,9 +843,33 @@ fn arranged_samples(data: &Data, arrangement: &Arrangement) -> SplitResult<data:
     Ok(samples)
 }
 
+/// The measure, by its name, and of every output tensor when there are several ([`Settings::outputs`]).
+type Measured = (String, f64, Vec<(String, f64)>);
+
+/// The output tensors as the converted model lays them out, with their deviations over the training outputs `want`; empty
+/// when there is one tensor only.
+fn output_groups(outputs: &[(String, usize)], arrangement: &Arrangement, want: &[Vec<f64>]) -> SplitResult<Vec<data::Group>> {
+    if outputs.len() < 2 {
+        return Ok(Vec::new());
+    }
+    if outputs.iter().map(|o| o.1).sum::<usize>() != arrangement.elements_out {
+        return Err(SplitError::bad_input("outputs", format!("the output tensors have {} numbers together, the model {}", outputs.iter().map(|o| o.1).sum::<usize>(), arrangement.elements_out)));
+    }
+    let mut first = 0;
+    Ok(outputs
+        .iter()
+        .map(|(name, n)| {
+            first += n;
+            let numbers = arrangement.outputs.iter().enumerate().filter(|(_, e)| (first - n..first).contains(*e)).map(|(k, _)| k).collect();
+            data::Group::of(name, numbers, want)
+        })
+        .collect())
+}
+
 /// The outputs of the original and of the converted model on the data set aside, and the measure. The samples
 /// are laid out for the converted model.
-fn measure(original: &Original, arrangement: &Arrangement, model: &Model, samples: &data::Samples) -> SplitResult<(String, f64)> {
+fn measure(original: &Original, arrangement: &Arrangement, model: &Model, samples: &data::Samples, groups: &[data::Group]) -> SplitResult<Measured> {
+    let near = |got: &[Vec<f64>], want: &[Vec<f64>]| if groups.is_empty() { (data::one_minus_relative_l2(got, want), Vec::new()) } else { data::by_group(got, want, groups) };
     // a value a place does not have counts for nothing: zero on both sides
     let present = |mut y: Vec<f64>| {
         y.iter_mut().zip(&arrangement.outputs).filter(|(_, &e)| e == ABSENT).for_each(|(v, _)| *v = 0.0);
@@ -845,18 +886,23 @@ fn measure(original: &Original, arrangement: &Arrangement, model: &Model, sample
     if matches!(original, Original::Recorded { .. }) {
         // the recorded outputs are the original's outputs
         let recorded = answers.as_ref().ok_or_else(|| SplitError::bad_input("data", "a recorded model needs data with its outputs"))?;
-        return Ok(("one_minus_relative_l2".to_string(), data::one_minus_relative_l2(&got, recorded)));
+        let (value, each) = near(&got, recorded);
+        return Ok(("one_minus_relative_l2".to_string(), value, each));
     }
     let mut want = Vec::with_capacity(samples.held_out.len());
     for x in &samples.held_out {
         want.push(present(eval_arranged(original, arrangement, x)?));
     }
     Ok(match &answers {
-        None => ("one_minus_relative_l2".to_string(), data::one_minus_relative_l2(&got, &want)),
+        None => {
+            let (value, each) = near(&got, &want);
+            ("one_minus_relative_l2".to_string(), value, each)
+        }
         Some(answers) => {
-            let ours = data::one_minus_relative_l2(&got, answers);
-            let theirs = data::one_minus_relative_l2(&want, answers);
-            ("score_ratio".to_string(), if theirs == 0.0 { 0.0 } else { ours / theirs })
+            let (ours, each) = near(&got, answers);
+            let (theirs, of_original) = near(&want, answers);
+            let ratio = |a: f64, b: f64| if b == 0.0 { 0.0 } else { a / b };
+            ("score_ratio".to_string(), ratio(ours, theirs), each.into_iter().zip(of_original).map(|((name, a), (_, b))| (name, ratio(a, b))).collect())
         }
     })
 }
@@ -939,6 +985,12 @@ fn layout(places: &Places, format: Format, devices: &DeviceMapInput, settings: &
     }
     let decided = neighbors::decide(&graph, &part_of_place, &device_of_part, &resource)?;
     Ok(Layout { graph, coupling, part, part_of_place, device_of_part, by_hand, decided, resource })
+}
+
+/// The part of every place and the device of every part, as a conversion with these settings divides the places.
+pub(crate) fn divided(places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<(Vec<usize>, Vec<String>)> {
+    let l = layout(places, Format::F64, devices, settings, (1, 1))?;
+    Ok((l.part_of_place, l.device_of_part))
 }
 
 /// Converts `original` into small models and a global model over the devices of `devices`.
@@ -1042,8 +1094,8 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     let mut steps = 0u64;
     // without a threshold nothing stops training early and nothing fails
     let threshold = settings.metric_threshold.map_or(f64::INFINITY, |t| t.to_f64());
-    let (metric, value) = if direct {
-        measure(original, &arrangement, &model, &samples)?
+    let (metric, value, by_output) = if direct {
+        measure(original, &arrangement, &model, &samples, &[])?
     } else {
         if settings.rounds != 1 {
             return Err(SplitError::mode_unsupported("structure-native", "training with more than one round of exchange is not implemented"));
@@ -1065,20 +1117,26 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
                 want
             }
         };
-        let mut name = String::new();
+        let mut last: Measured = Default::default();
+        let groups = output_groups(&settings.outputs, &arrangement, &want)?;
+        // an error counts in units of its tensor's deviation
+        let weight = (!groups.is_empty()).then(|| {
+            let mut w = vec![0.0; arrangement.outputs.len()];
+            groups.iter().for_each(|g| g.numbers.iter().for_each(|&k| w[k] = format.round(1.0 / g.deviation)));
+            w
+        });
         // a recorded model's outputs come in whatever units it has
         let scale = matches!(original, Original::Recorded { .. }).then(|| train::OutputScale::of(format, &want, n, values_out));
-        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, scale.as_ref(), &mut |m: &Model| {
-            let (metric, value) = measure(original, &arrangement, m, &samples)?;
-            name = metric;
-            Ok(value)
+        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, scale.as_ref(), weight.as_deref(), &mut |m: &Model| {
+            last = measure(original, &arrangement, m, &samples, &groups)?;
+            Ok(last.1)
         })?;
         steps = fit.steps;
-        if name.is_empty() {
+        if last.0.is_empty() {
             // no step was allowed: the measure of the initial weights
-            measure(original, &arrangement, &model, &samples)?
+            measure(original, &arrangement, &model, &samples, &groups)?
         } else {
-            (name, fit.value)
+            last
         }
     };
     if let Some(wanted) = settings.metric_threshold {
@@ -1098,7 +1156,7 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     if !direct && settings.solver == "classical" {
         part.plan.parts.iter_mut().for_each(|p| p.solver = "neural".to_string());
     }
-    let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, batch: (!direct).then_some(settings.batch as u64), steps };
+    let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, batch: (!direct).then_some(settings.batch as u64), steps, by_output };
     model.neighbors = decided.place.clone();
     let mut out = Converted {
         plan: part.plan,
@@ -1167,7 +1225,7 @@ impl Converted {
         let wrong = |what: &str| SplitError::bad_input("plan.json", format!("{what} is missing or not of its form"));
         let plan = loaded.plan.clone();
         let m = plan.guarantees.task_metric.clone().ok_or_else(|| wrong("the measure of a converted model"))?;
-        let equivalence = Equivalence { kind: "task_metric".to_string(), value: m.value.parse().map_err(|_| wrong("the measure's value"))?, metric: m.metric, threshold: m.threshold, data_sha256: m.data_sha256, seed: m.seed, batch: m.batch, steps: m.steps };
+        let equivalence = Equivalence { kind: "task_metric".to_string(), value: m.value.parse().map_err(|_| wrong("the measure's value"))?, metric: m.metric, threshold: m.threshold, data_sha256: m.data_sha256, seed: m.seed, batch: m.batch, steps: m.steps, by_output: m.groups.iter().map(|(name, v)| Ok((name.clone(), v.parse().map_err(|_| wrong("the measure of an output"))?))).collect::<SplitResult<_>>()? };
         // how the weights came about: from the layout, whose hash was checked, and not from what the plan says of it
         let layout = crate::json::parse(&read(run::LAYOUT)?).map_err(|e| SplitError::bad_input(run::LAYOUT, format!("{e:?}")))?;
         let missing = |key: &str| SplitError::bad_input(run::LAYOUT, format!("{key:?} is missing"));
@@ -1461,6 +1519,7 @@ impl Converted {
             seed: e.seed,
             batch: e.batch,
             steps: e.steps,
+            groups: e.by_output.iter().map(|(name, v)| (name.clone(), format!("{v:?}"))).collect(),
         });
         // the structure, the conditions and the kind
         let pairs: Vec<(usize, usize)> = self.plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
@@ -1566,7 +1625,8 @@ impl Converted {
         }
         out.plan.parts[part].solver = "classical".to_string();
         let samples = arranged_samples(&self.settings.data, &self.arrangement)?;
-        let (metric, value) = measure(original, &self.arrangement, &out.model, &samples)?;
+        let groups = output_groups(&self.settings.outputs, &self.arrangement, samples.train_answers.as_deref().unwrap_or(&[]))?;
+        let (metric, value, by_output) = measure(original, &self.arrangement, &out.model, &samples, &groups)?;
         if let Some(wanted) = self.settings.metric_threshold {
             if value.is_nan() || value < wanted.to_f64() {
                 return Err(task_metric_error(&metric, value, wanted, self.equivalence.steps));
@@ -1574,6 +1634,7 @@ impl Converted {
         }
         out.equivalence.metric = metric;
         out.equivalence.value = value;
+        out.equivalence.by_output = by_output;
         if self.settings.recurrent {
             let record = stability::record(&stability::model_gain(&out.model));
             stability::require(&record, self.settings.allow_unverified)?;

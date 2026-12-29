@@ -160,6 +160,7 @@ class DyneFromPython(unittest.TestCase):
         missing = os.path.join(self.dir, "no-such.toml")
         known = dict({name: "1" for name in dyne.CONVERSION}, uneven_places=True, share_weights=True)
         plain = {"fallback": "auto", "recovery": "rollback", "checkpoint_interval": 5, "replicas": 1, "global_replica": True, "fallback_plans": "never", "allow_no_fallback": True, "recompute": 2,
+                 "parameters": "names.txt",
                  "grain": "auto", "recurrent": True, "tolerance": 0.5, "input_shape": {"x": [1, 8]}}
         for name, value in list(known.items()) + list(plain.items()):
             with self.assertRaises(dyne.DyneError) as e:

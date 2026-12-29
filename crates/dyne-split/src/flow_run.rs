@@ -116,6 +116,27 @@ pub struct FlowRun {
     pub switches: Vec<Switch>,
 }
 
+/// The pairs of units of `instance` next to each other along an axis of its grid, each once: what
+/// [`crate::plan::PlanOptions::next_to`] takes.
+pub fn next_to(instance: &ProblemInstance) -> Vec<(usize, usize)> {
+    let g = |a: usize| instance.grid.get(a).copied().unwrap_or(1) as usize;
+    let dims = [g(0), g(1), g(2)];
+    let mut out = Vec::new();
+    for p in 0..dims.iter().product() {
+        let mut stride = 1;
+        for n in dims {
+            let c = p / stride % n;
+            if c + 1 < n {
+                out.push((p, p + stride));
+            } else if n > 1 && instance.boundary == Boundary::Periodic {
+                out.push((p, p - c * stride));
+            }
+            stride *= n;
+        }
+    }
+    out
+}
+
 struct Setup {
     dims: [usize; 3],
     ndim: usize,
@@ -262,8 +283,8 @@ pub fn run_advection(instance: &ProblemInstance, schedule: &FlowSchedule, initia
 /// [`crate::plan::PartitionPlan::exchange_table_both_ways`]): after two parts switch, they exchange exactly what
 /// that table lists between them, both ways, in place of all their units next to each other. So the bytes after a
 /// switch are the plan's `exchange.if_reversed`. A value a part needs after the switch and the table does not
-/// list is `E_PLAN_INVALID` (a flow that starts along an axis where the plan had none: the plan has no edge
-/// there to turn round). `None`: as [`run_advection`].
+/// list is `E_PLAN_INVALID`. Two parts of which neither table has an exchange (cut along the flow) start one as in
+/// [`run_advection`], and the switch has no interface. `None`: as [`run_advection`].
 pub fn run_advection_tables(
     instance: &ProblemInstance,
     schedule: &FlowSchedule,
@@ -319,7 +340,11 @@ pub fn run_advection_tables_in(
         if r.part != table.part || r.flows.iter().any(|f| f.period_steps != 1) {
             return Err(SplitError::plan_invalid("REQ-FLOW-3", "exchange.if_reversed", "the both-ways table is for another split or period than the planned table"));
         }
-        border.clear();
+        // (two parts without an interface have no exchange prepared: theirs starts as without a table)
+        for f in table.flows.iter().chain(&r.flows) {
+            border.remove(&(f.from, f.to));
+            border.remove(&(f.to, f.from));
+        }
         for f in &r.flows {
             border.entry((f.from, f.to)).or_default().extend(f.units.iter().copied());
         }
@@ -381,7 +406,7 @@ pub fn run_advection_tables_in(
             for &u in units {
                 halo[to].insert(u, cur[u]);
             }
-            let bytes = 8 * units.len() as u64;
+            let bytes = arithmetic.value_bytes() * units.len() as u64;
             let m = measured.entry((from, to)).or_insert(FlowMeasured {
                 from,
                 to,

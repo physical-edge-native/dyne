@@ -1,7 +1,7 @@
 # Public models converted into small models that talk only to their neighbours
 
-Status: 2026-12-28. GraphCast as a whole is converted with its trained weights (first section; on one of six
-real inputs one value misses the rule against ONNX Runtime, by that reference's own rounding). The conversions by
+Status: 2026-12-29. GraphCast as a whole is converted with its trained weights and agrees with the original computed
+in 64 bits within the rule on all six real inputs (first section). The conversions by
 training that follow it are not usable in place of their originals. Depth Anything 3 small, one denoising step each of SmolVLA and pi0, and the mesh processor of
 GraphCast (not the whole of GraphCast) were converted by training.
 Written by an AI assistant (Claude Code) for issue #561.
@@ -17,9 +17,10 @@ computes the 1,260 edges of the three coarsest levels of the mesh: in every roun
 162 vertices as they are, and returns the sums, which the small models add to their own before they update.
 
 Published weights (1 degree, 13 levels, mesh 2to5), 4 devices. The rule is `|got - expected| <= 1e-4 (1 + |expected|)`
-for each of 5,408,280 values, where "expected" is the original in ONNX Runtime 1.29.0 on one device with one thread.
+for each of 5,408,280 values, where "expected" is the original with every value and sum in 64 bits (JAX, one device).
+The difference from the original in ONNX Runtime 1.29.0 (32 bits, one device, one thread) is recorded beside it.
 Six real ERA5 states of January 2022, close in time to each other. The table gives the largest
-`|got - expected| / (1 + |expected|)`; "64 bits" is the original in JAX with every value and sum in 64 bits.
+`|got - expected| / (1 + |expected|)`; the rule is about the column "Dyne against 64 bits".
 
 | input | Dyne against ONNX Runtime | Dyne against 64 bits | ONNX Runtime against 64 bits |
 |---|---:|---:|---:|
@@ -31,9 +32,11 @@ Six real ERA5 states of January 2022, close in time to each other. The table giv
 | twelve-step example, window 11 | **1.13e-4** (1 value outside) | 1.1e-5 | 1.11e-4 |
 
 The six inputs were run on two device maps, four devices that all talk to each other and four in a line; the figures
-are the same to the digits shown. **On the last input the rule is not met** against ONNX Runtime, by one value. That
-value is ONNX Runtime's own rounding error: on all six inputs the converted model is closer to the 64-bit result than
-ONNX Runtime is. Whether that counts as agreement depends on the reference chosen; the rule was not changed here.
+are the same to the digits shown. **The rule is met on all six inputs**, with the largest difference 1.5e-5. The
+reference was settled after the figures were known: until 2026-12-29 it was ONNX Runtime, and against it one value of
+the last input is outside the rule. That value is ONNX Runtime's own rounding error (its distance from the 64-bit result
+there is 1.11e-4), and on all six inputs the converted model is closer to the 64-bit result than ONNX Runtime is. The
+maintainer chose the 64-bit result as the reference, with the difference from ONNX Runtime beside it.
 
 An earlier version, which added up in 32 bits, failed by its own error: 1.11e-4 from the 64-bit result on window 1.
 Rounding errors of long sums grow over 16 rounds; every sum is now taken in 64 bits and rounded once.

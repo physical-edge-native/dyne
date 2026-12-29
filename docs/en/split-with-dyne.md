@@ -166,10 +166,36 @@ equal to one device bit for bit: yes
 The two computers that are left went back to the last save, took over the points of `lab`, and finished with the same
 bits as before.
 
+## Split a neural network that does not fit on one device
+
+`dyne partition` takes a neural network as an ONNX file and splits it in the same way:
+
+```sh
+dyne onnx-coverage model.onnx       # the operators in the model, and whether Dyne supports them
+dyne partition model.onnx --devices device.yaml -o out
+dyne run out --verify-single
+```
+
+This is **model parallelism**: one model is split without changing its content and run on several devices. Dyne
+guarantees that the result equals the run on one device. Use it when a model is too large for one of your machines. It
+is what `dyne partition` does unless you ask for something else (the option `--ai-mode exact` says it explicitly), and
+it works for training too, with `--task train`.
+
+The guarantee has limits, and `plan.json` always states the one that holds (`guarantees`):
+
+- training with `--train-guarantee deterministic` does **not** guarantee the result of one device, only the same result
+  every time the same split is run. The default, `bit_exact`, does;
+- `--mode realtime`, in which no device waits for another, does not guarantee it either: a run reports how far it is off;
+- operators that Dyne hands to ONNX Runtime agree within a stated tolerance, not bit for bit.
+
+`--verify-single` runs the whole model on your PC as well, so leave it out for a model that does not fit there.
+
+`--ai-mode structure-native` is something else: it converts the model into small ones that mostly talk to their
+neighbours. That changes the model and its results.
+
 ## Other inputs
 
-`dyne partition` also takes a neural network as an ONNX file (`dyne onnx-coverage model.onnx` lists the operators in it
-and whether they are supported), a small dense network in Dyne's own format (`.dynm`), a robot's joint tree (MJCF, plan
+`dyne partition` also takes a small dense network in Dyne's own format (`.dynm`), a robot's joint tree (MJCF, plan
 only) and a graph of your own (`.dcg`, plan only). Other problems than heat: `wave`, `vibration`, `lbm` (airflow),
 `poisson`, `advection_upwind` and more; a wrong `kind` prints the list.
 

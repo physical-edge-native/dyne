@@ -52,7 +52,7 @@ import struct
 import sys
 import tempfile
 
-from . import common
+from . import common, parameters as learned
 from .smolvla import cast_boolean_cumsum_inputs
 
 
@@ -241,7 +241,10 @@ def main():
     del proto.graph.input[:]
     proto.graph.input.extend(kept)
     onnx.save(proto, model_path)
-    del proto, parameters, wrapper
+    del proto
+    # the names of the graph are those of the state, which also has what was not learned
+    names = learned.write(a.out, ((name, p.detach().numpy()) for name, p in wrapper.named_parameters()))
+    del parameters, wrapper
 
     # the limit guards the export; ONNX Runtime's memory is bounded by the size of the pieces
     lift_limit()
@@ -253,7 +256,7 @@ def main():
          f'{cameras} cameras of {height} x {width}, {tokens} language tokens, {cfg.chunk_size} action steps of {cfg.max_action_dim} values',
          f'Cast put in front of {casts} CumSum nodes with a boolean input', f'{written} of the checkpoint\'s {values} values are in the graph',
          'the weights come under the terms of their base model: read them before passing this file on'],
-        skip_check=a.skip_check, piece_bytes=int(a.check_piece_gib * 2**30))
+        skip_check=a.skip_check, piece_bytes=int(a.check_piece_gib * 2**30), parameters=names)
     sys.exit(common.report(record))
 
 

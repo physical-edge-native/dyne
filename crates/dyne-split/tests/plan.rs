@@ -9,7 +9,7 @@ use dyne_split::plan::*;
 fn chain(n: usize, upwind: bool, span2: bool) -> Demand {
     let unit = DemandUnit { field: 0, compute: 100_000, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, zone: None, pos: None };
     let mut d = Demand {
-        shared: vec![], sends: vec![], held: vec![], received_in_units: false,
+        shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false,
         units: vec![unit; n],
         edges: Default::default(),
         fields: vec![DemandField { id: 0, name: "field 0".into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".into()), flux_form: false }],
@@ -188,14 +188,26 @@ fn the_plan_records_targets_the_training_guarantee_and_the_fixed_point_bound() {
     assert_eq!((plain.guarantees.training.clone(), plain.guarantees.fixed_point.clone()), (None, None));
     assert!(!plain.to_json().contains("\"training\"") && !plain.to_json().contains("fixed_point"));
     // 300 steps of 5 operations in q15.16: 1500 * 2^-17
-    let o = PlanOptions { fixed_point_run: Some((300, 5, ratio(4, 1))), fixed_point_bound_worked_out: Some(ratio(1, 50)), task: "train".to_string(), ..PlanOptions::default() };
+    let o = PlanOptions { fixed_point_run: Some((300, 5, ratio(4, 1))), fixed_point_bound: Some(ratio(1, 50)), task: "train".to_string(), ..PlanOptions::default() };
     let p = build_plan(&d, &s, &settings, &m, &o).unwrap().plan;
     let f = p.guarantees.fixed_point.clone().unwrap();
-    assert_eq!((f.format.as_str(), f.steps, f.operations, f.bound, f.magnitude), ("q15.16", 300, 5, ratio(1500, 1 << 17), ratio(4, 1)));
+    assert_eq!((f.format.as_str(), f.steps, f.operations, f.bound_guide, f.magnitude), ("q15.16", 300, 5, ratio(1500, 1 << 17), ratio(4, 1)));
     assert_eq!(p.guarantees.training.as_deref(), Some("bit_exact"));
-    assert_eq!(f.bound_worked_out, Some(ratio(1, 50)));
-    assert!(p.to_json().contains(r#""magnitude":"4/1","bound_worked_out":"1/50""#));
+    assert_eq!(f.bound, Some(ratio(1, 50)));
+    let (now, guide) = (r#""bound":"1/50","bound_guide":"375/32768","magnitude":"4/1""#, r#""bound":"375/32768","magnitude":"4/1""#);
+    assert!(p.to_json().contains(now), "{}", p.to_json());
     assert_eq!(PartitionPlan::from_json(&p.to_json()).unwrap(), p);
+    // a plan of before 2026-12-29 is read as what it says: its `bound` was the guide value
+    let old = p.to_json().replace(now, &format!(r#"{guide},"bound_worked_out":"1/50""#));
+    assert_eq!(PartitionPlan::from_json(&old).unwrap(), p);
+    let mut without = p.clone();
+    without.guarantees.fixed_point.as_mut().unwrap().bound = None;
+    assert!(without.to_json().contains(r#""bound":null,"bound_guide""#));
+    for text in [without.to_json(), p.to_json().replace(now, guide)] {
+        assert_eq!(PartitionPlan::from_json(&text).unwrap(), without);
+    }
+    // a guide value without the entry `bound` is neither form
+    assert!(PartitionPlan::from_json(&p.to_json().replace(r#""bound":"1/50","#, "")).is_err());
     // a floating-point model keeps its own type on every device
     let o = PlanOptions { model_dtype: Some(Numeric::F32), fixed_point_run: Some((300, 5, ratio(4, 1))), train_guarantee: Some("deterministic".to_string()), task: "train".to_string(), ..PlanOptions::default() };
     let p = build_plan(&d, &s, &settings, &m, &o).unwrap().plan;

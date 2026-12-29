@@ -194,10 +194,19 @@ impl Params {
     }
 }
 
-/// The sum of the squared differences of one sample, with its gradient added to `grad` (scaled by `scale`).
+/// The sum of the squared differences of one sample, with its gradient added to `grad` (scaled by `scale`). `weight`: what every
+/// difference is multiplied by first (`None`: they are taken as they are).
 #[allow(clippy::too_many_arguments)]
-fn sample_gradient(model: &Model, p: &Params, rel: &[Vec<[f64; 3]>], x: &[f64], want: &[f64], scale: f64, grad: &mut [f64]) -> f64 {
+fn sample_gradient(model: &Model, p: &Params, rel: &[Vec<[f64; 3]>], x: &[f64], want: &[f64], weight: Option<&[f64]>, scale: f64, grad: &mut [f64]) -> f64 {
     let n = model.format;
+    // a difference for the loss, and its derivative with respect to the output
+    let weighed = |diff: f64, at: usize| match weight {
+        None => (diff, n.mul(2.0, diff)),
+        Some(w) => {
+            let d = n.mul(diff, w[at]);
+            (d, n.mul(n.mul(2.0, d), w[at]))
+        }
+    };
     let l = p.layout();
     let (h, d, ci, co, fi, fo) = (p.hidden, p.dim, p.ci, p.co, p.fi, p.fo);
     let pin = phi_inputs(ci);
@@ -307,9 +316,10 @@ fn sample_gradient(model: &Model, p: &Params, rel: &[Vec<[f64; 3]>], x: &[f64], 
             y = n.add(y, v[l.b3 + k]);
             // a value the place does not have is not a number: it is not compared
             let diff = if want[i * co + k].is_nan() { 0.0 } else { n.sub(y, n.round(want[i * co + k])) };
+            let (diff, back) = weighed(diff, i * co + k);
             loss = n.add(loss, n.mul(diff, diff));
             // the way back through the output layer
-            let dy = n.mul(n.mul(2.0, diff), scale);
+            let dy = n.mul(back, scale);
             grad[l.b3 + k] = n.add(grad[l.b3 + k], dy);
             for o in 0..h {
                 grad[l.w3 + k * h + o] = n.add(grad[l.w3 + k * h + o], n.mul(dy, hid[o]));
@@ -363,9 +373,9 @@ fn sample_gradient(model: &Model, p: &Params, rel: &[Vec<[f64; 3]>], x: &[f64], 
                     y = n.add(y, n.mul(v[l.free_w + o * h + j], t0[j]));
                 }
                 y = n.add(y, v[l.free_b + o]);
-                let diff = n.sub(y, n.round(want_free[o]));
+                let (diff, back) = weighed(n.sub(y, n.round(want_free[o])), want.len() - want_free.len() + o);
                 loss = n.add(loss, n.mul(diff, diff));
-                let dy = n.mul(n.mul(2.0, diff), scale);
+                let dy = n.mul(back, scale);
                 grad[l.free_b + o] = n.add(grad[l.free_b + o], dy);
                 for j in 0..h {
                     grad[l.free_w + o * h + j] = n.add(grad[l.free_w + o * h + j], n.mul(dy, t0[j]));
@@ -472,9 +482,9 @@ pub struct Fit {
 /// Trains `model` (its weights must be network weights, [`initial`]) on `train` against `want` (the original
 /// model's outputs for `train`), `batch` samples per step, at most `max_steps` steps. `measure(model)` gives the
 /// measure on the data set aside; training stops when it is at least `threshold`. `scale`: see the module's
-/// description.
+/// description. `weight`: per output, what its error is multiplied by in the objective, for outputs of different units.
 #[allow(clippy::too_many_arguments)]
-pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usize, max_steps: u64, threshold: f64, scale: Option<&OutputScale>, measure: &mut dyn FnMut(&Model) -> SplitResult<f64>) -> SplitResult<Fit> {
+pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usize, max_steps: u64, threshold: f64, scale: Option<&OutputScale>, weight: Option<&[f64]>, measure: &mut dyn FnMut(&Model) -> SplitResult<f64>) -> SplitResult<Fit> {
     let n = model.format;
     let Local::Shared(Weights::Net(weights)) = &model.local else {
         return Err(crate::error::SplitError::bad_input("model", "training needs shared network weights"));
@@ -531,7 +541,7 @@ pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usiz
         let mut grad = vec![0.0f64; len];
         let mut loss = 0.0f64;
         for _ in 0..batch {
-            loss = n.add(loss, sample_gradient(model, &p, &rel, &train[at], &want[at], per_value, &mut grad));
+            loss = n.add(loss, sample_gradient(model, &p, &rel, &train[at], &want[at], weight, per_value, &mut grad));
             at = (at + 1) % train.len();
         }
         pow1 *= BETA1;
@@ -619,7 +629,7 @@ mod tests {
         let len = p.layout().len;
         let rel: Vec<Vec<[f64; 3]>> = (0..model.len()).map(|i| model.neighbors[i].iter().map(|&j| model.places.relative(i, j).map(|c| c / w.rel_scale)).collect()).collect();
         let mut grad = vec![0.0; len];
-        let loss = sample_gradient(&model, &p, &rel, &x, &want, 1.0, &mut grad);
+        let loss = sample_gradient(&model, &p, &rel, &x, &want, None, 1.0, &mut grad);
         assert!((loss - loss_of(&model, &x, &want)).abs() < 1e-12);
         // every trained number, by a central difference through `Model::run`
         let eps = 1e-6;

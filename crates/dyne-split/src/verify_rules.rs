@@ -333,7 +333,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
             None => {
                 not_compared.push("the bytes of a training step, which `dyne train` measured");
                 for (w, i) in want.interfaces.iter_mut().zip(&plan.interfaces) {
-                    (w.training, w.bytes, w.if_reversed) = (i.training, i.bytes, i.if_reversed);
+                    (w.training, w.bytes, w.if_reversed) = (i.training, i.bytes, i.if_reversed.clone());
                     w.exchange.direction = i.exchange.direction;
                 }
             }
@@ -376,7 +376,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
         want.guarantees.equivalence_tolerance = plan.guarantees.equivalence_tolerance;
         want.networks = plan.networks.clone();
         for (w, i) in want.interfaces.iter_mut().zip(&plan.interfaces) {
-            (w.exchange.per_step, w.transfer_s) = (i.exchange.per_step, i.transfer_s);
+            w.transfer_s = i.transfer_s;
         }
         not_compared.push("the hash of the settings, the tolerances, the networks' loads and the transfer times, which depend on the settings");
     }
@@ -525,7 +525,7 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
             let mut o = settings.problem_options(file)?;
             // (the figures of the modules that are there: `dyne partition --actor` can have made them from another solver)
             o.modules = crate::part_module::sizes_of_plan(plan);
-            o.fixed_point_bound_worked_out = crate::fixed_run::plan_bound(file, plan)?;
+            o.fixed_point_bound = crate::fixed_run::plan_bound(file, plan)?;
             (o.stability, o.substeps) = crate::plan::instance_stability(&file.template(), &file.instance, true)?;
             let made = crate::template::instantiate(&file.template(), &file.instance).map_err(SplitError::from)?;
             o.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
@@ -545,6 +545,11 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
         Source::Body | Source::Rebuilt => settings.plan_options("classical"),
         Source::Direct => PlanOptions { stability: Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() }, ..PlanOptions::default() },
     };
+    // (without the settings: the solve ends as the plan's entry says, and its interfaces must say the same)
+    if let (None, Some(s)) = (known, &plan.solver) {
+        (options.tolerance, options.single_tolerance) = (s.tolerance, s.tolerance);
+        (options.max_exchanges, options.solve_rounds) = (s.max_rounds, s.counted_rounds);
+    }
     // (the descriptions too: the files are compared with them)
     options.artifacts = !matches!(given.source, Source::Direct | Source::Rebuilt);
     options.received_in_units = given.received_in_units;
@@ -567,7 +572,9 @@ fn rebuilt_claims(plan: &PartitionPlan) -> Result<(), SplitError> {
     let kind = if g.conversion.is_some() { "tolerance" } else { "task_metric" };
     differs("REQ-SN-1", "guarantees.equivalence.kind".to_string(), &g.equivalence, &kind.to_string())?;
     differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &g.task_metric.is_some(), &g.conversion.is_none())?;
-    differs("REQ-SN-5", "guarantees.equivalence.sums".to_string(), &g.sums.as_deref(), &g.conversion.as_ref().map(|_| "f64"))
+    // (sums in the model's own format: a Transformer; which of the two it is, the plan made again says)
+    let sums = g.sums.as_deref().filter(|&s| s == "f32").or(Some("f64"));
+    differs("REQ-SN-5", "guarantees.equivalence.sums".to_string(), &g.sums.as_deref(), &g.conversion.as_ref().and(sums))
 }
 
 /// What `plan` says against `expected`, the plan its own inputs give: the claims that belong to a rule, which the error

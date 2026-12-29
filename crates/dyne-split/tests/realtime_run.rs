@@ -400,3 +400,26 @@ fn a_model_given_unit_by_unit_runs_in_real_time() {
     let e = run_model_realtime(&problem, &table, &Ring, 3, &RealtimeOptions { tolerance: 1e-5, arrival: &|_, s| Some(s.saturating_sub(1)) }).unwrap_err();
     assert_eq!(e.code, dyne_split::error::ErrorCode::BadInput);
 }
+
+/// Heat at the limit of the stable step, every point on a device of its own, every message a step late and some lost: a
+/// new value is a mean of values that were there, so none leaves the range of the first ones. (With a flux per face
+/// sent by its owner the same run grew beyond 1e6 within 222 steps, question 82.) The total is not kept: that is what the
+/// plan says it does not guarantee.
+#[test]
+fn late_values_of_heat_never_grow() {
+    use dyne_split::Split;
+    let n = 36;
+    let inst = ProblemInstance::new(&[6, 6], r(1, 1), r(1, 4)).with("alpha", r(1, 1));
+    let start: Vec<f64> = (0..n).map(|i| if (i % 6 + i / 6) % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let made = dyne_split::entries::builtin("heat", &inst).unwrap();
+    let table = ExchangeTable::from_split(&made.graph.to_problem(), &Split { device: (0..n).collect() }).unwrap();
+    for (name, arrival) in [("late", (|_, s| Some(s + 1)) as fn(usize, u64) -> Option<u64>), ("late and lost", |i, s| ((s + i as u64) % 5 != 0).then_some(s + 1 + (i as u64 + s) % 3))] {
+        let run = run_builtin_realtime("heat", &inst, &start, &table, 600, &RealtimeOptions { tolerance: TOLERANCE, arrival: &arrival }).unwrap();
+        assert!(run.states.iter().flatten().all(|x| x.abs() <= 1.0 + 1e-12), "{name}");
+        assert!(run.deliveries.iter().all(|d| d.late > 0), "{name}");
+    }
+    let uneven: Vec<f64> = (0..n).map(|i| (i * i % 7) as f64).collect();
+    let run = run_builtin_realtime("heat", &inst, &uneven, &table, 40, &RealtimeOptions { tolerance: TOLERANCE, arrival: &|i, s| Some(s + i as u64 % 3) }).unwrap();
+    let total = |x: &[f64]| x.iter().sum::<f64>();
+    assert!((total(run.states.last().unwrap()) - total(&uneven)).abs() > 1e-6);
+}

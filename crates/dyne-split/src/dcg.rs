@@ -739,6 +739,24 @@ fn from_pieces(from: impl std::io::Read) -> Option<CouplingGraph> {
     g.and_then(|g| g.with_shared(shared)).and_then(|g| g.with_sends(sends)).and_then(|g| g.with_held(held)).and_then(|g| g.with_weights(weights)).ok()
 }
 
+/// Whether the file holds [`to_text`] of `g`, byte for byte. Nothing of it is kept: a graph that is there already need not
+/// be read a second time to be compared.
+#[cfg(feature = "std")]
+pub(crate) fn file_is(path: &std::path::Path, g: &CouplingGraph) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut file = std::io::BufReader::new(file);
+    let (mut same, mut there) = (true, Vec::new());
+    text_in_pieces(g, &mut |text| {
+        if same {
+            there.resize(text.len(), 0);
+            same = file.read_exact(&mut there).is_ok() && there == text.as_bytes();
+        }
+    });
+    // and nothing after it
+    same && matches!(file.read(&mut [0]), Ok(0))
+}
+
 /// Reads a `.dcg` file (`--from-graph`). A file that cannot be read is an `E_BAD_INPUT` too. The file is read piece by
 /// piece; a file with an error is read again as one text, which names the place.
 #[cfg(feature = "std")]
@@ -816,7 +834,7 @@ mod tests {
         // white space anywhere, and a name with every sign that has a meaning outside a string
         let spaced = text.replace(',', " ,\n\t").replace(':', " : ").replace('[', "[ ").replace("temperature", "a \\\\ ]}, [{ \\\"");
         let (pieces, whole) = both(&spaced);
-        assert!(pieces.is_some() && pieces == whole && pieces != Some(g));
+        assert!(pieces.is_some() && pieces == whole && pieces != Some(g.clone()));
         // every text that is cut off, and texts with one sign changed: both refuse them, or both read the same
         let mut refused = 0;
         for at in 0..text.trim_end().len() {
@@ -837,6 +855,14 @@ mod tests {
             assert_eq!(both(&text.replace(from, to)), (None, None));
         }
         assert_eq!(both(&(text.clone() + "x")), (None, None));
+        // and a file is compared with a graph byte for byte
+        let path = std::env::temp_dir().join(format!("dyne-dcg-{}.dcg", std::process::id()));
+        for (there, same) in [(text.clone(), true), (text.clone() + "\n", false), (text[..text.len() - 1].into(), false), (text.replacen("\"hops\":1", "\"hops\":2", 1), false)] {
+            std::fs::write(&path, there).unwrap();
+            assert_eq!(file_is(&path, &g), same);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(!file_is(&path, &g));
     }
 
     #[test]

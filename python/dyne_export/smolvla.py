@@ -46,7 +46,7 @@ import os
 import sys
 import tempfile
 
-from . import common
+from . import common, parameters
 
 
 def cast_boolean_cumsum_inputs(proto):
@@ -71,6 +71,28 @@ def cast_boolean_cumsum_inputs(proto):
     return casts
 
 
+def load(checkpoint):
+    """The policy of a checkpoint directory in 32 bits, its configuration and the number of cameras."""
+    from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
+    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+    from safetensors.torch import load_file
+
+    # the policy from the checkpoint's own configuration, with its weights, in 32 bits
+    with open(os.path.join(checkpoint, 'config.json'), encoding='utf-8') as f:
+        raw = json.load(f)
+    raw.pop('type', None)
+    known = {f.name for f in dataclasses.fields(SmolVLAConfig)}
+    cfg = SmolVLAConfig(**{k: v for k, v in raw.items() if k in known and k not in ('input_features', 'output_features', 'normalization_mapping')})
+    cfg.device = 'cpu'
+    cfg.load_vlm_weights = False  # the checkpoint holds every weight: the base model's weights are not fetched
+    policy = SmolVLAPolicy(cfg).eval()
+    missing, unexpected = policy.load_state_dict(load_file(os.path.join(checkpoint, 'model.safetensors')), strict=False)
+    if missing:
+        sys.exit(f'the checkpoint lacks weights of the model: {list(missing)[:5]}')
+    policy = policy.float()
+    return policy, cfg, sum(1 for v in raw['input_features'].values() if v['type'] == 'VISUAL')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--checkpoint', required=True, help='directory with config.json and model.safetensors')
@@ -86,25 +108,9 @@ def main():
     import onnx
     import torch
     from lerobot.policies.common.vla_utils import make_att_2d_masks
-    from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
-    from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
-    from safetensors.torch import load_file
 
-    # the policy from the checkpoint's own configuration, with its weights, in 32 bits
-    with open(os.path.join(a.checkpoint, 'config.json'), encoding='utf-8') as f:
-        raw = json.load(f)
-    raw.pop('type', None)
-    known = {f.name for f in dataclasses.fields(SmolVLAConfig)}
-    cfg = SmolVLAConfig(**{k: v for k, v in raw.items() if k in known and k not in ('input_features', 'output_features', 'normalization_mapping')})
-    cfg.device = 'cpu'
-    cfg.load_vlm_weights = False  # the checkpoint holds every weight: the base model's weights are not fetched
-    policy = SmolVLAPolicy(cfg).eval()
-    missing, unexpected = policy.load_state_dict(load_file(os.path.join(a.checkpoint, 'model.safetensors')), strict=False)
-    if missing:
-        sys.exit(f'the checkpoint lacks weights of the model: {list(missing)[:5]}')
-    policy = policy.float()
+    policy, cfg, cameras = load(a.checkpoint)
     model = policy.model
-    cameras = sum(1 for v in raw['input_features'].values() if v['type'] == 'VISUAL')
     height, width = cfg.resize_imgs_with_padding
 
     class OneDenoisingStep(torch.nn.Module):
@@ -139,6 +145,7 @@ def main():
     }
     args = tuple(torch.from_numpy(v) for v in feeds.values())
 
+    torch.set_num_threads(1)  # with several, two runs of the same model can differ in the last bits
     # work-around 1: the patch positions, recorded in a run of the unchanged model, as a constant
     vision_embeddings = model.vlm_with_expert.get_vlm_model().vision_model.embeddings
     recorded = []
@@ -170,12 +177,13 @@ def main():
     common.save_with_external_weights(proto, a.out)
     used = {v.name for v in proto.graph.input}
     del proto
+    names = parameters.write(a.out, ((name, p.detach().numpy()) for name, p in wrapper.named_parameters()))
     # step 4: the check against PyTorch and the record
     record = common.check_and_record(
         a.out, a.name, 'checkpoint as downloaded', f"checkpoint {a.revision}, lerobot {importlib.metadata.version('lerobot')}", [expected],
         {k: v for k, v in feeds.items() if k in used}, f'PyTorch {torch.__version__}',
         [f'torch.onnx.export(dynamo=False), torch {torch.__version__}, opset {a.opset}', f'{cameras} cameras of {height} x {width}, {tokens} language tokens, {cfg.chunk_size} action steps of {cfg.max_action_dim} values',
-         f'Cast put in front of {casts} CumSum nodes with a boolean input', f'{sum(p.numel() for p in policy.parameters())} parameters in the policy'])
+         f'Cast put in front of {casts} CumSum nodes with a boolean input', f'{sum(p.numel() for p in policy.parameters())} parameters in the policy'], parameters=names)
     sys.exit(common.report(record))
 
 

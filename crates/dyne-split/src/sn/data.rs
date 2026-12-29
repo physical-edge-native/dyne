@@ -329,6 +329,52 @@ pub fn one_minus_relative_l2(got: &[Vec<f64>], want: &[Vec<f64>]) -> f64 {
     1.0 - libm::sqrt(diff / norm)
 }
 
+/// Outputs that have one unit: the numbers of one output tensor, and their standard deviation over the data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub name: String,
+    /// The positions of the numbers in a sample's outputs.
+    pub numbers: Vec<usize>,
+    pub deviation: f64,
+}
+
+/// The groups of a model with these output tensors (name, how many numbers), one after the other in every sample of
+/// `want`.
+pub fn groups(outputs: &[(String, usize)], want: &[Vec<f64>]) -> Vec<Group> {
+    let mut at = 0;
+    outputs
+        .iter()
+        .map(|(name, n)| {
+            at += n;
+            Group::of(name, (at - n..at).collect(), want)
+        })
+        .collect()
+}
+
+impl Group {
+    /// The numbers at these positions of a sample, with their deviation over `want`; a number that is missing (not a
+    /// number) does not count. Numbers that never change have the deviation 1.
+    pub fn of(name: &str, numbers: Vec<usize>, want: &[Vec<f64>]) -> Group {
+        let all: Vec<f64> = want.iter().flat_map(|w| numbers.iter().map(|&k| w[k])).filter(|v| !v.is_nan()).collect();
+        let count = all.len().max(1) as f64;
+        let mean = all.iter().sum::<f64>() / count;
+        let deviation = libm::sqrt(all.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / count);
+        Group { name: name.to_string(), numbers, deviation: if deviation > 0.0 { deviation } else { 1.0 } }
+    }
+}
+
+/// [`one_minus_relative_l2`] of every group, and of all of them with every group divided by its deviation, so that a
+/// group in a small unit counts as much as one in a large unit. One group is taken as it is.
+pub fn by_group(got: &[Vec<f64>], want: &[Vec<f64>], groups: &[Group]) -> (f64, Vec<(String, f64)>) {
+    let pick = |all: &[Vec<f64>], g: &Group| all.iter().map(|x| g.numbers.iter().map(|&k| x[k]).collect()).collect::<Vec<Vec<f64>>>();
+    let each = groups.iter().map(|g| (g.name.clone(), one_minus_relative_l2(&pick(got, g), &pick(want, g)))).collect();
+    if groups.len() < 2 {
+        return (one_minus_relative_l2(got, want), each);
+    }
+    let divided = |all: &[Vec<f64>]| all.iter().map(|x| groups.iter().flat_map(|g| g.numbers.iter().map(|&k| x[k] / g.deviation)).collect()).collect::<Vec<Vec<f64>>>();
+    (one_minus_relative_l2(&divided(got), &divided(want)), each)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +465,23 @@ mod tests {
         assert_eq!(one_minus_relative_l2(&w, &w), 1.0);
         assert_eq!(one_minus_relative_l2(&[vec![0.0, 0.0]], &w), 0.0);
         assert!((one_minus_relative_l2(&[vec![3.0, 4.5]], &w) - 0.9).abs() < 1e-15);
+    }
+
+    #[test]
+    fn a_group_in_a_small_unit_counts_as_much_as_one_in_a_large_unit() {
+        let want = vec![vec![1000.0, 3000.0, 0.001], vec![2000.0, 2000.0, 0.003]];
+        let mut got = want.clone();
+        got[0][2] = 0.002;
+        let g = groups(&[("far".to_string(), 2), ("small".to_string(), 1)], &want);
+        let (all, each) = by_group(&got, &want, &g);
+        // taken together as they are, the error of the small numbers does not show
+        assert!(one_minus_relative_l2(&got, &want) > 0.999_999);
+        assert_eq!(each[0], ("far".to_string(), 1.0));
+        assert!((each[1].1 - (1.0 - (1.0f64 / 10.0).sqrt())).abs() < 1e-12);
+        // divided by 1000/sqrt(2) and 0.001: 36 and 10 in squares, and an error of 1
+        assert!((all - (1.0 - (1.0f64 / 46.0).sqrt())).abs() < 1e-12, "{all}");
+        // one group: the plain measure
+        let one = groups(&[("y".to_string(), 3)], &want);
+        assert_eq!(by_group(&got, &want, &one).0, one_minus_relative_l2(&got, &want));
     }
 }

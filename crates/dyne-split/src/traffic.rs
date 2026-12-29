@@ -86,10 +86,11 @@ pub fn measured_traffic_at(plan: &PartitionPlan, run: &RunCounts<'_>, steps_per_
         // the parts whose messages pass a network: those not on the global component's device
         let remote = g.links.iter().filter(|l| l.len() > 1).count() as u128;
         // per part: 2 numbers per summary, one number per part per correction
-        let bytes = (run.summaries as u128 / np) * 2 * 8 + (run.corrections as u128 / np) * np * 8;
+        let number = g.bytes_per_number() as u128;
+        let bytes = (run.summaries as u128 / np) * 2 * number + (run.corrections as u128 / np) * np * number;
         // the replica gets every summary as well, and sends nothing
         let copies = g.replica.iter().flat_map(|r| &r.links).filter(|l| l.len() > 1).count() as u128;
-        let bytes = bytes * remote + (run.summaries as u128 / np) * 2 * 8 * copies;
+        let bytes = bytes * remote + (run.summaries as u128 / np) * 2 * number * copies;
         let total = ratio(bytes, run.steps as u128).checked_mul(steps_per_second).ok_or_else(wide)?;
         out.total.summary = total;
         if !plan.traffic.total.summary.is_zero() {

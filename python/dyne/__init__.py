@@ -124,7 +124,7 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
               allow_unverified=False, allow_suspended=False, settings=None, grain=None, recurrent=False,
               fallback=None, batch=None, optimizer=None, actor=None, tolerance=None, recovery=None,
               checkpoint_interval=None, replicas=None, global_replica=False, fallback_plans=None,
-              allow_no_fallback=False, recompute=None, **conversion):
+              allow_no_fallback=False, recompute=None, parameters=None, **conversion):
     """`dyne partition <input> --devices <devices> -o <output>`: `devices` is the path of a device.yaml, or a whole
     number for that many identical devices on one wired network. `None` is passed on as "no device map", which the
     command refuses with E_NO_DEVICE_MAP. Returns the output directory as a `Partitioned`.
@@ -138,6 +138,8 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
       for the loss of every device. `global_replica=True` keeps a copy of the global component on a second device.
     - `fallback_plans`: "always" or "never", whether plans for the loss of every device are made without those
       settings (default: up to 100 devices).
+    - `parameters`: with `task="train"`, the path of a file with the names of the stored tensors that are trained (the
+      scripts of `dyne_export` write one, `parameters.txt`); without it all are.
     - `conversion`: with `ai_mode="structure-native"`, the options of the conversion (`CONVERSION`), for example
       `convert_mode="inherit"`, `places_file="places.txt"`, `representatives=16`; `uneven_places=True` is a flag.
     - the other arguments are the command's options of the same name."""
@@ -148,7 +150,8 @@ def partition(input, devices, output, mode=None, ai_mode=None, task=None, train_
     args += _options(_shapes(input_shape))
     args += _options([("grain", grain), ("recurrent", recurrent), ("allow_unverified", allow_unverified),
                       ("allow_suspended", allow_suspended), ("fallback", fallback), ("batch", batch),
-                      ("optimizer", optimizer), ("recompute", recompute), ("actor", actor), ("recovery", recovery),
+                      ("optimizer", optimizer), ("recompute", recompute), ("parameters", parameters),
+                      ("actor", actor), ("recovery", recovery),
                       ("checkpoint_interval", checkpoint_interval), ("replicas", replicas),
                       ("global_replica", global_replica), ("fallback_plans", fallback_plans), ("allow_no_fallback", allow_no_fallback)])
     for name in conversion:
@@ -188,7 +191,7 @@ def _options(pairs):
 
 def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=None, train_guarantee=None,
           input_seed=None, target_seed=None, verify_single=False, settings=None, inputs=None, input_ranges=None, grain=None,
-          recompute=None):
+          recompute=None, parameters=None):
     """`dyne train <model.dynm> --devices <devices> -o <output>`: splits the network for training and runs
     training steps on the split (the mean of the squared errors on one batch drawn from the two seeds). Returns the
     output directory as a `Partitioned`; its `training.json` holds the losses and the hash of the parameters. With
@@ -203,7 +206,7 @@ def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=N
                         ("--train-guarantee", train_guarantee), ("--input-seed", input_seed), ("--target-seed", target_seed)):
         if value is not None:
             args += [name, str(value)]
-    args += _batch(inputs, input_ranges) + _options([("grain", grain), ("recompute", recompute)])
+    args += _batch(inputs, input_ranges) + _options([("grain", grain), ("recompute", recompute), ("parameters", parameters)])
     if verify_single:
         args += ["--verify-single"]
     for key, value in (settings or {}).items():
