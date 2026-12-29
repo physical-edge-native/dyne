@@ -22,6 +22,40 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
+/// The largest finite number of 16-bit floating point (IEEE binary16).
+pub const HALF_MAX: f32 = 65504.0;
+
+/// `x` in 16-bit floating point (IEEE binary16), as its bits: rounded to the nearest, ties to the even one. What would be
+/// beyond the range, infinities too, becomes the largest finite number of its sign, and the second value says so. Not-a-number stays so.
+pub fn to_half(x: f32) -> (u16, bool) {
+    let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
+    if x.is_nan() {
+        return (sign | 0x7e00, false);
+    }
+    let a = x.abs();
+    // the distance of two neighbouring 16-bit numbers there is 2^(exponent - 10), and never below 2^-24
+    let exponent = ((a.to_bits() >> 23) as i32 - 127).max(-14);
+    let units = libm::rint(libm::scalbn(f64::from(a), 10 - exponent));
+    // (the bits count the numbers upwards: rounding up to a power of 2 carries into the exponent by itself)
+    let bits = if a.is_finite() { ((exponent + 14) as u32) * 1024 + units as u32 } else { u32::MAX };
+    if bits > 0x7bff {
+        return (sign | 0x7bff, true);
+    }
+    (sign | bits as u16, false)
+}
+
+/// The number that these bits of 16-bit floating point (IEEE binary16) stand for.
+pub fn from_half(bits: u16) -> f32 {
+    let (exponent, fraction) = (i32::from(bits >> 10 & 31), i32::from(bits & 1023));
+    let a = match exponent {
+        31 if fraction != 0 => f32::NAN,
+        31 => f32::INFINITY,
+        0 => libm::scalbnf(fraction as f32, -24),
+        e => libm::scalbnf((1024 + fraction) as f32, e - 25),
+    };
+    if bits & 0x8000 != 0 { -a } else { a }
+}
+
 /// The number format of a plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Format {
@@ -357,5 +391,31 @@ mod tests {
         assert_eq!(f.tanh(0.5), f64::from(tanh(0.5) as f32));
         assert_eq!(f.exp(f64::from(0.1f32)), f64::from(exp(f64::from(0.1f32)) as f32));
         assert_eq!((Format::F32.bytes(), Format::F64.bytes(), Format::F32.name()), (4, 8, "f32"));
+    }
+
+    #[test]
+    fn half_precision_is_the_nearest_number_and_never_infinite() {
+        use super::{from_half, to_half, HALF_MAX};
+        // every finite number comes back with its bits, and they stand in order
+        let mut finite: std::vec::Vec<f32> = std::vec::Vec::new();
+        for bits in 0..0x7c00u16 {
+            let v = from_half(bits);
+            assert!(finite.last().is_none_or(|&l| l < v));
+            assert_eq!((to_half(v), to_half(-v)), ((bits, false), (bits | 0x8000, false)));
+            finite.push(v);
+        }
+        assert_eq!((finite[1], finite[0x400], finite[0x3c00], finite[0x7bff]), (5.960_464_5e-8, 6.103_515_6e-5, 1.0, HALF_MAX));
+        // between two neighbours: the nearer one, and in the middle the even one
+        for (k, w) in finite.windows(2).enumerate() {
+            let middle = (w[0] + w[1]) / 2.0;
+            let even = k + k % 2;
+            assert_eq!(to_half(middle), (even as u16, false), "{middle}");
+            assert_eq!(to_half(f32::from_bits(middle.to_bits() - 1)).0, k as u16);
+            assert_eq!(to_half(f32::from_bits(middle.to_bits() + 1)).0, k as u16 + 1);
+        }
+        // beyond the range: the largest finite number, and it is said
+        assert_eq!((to_half(65519.9), to_half(65520.0), to_half(-1e30), to_half(f32::INFINITY)), ((0x7bff, false), (0x7bff, true), (0xfbff, true), (0x7bff, true)));
+        assert!(from_half(to_half(f32::NAN).0).is_nan() && !to_half(f32::NAN).1);
+        assert_eq!((to_half(1e-40), to_half(-0.0)), ((0, false), (0x8000, false)));
     }
 }

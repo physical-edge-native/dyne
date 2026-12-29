@@ -372,6 +372,17 @@ pub struct PlanGlobal {
 
 pub use crate::replica::add_global_replica;
 
+/// What a converted model of message passing sends in the rounds inside one set of vertices ([`crate::sn::rows::Sending`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoundExchange {
+    /// Neighbouring small models exchange every so many rounds, the first included; in between they use the last values.
+    pub neighbors_every: u64,
+    /// The same for the summaries and the corrections of the global model.
+    pub global_every: u64,
+    /// The format of every number that is sent: `f32` or `f16` (IEEE binary16).
+    pub numbers: String,
+}
+
 impl PlanGlobal {
     /// Bytes of one number of a summary or a correction of a `coarse_space`: 8, or 4 when the parts and the
     /// component's device compute in 32-bit floating point.
@@ -680,6 +691,9 @@ pub struct PartitionPlan {
     /// after the other (the layers of a network) the most cut links between them on any path. The latency
     /// counts this many times in the step time.
     pub rounds: u64,
+    /// For a converted model of message passing that sends less than every value of every round: what it sends. Written only
+    /// when present.
+    pub round_exchange: Option<RoundExchange>,
     /// The most small steps a place takes within one step (local time steps); 1 without, and then not written.
     pub substeps: u64,
     /// For a plan with a field solved by iteration: how the solve ends, also when the plan has one part and no
@@ -1410,6 +1424,7 @@ pub fn build_plan_with_means(
         order: m.order.iter().map(|&(a, b)| (field_id(a), field_id(b))).collect(),
         part_order: parts_in_order,
         rounds: m.objective.rounds,
+        round_exchange: None,
         substeps: options.substeps.max(1),
         solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance, max_rounds: max_exchanges, counted_rounds: options.solve_rounds }),
         global,
@@ -2279,6 +2294,10 @@ impl PartitionPlan {
             ("decisions", J::Arr(decisions)),
             ("seed", self.seed.map_or(J::Null, |s| J::Num(s as u128))),
         ];
+        if let Some(r) = &self.round_exchange {
+            let at = keys.iter().position(|k| k.0 == "global").expect("just written");
+            keys.insert(at, ("round_exchange", J::Obj(vec![("neighbors_every", J::Num(r.neighbors_every as u128)), ("global_every", J::Num(r.global_every as u128)), ("numbers", J::s(r.numbers.clone()))])));
+        }
         if self.substeps > 1 {
             let at = keys.iter().position(|k| k.0 == "global").expect("just written");
             keys.insert(at, ("substeps", J::Num(self.substeps as u128)));
@@ -3656,6 +3675,10 @@ impl PartitionPlan {
             rounds: match root.get("rounds") {
                 None => 1,
                 Some(_) => num(&root, "", "rounds")?,
+            },
+            round_exchange: match root.get("round_exchange") {
+                None => None,
+                Some(r) => Some(RoundExchange { neighbors_every: num(r, "round_exchange", "neighbors_every")?, global_every: num(r, "round_exchange", "global_every")?, numbers: text_of(r, "round_exchange", "numbers")? }),
             },
             substeps: match root.get("substeps") {
                 None => 1,

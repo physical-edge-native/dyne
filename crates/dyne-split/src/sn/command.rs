@@ -22,6 +22,9 @@
 //! over constant lists of edges, `.onnx`) and only divides the work anew ([`crate::sn::inherit`]); it is the default
 //! for such a model, and `train` for every other. `--representatives N`: the first N vertices of the mesh are its
 //! coarse ones, whose edges the global model computes; at most `--representative-limit` (1/10) of all vertices.
+//! To send less, at the price of another result: `--exchange-every N` (neighbours exchange in every Nth round on the mesh and
+//! use the last values in between), `--global-exchange-every N` (the same for the global model), `--exchange-format f16`
+//! (every number in 16 bits); with any of them `--data` is required, and the plan records the measure on it.
 //! `--places-file` gives the position of every vertex, set after set, when there are several sets. `--rate-hz`: how
 //! often the model runs, for the plan's traffic (default: 1/3600 with the weights kept; a problem's own step rate; otherwise a neutral 1. The plan's notes say which).
 //!
@@ -56,12 +59,12 @@ use crate::rational::Rational;
 use crate::sn::{convert, inherit, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
-pub const OPTIONS: [&str; 22] =
-    ["--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const OPTIONS: [&str; 25] =
+    ["--convert-mode", "--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
 pub const FLAGS: [&str; 2] = ["--recurrent", "--uneven-places"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--rate-hz X] [--roles-file FILE] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--exchange-every N] [--global-exchange-every N] [--exchange-format f32|f16] [--rate-hz X] [--roles-file FILE] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -489,8 +492,10 @@ fn may_pass_messages(path: &Path) -> SplitResult<bool> {
 }
 
 /// What a conversion that keeps the weights reads, besides the files and the devices.
-const INHERIT: [&str; 13] =
-    ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file"];
+const INHERIT: [&str; 17] = [
+    "-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file", "--exchange-every", "--global-exchange-every",
+    "--exchange-format", "--data",
+];
 
 /// The same for a model divided by roles ([`crate::sn::roles`]).
 const INHERIT_ROLES: [&str; 11] = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--rate-hz", "--roles-file"];
@@ -519,7 +524,7 @@ fn refuse_for(keeps: bool, options: &[(&str, &str)], flags: &[&str]) -> SplitRes
             None => Ok(()),
         };
     }
-    match given.find(|k| ["--representatives", "--representative-limit"].contains(k)) {
+    match given.find(|k| ["--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format"].contains(k)) {
         Some(k) => Err(bad(k, "it is for a conversion that keeps the weights of a model of message passing (--convert-mode inherit)")),
         None => Ok(()),
     }
@@ -575,6 +580,14 @@ fn inherit_settings(option: &dyn Fn(&str) -> Option<String>, settings: &crate::c
     if let Some(v) = option("--rate-hz") {
         s.rate_hz = number("--rate-hz", &v)?;
     }
+    let every = |name: &str| option(name).map_or(Ok(1), |v| whole(name, &v).and_then(|n: u64| if n > 0 { Ok(n) } else { Err(bad(name, "at least 1: every round")) }));
+    s.sending.neighbors = every("--exchange-every")?;
+    s.sending.global = every("--global-exchange-every")?;
+    s.sending.half = match option("--exchange-format").as_deref() {
+        None | Some("f32") => false,
+        Some("f16") => true,
+        Some(v) => return Err(bad("--exchange-format", format!("f32 or f16, not {v:?}"))),
+    };
     Ok(s)
 }
 
@@ -647,7 +660,7 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         }
         let s = inherit_settings(&option, settings)?;
         let positions = option("--places-file").map(|p| Places::from_text(&read_text(&p)?)).transpose()?;
-        if let Some(c) = inherit::convert_file(path, positions.as_ref(), devices, &s, mode.is_some(), &|| refuse_for(true, options, flags), out)? {
+        if let Some(c) = inherit::convert_file(path, positions.as_ref(), devices, &s, option("--data").as_deref().map(Path::new), mode.is_some(), &|| refuse_for(true, options, flags), out)? {
             for w in crate::commands::plan_warnings(&c.plan) {
                 std::eprintln!("{}", w.to_json());
             }

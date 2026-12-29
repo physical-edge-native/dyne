@@ -220,7 +220,7 @@ fn finish(ground: Ground, part_of_place: &[usize], device_of_part: &[String], de
 format!("these pairs of parts exchange numbers and are not neighbours: {pairs}. Either no two of their places are neighbours: give a wider rule, on a grid `--neighbors radius:1.5` (a convolution also reads diagonally) or a larger radius; or their devices are not joined directly in the device map"),
         ));
     }
-    let facts = Facts { decided: &decided, planned: &planned, part_of_place, rounds: rewritten.attentions as u64, has_global: !planned.corrections.is_empty(), representative: None };
+    let facts = Facts { decided: &decided, planned: &planned, part_of_place, rounds: rewritten.attentions as u64, has_global: !planned.corrections.is_empty(), representative: None, number_bytes: 4 };
     let covered = inherit::fill(&mut part.plan, &facts, &part.supply, device_of_part, rate_hz)?;
     let plan = &mut part.plan;
     let g = &mut plan.guarantees;
