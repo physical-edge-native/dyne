@@ -553,7 +553,7 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
     // (without the settings: the solve ends as the plan's entry says, and its interfaces must say the same)
     if let (None, Some(s)) = (known, &plan.solver) {
         (options.tolerance, options.single_tolerance) = (s.tolerance, s.tolerance);
-        (options.max_exchanges, options.solve_rounds) = (s.max_rounds, s.counted_rounds);
+        (options.max_exchanges, options.solve_rounds, options.rounds_from_condition) = (s.max_rounds, s.counted_rounds, false);
     }
     // (the descriptions too: the files are compared with them)
     options.artifacts = !matches!(given.source, Source::Direct | Source::Rebuilt);

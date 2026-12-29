@@ -472,6 +472,27 @@ pub fn difference_bound(condition: Ratio, tolerance: Ratio, points: u64, terms: 
     (bound < Ratio::ONE).then_some(bound)
 }
 
+/// The rounds within which the plain iteration brings the residual to `tolerance` times the right-hand side, for a
+/// system `u = c + W u` with a symmetric `W` whose eigenvalues lie between `-(1 - l)` and `1 - l`, and whose condition
+/// number `(2 - l) / l` is at most `condition`: a round multiplies the residual's norm by at most `1 - l`, so
+/// `ln(1 / tolerance) / l` rounds are enough. Rounding, and messages that come late, are not in it.
+pub fn rounds_needed(condition: Ratio, tolerance: Ratio) -> u64 {
+    libm::ceil(-libm::log(tolerance.to_f64()) * (condition.to_f64() + 1.0) / 2.0) as u64
+}
+
+/// The largest number of rounds a plan allows when the user has set none: `usual`, or twice [`rounds_needed`], rounded up
+/// to two digits, if that is more.
+pub fn rounds_allowed(usual: u64, condition: Ratio, tolerance: Ratio) -> u64 {
+    let twice = rounds_needed(condition, tolerance).saturating_mul(2);
+    if twice <= usual {
+        return usual;
+    }
+    round_up(Ratio::from_int(twice), 10).and_then(|x| u64::try_from(x.num()).ok()).unwrap_or(twice)
+}
+
+/// How the note begins that says a plan's largest number of rounds was derived.
+pub(crate) const ROUNDS_DERIVED: &str = "the largest number of rounds of the solve, ";
+
 /// The smallest decimal number that is not below `x` and has as many digits as `least`, a power of ten (100: three).
 fn round_up(x: Ratio, least: u128) -> Option<Ratio> {
     let (mut num, mut den, mut up, mut down) = (x.num(), x.den(), 1u128, 1u128);
@@ -808,6 +829,9 @@ pub struct PlanOptions {
     /// ([`crate::solvers::poisson_condition`]), from which the plan bounds the difference between the split solve and
     /// the plain one. `None`: not known.
     pub condition_bound: Option<Ratio>,
+    /// Take the largest number of rounds of such a solve from [`PlanOptions::condition_bound`] and the tolerance where that
+    /// is more than [`PlanOptions::max_exchanges`] ([`rounds_allowed`]): for a user who has set no number.
+    pub rounds_from_condition: bool,
     /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
     /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
     /// mode. The plan of a realtime split says so.
@@ -867,6 +891,7 @@ impl Default for PlanOptions {
             values_in_device_format: false,
             single_tolerance: ratio(1, 10_000),
             condition_bound: None,
+            rounds_from_condition: false,
             weighted_mean: false,
             solve_rounds: None,
             next_to: Vec::new(),
@@ -1042,6 +1067,10 @@ pub fn build_plan_with_means(
     let dev_id = |d: usize| supply.devices[d].id.clone();
     let step = m.step_rate_hz;
     let tolerance = options.tolerance_of(supply, m);
+    let max_exchanges = match options.condition_bound.filter(|_| options.rounds_from_condition) {
+        Some(k) => rounds_allowed(options.max_exchanges, k, tolerance).max(options.solve_rounds.unwrap_or(0)),
+        None => options.max_exchanges,
+    };
     // the difference from the plain solve: a bound where the condition number is known (none if it is not below 1),
     // otherwise the solve's tolerance as a criterion
     let to_plain = match options.condition_bound {
@@ -1074,7 +1103,7 @@ pub fn build_plan_with_means(
         }
         let period = period.max(1);
         let per_step = if i.iterative {
-            PerStep::UntilConverged { tolerance, max_exchanges: options.max_exchanges }
+            PerStep::UntilConverged { tolerance, max_exchanges }
         } else {
             PerStep::Times(1)
         };
@@ -1329,6 +1358,13 @@ pub fn build_plan_with_means(
         };
         analysis.notes.push(what.to_string());
     }
+    if let Some(k) = options.condition_bound.filter(|_| max_exchanges > options.max_exchanges) {
+        analysis.notes.push(format!(
+            "{ROUNDS_DERIVED}{max_exchanges}, is derived from the grid and the tolerance: the plain iteration needs up to about {} (solve_max_exchanges sets another limit); {}",
+            rounds_needed(k, tolerance),
+            if global.is_some() { "the coarse component of this plan can save some of them" } else { "a plan over several devices has a coarse component, which can save some of them" }
+        ));
+    }
     // what the bytes of values in f32 are
     let module = |p: usize| supply.modules.get(m.parts[p].device).is_some_and(Option::is_some);
     let single: Vec<usize> = (0..m.parts.len()).filter(|&p| options.computes_single(supply, m.parts[p].device)).collect();
@@ -1371,7 +1407,7 @@ pub fn build_plan_with_means(
         part_order: parts_in_order,
         rounds: m.objective.rounds,
         substeps: options.substeps.max(1),
-        solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance, max_rounds: options.max_exchanges, counted_rounds: options.solve_rounds }),
+        solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance, max_rounds: max_exchanges, counted_rounds: options.solve_rounds }),
         global,
         guarantees,
         fallbacks: Vec::new(),
