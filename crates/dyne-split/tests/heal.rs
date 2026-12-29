@@ -277,10 +277,10 @@ fn a_memory_too_small_for_the_saves_is_explained() {
     assert!(partition_with_fallbacks(&heat(), &small, &settings, &without).is_ok());
 }
 
-/// The fallback plans are worked out side by side; what comes out is, byte for byte, what one after the other gives,
-/// single points of failure included.
+/// The fallback plans that are handed over as they are made, with the first split's tables given back before, are byte for
+/// byte the ones that are kept, single points of failure and saves included.
 #[test]
-fn fallback_plans_made_side_by_side_are_the_ones_made_in_turn() {
+fn fallback_plans_handed_over_are_the_ones_that_are_kept() {
     // six devices, one of them too small to matter, and one that alone joins two networks
     let yaml = "networks:\n  - {id: left, kind: wired, devices: [a, b, m]}\n  - {id: right, kind: wired, devices: [m, x, y, z]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu, flops: 2e9}\n  - {id: m, class: cpu}\n  - {id: x, class: cpu}\n  - {id: y, class: cpu, flops: 3e9}\n  - {id: z, class: mcu}\n";
     let map = devices(yaml);
@@ -291,13 +291,18 @@ fn fallback_plans_made_side_by_side_are_the_ones_made_in_turn() {
             settings.matcher.parts = parts;
             settings.matcher.latency_factor = 1;
             let heal = HealSettings { recovery: Some(recovery), allow_no_fallback: true, ..HealSettings::default() };
-            let at_once = partition_with_fallbacks(&input, &map, &settings, &heal);
-            let in_turn = dyne_split::heal::prepare_with(&map, settings.matcher.memory_share, &heal, &|d| partition_alone(&input, d, &settings), None);
-            match (at_once, in_turn) {
+            let kept = partition_with_fallbacks(&input, &map, &settings, &heal);
+            let mut files = Vec::new();
+            let mut take = |name, bytes| { files.push((name, bytes)); Ok(()) };
+            let handed_over = dyne_split::heal::partition_with_fallback_files(&input, &map, &settings, &heal, dyne_split::heal::Files { take: &mut take, without_demand: true });
+            match (kept, handed_over) {
                 (Ok(a), Ok(b)) => {
-                    assert_eq!(a.partitioned.plan.to_json(), b.partitioned.plan.to_json());
-                    assert_eq!(a.fallback_files(), b.fallback_files());
-                    assert_eq!(a.single_points, b.single_points);
+                    assert_eq!(a.partitioned.plan.to_json(), b.plan.to_json());
+                    assert!(b.demand.units.is_empty() && !a.partitioned.demand.units.is_empty());
+                    let mut all: Vec<(String, Vec<u8>)> = a.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).chain(a.fallback_modules()).collect();
+                    all.sort();
+                    files.sort();
+                    assert_eq!(all, files);
                     assert!(a.fallbacks.len() + a.single_points.len() == 6);
                 }
                 (a, b) => assert_eq!(a.err().map(|e| e.to_json()), b.err().map(|e| e.to_json()), "{mode}"),

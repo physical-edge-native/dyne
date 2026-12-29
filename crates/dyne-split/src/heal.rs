@@ -962,36 +962,7 @@ pub fn prepare_with(
     split: &dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError>,
     suspend: Option<&Suspend>,
 ) -> Result<Prepared, SplitError> {
-    prepare(devices, memory_share, heal, split, suspend, None, None, None)
-}
-
-/// The split for one observed state, with the devices left out ([`partition_observed`]).
-type Observed = Result<(Partitioned, Vec<String>), SplitError>;
-
-/// Ordinary splits for several observed states, side by side: how many at a time for a graph of so many units, and
-/// the splits, in the order of the states.
-struct SideBySide<'a> {
-    threads: &'a dyn Fn(&crate::matching::Demand, usize) -> usize,
-    #[allow(clippy::type_complexity)]
-    split: &'a dyn Fn(&[Resource]) -> Vec<Observed>,
-}
-
-/// The memory that splits made at the same time may take together, by [`split_bytes`]. Small, since the fallback plans
-/// are to hold no more than the split itself did: only of a small graph are several made at once.
-const AT_ONCE_BYTES: u128 = 50_000_000;
-
-/// About what one more split of the graph takes while it is made: the matcher's tables per unit (1 KB), per coupling (1 KB:
-/// a network's training graph, the most of the kinds measured; a grid takes a third of it) and per pair of devices
-/// (150 bytes: the way between them). Rather too much than too little.
-fn split_bytes(demand: &crate::matching::Demand, devices: usize) -> u128 {
-    1000 * (demand.units.len() + demand.edges.len()) as u128 + 150 * (devices as u128).pow(2)
-}
-
-/// How many splits of the graph are made at the same time: one per processor, and fewer for a large graph, down to
-/// one, so that they take no more than [`AT_ONCE_BYTES`] together. The plans are the same however many it is.
-fn splits_at_once(demand: &crate::matching::Demand, devices: usize) -> usize {
-    let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
-    processors.min((AT_ONCE_BYTES / split_bytes(demand, devices).max(1)).max(1) as usize)
+    prepare(devices, memory_share, heal, split, suspend, None, None)
 }
 
 /// Lets `part` use the matcher's view of the graph that `main` has, if it is the same: one copy for all plans.
@@ -1011,15 +982,15 @@ pub struct Files<'a> {
 }
 
 /// [`prepare_with`]; `files`: every fallback plan goes there as soon as it is made, and the result keeps only the one
-/// for the loss of the global component's device ([`place_replica`] reads it); `first`: the ordinary split, if it was made already; `ahead`: the ordinary splits of the fallback plans are made side by side. The result is the
-/// same: every split depends on its own observed state only, and they are looked at in the order of the devices.
+/// for the loss of the global component's device ([`place_replica`] reads it); `first`: the ordinary split, if it was
+/// made already. The plans are made one after the other: each takes as much memory as the split itself, and together they
+/// are to take no more.
 fn prepare(
     devices: &DeviceMapInput,
     memory_share: (u64, u64),
     heal: &HealSettings,
     split: &dyn Fn(&DeviceMapInput) -> Result<Partitioned, SplitError>,
     suspend: Option<&Suspend>,
-    ahead: Option<SideBySide>,
     first: Option<Partitioned>,
     mut files: Option<Files>,
 ) -> Result<Prepared, SplitError> {
@@ -1055,28 +1026,12 @@ fn prepare(
     let units = partitioned.demand.units.len();
     let pins: Vec<(usize, String)> = partitioned.demand.units.iter().enumerate().filter_map(|(u, x)| Some((u, x.pin.clone()?))).collect();
     let states = if saves { state_bytes(&partitioned, heal.saved_share) } else { Vec::new() };
-    let threads = ahead.as_ref().map_or(1, |a| (a.threads)(&partitioned.demand, base.devices.len()).max(1));
     if files.as_ref().is_some_and(|f| f.without_demand) {
         partitioned.demand = Default::default();
         (partitioned.matching.device, partitioned.matching.part, partitioned.matching.interfaces) = Default::default();
     }
-    // the splits made ahead of the device that is looked at, a few devices at a time
-    let mut made_ahead: alloc::collections::BTreeMap<usize, Observed> = Default::default();
-    let mut seen_to = 0;
-    for (n, lost) in lost_ones.iter().enumerate() {
+    for lost in &lost_ones {
         let without = state_without(&lost.id)?;
-        if let Some(a) = ahead.as_ref().filter(|_| n == seen_to && lost_ones.len() > 1) {
-            let (mut which, mut states) = (Vec::new(), Vec::new());
-            while seen_to < lost_ones.len() && states.len() < threads {
-                let state = state_without(&lost_ones[seen_to].id)?;
-                if same_without(&partitioned, &state, &lost_ones[seen_to].id).is_none() {
-                    which.push(seen_to);
-                    states.push(state);
-                }
-                seen_to += 1;
-            }
-            made_ahead.extend(which.into_iter().zip((a.split)(&states)));
-        }
         let as_fallback = |(part, unreachable): (Partitioned, Vec<String>)| -> Result<Fallback, SplitError> {
             // a unit wired to a device stays there: a plan that puts it elsewhere is not a plan for this loss
             let of = if pins.is_empty() { Vec::new() } else { crate::suspend::part_of_units(&part.plan, units)? };
@@ -1116,7 +1071,7 @@ fn prepare(
         let made = if let Some(part) = same_without(&partitioned, &without, &lost.id) {
             as_fallback((part, Vec::new()))
         } else if without.devices.iter().any(|d| d.observed.alive) {
-            made_ahead.remove(&n).unwrap_or_else(|| partition_observed(devices, &without, split, suspend)).and_then(&as_fallback).or_else(|e| {
+            partition_observed(devices, &without, split, suspend).and_then(&as_fallback).or_else(|e| {
                 // the global component alone has nowhere to go: degraded operation, not a stop
                 match degraded_without(&partitioned, devices, &without, &lost.id, &e, any_suspend) {
                     Some(part) => as_fallback(part).map_err(|_| e),
@@ -1240,22 +1195,7 @@ fn prepare_input(
     };
     let heal = heal.for_input(input, settings)?;
     let split = |d: &DeviceMapInput| crate::commands::partition_alone(input, d, settings);
-    let side_by_side = |states: &[Resource]| -> Vec<Observed> {
-        std::thread::scope(|scope| {
-            let one = |state: &Resource| partition_observed(devices, state, &split, None);
-            // the first on this thread, which can use the memory again that the split before it gave back
-            let (Some(first), rest) = (states.first(), states.get(1..).unwrap_or(&[])) else { return Vec::new() };
-            let running: Vec<_> = rest.iter().map(|state| scope.spawn(move || one(state))).collect();
-            let mut out = Vec::from([one(first)]);
-            out.extend(running.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))));
-            out
-        })
-    };
-    // (a split that may leave units out goes through `suspend`, one after the other)
-    // (a model whose weights stay in their file is split in little memory, and again in little time: one after the other)
-    let in_a_stream = matches!(input, crate::commands::Input::Onnx { .. });
-    let ahead = (!heal.allow_suspended && !in_a_stream).then_some(SideBySide { threads: &splits_at_once, split: &side_by_side });
-    let mut prepared = prepare(devices, settings.matcher.memory_share, &heal, &split, suspend.as_ref(), ahead, first, files)?;
+    let mut prepared = prepare(devices, settings.matcher.memory_share, &heal, &split, suspend.as_ref(), first, files)?;
     let matcher = matcher_of(settings);
     if heal.global_replica {
         let Some(global) = prepared.partitioned.plan.global.as_ref().map(|g| g.device.clone()) else {
