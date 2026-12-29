@@ -265,7 +265,7 @@ and at most 10,029 MiB in one process.
 
 With `--weights-on-disk` the same command held at most 2,415 MiB, and ended with the same parameters, bit for bit. The one
 process stands for all four devices; each parameter is in memory only while an operator needs it, and the updated ones go
-to a file of 1.6 GB beside the output directory, which is removed at the end. It took 60 minutes, with other programs
+to a file of 1.6 GB beside the output directory, removed at the end (a run that is interrupted leaves it). It took 60 minutes, with other programs
 running.
 
 In the run on one device the targets were the model's own outputs, each moved by 0.125: the run shows that a step fits and is finite, not that the
