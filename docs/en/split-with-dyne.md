@@ -65,6 +65,7 @@ out: 3 parts, 3 interfaces, global component: none
 part 0 on desk: 62 units
 part 1 on lab: 70 units
 part 2 on shelf: 60 units
+fallback plans for the loss of a device: 3 of 3, in fallback/; no state is saved (--recovery rollback saves it)
 ```
 
 A unit is one point of the plate. An interface is where two parts meet and exchange values. The parts are not exactly
@@ -156,6 +157,7 @@ board: 3 parts, 3 interfaces, global component: none
 part 0 on desk: 99 units
 part 1 on lab: 83 units
 part 2 on shelf: 10 units
+fallback plans for the loss of a device: 3 of 3, in fallback/; no state is saved (--recovery rollback saves it)
 part 2 on shelf: parts/part-0002.wasm (... bytes), asks for 81920 bytes of memory: 65536 that it declares and 16384 for its code
 ```
 
@@ -173,8 +175,8 @@ events:
   - {step: 100, stop_device: lab}
 ```
 
-A split that shall survive this has to be prepared: with `--recovery rollback` every device saves its state on another
-one from time to time, and a plan for the loss of each device is made in advance.
+The plans for the loss of each device were made with the split (for up to 100 devices). A run that shall not start again
+from the beginning needs more: with `--recovery rollback` every device saves its state on another one from time to time.
 
 ```console
 $ dyne partition heat.toml --devices device.yaml --recovery rollback -o safe
@@ -182,6 +184,7 @@ safe: 3 parts, 3 interfaces, global component: none
 part 0 on desk: 62 units
 part 1 on lab: 70 units
 part 2 on shelf: 60 units
+fallback plans for the loss of a device: 3 of 3, in fallback/; the state is saved every 100 steps
 $ dyne run safe --runtime runtime.yaml --verify-single
 2 parts ran 1500 steps; sha256 of the final values 4b479ad30dda97c7dc63a74441ea51578e934a36c90c6f16cb16f6d744ac50c0
 self-healing: 1 switches, 1 rewrites of resource.yaml, 1501 steps computed

@@ -156,6 +156,14 @@ fn no_voxels(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> 
     Ok(())
 }
 
+/// Whether the problem's built-in solver has a run that goes on from a saved step.
+pub(crate) fn builtin_goes_on(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
+    if !["heat", "wave", "vibration", "lbm"].contains(&file.kind.as_str()) {
+        return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" has no run that goes on from a saved step; heat, wave, vibration and lbm have", file.kind)));
+    }
+    no_voxels(file)
+}
+
 /// A problem solved by iteration (`poisson`) as a [`Stepper`]: a step is one round, the correction of the global
 /// component that ends the iteration before and one sweep ([`crate::global::Iteration`]). The first round has no
 /// sweep before it and so no correction, as in [`crate::global::solve_plan`]. It goes on while a device is missing.
@@ -265,10 +273,7 @@ impl BuiltinStepper {
 
     /// From a problem file: its solver, its values and its initial pattern.
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
-        if !["heat", "wave", "vibration", "lbm"].contains(&file.kind.as_str()) {
-            return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" has no run that goes on from a saved step; heat, wave, vibration and lbm have", file.kind)));
-        }
-        no_voxels(file)?;
+        builtin_goes_on(file)?;
         let given = file.initial_state().map_err(SplitError::from)?;
         // the same initial values as `dyne run`: for lbm the values given are a small change of the density 1
         let initial = if file.kind == "lbm" { given.iter().map(|x| 1.0 + 0.01 * x).collect() } else { given };
