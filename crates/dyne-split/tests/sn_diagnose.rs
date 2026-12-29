@@ -198,3 +198,36 @@ fn wrong_uses_are_named() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_division_can_be_given_and_the_places_of_every_part_are_listed() {
+    let dir = scratch("division");
+    let onnx = model(&matrix(0), &[]);
+    let of = |v: &Value| parts(v).iter().map(|p| p.get("place_numbers").unwrap().as_arr().unwrap().iter().map(|n| n.as_u64().unwrap() as usize).collect::<Vec<_>>()).collect::<Vec<_>>();
+    // three equal blocks along the first axis
+    let blocks: Vec<Vec<usize>> = (0..3).map(|b| (0..NX * NY).filter(|p| p % NX / 3 == b).collect()).collect();
+    let (v, text) = measured(&dir, &onnx, N, &["--division", "3x1"]);
+    assert_eq!(of(&v), blocks);
+    assert_eq!(v.get("division").unwrap().as_str(), Some("given"));
+    assert!(text.contains("places of part 0: 0-2 9-11 18-20 27-29 36-38\n"), "{text}");
+    // the same from a file
+    let file = dir.join("division.txt");
+    let lines = |f: &dyn Fn(usize) -> usize| (0..NX * NY).map(|p| format!("{p} {}\n", f(p))).collect::<String>();
+    std::fs::write(&file, lines(&|p| p % NX / 3)).unwrap();
+    assert_eq!(measured(&dir, &onnx, N, &["--division", s(&file)]).0, v);
+    // the matcher's own parts are listed too, every place once
+    let (matched, _) = measured(&dir, &onnx, N, &[]);
+    let mut all = of(&matched).concat();
+    all.sort_unstable();
+    assert_eq!((all, matched.get("division").unwrap().as_str()), ((0..NX * NY).collect(), Some("matched")));
+    // refused: unequal blocks, not a part for every device, a place left out
+    let base = ["sn-diagnose", s(&dir.join("m.onnx")), "--places", "9x5", "--devices", "3", "--data", s(&dir.join("data.txt")), "--division"];
+    let refused = |division: &str| main(&[&base[..], &[division]].concat()).unwrap_err().message;
+    assert!(refused("2x1").contains("equal blocks"));
+    assert!(refused("1x5").contains("5 parts for 3 devices"));
+    std::fs::write(&file, lines(&|_| 0)).unwrap();
+    assert!(refused(s(&file)).contains("1 parts for 3 devices"));
+    std::fs::write(&file, "0 0\n1 1\n2 2\n").unwrap();
+    assert!(refused(s(&file)).contains("place 3"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

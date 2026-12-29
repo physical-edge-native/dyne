@@ -231,7 +231,8 @@ pub struct ByDistance {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FarResponse {
     pub part: usize,
-    pub places: usize,
+    /// The numbers of its places, in rising order.
+    pub places: Vec<usize>,
     /// The input numbers far away, and those of them that are changed.
     pub far_inputs: usize,
     /// The sum of squares of the responses to far inputs, over that to all inputs with a place.
@@ -549,7 +550,7 @@ pub fn diagnose(model: &mut dyn Evaluate, domain: &Domain, samples: &[Vec<f64>],
             let energy: f64 = singular.iter().map(|v| v * v).sum();
             FarResponse {
                 part: q,
-                places: domain.part_of_place.iter().filter(|&&p| p == q).count(),
+                places: domain.part_of_place.iter().enumerate().filter(|(_, &p)| p == q).map(|(i, _)| i).collect(),
                 far_inputs: far[q].len(),
                 far_share: if to_all[q] > 0.0 { energy / to_all[q] } else { 0.0 },
                 counts: [0.90, 0.95, 0.99].map(|s| needed(&singular, s)),
@@ -630,7 +631,8 @@ impl Diagnosis {
                 ("parts", J::Arr(self.parts.iter().map(|r| J::Obj(vec![
                     ("part", n(r.part)),
                     ("device", devices.get(r.part).map_or(J::Null, |d| J::Str(d.clone()))),
-                    ("places", n(r.places)),
+                    ("places", n(r.places.len())),
+                    ("place_numbers", J::Arr(r.places.iter().map(|&p| n(p)).collect())),
                     ("far_inputs", n(r.far_inputs)),
                     ("far_share", f(r.far_share)),
                     ("singular_values_for_90_percent", n(r.counts[0])),
@@ -663,7 +665,12 @@ impl Diagnosis {
             Some(d) => format!("responses to far inputs, {d} random directions per part (a count close to {d} means at least that):\n"),
         };
         for r in &self.parts {
-            s += &format!("part {}: {} places, {} far inputs, {} of its response; singular values for 90/95/99 %: {}/{}/{}\n", r.part, r.places, r.far_inputs, percent(r.far_share), r.counts[0], r.counts[1], r.counts[2]);
+            s += &format!("part {}: {} places, {} far inputs, {} of its response; singular values for 90/95/99 %: {}/{}/{}\n", r.part, r.places.len(), r.far_inputs, percent(r.far_share), r.counts[0], r.counts[1], r.counts[2]);
+        }
+        for r in &self.parts {
+            let ranges = r.places.chunk_by(|a, b| a + 1 == *b).map(|c| if c.len() == 1 { c[0].to_string() } else { format!("{}-{}", c[0], c[c.len() - 1]) }).collect::<Vec<_>>();
+            let more = if ranges.len() > SHOWN { format!(" and {} more ranges (all are in the file of -o)", ranges.len() - SHOWN) } else { String::new() };
+            s += &format!("places of part {}: {}{more}\n", r.part, ranges[..ranges.len().min(SHOWN)].join(" "));
         }
         s += &format!("inputs without a place: {} of the change\n", percent(self.without_place));
         for i in &self.inputs {
@@ -715,7 +722,9 @@ pub fn command(model: &Path, option: &dyn Fn(&str) -> Option<String>, devices: &
     let data = option("--data").ok_or_else(|| bad("--data", "required: samples of the input (a text or .npy file, or a folder of input_0.pb, input_1.pb, ...)".to_string()))?;
     let (samples, data_sha256) = read_samples(Path::new(&data), original.inputs(), n_out)?;
     // the parts: the places divided as a conversion divides them
-    let split = crate::sn::Settings { halo: 1, neighbors: option("--neighbors").map_or(Ok(crate::sn::Neighbors::Coupling), |v| crate::sn::Neighbors::parse(&v))?, ..Default::default() };
+    let assignment = option("--division").map(|v| division(&v, option("--places").as_deref(), n, devices.map.devices.len())).transpose()?;
+    let by_hand = assignment.is_some();
+    let split = crate::sn::Settings { assignment, halo: 1, neighbors: option("--neighbors").map_or(Ok(crate::sn::Neighbors::Coupling), |v| crate::sn::Neighbors::parse(&v))?, ..Default::default() };
     let graph = places.graph(&split.neighbors)?;
     let (part_of_place, device_of_part) = crate::sn::divided(&places, devices, &split)?;
     let domain = Domain { graph, place_of_input: elements.inputs, place_of_output: elements.outputs, part_of_place };
@@ -740,11 +749,55 @@ pub fn command(model: &Path, option: &dyn Fn(&str) -> Option<String>, devices: &
         ("seed", J::Num(u128::from(settings.seed))),
         ("change_in_standard_deviations", J::Str(format!("{CHANGE:?}"))),
         ("halo", J::Num(u128::from(settings.halo))),
+        ("division", J::Str(if by_hand { "given" } else { "matched" }.to_string())),
     ];
     if let Some(out) = option("-o").or_else(|| option("--output")) {
         crate::error::write_file_atomic(&out, d.to_json(about, &device_of_part).as_bytes())?;
     }
     Ok(d.text())
+}
+
+/// Ranges of places that are shown for a part on the screen.
+const SHOWN: usize = 40;
+
+/// The part of every place as `--division` gives it: `4x2` cuts a grid (`--places`) into that many equal blocks along every
+/// axis, numbered like the places, along the first axis first; anything else is a file with a line `<place> <part>` for
+/// every place. There is one part for every device.
+fn division(given: &str, grid: Option<&str>, places: usize, devices: usize) -> SplitResult<Vec<usize>> {
+    let bad = |reason: String| SplitError::bad_input("--division", reason);
+    let parts: Vec<usize> = if !given.is_empty() && given.chars().all(|c| c.is_ascii_digit() || c == 'x') {
+        let blocks = crate::sn::command::grid_shape(given)?;
+        let Some(grid) = grid else { return Err(bad("blocks are cut from a grid (--places); for --places-file give a file with a line `<place> <part>` for every place".to_string())) };
+        let grid = crate::sn::command::grid_shape(grid)?;
+        if (0..3).any(|c| blocks[c] == 0 || grid[c] % blocks[c] != 0) {
+            return Err(bad(format!("{given} does not cut {} x {} x {} places into equal blocks", grid[0], grid[1], grid[2])));
+        }
+        let at = |c: usize, p: usize| p / (grid[c] / blocks[c]);
+        (0..places).map(|i| at(0, i % grid[0]) + blocks[0] * (at(1, i / grid[0] % grid[1]) + blocks[1] * at(2, i / (grid[0] * grid[1])))).collect()
+    } else {
+        let text = std::fs::read_to_string(given).map_err(|e| SplitError::io(Path::new(given), &e))?;
+        let mut parts = vec![usize::MAX; places];
+        for (k, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let numbers: Option<Vec<usize>> = line.split_whitespace().map(|w| w.parse().ok()).collect();
+            match numbers.as_deref() {
+                Some(&[place, part]) if place < places && part < devices && parts[place] == usize::MAX => parts[place] = part,
+                _ => return Err(bad(format!("line {} of {given:?}: `<place> <part>`, every one of the {places} places once, the parts from 0 to {}", k + 1, devices - 1))),
+            }
+        }
+        if let Some(p) = parts.iter().position(|&p| p == usize::MAX) {
+            return Err(bad(format!("{given:?} says nothing about place {p}")));
+        }
+        parts
+    };
+    let used = parts.iter().collect::<std::collections::BTreeSet<_>>().len();
+    if used != devices {
+        return Err(bad(format!("{used} parts for {devices} devices: every device has one part")));
+    }
+    Ok(parts)
 }
 
 /// The input numbers of every sample, and the SHA-256 of what was read.
