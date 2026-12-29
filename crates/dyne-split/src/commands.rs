@@ -3575,8 +3575,7 @@ fn beside(out: &Path) -> Result<PathBuf, SplitError> {
 }
 
 /// The error of a solve that used up its iterations: what it has is not the solution the plan promises.
-fn not_converged(text: &str) -> SplitError {
-    let mode = if text.contains("\nmode realtime: ") { "realtime" } else { "exact" };
+fn not_converged(text: &str, mode: &str) -> SplitError {
     SplitError::mode_unsupported(mode, format!("the solve did not reach the plan's tolerance within its largest number of exchanges ({})", text.trim_end().replace('\n', "; ")))
 }
 
@@ -3846,14 +3845,13 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 verify_to_run(&dir)?;
             }
             let text = crate::heal_cmd::run(&dir, &args)?;
+            let mode_of_plan = || -> Result<String, SplitError> { Ok(PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?.mode) };
             if text.contains("residual within the plan's tolerance: NO") {
-                return Err(not_converged(&text));
+                return Err(not_converged(&text, &mode_of_plan()?));
             }
             if crate::heal_cmd::differs_from_one_device(&text) {
                 let why = if text.contains(": the run did not stay finite") { "the run gave a value that is not finite" } else { "the run does not equal one device" };
-                let plan = dir.join("plan.json");
-                let mode = PartitionPlan::from_json(&std::fs::read_to_string(&plan).map_err(|e| SplitError::io(&plan, &e))?)?.mode;
-                return Err(SplitError::mode_unsupported(mode, format!("{why} ({})", text.replace('\n', "; "))));
+                return Err(SplitError::mode_unsupported(mode_of_plan()?, format!("{why} ({})", text.replace('\n', "; "))));
             }
             Ok(text)
         }
@@ -3891,7 +3889,8 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 crate::error::write_file_atomic(Path::new(stats), report.stats_json().as_bytes())?;
             }
             if report.solve.as_ref().is_some_and(|s| !s.converged) {
-                return Err(not_converged(&report.text));
+                let mode = if report.text.contains("\nmode realtime: ") { "realtime" } else { "exact" };
+                return Err(not_converged(&report.text, mode));
             }
             if report.equal_to_single == Some(false) {
                 let mode = if report.text.contains("\nmode realtime: ") { "realtime" } else { "exact" };

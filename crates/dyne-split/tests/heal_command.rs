@@ -1354,6 +1354,29 @@ fn a_solve_that_fails_under_self_healing_says_why() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The times in the runtime file, and messages that are lost and sent again, are no events: the solve is compared with one
+/// device, in each mode as `dyne run` does. A solve that does not converge names the mode of its plan.
+#[test]
+fn a_solve_with_settings_only_is_compared_with_one_device() {
+    let dir = scratch("solve-settings");
+    let (problem, out, file) = (dir.join("poisson.toml"), dir.join("out"), dir.join("runtime.yaml"));
+    std::fs::write(&problem, "[problem]\nkind = \"poisson\"\ngrid = [9, 7]\nspacing = 0.1\ndt = 0.02\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    for (mode, says) in [("exact", "equal to one device bit for bit: yes"), ("realtime", "; within the tolerance 1e-5: yes")] {
+        ok(&["partition", s(&problem), "--devices", "3", "--mode", mode, "--set", "latency_factor=1", "-o", s(&out)]);
+        for runtime in ["{}", "step_s: 0.05", "clock: mock\nheartbeat_timeout_s: 0.5", "drop_rate: 0.05\nseed: 4"] {
+            std::fs::write(&file, format!("{runtime}\n")).unwrap();
+            let said = ok(&["run", s(&out), "--runtime", s(&file), "--verify-single"]);
+            assert!(said.contains(says), "{mode} {runtime}: {said}");
+        }
+        std::fs::write(&file, "events:\n  - {step: 3, stop_device: node1}\n").unwrap();
+        fails(&["run", s(&out), "--runtime", s(&file), "--verify-single"], "E_MODE_UNSUPPORTED");
+        ok(&["partition", s(&problem), "--devices", "3", "--mode", mode, "--set", "latency_factor=1", "--set", "solve_max_exchanges=5", "-o", s(&out)]);
+        let e = fails(&["run", s(&out), "--runtime", s(&file)], "E_MODE_UNSUPPORTED");
+        assert!(e.contains(&format!("\"mode\":\"{mode}\"")) && e.contains("did not reach the plan's tolerance"), "{mode}: {e}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// How far a device must move to count as moved is a setting; a heartbeat of a device nobody listed changes nothing
 /// and is counted.
 #[test]
