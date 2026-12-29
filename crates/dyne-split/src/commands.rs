@@ -2842,6 +2842,20 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                         stats.without_global = Some((plain.iterations, plain.converged));
                         text += &format!("equal to the same iteration on one device ({sweeps_or_rounds} iterations) bit for bit: {}\n", yes(same));
                         text += &format!("iterations with the global component: {}; without its correction: {}{}\n", solved.iterations, plain.iterations, if plain.converged { "" } else { " (not converged)" });
+                        // without the correction it is the plain iteration, bit for bit the one of one device
+                        if let Some(criterion) = out.plan.guarantees.equivalence_tolerance {
+                            let error = crate::realtime_run::relative_l2(&solved.values, &plain.values);
+                            let within = error <= criterion.to_f64();
+                            text += &format!(
+                                "relative L2 difference from the plain solve on one device{}: {error:e}; within the plan's criterion {:e}: {}\n",
+                                if plain.converged { "" } else { " (not converged)" },
+                                criterion.to_f64(),
+                                yes(within)
+                            );
+                            if !within && solved.converged && plain.converged {
+                                text += "the solver bounds each solve's residual, not this difference: a smaller tolerance (--set solve_tolerance) brings the two closer, and makes this criterion smaller with it\n";
+                            }
+                        }
                     }
                     Some(solved.converged && same)
                 } else {

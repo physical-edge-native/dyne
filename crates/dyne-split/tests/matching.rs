@@ -1221,6 +1221,44 @@ fn devices_that_the_memory_leaves_empty_do_not_stop_the_split() {
     assert!(m.ruled_out_devices.contains(&0), "{:?}", m.ruled_out_devices);
 }
 
+/// Whether identical devices would be split otherwise is known without matching again when the map is one of identical
+/// devices, also with a device that is lost: the lost one only shifts the numbers. The answer and the split are those
+/// of the same map with one more network that joins nothing, for which the second matching is made.
+#[test]
+fn a_lost_device_does_not_change_what_is_said_of_identical_devices() {
+    let mut chain = units_of(&[16; 13]);
+    for (u, x) in chain.units.iter_mut().enumerate() {
+        x.compute = 10 + (u as u64 * 7) % 5;
+    }
+    for u in 0..12 {
+        let strength = (1, 2 + (u as u128 * 5) % 7);
+        chain.edges.push(edge(u, u + 1, Kind::Info, strength));
+        chain.edges.push(edge(u + 1, u, Kind::Info, strength));
+    }
+    chain.edges.sort();
+    let models = [chain, grid(6, 5, Some((1, 4)), Some((1, 4)), false), grid(9, 4, Some((1, 8)), Some((1, 2)), false), grid(24, 1, Some((1, 2)), None, true)];
+    for (k, d) in models.iter().enumerate() {
+        for n in [3usize, 4, 5] {
+            for lost in 0..n {
+                let map = |networks: usize| {
+                    let base = Supply::uniform(n, 20_000_000, 1 << 20, 100_000_000, 1_000_000);
+                    let list: Vec<SupplyNetwork> = (0..networks).map(|i| SupplyNetwork { id: format!("n{i}"), ..base.networks[0].clone() }).collect();
+                    let members: Vec<Vec<usize>> = (0..networks).map(|i| if i == 0 { (0..n).filter(|&d| d != lost).collect() } else { Vec::new() }).collect();
+                    let mut devices = base.devices.clone();
+                    devices[lost].alive = false;
+                    Supply::from_networks(devices, list, &members)
+                };
+                let (one, two) = (match_split(d, &map(1), &Settings::default()).unwrap(), match_split(d, &map(2), &Settings::default()).unwrap());
+                assert_eq!((&one.device, one.device_dependent), (&two.device, two.device_dependent), "model {k}, {n} devices, {lost} lost");
+                assert_eq!(one.device_dependent, Some(false), "model {k}, {n} devices, {lost} lost");
+                // and the split is that of the devices that are left
+                let left = match_split(d, &Supply::uniform(n - 1, 20_000_000, 1 << 20, 100_000_000, 1_000_000), &Settings::default()).unwrap();
+                assert_eq!(one.device, left.device.iter().map(|&x| x + usize::from(x >= lost)).collect::<Vec<_>>(), "model {k}, {n} devices, {lost} lost");
+            }
+        }
+    }
+}
+
 /// Devices that do not answer, wherever they are in the list, change nothing in what is known without matching a
 /// second time: `device_dependent` is what the matching over as many equal devices without them says.
 #[test]

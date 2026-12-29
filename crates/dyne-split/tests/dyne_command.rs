@@ -1035,6 +1035,40 @@ fn between<'a>(json: &'a str, from: &str, to: &str) -> &'a str {
     json.split(from).nth(1).unwrap_or_else(|| panic!("{from} in {json}")).split(to).next().unwrap()
 }
 
+/// The tolerance to the plain single-device solution is a criterion: the plan says so, and a run measures the
+/// difference and says whether it meets it, also where it does not.
+#[test]
+fn an_exact_solve_measures_its_difference_from_the_plain_solve_against_the_plans_criterion() {
+    let dir = scratch("criterion");
+    let model = |n: usize| {
+        let file = dir.join(format!("poisson{n}.toml"));
+        std::fs::write(&file, format!("[problem]\nkind = \"poisson\"\ngrid = [{n}, {n}]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n")).unwrap();
+        file
+    };
+    let mut seen = Vec::new();
+    for n in [12, 20] {
+        let out = dir.join(format!("out{n}"));
+        ok(&["partition", s(&model(n)), "--devices", "4", "-o", s(&out)]);
+        assert!(read(&out.join("plan.json")).contains("tolerance_to_plain_single_device is a criterion, not a bound"));
+        // a missed criterion is reported, and does not make the run fail: its bits are those of the same iteration
+        let printed = ok(&["run", s(&out), "--verify-single"]);
+        let line = printed.lines().find(|l| l.starts_with("relative L2 difference from the plain solve on one device: ")).unwrap_or_else(|| panic!("{printed}"));
+        let error: f64 = between(line, "one device: ", ";").parse().unwrap();
+        let criterion: f64 = between(line, "criterion ", ":").parse().unwrap();
+        // both solves converged: the residuals differ by at most twice the tolerance, and the difference is of that size
+        assert!(error > 0.0 && error < 10.0 * criterion, "{line}");
+        assert_eq!(line.ends_with(": yes"), error <= criterion, "{line}");
+        assert_eq!(printed.contains("bounds each solve's residual, not this difference"), error > criterion, "{printed}");
+        seen.push(error <= criterion);
+    }
+    assert_eq!(seen, [true, false], "one of each, so that both answers are tested");
+    // one device has no global component, and its plan says nothing of such a tolerance
+    let out = dir.join("one");
+    ok(&["partition", s(&model(12)), "--devices", "1", "-o", s(&out)]);
+    assert!(!read(&out.join("plan.json")).contains("tolerance_to_plain_single_device"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn an_iterative_solve_ends_at_the_tolerance_that_was_set_and_states_its_iterations() {
     let dir = scratch("solve");

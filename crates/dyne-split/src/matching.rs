@@ -4185,19 +4185,17 @@ fn match_within<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings,
             };
             let mut p2 = plain.clone();
             p2.parts = Parts::All;
-            // When the device map already is that one (every device alive and used, all alike, one wired network
+            // When the device map already is that one (every alive device used, all of them alike, one wired network
             // joining them all, nothing in the model or the settings that tells devices apart), the second
             // matching would repeat the first: its answer is known without running it.
-            // (devices that do not answer take no part in either; the others keep their order)
-            let there: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
             let same_map = settings.parts == Parts::All
-                && used == there
+                && used.len() == supply.devices.iter().filter(|d| d.alive).count()
                 && supply.networks.len() == 1
                 && !supply.networks[0].wireless
-                && there.iter().map(|&d| &supply.devices[d]).all(|d| !d.cloud && d.flops == d0.flops && d.memory_bytes == d0.memory_bytes)
-                && there.iter().all(|&a| there.iter().all(|&b| a == b || supply.paths[a][b].as_ref().is_some_and(|p| p.networks.len() == 1)))
+                && used.iter().map(|&d| &supply.devices[d]).all(|d| !d.cloud && d.flops == d0.flops && d.memory_bytes == d0.memory_bytes)
+                && used.iter().all(|&a| used.iter().all(|&b| a == b || supply.paths[a][b].as_ref().is_some_and(|p| p.networks.len() == 1)))
                 && demand.units.iter().all(|u| u.pin.is_none() && u.sensor.is_none())
-                && (there.iter().all(|&d| supply.devices[d].pos.is_none()) || demand.units.iter().all(|u| u.pos.is_none()))
+                && (supply.devices.iter().all(|d| d.pos.is_none()) || demand.units.iter().all(|u| u.pos.is_none()))
                 && settings.power_budget_w.is_none()
                 && settings.energy_weight.is_zero();
             m.device_dependent = Some(if same_map {
