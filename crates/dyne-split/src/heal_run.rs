@@ -148,6 +148,26 @@ pub trait Stepper {
 /// What every exchange last delivered and what is still on its way, between two steps of the realtime mode.
 pub type Flight = crate::realtime_run::RealtimeState;
 
+fn bits_of(arithmetic: Arithmetic) -> u32 {
+    match arithmetic {
+        Arithmetic::F64 => 64,
+        Arithmetic::F32 => 32,
+    }
+}
+
+/// `value`, a number of the format, with one of its bits turned over.
+fn flipped(arithmetic: Arithmetic, value: f64, bit: u32) -> f64 {
+    match arithmetic {
+        Arithmetic::F64 => f64::from_bits(value.to_bits() ^ (1u64 << (bit % 64))),
+        Arithmetic::F32 => f64::from(f32::from_bits((value as f32).to_bits() ^ (1u32 << (bit % 32)))),
+    }
+}
+
+/// `E_MODE_UNSUPPORTED` unless every part of the plan computes in the format of the run.
+fn in_the_format(plan: &PartitionPlan, what: &str, arithmetic: Arithmetic) -> Result<(), SplitError> {
+    crate::formats::check(plan, what, arithmetic.name(), &|n| n.name() == arithmetic.name())
+}
+
 /// A shape from a voxel file leaves grid points without a unit, which the steppers do not handle.
 fn no_voxels(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
     if file.voxel.is_some() {
@@ -183,7 +203,16 @@ impl Stepper for IterationStepper {
         vec![0.0; self.iteration.units()]
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
-        crate::formats::check_f64(plan, "the self-healing solve of \"poisson\"")
+        in_the_format(plan, "the self-healing solve of \"poisson\"", self.iteration.arithmetic())
+    }
+    fn round(&self, value: f64) -> f64 {
+        self.iteration.arithmetic().round(value)
+    }
+    fn bits(&self) -> u32 {
+        bits_of(self.iteration.arithmetic())
+    }
+    fn flip(&self, value: f64, bit: u32) -> f64 {
+        flipped(self.iteration.arithmetic(), value, bit)
     }
     fn step(&self, _step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.iteration.round(state, table, false)
@@ -211,6 +240,8 @@ pub struct AdvectionStepper {
     pub instance: crate::template::ProblemInstance,
     pub schedule: crate::flow_run::FlowSchedule,
     pub initial: Vec<f64>,
+    /// The floating-point format every device computes in; a plan with another one is not accepted.
+    pub arithmetic: Arithmetic,
 }
 
 impl AdvectionStepper {
@@ -218,7 +249,7 @@ impl AdvectionStepper {
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<AdvectionStepper, SplitError> {
         no_voxels(file)?;
         let initial = file.initial_state().map_err(SplitError::from)?;
-        Ok(AdvectionStepper { instance: file.instance.clone(), schedule: file.velocity_schedule.clone(), initial })
+        Ok(AdvectionStepper { instance: file.instance.clone(), schedule: file.velocity_schedule.clone(), initial, arithmetic: Arithmetic::F64 })
     }
 
     /// The velocity at `step`.
@@ -228,7 +259,7 @@ impl AdvectionStepper {
 
     fn one(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         let now = self.velocity(step).applied(&self.instance);
-        let mut run = crate::flow_run::run_advection(&now, &crate::flow_run::FlowSchedule::default(), state, table, 1)?;
+        let mut run = crate::flow_run::run_advection_tables_in(self.arithmetic, &now, &crate::flow_run::FlowSchedule::default(), state, table, None, 1)?;
         Ok(run.states.pop().expect("one step was asked for"))
     }
 }
@@ -238,10 +269,19 @@ impl Stepper for AdvectionStepper {
         self.initial.len()
     }
     fn initial(&self) -> Vec<f64> {
-        self.initial.clone()
+        self.arithmetic.all(&self.initial)
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
-        crate::formats::check_f64(plan, "the self-healing run of \"advection_upwind\"")
+        in_the_format(plan, "the self-healing run of \"advection_upwind\"", self.arithmetic)
+    }
+    fn round(&self, value: f64) -> f64 {
+        self.arithmetic.round(value)
+    }
+    fn bits(&self) -> u32 {
+        bits_of(self.arithmetic)
+    }
+    fn flip(&self, value: f64, bit: u32) -> f64 {
+        flipped(self.arithmetic, value, bit)
     }
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.one(step, state, table)
@@ -316,16 +356,10 @@ impl Stepper for BuiltinStepper {
         self.arithmetic.round(value)
     }
     fn bits(&self) -> u32 {
-        match self.arithmetic {
-            Arithmetic::F64 => 64,
-            Arithmetic::F32 => 32,
-        }
+        bits_of(self.arithmetic)
     }
     fn flip(&self, value: f64, bit: u32) -> f64 {
-        match self.arithmetic {
-            Arithmetic::F64 => f64::from_bits(value.to_bits() ^ (1u64 << (bit % 64))),
-            Arithmetic::F32 => f64::from(f32::from_bits((value as f32).to_bits() ^ (1u32 << (bit % 32)))),
-        }
+        flipped(self.arithmetic, value, bit)
     }
     fn initial(&self) -> Vec<f64> {
         self.pack(&crate::builtin_run::BuiltinState::initial_in(self.arithmetic, &self.kind, &self.initial))
@@ -333,7 +367,7 @@ impl Stepper for BuiltinStepper {
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
         crate::builtin_run::check_form(&self.kind, plan)?;
         let what = std::format!("the self-healing run of \"{}\"", self.kind);
-        crate::formats::check(plan, &what, self.arithmetic.name(), &|n| n.name() == self.arithmetic.name())
+        in_the_format(plan, &what, self.arithmetic)
     }
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         let (_, after) = crate::builtin_run::run_builtin_from_in(self.arithmetic, &self.kind, &self.instance, &self.unpack(step, state), Some(table), 1)?;
@@ -736,9 +770,18 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
     }
 
-    /// The simulated device `device` is up again. (A device that `device.yaml` lists for the first time is up.)
+    /// The simulated device `device` is up again, without the state it had. (A device that `device.yaml` lists for the
+    /// first time is up.) If the others have not noticed yet that it was gone, it sends no heartbeat until they have:
+    /// they would take it for a device that still holds its part, and wait for the part for ever.
     pub fn bring_back(&mut self, device: &str) {
         self.up.insert(device.to_string(), true);
+    }
+
+    /// Whether `device` came back without the state of the part it has in the running plan, and nobody noticed that it was
+    /// gone.
+    fn without_its_state(&self, device: &str) -> bool {
+        let taken_as_there = || self.keeper.resource().devices.iter().any(|d| d.id == device && d.observed.alive);
+        self.owner.iter().zip(&self.frozen).any(|(o, &f)| f && o == device) && taken_as_there()
     }
 
     /// The state before the next step: `units * width` values.
@@ -1230,7 +1273,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let mut rewrites = std::mem::take(&mut self.queued);
         let ids: Vec<String> = self.up.iter().filter(|(_, &up)| up).map(|(id, _)| id.clone()).collect();
         for id in ids {
-            if self.held.get(&id).is_some_and(|&until| now < until) {
+            if self.held.get(&id).is_some_and(|&until| now < until) || self.without_its_state(&id) {
                 continue;
             }
             let due = self.beat_ns.get(&id).is_none_or(|&t| now >= t + interval);

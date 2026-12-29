@@ -441,19 +441,31 @@ pub struct Iteration {
     weights: Vec<Vec<(usize, f64)>>,
     rhs: Vec<f64>,
     measure: Measure,
+    arithmetic: Arithmetic,
 }
 
 impl Iteration {
     /// For the system the graph states with the right-hand side `rhs`, one value per unit.
     pub fn new(demand: &Demand, rhs: Vec<f64>) -> Result<Iteration, SplitError> {
+        Iteration::new_in(Arithmetic::F64, demand, rhs)
+    }
+
+    /// [`Iteration::new`] in the given floating-point format: the right-hand side, the weights and every operation are
+    /// rounded to it, as [`solve_plan`] does for a plan whose parts compute in it.
+    pub fn new_in(arithmetic: Arithmetic, demand: &Demand, rhs: Vec<f64>) -> Result<Iteration, SplitError> {
         if rhs.len() != demand.units.len() {
             return Err(SplitError::bad_input("rhs", format!("{} values for {} units", rhs.len(), demand.units.len())));
         }
         if demand.fields.len() != 1 {
             return Err(SplitError::mode_unsupported("exact", format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
         }
-        let measure = Measure::of(Arithmetic::F64, &rhs)?;
-        Ok(Iteration { weights: weights(Arithmetic::F64, demand), rhs, measure })
+        let measure = Measure::of(arithmetic, &rhs)?;
+        Ok(Iteration { weights: weights(arithmetic, demand), rhs: arithmetic.all(&rhs), measure, arithmetic })
+    }
+
+    /// The format it computes in.
+    pub fn arithmetic(&self) -> Arithmetic {
+        self.arithmetic
     }
 
     pub fn units(&self) -> usize {
@@ -468,40 +480,41 @@ impl Iteration {
     /// The residuals of `state`: their sum per part of `part` (`parts` parts), whether their 2-norm is within
     /// `tolerance` of the right-hand side's, and the largest magnitude.
     pub fn residual(&self, state: &[f64], part: &[usize], parts: usize, tolerance: f64) -> (Vec<f64>, bool, f64) {
+        let f = self.arithmetic;
         let (mut sums, mut squares, mut largest) = (vec![0.0f64; parts], vec![0.0f64; parts], vec![0.0f64; parts]);
         for i in 0..self.rhs.len() {
-            let r = self.sweep_unit(i, |j| state[j]) - state[i];
-            sums[part[i]] += r;
-            squares[part[i]] += self.measure.square(r);
+            let r = f.sub(self.sweep_unit(i, |j| state[j]), state[i]);
+            sums[part[i]] = f.add(sums[part[i]], r);
+            squares[part[i]] = f.add(squares[part[i]], self.measure.square(r));
             largest[part[i]] = largest[part[i]].max(r.abs());
         }
-        let total = squares.iter().zip(&largest).fold(0.0f64, |a, (&x, &most)| a + self.measure.of_part(x, most));
+        let total = squares.iter().zip(&largest).fold(0.0f64, |a, (&x, &most)| f.add(a, self.measure.of_part(x, most)));
         (sums, self.measure.converged(total, tolerance), largest.into_iter().fold(0.0, f64::max))
     }
 
     fn sweep_unit(&self, i: usize, value: impl Fn(usize) -> f64) -> f64 {
-        self.weights[i].iter().fold(self.rhs[i], |x, &(j, w)| x + w * value(j))
+        self.weights[i].iter().fold(self.rhs[i], |x, &(j, w)| self.arithmetic.add(x, self.arithmetic.mul(w, value(j))))
     }
 
     /// The values after one round on the split `table`: with `use_global` the correction of the global component
     /// (every round but the first, before which there was no sweep to correct after),
     /// then one Jacobi sweep, in which a part reads its own values and the copies the plan's exchange delivers.
     pub fn round(&self, state: &[f64], table: &crate::exec::ExchangeTable, use_global: bool) -> Result<Vec<f64>, SplitError> {
-        let (part, parts) = (&table.part, table.parts);
+        let (part, parts, f) = (&table.part, table.parts, self.arithmetic);
         let correction = if use_global {
             let mut coarse = vec![vec![0.0f64; parts]; parts];
             for i in 0..part.len() {
-                coarse[part[i]][part[i]] += 1.0;
+                coarse[part[i]][part[i]] = f.add(coarse[part[i]][part[i]], 1.0);
                 for &(j, w) in &self.weights[i] {
-                    coarse[part[i]][part[j]] -= w;
+                    coarse[part[i]][part[j]] = f.sub(coarse[part[i]][part[j]], w);
                 }
             }
             let sums = self.residual(state, part, parts, 0.0).0;
-            solve_dense(Arithmetic::F64, &coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?
+            solve_dense(f, &coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?
         } else {
             vec![0.0f64; parts]
         };
-        let corrected = |j: usize| if use_global { state[j] + correction[part[j]] } else { state[j] };
+        let corrected = |j: usize| if use_global { f.add(state[j], correction[part[j]]) } else { state[j] };
         let mut delivered = alloc::collections::BTreeSet::new();
         for f in &table.flows {
             delivered.extend(f.units.iter().map(|&u| (f.to, u)));

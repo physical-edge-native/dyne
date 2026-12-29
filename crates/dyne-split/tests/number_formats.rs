@@ -132,17 +132,14 @@ fn different_floating_point_formats_have_no_exact_run() {
 fn a_self_healing_run_checks_the_formats_too() {
     for kind in KINDS {
         let dir = scratch(&format!("healing-{kind}"));
-        // these two are computed in 64 bits only, and the others in one format
-        let wide = matches!(kind, "poisson" | "advection_upwind");
-        let out = if wide { split(&dir, kind, &devices("cpu", [Some("f32"), Some("f32")]), &[]) } else { split_mixed(&dir, kind, None, "f32") };
+        let out = split_mixed(&dir, kind, None, "f32");
         let runtime = dir.join("runtime.yaml");
         std::fs::write(&runtime, "version: 1\nclock: mock\n").unwrap();
         let run = ["run", s(&out), "--runtime", s(&runtime)];
-        if wide {
-            stops(&run, "left", "f32");
-        } else {
-            stops_at_the_plan(&run);
-        }
+        stops_at_the_plan(&run);
+        // half precision has no run under self-healing either
+        let half = split(&dir, kind, &devices("cpu", [Some("f16"), Some("f16")]), &[]);
+        stops(&["run", s(&half), "--runtime", s(&runtime)], "left", "f16");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
