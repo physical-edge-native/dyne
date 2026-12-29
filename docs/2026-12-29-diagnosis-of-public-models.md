@@ -19,7 +19,7 @@ sample.
 | model | original run by | real inputs | samples; measured at | places | parts | seed | runs |
 |---|---|---|---|---|---:|---:|---:|
 | Depth Anything 3 small, one view of 224 x 224 | ONNX Runtime 1.29.0, 32 bits | random crops of 7 photographs, most of them sample pictures of scikit-image | 64; 0 | 256 patches in a grid | 4 | 0 | 577 |
-| GraphCast, 1 degree, 13 levels | ONNX Runtime 1.29.0, 32 bits | ERA5 states of January 2022 (the published examples) | 6; 0 | 10,242 mesh vertices, joined by the edges of the finest mesh; a grid point is with its nearest vertex | 4 | 0 | not measured yet |
+| GraphCast, 1 degree, 13 levels | ONNX Runtime 1.29.0, 32 bits, `ScatterElements` in place of `ScatterND` (see Limits) | ERA5 states of January 2022 (the published examples) | 6; 0 | 10,242 mesh vertices, joined by the edges of the finest mesh; a grid point is with its nearest vertex | 4 | 0 | 201 |
 | SmolVLA (`lerobot/smolvla_base`, `5e8d12a6`), one denoising step | PyTorch 2.12.1, 32 bits | an SO-100 arm: `lerobot/svla_so101_pickplace` (Apache-2.0, `f641879e`), 8 of 11,939 frames | 8; 0 and 3 | 6 joints in a row | 6 | 0 | 393 each |
 | pi0 (`lerobot/pi0_base`, `6e245399`), one denoising step | PyTorch 2.12.1, 32 bits, weights mapped from the file | the same frames | 8; 0 and 3 | 6 joints in a row | 6 | 0 | 393 each |
 
@@ -38,12 +38,18 @@ predict was compared with that of the answer zero: SmolVLA 0.976 against 1.172 (
 | model | sample | within 0 | 1 | 2 | 3 | 4 | 5 | to outputs without a place |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Depth Anything 3 small | 0 | 2.4 % | 7.4 % | 12.6 % | 17.6 % | 22.8 % | 27.8 % | (8.8 %) |
+| GraphCast | 0 | 55.9 % | 79.1 % | 92.2 % | 97.1 % | 98.8 % | 99.4 % | (0 %) |
 | SmolVLA | 0 | 86.5 % | 90.5 % | 93.8 % | 96.9 % | 99.9 % | 100.0 % | (0.8 %) |
 | SmolVLA | 3 | 88.0 % | 93.9 % | 96.2 % | 99.0 % | 99.6 % | 100.0 % | (0.8 %) |
 | pi0 | 0 | 98.6 % | 99.0 % | 99.7 % | 99.9 % | 100.0 % | 100.0 % | (0.1 %) |
 | pi0 | 3 | 96.0 % | 97.2 % | 97.9 % | 99.5 % | 99.8 % | 100.0 % | (0.6 %) |
 
-GraphCast has not been measured yet. Depth Anything 3 reaches 58.6 % within distance 11.
+Depth Anything 3 reaches 58.6 % within distance 11. **GraphCast**, on the finest mesh (40 of its 10,242 vertices changed, each with
+its grid points):
+
+| within | 1 | 2 | 4 | 8 | 16 | 32 | 40 steps |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| share | 79.09 % | 92.21 % | 98.76 % | 99.66 % | 99.75 % | 99.85 % | 99.90 % |
 
 In brackets: the share of the change that goes to outputs without a place (the camera's 21 numbers; the 26 filling
 values), which is not in the shares.
@@ -59,6 +65,10 @@ number of directions or of far inputs.
 | Depth Anything 3 small | 0 | 64 random directions | 1 | 103488 | 42.9 % | 1 | 1 | 2 |
 | Depth Anything 3 small | 0 | 64 random directions | 2 | 103488 | 50.3 % | 1 | 1 | 1 |
 | Depth Anything 3 small | 0 | 64 random directions | 3 | 103488 | 81.0 % | 1 | 1 | 1 |
+| GraphCast | 0 | 32 random directions | 0 | 8568975 | 0.8 % | 25 | 28 | 32 |
+| GraphCast | 0 | 32 random directions | 1 | 8634123 | 1.0 % | 24 | 28 | 32 |
+| GraphCast | 0 | 32 random directions | 2 | 8652972 | 1.0 % | 25 | 29 | 32 |
+| GraphCast | 0 | 32 random directions | 3 | 8608137 | 1.0 % | 22 | 27 | 31 |
 | SmolVLA | 0 | every input | 0 | 204 | 3.4 % | 3 | 4 | 18 |
 | SmolVLA | 0 | every input | 1 | 153 | 25.1 % | 1 | 1 | 3 |
 | SmolVLA | 0 | every input | 2 | 153 | 18.4 % | 1 | 1 | 2 |
@@ -84,7 +94,23 @@ number of directions or of far inputs.
 | pi0 | 3 | every input | 4 | 153 | 1.3 % | 2 | 2 | 3 |
 | pi0 | 3 | every input | 5 | 204 | 3.1 % | 2 | 2 | 2 |
 
-GraphCast has not been measured yet.
+Of GraphCast's distant response one direction stands out (its singular value is about 4 times the next), and the others are of
+nearly the same size. So the counts, 22 to 32 of 32 directions, mean "at least": the number that is really needed was not
+found. What they sum up is 1 % of a part's response.
+
+## What this says about fewer rounds in GraphCast, and what it does not
+
+GraphCast exchanges messages on the mesh 16 times. A question is whether 8 or 4 times would do.
+
+- **Reach is not what stands against it.** 98.8 % of the influence comes from within 4 steps of the finest mesh and 99.7 % from
+  within 8. Four rounds reach 4 steps over the finest edges alone, and the mesh also has long edges, up to those of the
+  icosahedron, that carry a message far in one round.
+- **It does not say that 8 or 4 rounds are enough.** Sixteen rounds are also sixteen computations one after the other, and
+  the figures say where a value comes from, not how much computation it needs.
+- They describe the published model, not one that is trained again with fewer rounds.
+- They are shares of squares of small, independent random changes, at one state, for one step of 6 hours, over all 83
+  output values of a grid point together. A share of 1.2 % in squares is about 11 % in size. Changes that are alike over a wide area
+  may reach farther, a single variable may behave differently, and over many steps influence spreads. None of this was measured.
 
 ## 3. Inputs without a place
 
@@ -117,7 +143,7 @@ inputs are the same as above to the digits shown (they count the joints only in 
 
 ## Limits
 
-- One or two samples per model. Of Depth Anything 3 and GraphCast a part of the inputs was changed only in random
+- One or two samples per model; for GraphCast one state and 40 vertices. Of Depth Anything 3 and GraphCast a part of the inputs was changed only in random
   directions; the number is in the tables.
 - The size of a change is relative to a tensor's own deviation. Pictures, words and joints are different things, and the
   shares in section 3 depend on that choice.
