@@ -502,5 +502,23 @@ fn outputs_of_different_units_count_alike_and_each_has_its_measure() {
     let (small, large, all) = (number(&groups[0]), number(&groups[1]), number(e));
     assert!(small > 0.6 && large > 0.6 && small.min(large) <= all && all <= small.max(large), "{small} {large} {all}\n{text}");
     run(&["verify", s(&out)]).unwrap();
+    // the outputs' names are compared: one that is renamed, missing, doubled or exchanged is found
+    let path = out.join("plan.json");
+    let whole = std::fs::read_to_string(&path).unwrap();
+    let from = whole.find("\"groups\":[").unwrap();
+    let to = from + whole[from..].find(']').unwrap() + 1;
+    let list = &whole[from + 10..to - 1];
+    let (first, second) = list.split_at(list.find("},{").unwrap() + 1);
+    let second = &second[1..];
+    for changed in [list.replace("small", "other"), first.to_string(), format!("{list},{first}"), format!("{second},{first}"), String::new()] {
+        std::fs::write(&path, format!("{}\"groups\":[{changed}]{}", &whole[..from], &whole[to..])).unwrap();
+        let e = run(&["verify", s(&out)]).unwrap_err();
+        assert!(e.message.contains("every output"), "{changed}: {}", e.message);
+    }
+    // and the member left out altogether
+    std::fs::write(&path, format!("{}{}", whole[..from].trim_end_matches(','), &whole[to..])).unwrap();
+    assert!(run(&["verify", s(&out)]).unwrap_err().message.contains("every output"));
+    std::fs::write(&path, &whole).unwrap();
+    run(&["verify", s(&out)]).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

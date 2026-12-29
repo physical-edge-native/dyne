@@ -101,9 +101,19 @@ changed one by one; and the same with one of them alone.
 
 **The filling values are no sensor's reading.** The models work with 32 values per action step and the robot has 6; the
 other 26 are drawn as noise at the start and carry nothing about the robot or its surroundings. In three of the four
-rows they change the outputs more than the pictures do. **That says nothing about the joints**: the
-outputs counted here include the velocities of the 26 filling values themselves, and how the change divides between
-these and the joints was not measured.
+rows they change the outputs more than the pictures do, but the outputs counted there include the velocities of the 26
+filling values themselves. So the same was measured for **the joints alone**: only the velocities of the 6 joints
+count, and the filling values are kept as they are in "all at once" (`serve_robot run --joints-only`). Their own column is from 16 random
+changes of them alone, against the same sum over the joints.
+
+| model, joints alone | sample | all at once | pictures | words | time | filling values |
+|---|---:|---:|---:|---:|---:|---:|
+| SmolVLA | 0 | 45.6 % | 39.3 % | 2.3 % | 11.8 % | 0.2 % |
+| SmolVLA | 3 | 61.5 % | 48.1 % | 16.2 % | 24.1 % | 0.4 % |
+
+**The filling values hardly move SmolVLA's joints.** What they change is almost only their own outputs, which nobody uses.
+Of the inputs without a place the pictures move the joints most. The shares within a distance and the responses to far
+inputs are the same as above to the digits shown (they count the joints only in both cases). pi0 was not measured this way yet.
 
 ## Limits
 

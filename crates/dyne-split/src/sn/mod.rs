@@ -1230,6 +1230,14 @@ impl Converted {
         let layout = crate::json::parse(&read(run::LAYOUT)?).map_err(|e| SplitError::bad_input(run::LAYOUT, format!("{e:?}")))?;
         let missing = |key: &str| SplitError::bad_input(run::LAYOUT, format!("{key:?} is missing"));
         let text = |key: &str| layout.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        // the measure is given for every output tensor, and which there are is in the layout too
+        let outputs: Vec<(String, usize)> = match layout.get("output_tensors") {
+            None => Vec::new(),
+            Some(list) => list.as_arr().and_then(|l| l.iter().map(|o| match o.as_arr()? { [name, n] => Some((name.as_str()?.to_string(), n.as_u64()? as usize)), _ => None }).collect()).ok_or_else(|| missing("output_tensors"))?,
+        };
+        if equivalence.by_output.iter().map(|o| &o.0).ne(outputs.iter().map(|o| &o.0)) {
+            return Err(SplitError::plan_invalid("REQ-SN-1", "guarantees.equivalence.groups", format!("the measure is given for every output of the model, in its order: {:?}", outputs.iter().map(|o| &o.0).collect::<Vec<_>>())));
+        }
         let shared = loaded.parts.iter().any(|p| p.local.is_shared());
         let coupling = crate::dcg::read_file(&dir.join("graph.dcg"))?;
         let resource = run::resource_of(dir)?;
@@ -1280,6 +1288,7 @@ impl Converted {
             rate_hz: coupling.units().iter().map(|u| u.rate_hz).max().unwrap_or(Rational::ONE),
             summary_dim: summary_limit,
             seed: equivalence.seed,
+            outputs,
             ..Settings::default()
         };
         let c = plan.structure_native;
@@ -1505,7 +1514,7 @@ impl Converted {
         .text();
         neighbors.push('\n');
         self.artifacts.push(("neighbors.json".to_string(), neighbors));
-        self.artifacts.push((run::LAYOUT.to_string(), run::layout_text(&self.model, &self.arrangement, halo, &self.sharing, self.direct, self.deployed_from_places)));
+        self.artifacts.push((run::LAYOUT.to_string(), run::layout_text(&self.model, &self.arrangement, halo, &self.sharing, self.direct, self.deployed_from_places, &self.settings.outputs)));
         // the guarantees
         self.plan.guarantees.equivalence = "task_metric".to_string();
         self.plan.guarantees.equivalence_reference = None;
