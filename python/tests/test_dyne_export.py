@@ -347,6 +347,29 @@ class Pairs(unittest.TestCase):
                 lines = f.read().splitlines()
         self.assertEqual((len(lines), lines[2].split()[:2], lines[4]), (5, ['place', '2'], 'place 4 0.0 0.0 1.0'))
 
+    def test_the_accuracy_of_forecasts_is_counted_by_place_and_by_kind(self):
+        from dyne_export import graphcast_accuracy as g
+
+        self.assertEqual((len(g.COLUMNS), len(g.KINDS), len(g.SHORT)), (83, 11, 11))
+        times = g.starts('2016-01-05T00', 160 * 24 + 6, 16)
+        self.assertEqual((str(times[1]), str(times[15])), ('2016-06-13T06', '2022-08-04T18'))
+        # a plane over latitude stays one, and a wave over longitude goes around the globe
+        lat, lon = np.linspace(-90, 90, 121), np.arange(240) * 1.5
+        got = g.to_grid(lat[:, None] + np.where(lon < 180, lon, 360 - lon)[None], lat, lon)
+        want = np.arange(-90, 91.0)[:, None] + np.minimum(np.arange(360.0), 360 - np.arange(360.0))[None]
+        self.assertEqual(got.shape, (181, 360))
+        np.testing.assert_allclose(got, want, atol=1e-9)
+        # a ring of 8 places in two parts: the cuts are between 3 and 4 and between 7 and 0
+        ring = [(k, (k + 1) % 8) for k in range(8)]
+        steps = g.steps_from_cut(np.array([0] * 4 + [1] * 4), ring + [(b, a) for a, b in ring])
+        self.assertEqual(steps.tolist(), [1, 2, 2, 1, 1, 2, 2, 1])
+        # the levels of a kind count equally
+        squares = np.zeros(83)
+        squares[g.COLUMNS.index(('geopotential', 7))] = 13.0
+        squares[g.COLUMNS.index(('2m_temperature', None))] = 4.0
+        kinds = dict(zip(g.KINDS, g.kinds_of(squares)))
+        self.assertEqual((kinds['geopotential'], kinds['2m_temperature'], kinds['temperature']), (1.0, 2.0, 0.0))
+
     def test_images_give_crops_and_the_set_aside_rows_come_from_the_other_directory(self):
         try:
             from PIL import Image

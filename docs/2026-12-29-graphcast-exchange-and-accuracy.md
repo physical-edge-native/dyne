@@ -188,7 +188,6 @@ vertical velocity). These states are averages over cells and so smoother. The co
 - The rows with a reduced exchange with the global model also reduce the one between neighbours; the global model's part is read off by
   comparing rows. Why pressure is a little worse with every 2nd round than with every 4th was not looked into.
 - Time was not measured. The devices were threads of one computer.
-- The scripts that read ERA5 and compute the tables are not in the repository.
 
 ### How it was run
 
@@ -196,8 +195,12 @@ vertical velocity). These states are averages over cells and so smoother. The co
 dyne partition graphcast/model.onnx --devices 4 --ai-mode structure-native --representatives 162 --places-file graphcast/places.txt \
     --exchange-every 4 --global-exchange-every 1 --exchange-format f16 --data two-samples.npy -o out/
 dyne verify out/
-dyne run out/ --inputs sixteen-dates/ --outputs results/
+dyne run out/ --inputs work/inputs --outputs work/outputs/4th-every-16
 ```
+
+The inputs, the original's outputs and the tables: `python -m dyne_export.graphcast_accuracy` (`inputs`, `score`, `tables`). It needs GraphCast's published
+code and checkpoint; its description says what else. It was written after this page from the scripts the page was made with, and
+gives the same figures for the row "every 2nd round, 32 bits", the baselines and the places near the cuts.
 
 ERA5: Copernicus Climate Change Service, Hersbach et al. (2020), as prepared by WeatherBench 2 (Rasp et al., 2024). The figures here are derived
 from it; the data are not passed on. The weights of GraphCast are for non-commercial use and are not passed on either.
