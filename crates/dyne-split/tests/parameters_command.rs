@@ -105,6 +105,49 @@ fn only_the_named_tensors_are_updated_with_the_bits_they_had() {
     assert!(fewer > 0);
 }
 
+/// Training the last layer needs no backward pass through what comes before it: neither the step nor the graph has work,
+/// error terms or messages for it, and the step has the bits it had.
+#[test]
+fn what_no_trained_tensor_has_a_part_in_costs_nothing() {
+    use dyne_split::coupling::Rational;
+    use dyne_split::opcoupling::{Grain, Options};
+    use dyne_split::optrain::{training_coupling, training_memory};
+    use dyne_split::train::Optimizer;
+    let all = OpGraph::from_onnx(&network(), &[]).unwrap();
+    let (x, t) = (input(&[2, 2, 6, 6], 20, false), input(&[2, 2], 21, false));
+    let whole = sgd_step(&all, &[x.clone()], &[t.clone()], 0.05).unwrap();
+    let mut last: Option<(u64, u64)> = None;
+    // from the last layer to everything
+    for (list, graded) in [(&["w2"][..], 1), (&["w1", "w2"], 3), (&["places", "w2"], 5), (&["beta", "w2"], 7), (&["w0", "w2"], 7)] {
+        let g = chosen(list).unwrap();
+        assert_eq!(g.nodes.iter().filter(|n| g.graded()[n.out]).count(), graded, "{list:?}");
+        let step = sgd_step(&g, &[x.clone()], &[t.clone()], 0.05).unwrap();
+        for (k, &v) in g.params.iter().enumerate() {
+            let j = all.params.iter().position(|&w| w == v).unwrap();
+            assert!(same_bits(&step.updated[k..k + 1], &whole.updated[j..j + 1]), "{list:?}");
+        }
+        for grain in [Grain::Element, Grain::Along { axis: 2 }] {
+            for guarantee in [TrainGuarantee::BitExact, TrainGuarantee::Deterministic] {
+                let c = training_coupling(&g, &Options { grain, guarantee, ..Options::new(Rational::ONE) }, Optimizer::Sgd).unwrap();
+                for parts in [2usize, 3] {
+                    let part: Vec<usize> = (0..c.graph.len()).map(|u| u * 7 % parts).collect();
+                    let run = sgd_step_split_in(&g, &c.device_of_point(&part).unwrap(), &[x.clone()], &[t.clone()], 0.05, 0, guarantee).unwrap();
+                    let counted = dyne_split::train_traffic::bytes_between(&c.graph, &part, parts);
+                    let sent: Vec<u64> = (0..parts * parts).map(|k| run.forward_bytes[k] + run.backward_bytes[k] + run.update_bytes[k]).collect();
+                    assert_eq!(counted, sent, "{list:?}, {grain:?}, {guarantee:?}, {parts} parts");
+                }
+                if grain == Grain::Element && guarantee == TrainGuarantee::BitExact {
+                    let now = (c.graph.units().iter().map(|u| u.compute).sum::<u64>(), training_memory(&g, Optimizer::Sgd).backward_pass);
+                    assert!(last.is_none_or(|l| l.0 <= now.0 && l.1 <= now.1), "{list:?}: {now:?} after {last:?}");
+                    last = Some(now);
+                }
+            }
+        }
+    }
+    let everything = training_coupling(&all, &Options::new(Rational::ONE), Optimizer::Sgd).unwrap().graph.units().iter().map(|u| u.compute).sum::<u64>();
+    assert_eq!(last.unwrap().0, everything);
+}
+
 #[test]
 fn a_name_that_cannot_be_trained_is_an_error() {
     for (list, says) in [(&["w0", "w9"][..], "\"w9\""), (&["w0", "w0"], "twice"), (&["unread", "w0"], "whole numbers"), (&["gamma"], "none of the names"), (&["mean", "var"], "none of the names")] {
@@ -152,10 +195,14 @@ fn the_list_goes_with_the_plan() {
     std::fs::write(&list, "# nothing\n").unwrap();
     let fails = |args: &[&str], says: &str| {
         let e = dyne(&[args, &["--devices", "2", "-o", text(&dir.join("no"))]].concat()).unwrap_err();
-        assert!(e.code == ErrorCode::BadInput && format!("{} {:?}", e.message, e.details).contains(says), "{e:?}");
+        assert!(e.code == ErrorCode::BadInput && format!("{} {:?}", e.message, e.message).contains(says), "{e:?}");
     };
     fails(&["partition", text(&model), "--parameters", text(&list)], "--task train");
     fails(&["partition", text(&model), "--task", "train", "--parameters", text(&list)], "names no parameter");
+    std::fs::write(&list, "# learned\nw0\nw9\nw0\n").unwrap();
+    fails(&["partition", text(&model), "--task", "train", "--parameters", text(&list)], "parameters.txt, line 3: the model has no stored tensor");
+    std::fs::write(&list, "w0\nw1\nw0\n").unwrap();
+    fails(&["partition", text(&model), "--task", "train", "--parameters", text(&list)], "parameters.txt, line 3: \\\"w0\\\" is there twice");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

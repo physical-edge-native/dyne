@@ -199,7 +199,8 @@ def train(model, devices, output, steps=None, rate=None, batch=None, optimizer=N
     `inputs` is a folder with the batch's `input_<i>.pb`; without it `input_ranges`, a dict `{name: (lo, hi)}`, gives
     the ranges its whole-number inputs are drawn from (0 without a range), and `recompute`, 2 or more, makes a step
     compute values again in that many segments instead of keeping them. `weights_on_disk=True` keeps the parameters of an
-    ONNX model in a file beside the output directory while the steps run, for a model that does not fit into memory."""
+    ONNX model in a file beside the output directory while the steps run, for a model that does not fit into memory;
+    a run that is interrupted leaves that file (`.<output>.weights-*.tmp`), and it can be deleted."""
     args = ["train", model, "-o", output]
     if devices is not None:
         args += ["--devices", str(devices) if isinstance(devices, int) else devices]

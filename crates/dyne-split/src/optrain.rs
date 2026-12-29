@@ -11,8 +11,8 @@
 //!   already counted;
 //! - one error term per value the model computes in its format (the gradient of the loss by that value). It is held
 //!   from the backward computation of the value's last reader to that of the value itself, and then dropped
-//!   ([`schedule`]); a device needs room for the most of them at one time. The model's inputs and whole numbers
-//!   have none;
+//!   ([`schedule`]); a device needs room for the most of them at one time. The model's inputs, whole numbers
+//!   and what no trained number has a part in ([`OpGraph::graded`]) have none;
 //! - for every stored number in its memory that the step updates: its gradient, and the optimizer's state (none
 //!   for stochastic gradient descent, one value for momentum, two for Adam).
 //!
@@ -103,7 +103,7 @@ pub struct Schedule {
     pub values: Vec<Vec<(u32, u32)>>,
     /// Per node: over which positions the error terms of its result are held. They are added from the backward computation
     /// of its last reader on (for an output of the model: from the first backward task), and are used up by its own. `None`
-    /// for whole numbers.
+    /// for whole numbers and where no parameter has a part in the result ([`OpGraph::graded`]).
     pub errors: Vec<Option<(u32, u32)>>,
     /// Per node: whether it is computed twice.
     pub again: Vec<bool>,
@@ -129,8 +129,9 @@ pub fn schedule(g: &OpGraph, segments: usize) -> Schedule {
         out.dedup();
         out
     };
+    let graded = g.graded();
     let forward: Vec<Vec<usize>> = g.nodes.iter().map(|node| roots(node.op.operands())).collect();
-    let backward: Vec<Vec<usize>> = (0..n).map(|k| if g.values[g.nodes[k].out].int { Vec::new() } else { roots(crate::oprun::backward_reads(g, k)) }).collect();
+    let backward: Vec<Vec<usize>> = (0..n).map(|k| if graded[g.nodes[k].out] { roots(crate::oprun::backward_reads(g, &graded, k)) } else { Vec::new() }).collect();
     let outputs = roots(g.outputs.clone());
     let made = |v: usize| match g.values[v].kind {
         Kind::Node(k) => Some(k),
@@ -178,9 +179,9 @@ pub fn schedule(g: &OpGraph, segments: usize) -> Schedule {
                 backward[k].iter().for_each(|&v| use_at(&mut values, v, at));
                 let opened = if at as usize == n + 1 { outputs.iter() } else { [].iter() };
                 for q in opened.chain(&forward[k]).filter_map(|&v| made(v)).chain([k]) {
-                    // (a node of whole numbers gives no terms)
-                    let gives = !g.values[g.nodes[k].out].int || outputs.contains(&g.nodes[q].out);
-                    if gives && !g.values[g.nodes[q].out].int && errors[q].is_none() {
+                    // (a node of whole numbers gives no terms, and neither does one that no parameter has a part in)
+                    let gives = graded[g.nodes[k].out] || outputs.contains(&g.nodes[q].out);
+                    if gives && graded[g.nodes[q].out] && errors[q].is_none() {
                         errors[q] = Some((at, at));
                     }
                 }
