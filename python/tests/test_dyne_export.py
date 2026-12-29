@@ -229,7 +229,7 @@ class Export(unittest.TestCase):
 
         from dyne_export import common, from_onnx, reference
 
-        n, rows = 50_000, 1_000
+        n, rows, width = 100_000, 1_000, 64
         made, real = [], onnxruntime.InferenceSession
 
         def session(model, sess_options=None, **more):
@@ -239,23 +239,21 @@ class Export(unittest.TestCase):
         def scatter(path, **reduction):
             info = lambda name, kind, dims: helper.make_tensor_value_info(name, kind, dims)
             graph = helper.make_graph([helper.make_node('ScatterND', ['d', 'i', 'u'], ['y'], **reduction)], 'g',
-                                      [info('d', TensorProto.FLOAT, [rows]), info('i', TensorProto.INT64, [n, 1]), info('u', TensorProto.FLOAT, [n])], [info('y', TensorProto.FLOAT, [rows])])
+                                      [info('d', TensorProto.FLOAT, [rows, width]), info('i', TensorProto.INT64, [n, 1]), info('u', TensorProto.FLOAT, [n, width])], [info('y', TensorProto.FLOAT, [rows, width])])
             onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid('', 18)], ir_version=9), path)
             return path
 
         with tempfile.TemporaryDirectory() as tmp:
-            adds, places = scatter(os.path.join(tmp, 'adds.onnx'), reduction='add'), scatter(os.path.join(tmp, 'places.onnx'))
-            self.assertEqual([reference.threads_for(adds, k) for k in (0, 1, 4)], [1, 1, 1])
-            self.assertEqual([reference.threads_for(places, k) for k in (0, 1, 4)], [0, 1, 4])
+            adds = scatter(os.path.join(tmp, 'adds.onnx'), reduction='add')
             onnxruntime.InferenceSession = session
             try:
                 # rows in no order, each of them many times: whole numbers, so the sums are exact
                 rng = np.random.default_rng(1)
-                at, terms = rng.integers(0, rows, n), rng.integers(1, 9, n).astype(np.float32)
-                want = np.zeros(rows, np.float32)
+                at, terms = rng.integers(0, rows, n), rng.integers(1, 9, (n, width)).astype(np.float32)
+                want = np.zeros((rows, width), np.float32)
                 np.add.at(want, at, terms)
                 for _ in range(5):
-                    got = common.run_onnx(adds, {'d': np.zeros(rows, np.float32), 'i': at[:, None], 'u': terms})[0]
+                    got = common.run_onnx(adds, {'d': np.zeros((rows, width), np.float32), 'i': at[:, None], 'u': terms})[0]
                     self.assertTrue(np.array_equal(got, want))
                 small = os.path.join(tmp, 'small.onnx')
                 self.model(small)

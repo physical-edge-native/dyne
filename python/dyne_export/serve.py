@@ -4,9 +4,7 @@
 
 The first line written describes the inputs and outputs. Then every sample read from the standard input (all input
 numbers, one tensor after the other, as 64-bit little-endian floating point) is answered with all output numbers in the
-same form, until the standard input ends. A model with a `ScatterND` that adds is run with one thread, whatever
-`--threads` says, since ONNX Runtime 1.29.0 loses terms with more (`dyne_export.reference.threads_for`); it is said on
-the standard error. `serve` does the same for any function, for models that are not ONNX files.
+same form, until the standard input ends. `serve` does the same for any function, for models that are not ONNX files.
 
 Written by an AI assistant (Claude Code), 2026-12-29.
 """
@@ -17,8 +15,6 @@ import math
 import sys
 
 import numpy as np
-
-from . import reference
 
 
 def serve(inputs, outputs, run):
@@ -45,15 +41,12 @@ def serve(inputs, outputs, run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("model")
-    parser.add_argument("--threads", type=int, default=0, help="threads of ONNX Runtime (0: all; the result can depend on it); a model with a ScatterND that adds gets one")
+    parser.add_argument("--threads", type=int, default=0, help="threads of ONNX Runtime (0: all; the result can depend on it)")
     args = parser.parse_args()
     import onnxruntime as ort
 
     options = ort.SessionOptions()
-    threads = reference.threads_for(args.model, args.threads)
-    if threads != args.threads:
-        print("one thread: the model has a ScatterND with a reduction, of which ONNX Runtime loses terms with several", file=sys.stderr)
-    options.intra_op_num_threads = threads
+    options.intra_op_num_threads = args.threads
     options.log_severity_level = 3
     session = ort.InferenceSession(args.model, options, providers=["CPUExecutionProvider"])
     kinds = {"tensor(float)": np.float32, "tensor(double)": np.float64, "tensor(int64)": np.int64, "tensor(int32)": np.int32, "tensor(bool)": np.bool_}

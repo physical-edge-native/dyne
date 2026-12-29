@@ -52,20 +52,6 @@ ORT_VERSION = '1.29.0'
 MODEL_FACTOR = 1e-4
 
 
-def threads_for(model_path, wanted=1):
-    """How many threads ONNX Runtime may take for a model: `wanted`, or 1 if the file has a `ScatterND` with a reduction.
-    ONNX Runtime 1.29.0 divides the updates of such a node over its threads without looking whether two of them add to
-    the same row, and then loses terms: with 325,000 updates into 10,242 rows in no order most runs with 2 or 4 threads
-    gave wrong sums, and none with one thread (measured 2026-12-29). The names are looked for in the file's bytes, which
-    needs no `onnx` package; a model that only has both words gets one thread too."""
-    import mmap
-
-    if wanted == 1 or os.path.getsize(model_path) == 0:
-        return 1 if wanted == 1 else wanted
-    with open(model_path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        return 1 if data.find(b'ScatterND') >= 0 and data.find(b'reduction') >= 0 else wanted
-
-
 def within(got, expected, factor=MODEL_FACTOR):
     """(passes, worst): whether every element satisfies |got - expected| <= factor * (1 + |expected|), and the
     largest |got - expected| / (1 + |expected|) (infinity for a different shape or a value that is not-a-number
@@ -140,7 +126,8 @@ def reference(model_path, out_dir, input_files=(), seed=1, shapes=None, int_rang
     int_ranges = int_ranges or {}
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    # (one thread: the bits do not depend on the computer, and see `threads_for`)
+    # one thread: the bits do not depend on the computer, and with more, ONNX Runtime 1.29.0 loses terms of a ScatterND
+    # with a reduction when the rows come in no order
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
     session = ort.InferenceSession(model_path, sess_options=options, providers=['CPUExecutionProvider'])
