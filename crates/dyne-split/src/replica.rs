@@ -44,7 +44,7 @@ fn component(plan: &PartitionPlan, demand: &Demand, step: Ratio) -> Result<Compo
     let np = plan.parts.len();
     match g.kind.as_str() {
         "coarse_space" => {
-            let value = g.bytes_per_part / (g.summary_per_part + g.correction_per_part).max(1);
+            let value = g.bytes_per_number();
             let memory = crate::plan::coarse_memory(np as u64, g.summary_per_part, value);
             Ok(Component { each: vec![(g.summary_per_part * value, g.correction_per_part * value); np], rate, memory, units: Vec::new() })
         }

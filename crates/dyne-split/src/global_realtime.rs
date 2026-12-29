@@ -129,8 +129,9 @@ pub fn solve_plan_realtime(
     let mut deliveries: Vec<Delivery> =
         table.flows.iter().map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 }).collect();
     let mut stale_run = vec![0u64; table.flows.len()];
-    let mut summaries: Vec<SummaryTraffic> = if plan.global.is_some() {
-        (0..np).map(|part| SummaryTraffic { part, summary_bytes: 16, correction_bytes: 8 * np as u64, summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 }).collect()
+    let mut summaries: Vec<SummaryTraffic> = if let Some(g) = &plan.global {
+        let number = g.bytes_per_number();
+        (0..np).map(|part| SummaryTraffic { part, summary_bytes: 2 * number, correction_bytes: number * np as u64, summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 }).collect()
     } else {
         Vec::new()
     };
