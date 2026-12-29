@@ -47,8 +47,8 @@
 //! `best` take their devices, with the figures of the cost model, from the device map alone: without `--devices`
 //! they stop with `E_NO_DEVICE_MAP` (there is no silent number of devices). The device map the plan was made for is written to
 //! `DIR/device.yaml` (the text given, or the generated one) with its canonical `DIR/resource.yaml`. Errors of the
-//! device map are one line of JSON on the standard error output (exit status 1). `--mode exact` is the default and
-//! the only mode; `--mode realtime` stops with `E_MODE_UNSUPPORTED`. Every failure is that one line of JSON: a wrong
+//! device map are one line of JSON on the standard error output (exit status 1). `--mode exact`, the
+//! synchronous mode, is the default and the only mode; `--mode realtime` stops with `E_MODE_UNSUPPORTED`. Every failure is that one line of JSON: a wrong
 //! command line is `E_BAD_INPUT` (exit status 1); a plan the firmware cannot carry is `E_MODE_UNSUPPORTED` with
 //! exit status 2 and simulated boards that differ are `E_PLAN_INVALID` with exit status 3 (the two statuses are
 //! the ones this tool always had, and the regression check tests them). The splits themselves are the
@@ -134,7 +134,7 @@ fn main() {
     // the mode (issue #561): the boards advance in step (`exact`); `realtime` is not implemented and stops
     match mode.as_str() {
         "exact" => {}
-        "realtime" => SplitError::mode_unsupported("realtime", "only the exact mode is implemented: every board advances in step, and the result equals one device bit for bit").exit(),
+        "realtime" => SplitError::mode_unsupported("realtime", "only the synchronous mode (`exact`) is implemented: every board advances in step, and the result equals one device bit for bit").exit(),
         other => die(&format!("--mode: exact or realtime (not {other})")),
     }
     // the device map (issue #561): a device.yaml, or a whole number as the shorthand that generates one

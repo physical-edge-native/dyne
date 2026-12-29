@@ -32,7 +32,7 @@ use crate::resource::Resource;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
     /// Every device saves its state on other devices at regular steps; after a failure all devices go back to the
-    /// last step everyone has a copy of, and run again from there. In the exact mode the final result equals the
+    /// last step everyone has a copy of, and run again from there. In the synchronous mode (`exact`) the final result equals the
     /// run without the failure bit for bit.
     Rollback,
     /// Nothing goes back: the lost values are made up from the neighbours' interface values and the last sum the
@@ -56,7 +56,7 @@ impl Recovery {
         [Recovery::Rollback, Recovery::Reconstruct, Recovery::None].into_iter().find(|r| r.name() == s)
     }
 
-    /// The default of a mode: `rollback` in the exact mode, `reconstruct` in the realtime mode.
+    /// The default of a mode: `rollback` in the synchronous mode, `reconstruct` in the realtime mode.
     pub fn default_of(mode: &str) -> Recovery {
         if mode == "realtime" {
             Recovery::Reconstruct
@@ -365,7 +365,7 @@ pub struct RunStats {
     /// Readings of `device.yaml` that were not a valid device map; the run went on with the last valid one.
     pub bad_device_maps: u64,
     /// Per interface of the running plan that lost a message at the first try: `(interface, sent again, missed)`.
-    /// A message is sent again in the exact mode and missed in the realtime mode.
+    /// A message is sent again in the synchronous mode and missed in the realtime mode.
     pub interfaces: Vec<(usize, u64, u64)>,
     /// The steps from which interfaces exchanged the other way because the flow ran against the direction the
     /// plan was made for. Not new splits: those are the [`Switch`]es with the cause [`Cause::FlowTurned`].

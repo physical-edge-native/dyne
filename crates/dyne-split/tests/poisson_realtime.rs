@@ -33,7 +33,7 @@ fn solve(p: &Partitioned, border: Late<'_>, summary: Late<'_>) -> RealtimeSolve 
     solve_plan_realtime(&p.demand, &p.plan, &rhs(p.demand.units.len()), &options, &way).unwrap_or_else(|e| panic!("{}", e.to_json()))
 }
 
-/// With every message in time the realtime solve is the exact mode's, bit for bit.
+/// With every message in time the realtime solve is the synchronous mode's, bit for bit.
 #[test]
 fn in_time_it_is_the_exact_solve() {
     for (grid, devices) in [(&[40][..], 3), (&[12, 10], 4), (&[6, 5, 4], 2), (&[9], 1)] {

@@ -198,7 +198,7 @@ fn made_up_state_is_a_straight_line_between_what_the_neighbours_hold_with_the_re
         match run.step().unwrap() {
             Progress::Switched(at) => break at,
             Progress::Waiting => waited += 1,
-            Progress::Computed(_) => panic!("the exact mode does not go on without the lost device"),
+            Progress::Computed(_) => panic!("the synchronous mode does not go on without the lost device"),
         }
         clock.advance_ms(10);
     };

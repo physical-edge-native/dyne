@@ -106,7 +106,7 @@ fn seven_equations_on_the_same_grid_and_devices() {
     assert_eq!(wave.plan.input.instance_sha256, heat.plan.input.instance_sha256);
     assert_ne!(wave.plan.to_json(), heat.plan.to_json());
 
-    // diffusion that hardly passes along y. In exact mode the strength does not move a cut that costs less time
+    // diffusion that hardly passes along y. In synchronous mode the strength does not move a cut that costs less time
     // (four blocks still beat four strips), but it decides between cuts of equal time: on two devices the two
     // halvings cost the same, and the cut goes through the weak edges only
     let two = ROOM.replace(", mcu-2, mcu-3]", "]").replace("  - id: mcu-2\n    class: mcu\n    flops: 20000\n  - id: mcu-3\n    class: mcu\n    flops: 20000\n", "");
@@ -591,7 +591,7 @@ fn a_small_margin_over_the_latency_is_a_warning() {
     assert_eq!(warned(r(1, 10), "realtime"), 1, "0.1 s: just what 10 ms ask for");
     assert_eq!(warned(r(199, 1000), "realtime"), 1);
     assert_eq!(warned(r(2, 10), "realtime"), 0, "twice that");
-    assert_eq!(warned(r(1, 10), "exact"), 0, "the exact mode waits");
+    assert_eq!(warned(r(1, 10), "exact"), 0, "the synchronous mode waits");
 }
 
 /// What a plan says about fluxes is what its run does: conservation by a shared flux only where fluxes are sent and
@@ -666,7 +666,7 @@ fn the_plan_says_what_a_module_sends() {
     assert!(differs, "a cut with corners: more faces than values");
 }
 
-/// An exact plan of a model that nothing here computes says that no run has shown its equivalence.
+/// A synchronous plan of a model that nothing here computes says that no run has shown its equivalence.
 #[test]
 fn a_plan_nothing_runs_says_that_its_equivalence_was_not_shown() {
     let graph = dyne_split::entries::builtin("heat", &{

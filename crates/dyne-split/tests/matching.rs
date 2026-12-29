@@ -428,7 +428,7 @@ fn realtime_mode_cuts_slow_weak_edges_within_deadline_latency_and_bandwidth() {
     // the bandwidth: 4 bytes each way 1000 times a second are 64 000 bit/s; a wired network of 60 000 is too thin
     let mut thin = Supply::uniform(2, 20_000_000, 1 << 20, 60_000, 1_000_000);
     assert_eq!(match_split(&d, &thin, &rt).unwrap_err().code, ErrorCode::InfeasibleBandwidth);
-    // in exact mode the same network only makes the step longer
+    // in synchronous mode the same network only makes the step longer
     assert_eq!(match_split(&d, &thin, &Settings::default()).unwrap().parts.len(), 2);
     thin.networks[0].capacity_bps = 64_000;
     assert_eq!(match_split(&d, &thin, &rt).unwrap().parts.len(), 2);
@@ -914,7 +914,7 @@ fn bytes_that_pass_through_need_room_for_one_message() {
     assert_eq!(d.part_memory(&m.part, 2), [316, 48]);
 }
 
-/// Exact mode over devices of different number formats: the group with the shortest step is taken, fixed point goes
+/// Synchronous mode over devices of different number formats: the group with the shortest step is taken, fixed point goes
 /// with 64 bits, and a model that needs both groups stops.
 #[test]
 fn an_exact_split_stays_with_one_number_format() {

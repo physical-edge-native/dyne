@@ -10,7 +10,7 @@
 //!    latency and energy per bit, and for every pair of devices the path between them (the devices and the networks
 //!    it passes).
 //! 3. **Laying the first on the second** ([`match_split`]): every unit gets a device. Among the assignments that keep
-//!    the hard rules, the one with the smallest estimated step time `T` is chosen (exact mode):
+//!    the hard rules, the one with the smallest estimated step time `T` is chosen (synchronous mode, `exact`):
 //!
 //!    ```text
 //!    T = max over devices [ compute / flops + sum over its interfaces (bytes * 8 / bandwidth) + largest interface latency ]
@@ -566,7 +566,7 @@ pub struct Settings {
     /// The most power the communication may take, in watts (REQ-MAP-6): a split whose interfaces together need
     /// more is not taken (`E_INFEASIBLE_POWER` if none is left). `None`: no limit.
     pub power_budget_w: Option<Ratio>,
-    /// When positive, the communication's power times this weight is added to the step time (exact mode, in
+    /// When positive, the communication's power times this weight is added to the step time (synchronous mode, in
     /// seconds) or to the error estimate (realtime mode) before splits are compared. 0 by default.
     pub energy_weight: Ratio,
     /// The share of a device's memory a part may use, as `(numerator, denominator)`; 9/10 by default (REQ-SP-5).
@@ -704,8 +704,8 @@ impl Settings {
 
     /// The settings as canonical text, for the plan's `config_sha256`.
     pub fn canonical(&self) -> String {
-        // the realtime settings appear only when they are not the defaults of exact mode, so that the text of
-        // an exact split stays what it was
+        // the realtime settings appear only when they are not the defaults of synchronous mode, so that the text of
+        // a split for the synchronous mode stays what it was
         let mut realtime = String::new();
         if self.mode == Mode::Realtime || self.deadline_s.is_some() || self.latency_factor != 10 {
             realtime = format!(",\"deadline_s\":{},\"latency_factor\":{}", self.deadline_s.map_or("null".to_string(), |d| format!("\"{}\"", d.text())), self.latency_factor);
@@ -759,12 +759,12 @@ pub struct Objective {
     /// 10^9), largest first: when no split is within the tolerance, whatever the reason, the split whose list is
     /// smallest, compared entry by entry, is taken (the largest deviation first, then the second largest, ...).
     pub deviations: Vec<u128>,
-    /// 0 unless the setting `energy_weight` is positive. Then: the step time in attoseconds (exact mode) or the
+    /// 0 unless the setting `energy_weight` is positive. Then: the step time in attoseconds (synchronous mode) or the
     /// error estimate (realtime mode, as `e_cut`) plus the weight times the communication's power, which is what
     /// the splits are compared by; rounded to that unit.
     pub weighted: u128,
     /// Realtime mode: the estimated error of cutting, the sum over the cut edges of `strength * latency /
-    /// timescale_s` with the latency between the two devices in nanoseconds; 64.64 fixed point. 0 in exact mode.
+    /// timescale_s` with the latency between the two devices in nanoseconds; 64.64 fixed point. 0 in synchronous mode.
     pub e_cut: u128,
     /// The estimated step time `T`, exactly.
     pub t_exact: StepTime,
@@ -1566,7 +1566,7 @@ impl<'a> Ctx<'a> {
         // The step time of every device, exactly (over `t_den`) and in attoseconds for showing. A value exchanged
         // every p-th step counts 1/p of its bytes; a device pays every wired network on the path of each of its
         // interfaces, and once, with all the traffic on it, every wireless network that one of them passes.
-        // (The bandwidth of a wireless network is not a limit in exact mode: the step only gets longer.)
+        // (The bandwidth of a wireless network is not a limit in synchronous mode: the step only gets longer.)
         // the exchanges that follow one another within a step: the most cut links on a path through the fields
         let mut rounds: u64 = 1;
         if !self.links.is_empty() {
@@ -1724,7 +1724,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// Whether the assignment is worse than one with the objective `best` by its compute alone, whatever it
-    /// communicates: by the balance, which is compared first, or, in exact mode without a weight on energy, by the
+    /// communicates: by the balance, which is compared first, or, in synchronous mode without a weight on energy, by the
     /// time the slowest device computes, which the step time is not below. `false` says nothing.
     fn worse_by_compute(&self, dev_of_block: &[usize], best: &Objective) -> bool {
         let mut comp = vec![0u128; self.supply.devices.len()];
@@ -1786,7 +1786,7 @@ fn rule_rank(code: crate::error::ErrorCode) -> u8 {
 /// finish the unit in time and only the unit's couplings are too fast for the way there, else `deadline`. A unit
 /// of a field with the role `global` may be in the cloud whatever its couplings. Sensors, fixed devices and
 /// memory are not looked at, nor units that must share a device: this is for a caller that leaves out what cannot
-/// run and splits the rest. In exact mode there is no deadline and the list is empty.
+/// run and splits the rest. In synchronous mode there is no deadline and the list is empty.
 pub fn units_out_of_time(graph: &crate::coupling::CouplingGraph, supply: &Supply, settings: &Settings) -> Vec<(u64, &'static str, String)> {
     let mut out = Vec::new();
     if settings.mode != Mode::Realtime {
@@ -3780,15 +3780,15 @@ pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Res
     }
 }
 
-/// Whether two devices can take part in one exact run: their formats give the same bits (REQ-DET-2), or one is a
-/// fixed-point format, whose exact run goes with 64-bit floating point under a stated bound.
+/// Whether two devices can take part in one synchronous run: their formats give the same bits (REQ-DET-2), or one is a
+/// fixed-point format, whose synchronous run goes with 64-bit floating point under a stated bound.
 pub(crate) fn formats_go_together(a: crate::device_map::Numeric, b: crate::device_map::Numeric) -> bool {
     use crate::device_map::Numeric as N;
     let wide = |n: N| matches!(n, N::F64 | N::Fixed { .. });
     a == b || (wide(a) && wide(b))
 }
 
-/// [`match_split`] in exact mode for a model that has no number format of its own, so that every device computes in
+/// [`match_split`] in synchronous mode for a model that has no number format of its own, so that every device computes in
 /// its own: only devices whose formats go together get parts. Of several such groups the one with the shortest step
 /// is taken (the one with the first device among equals); the devices of the others are recorded.
 ///
@@ -3798,7 +3798,7 @@ pub fn match_one_format(demand: &Demand, supply: &Supply, settings: &Settings) -
     if let Some(device) = &settings.given {
         let mixed = settings.mode != Mode::Realtime && device.iter().any(|&d| d < supply.devices.len() && !formats_go_together(supply.devices[device[0]].numeric, supply.devices[d].numeric));
         if mixed {
-            return Err(SplitError::plan_invalid("REQ-DET-2", "parts", "an exact split over devices whose number formats do not give the same bits"));
+            return Err(SplitError::plan_invalid("REQ-DET-2", "parts", "a split for the synchronous mode (`exact`) over devices whose number formats do not give the same bits"));
         }
         return match_split(demand, supply, settings);
     }
@@ -3838,7 +3838,7 @@ pub fn match_one_format(demand: &Demand, supply: &Supply, settings: &Settings) -
     Err(SplitError::mode_unsupported(
         "exact",
         format!(
-            "the model needs devices of different number formats together (`{}` computes in {}, `{}` in {}), and no exact run gives the bits of one device over them: use one format on all of them (`numeric` in the device map) or the realtime mode",
+            "the model needs devices of different number formats together (`{}` computes in {}, `{}` in {}), and no run in the synchronous mode (`exact`) gives the bits of one device over them: use one format on all of them (`numeric` in the device map) or the realtime mode",
             first.id,
             first.numeric.name(),
             other.id,

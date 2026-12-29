@@ -126,7 +126,7 @@ fn the_command_brings_its_own_solver_also_for_the_fallback_plans() {
     let (mixed, out) = (dir.join("mixed.yaml"), dir.join("mixed"));
     std::fs::write(&mixed, map(["f32", "f64", "f64"], "mcu").replace("class: mcu", "class: mcu, flops: 1000000000").replace("kind: wireless", "kind: wireless, latency_s: 0.0001")).unwrap();
     let text = ok(&["partition", s(&file), "--devices", s(&mixed), "--mode", "realtime", "-o", s(&out)]);
-    assert!(text.contains("no artifact for part(s) ") && text.contains("some parts compute in f32") && !text.contains("mode exact"), "{text}");
+    assert!(text.contains("no artifact for part(s) ") && text.contains("some parts compute in f32") && !text.contains("mode exact") && !text.contains("synchronous mode"), "{text}");
     // no device of the map takes the solver; a file that is not there, and one that is not a solver
     fails(&["partition", s(&file), "--devices", "3", "--actor", ACTOR, "-o", s(&dir.join("none"))], "E_BAD_INPUT");
     fails(&["partition", s(&file), "--devices", s(&devices), "--actor", s(&dir.join("absent.wasm")), "-o", s(&dir.join("none"))], "E_BAD_INPUT");

@@ -351,6 +351,14 @@ fn a_part_of_a_converted_directory_is_replaced_by_the_heat_solver() {
         assert_eq!(run(&["replace", s(&out), "--part", part, "--solver", s(solver)]).unwrap_err().code.as_str(), code);
         assert_eq!(read("plan.json"), now);
     }
+    // a plan with other words, as another version of the program writes it: the error says what to do
+    let words = now.replacen("\"text\":\"", "\"text\":\"Once said otherwise. ", 1);
+    assert_ne!(words, now);
+    std::fs::write(out.join("plan.json"), &words).unwrap();
+    let e = run(&["replace", s(&out), "--part", "0", "--solver", s(&solver)]).unwrap_err();
+    assert!(e.code.as_str() == "E_PLAN_INVALID" && e.message.contains("another version of Dyne wrote it") && e.message.contains("Convert the model again"), "{}", e.message);
+    assert_eq!(read("plan.json"), words);
+    std::fs::write(out.join("plan.json"), &now).unwrap();
     std::fs::write(out.join("conversion.json"), read("conversion.json").replace("seed=3", "seed=4")).unwrap();
     assert_eq!(run(&["replace", s(&out), "--part", "0", "--solver", s(&solver)]).unwrap_err().code.as_str(), "E_PLAN_INVALID");
     // the files the options name, the data and the device map, are kept: the originals may be gone
@@ -568,7 +576,7 @@ fn a_converted_heat_problem_computes_in_the_devices_format() {
         assert!(plan.parts.len() == 2 && plan.parts.iter().all(|p| p.target.1 == format));
         assert!(std::fs::read_to_string(out.join("parts/part-0001.json")).unwrap().contains(&format!("\"format\":\"{format}\"")));
         assert!(plan.interfaces.iter().all(|i| i.bytes == i.variables * bytes));
-        // against the exact run on one device of the same format: each step may round a few times
+        // against the synchronous run on one device of the same format: each step may round a few times
         let (_, single) = convert(&[format], &[]).unwrap();
         let (a, b) = (values(&out), values(&single));
         let largest = b.iter().fold(0.0f64, |m, x| m.max(x.abs()));

@@ -320,7 +320,7 @@ pub fn run_note(plan: &PartitionPlan, input: &Input, settings: &PartitionSetting
     }
     let goes_on = match input {
         Input::Problem { file, .. } if crate::formats::problem_run(plan, &file.kind).is_ok() => problem_goes_on(plan, file),
-        Input::Network { .. } if plan.mode == "realtime" => Err(SplitError::mode_unsupported(plan.mode.clone(), "inferences under --runtime are for a plan of the exact mode")),
+        Input::Network { .. } if plan.mode == "realtime" => Err(SplitError::mode_unsupported(plan.mode.clone(), "inferences under --runtime are for a plan of the synchronous mode (`exact`)")),
         _ if settings.task == "train" && settings.recompute != 0 => Err(SplitError::mode_unsupported("--recompute", "training under self-healing keeps every value: split without --recompute")),
         _ => Ok(()),
     };

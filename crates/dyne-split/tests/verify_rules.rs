@@ -199,7 +199,7 @@ fn a_directory_can_be_run_again_after_a_run_that_lost_a_device() {
     std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
 }
 
-/// With a part in fixed point the exact run still has one flux per cut face, computed by its owner, and the plan
+/// With a part in fixed point the synchronous run still has one flux per cut face, computed by its owner, and the plan
 /// says what it says for floating point. The realtime run sends values both ways and each side works out the flux for
 /// itself: the plan says that, and claims neither an owner of the flux nor conservation. On this grid the cut has
 /// more faces than units beside it, so the two ways of counting differ.

@@ -870,7 +870,7 @@ fn modules_of(plan: &PartitionPlan, units: usize, file: &ProblemFile, actor: Sol
     }
     let split = Split { device };
     if single > 0 && single < plan.parts.len() {
-        // (in exact mode the two sides of a cut would not compute the same flux; in realtime they need not)
+        // (in synchronous mode the two sides of a cut would not compute the same flux; in realtime they need not)
         return Err(no("some parts compute in f32 and others do not, and there are no modules for such a mix".to_string()));
     }
     if formats.iter().all(Option::is_none) {

@@ -5,7 +5,7 @@
 //! the model has a data type of its own). A run that computes in another format would give other bits than those
 //! devices do, and its comparison with one device would say nothing about them. So every run of a problem checks
 //! the plan first ([`check`]) and stops with `E_MODE_UNSUPPORTED`, naming the device and its format, if it does not
-//! compute in that format. Bits are the same only between devices of the same format (REQ-DET-2); an exact run
+//! compute in that format. Bits are the same only between devices of the same format (REQ-DET-2); a synchronous run (mode `exact`)
 //! over devices of different floating-point formats therefore stops as well.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
@@ -55,7 +55,7 @@ pub fn floats(plan: &PartitionPlan, what: &str) -> Result<Vec<Arithmetic>, Split
     Ok(plan.parts.iter().map(|p| Numeric::from_name(&p.target.1).and_then(of).expect("checked above")).collect())
 }
 
-/// The one floating-point format all parts compute in, for an exact run. Parts of different formats have no exact
+/// The one floating-point format all parts compute in, for a synchronous run. Parts of different formats have no synchronous
 /// run: equal bits are promised between devices of one format only (REQ-DET-2).
 pub fn one_float(plan: &PartitionPlan, what: &str) -> Result<Arithmetic, SplitError> {
     let formats = floats(plan, what)?;
@@ -75,7 +75,7 @@ pub fn one_float(plan: &PartitionPlan, what: &str) -> Result<Arithmetic, SplitEr
 /// What the parts of a plan compute in, for its run.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Formats {
-    /// Every part in floating point: one format per part. An exact run has the same for all.
+    /// Every part in floating point: one format per part. A synchronous run has the same for all.
     Floats(Vec<Arithmetic>),
     /// The heat step with parts in fixed point, the others in `f64`.
     WithFixed,

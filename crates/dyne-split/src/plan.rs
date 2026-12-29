@@ -512,7 +512,7 @@ fn round_up(x: Ratio, least: u128) -> Option<Ratio> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guarantees {
-    /// `bit_exact` in exact mode; `tolerance` in realtime mode, with the relative L2 error allowed against one
+    /// `bit_exact` in synchronous mode (`exact`); `tolerance` in realtime mode, with the relative L2 error allowed against one
     /// device in `equivalence_tolerance` and no reference (REQ-EX-2).
     pub equivalence: String,
     /// With a global component: what the split run equals bit for bit (`two_level_single_device`: the same
@@ -763,7 +763,7 @@ pub struct StructureNative {
 }
 
 impl StructureNative {
-    /// `structure_native` when all four hold; else `exact_partition` for a plan in exact mode without a global
+    /// `structure_native` when all four hold; else `exact_partition` for a plan in synchronous mode without a global
     /// component, and `distributed` for anything else.
     pub fn kind(&self, exact: bool) -> &'static str {
         if self.device_mapping && self.matching && self.neighbor_only && self.global_model {
@@ -814,7 +814,7 @@ pub struct PlanOptions {
     /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
     /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
     pub fixed_point_run: Option<(u64, u64, Ratio)>,
-    /// The realtime run exchanges values where the exact one exchanges fluxes (heat conduction, the exception to REQ-SP-3
+    /// The realtime run exchanges values where the synchronous one exchanges fluxes (heat conduction, the exception to REQ-SP-3
     /// decided on 2026-12-28): the plan of a realtime split counts values both ways and says that conservation is not
     /// guaranteed.
     pub values_in_realtime: bool,
@@ -1756,7 +1756,7 @@ fn decisions(
             source: vec!["device".to_string()],
             evidence: vec![("other_format_devices".to_string(), ids.join(","))],
             alternatives: Vec::new(),
-            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and an exact run over both would not give the bits of one device.", ids.join(", ")),
+            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and a run in the synchronous mode (`exact`) over both would not give the bits of one device.", ids.join(", ")),
         });
     }
     for (code, message, evidence) in &m.refused {
@@ -1927,7 +1927,7 @@ fn decisions(
                 source: vec!["equation".to_string()],
                 evidence: vec![("strength_max".to_string(), info.strength_max.text()), ("strength_mean_all_edges".to_string(), fixed_text(mean_strength))],
                 alternatives: Vec::new(),
-                text: format!("An edge of strength {} is cut, at least {k} times the mean {}. In exact mode this does not change the result.", info.strength_max.text(), fixed_text(mean_strength)),
+                text: format!("An edge of strength {} is cut, at least {k} times the mean {}. In the synchronous mode (`exact`) this does not change the result.", info.strength_max.text(), fixed_text(mean_strength)),
             });
         }
     }
@@ -1939,11 +1939,11 @@ fn decisions(
             evidence: vec![("method".to_string(), options.stability.method.clone())],
             alternatives: Vec::new(),
             text: if options.weighted_mean && interfaces.iter().all(|i| i.exchange.form == Form::Values) {
-                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive: the values stay within the initial ones (and 0 at a fixed edge). How far the run is from the exact one is not bounded by that.")
+                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive: the values stay within the initial ones (and 0 at a fixed edge). How far the run is from that of the synchronous mode (`exact`) is not bounded by that.")
             } else if !interfaces.is_empty() && interfaces.iter().all(|i| matches!(i.exchange.per_step, PerStep::UntilConverged { .. })) {
                 format!("The stability of the realtime run is not verified: {LATE_VALUES}. The field is solved by iteration: sweeps with older values converge to the same solution in more rounds, and the run says at its end whether the residual is within the tolerance.")
             } else {
-                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from the exact one without bound.")
+                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from that of the synchronous mode (`exact`) without bound.")
             },
         });
     }
@@ -2619,7 +2619,7 @@ pub struct Partitioned {
     pub supply: Supply,
 }
 
-/// The note of an exact plan whose model nothing here computes.
+/// The note of a plan for the synchronous mode whose model nothing here computes.
 pub const NOT_RUN: &str = "guarantees.equivalence is what a run gives that follows this plan's exchange: dyne has no solver for this model, so no run has shown it";
 
 /// What comes with a graph besides the graph: where it came from and what is known about its stability.
@@ -2858,7 +2858,7 @@ fn partition_with_global_units(
     let part_device: Vec<usize> = out.matching.parts.iter().map(|p| p.device).collect();
     // the memory the global units need, and what each part sends them and reads from them (a unit once)
     let is_global = |u: u64| global_units.binary_search(&u).is_ok();
-    // an exact run stays with the parts' number format ([`crate::matching::match_one_format`])
+    // a synchronous run stays with the parts' number format ([`crate::matching::match_one_format`])
     let one_format = settings.mode != crate::matching::Mode::Realtime && options.model_dtype.is_none() && !provenance.given_directly;
     let same_format = |d: &crate::matching::SupplyDevice| !one_format || part_device.iter().all(|&p| crate::matching::formats_go_together(supply.devices[p].numeric, d.numeric));
     let needed: u64 = global_units.iter().map(|&u| graph.unit(u).memory).sum::<u64>()
@@ -3114,7 +3114,7 @@ pub(crate) fn in_fixed_point(supply: &Supply, d: usize, options: &PlanOptions) -
 /// side works out the flux of a cut face from the newest value it has: for a stable step a new value is then a weighted
 /// mean of values that were there, however late the messages are. With one flux per face from its owner, late
 /// messages can make the values grow without bound. The two sides can use values of different ages, so nothing is
-/// claimed to be conserved. (In exact mode the owner computes one flux per face, REQ-SP-3.)
+/// claimed to be conserved. (In synchronous mode the owner computes one flux per face, REQ-SP-3.)
 pub(crate) fn exchange_values(demand: &mut Demand) {
     for f in demand.fields.iter_mut().filter(|f| f.flux_form) {
         f.flux_form = false;
