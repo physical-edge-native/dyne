@@ -1,7 +1,7 @@
 # GraphCast with less traffic: forecasts of 10 days
 
-Written by an AI assistant (Claude Code), 2026-12-29. Status: the original and the row "less traffic" are measured; the check row is still
-running and will be added. The plan below ("The question" and what follows) was written and pushed before the first result.
+Written by an AI assistant (Claude Code), 2026-12-29. Status: the original and the row "less traffic" are measured; the check row was
+stopped after a few steps to save cost and has no result. The plan below ("The question" and what follows) was written and pushed before the first result.
 
 ## Results
 
@@ -113,7 +113,7 @@ Ratio to the original's error, all kinds together:
 2. *The ratio grows to between 1.05 and 1.2 and then falls back towards 1*: yes, to 1.14 after 4 days and 6 hours, and 1.03 after 10 days.
 3. *Geopotential and pressure stay the worst*: half. Geopotential does; from the third day on temperature is worse affected than pressure.
 4. *The forecast does not run away*: it did not, in 40 steps.
-5. *The check stays within 1 %*: not known yet.
+5. *The check stays within 1 %*: not measured.
 
 ### What this does not show
 
@@ -121,7 +121,7 @@ Ratio to the original's error, all kinds together:
 - 4 devices and one division. With more devices more of the globe is near a cut.
 - 10 days. Nothing is said of longer runs.
 - Extreme weather, storms in particular, was not looked at; an average over the globe does not show how a single storm fares near a cut.
-- How the rows between (16 bits with every round exchanged: 22.9 MB; every 2nd round: 14.5 MB) do over 10 days: the first is the check row; the second was not run.
+- How the rows between (16 bits with every round exchanged: 22.9 MB; every 2nd round: 14.5 MB) do over 10 days: neither was measured.
 
 ### Checks of the scripts
 
@@ -191,4 +191,4 @@ called not usable from the lead time on at which it loses to a baseline for a ki
 
 ## Changes of the plan
 
-None yet.
+- The check row was dropped (2026-12-29); the plan had it "if time allows".
