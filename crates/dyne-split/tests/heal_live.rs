@@ -129,13 +129,19 @@ fn a_part_without_a_free_device_waits_and_goes_on_later() {
 /// again. Settings without a meaning here are refused by name.
 #[test]
 fn a_model_with_an_input_per_step_loses_no_answer() {
-    use dyne_split::num::Format;
+    // (a model in f32 too: it computes so on these 64-bit devices, and its part moves to a free one of them)
+    for format in [dyne_split::num::Format::F64, dyne_split::num::Format::F32] {
+        an_input_per_step(format);
+    }
+}
+
+fn an_input_per_step(format: dyne_split::num::Format) {
     use dyne_split::sn::{self, Data, Distribution, LinearModel, Original, Places, Settings};
-    let dir = scratch("inputs");
+    let dir = scratch(&format!("inputs-{}", format.name()));
     let n = 12;
     // every place takes two numbers and gives one
-    let rows = (0..n).map(|i: usize| [i.checked_sub(1), Some(i), Some(i + 1).filter(|&j| j < n)].into_iter().flatten().flat_map(|j| [(2 * j, 0.3), (2 * j + 1, -0.1)]).collect()).collect();
-    let step = LinearModel { format: Format::F64, inputs: 2 * n, rows, constant: vec![0.0; n] };
+    let rows = (0..n).map(|i: usize| [i.checked_sub(1), Some(i), Some(i + 1).filter(|&j| j < n)].into_iter().flatten().flat_map(|j| [(2 * j, format.round(0.3)), (2 * j + 1, format.round(-0.1))]).collect()).collect();
+    let step = LinearModel { format, inputs: 2 * n, rows, constant: vec![0.0; n] };
     let devices = dyne_split::device_map::DeviceMapInput::from_yaml(MAP).unwrap();
     let settings = Settings { allow_unverified: true, metric_threshold: None, data: Data::generated(4, 16, Distribution::Uniform), ..Settings::default() };
     let c = sn::convert(&Original::Linear(step), &Places::sequence(n).unwrap(), &devices, &settings).unwrap();
@@ -155,7 +161,8 @@ fn a_model_with_an_input_per_step_loses_no_answer() {
     let (fine, lost, e) = go(&format!("{JOIN}\n  - {{step: 10, stop_device: b}}"), &[]);
     assert!(fine && lost.contains("bit for bit: yes") && lost.contains("30 steps computed"), "{lost} {e}");
     assert_eq!(hash(&lost), hash(&calm));
-    assert!(std::fs::read_to_string(&stats).unwrap().contains("\"rollbacks\":[]"));
+    let said = std::fs::read_to_string(&stats).unwrap();
+    assert!(said.contains("\"rollbacks\":[]") && said.contains("\"degraded\":[]"), "{said}");
     // a device that is back at once had nothing to lose: the step it did not finish is computed again, and nothing else
     let (fine, quick, e) = go("\n  - {at_s: 0.5, stop_device: b}\n  - {at_s: 0.6, start_device: b}", &[]);
     assert!(fine && quick.contains("bit for bit: yes") && quick.contains("30 steps computed") && quick.contains("0 switches"), "{quick} {e}");
@@ -277,6 +284,35 @@ fn a_device_that_is_back_at_once_has_lost_its_state() {
     let (t, stats, _) = run(&dir, &saving, &format!("{joined}\n  - {{step: 17, stop_device: aa}}\n  - {{step: 18, start_device: aa}}{gone}"));
     assert!(stats.contains("\"to_step\":0}") && !stats.contains("\"to_step\":16}"), "{stats}");
     assert_eq!(hash(&t), calm);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// On 32-bit devices the model and its saves are in 32 bits: a lost part goes on from the save on a free device of the same
+/// format, and waits when the free one has another.
+#[test]
+fn a_model_on_32_bit_devices_goes_back_to_its_save_and_stays_in_32_bits() {
+    let dir = scratch("single");
+    let (heat, map, out) = (dir.join("heat.toml"), dir.join("device.yaml"), dir.join("out"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&map, MAP.replace("class: cpu", "class: cpu, numeric: f32")).unwrap();
+    ok(&["partition", s(&heat), "--devices", s(&map), "--ai-mode", "structure-native", "--global", "forbid", "--recovery", "rollback", "--checkpoint-interval", "8", "-o", s(&out)]);
+    ok(&["verify", s(&out)]);
+    let plan = |path: &Path| dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    // 64 places of one number of 4 bytes
+    assert_eq!(plan(&out.join("plan.json")).checkpoint.unwrap().bytes_per_checkpoint, 256);
+    let (calm, stats, _) = run(&dir, &out, "");
+    assert!(stats.contains("\"checkpoint_bytes\":[256,256,256,256]"), "{stats}");
+    let joins = |numeric: &str| format!("\n  - {{step: 3, heartbeat: d, declares: {{class: cpu, numeric: {numeric}}}, networks: [cable]}}\n  - {{step: 20, stop_device: b}}");
+    let (moved, stats, _) = run(&dir, &out, &joins("f32"));
+    assert!(stats.contains("\"to_step\":16}") && stats.contains("\"degraded\":[]"), "{stats}");
+    assert_eq!(hash(&moved), hash(&calm));
+    let replan = std::fs::read_dir(out.join("replans")).unwrap().map(|f| f.unwrap().path()).max().unwrap();
+    assert!(plan(&replan).parts.iter().all(|p| p.target.1 == "f32"));
+    let (_, stats, warnings) = run(&dir, &out, &joins("f64"));
+    assert!(warnings.contains("W_DEGRADED") && !stats.contains("\"degraded\":[]"), "{warnings}");
+    // the device comes back, and the part with it
+    let (_, stats, _) = run(&dir, &out, "\n  - {step: 20, stop_device: b}\n  - {step: 30, start_device: b}");
+    assert!(stats.contains("\"to_step\":16}") && !stats.contains("\"until_step\":null"), "{stats}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

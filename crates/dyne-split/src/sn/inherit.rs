@@ -246,8 +246,9 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
     Ok(out)
 }
 
+/// (a program of rows holds and sends its values in 32 bits)
 fn options() -> PlanOptions {
-    PlanOptions { solver: "neural".to_string(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), ..PlanOptions::default() }
+    super::tokens::options(crate::num::Format::F32)
 }
 
 /// What the model says of its vertices before anything is divided.
@@ -744,7 +745,7 @@ pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply,
     if facts.has_global {
         let one = |m: &BTreeMap<usize, u64>| m.values().max().copied().unwrap_or(0);
         let (most_up, most_down) = (one(&facts.planned.summaries), one(&facts.planned.corrections));
-        let d = super::global_device(supply, &part_devices, 4 * (most_up + most_down), None).ok_or_else(|| SplitError::global_without_coarse("places"))?;
+        let d = super::global_device(supply, &part_devices, 4 * (most_up + most_down), None, None).ok_or_else(|| SplitError::global_without_coarse("places"))?;
         let mut links = Vec::with_capacity(parts);
         for (k, &p) in part_devices.iter().enumerate() {
             if p == d {
@@ -962,6 +963,7 @@ pub fn summary(dir: &Path, c: &Inherited) -> String {
         c.plan.interfaces.len(),
         g.map_or("none".to_string(), |g| format!("on {}, {} edges between {} vertices", g.device, g.representative.map_or(0, |r| r.edges), c.representatives.len()))
     );
+    text += &super::command::computes_in("f32", false);
     text += &format!("weights inherited, nothing trained; {} rounds; to agree with the original within {TOLERANCE:e} (1 + |expected|)\n", c.program.rounds());
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per inference: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);

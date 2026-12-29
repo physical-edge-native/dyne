@@ -138,3 +138,12 @@ fn wrong_declarations_are_named() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[test]
+fn it_computes_in_the_models_own_format_on_every_device() {
+    let (dir, args) = scratch("format", ROLES);
+    // (without its own devices and output)
+    let base: Vec<String> = args.iter().take_while(|a| *a != "--devices").cloned().collect();
+    common::computes_in_its_own_format(&dir, &base, 3, "f32");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

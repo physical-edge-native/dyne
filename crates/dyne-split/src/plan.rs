@@ -822,6 +822,9 @@ pub struct PlanOptions {
     /// are; [`partition_instance`] sets this): see [`Demand::values_in_device_format`]. With `model_dtype` as well,
     /// every device computes in that format, whatever its own (`--set compute_format=f32`).
     pub values_in_device_format: bool,
+    /// Only devices of this number format get parts; the others are recorded as in
+    /// [`crate::matching::match_one_format`]. `None`: any device.
+    pub only_format: Option<crate::device_map::Numeric>,
     /// [`PlanOptions::tolerance`] for a plan whose parts all compute in 32-bit floating point, where rounding can keep
     /// a residual above a smaller one however long the solve runs.
     pub single_tolerance: Ratio,
@@ -889,6 +892,7 @@ impl Default for PlanOptions {
             fixed_point_bound: None,
             values_in_realtime: false,
             values_in_device_format: false,
+            only_format: None,
             single_tolerance: ratio(1, 10_000),
             condition_bound: None,
             rounds_from_condition: false,
@@ -2728,7 +2732,16 @@ fn partition_or_describe(
     let search = if options.model_dtype.is_some() || direct { crate::matching::match_split } else { crate::matching::match_one_format };
     let split = |demand: &Demand, supply: &Supply, settings: &Settings| match given {
         Some(division) => crate::matching::describe_assignment(demand, supply, settings, division),
-        None => search(demand, supply, settings),
+        None => match options.only_format {
+            None => search(demand, supply, settings),
+            Some(format) => {
+                let mut only = supply.clone();
+                only.devices.iter_mut().for_each(|d| d.alive &= d.numeric == format);
+                let mut m = search(demand, &only, settings)?;
+                m.other_format_devices = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive && !only.devices[d].alive).collect();
+                Ok(m)
+            }
+        },
     };
     let matched = |demand: &Demand| -> Result<(Matching, Supply), SplitError> {
         let matching = split(demand, &supply, settings);

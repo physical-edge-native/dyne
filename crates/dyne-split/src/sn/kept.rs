@@ -139,10 +139,7 @@ fn solver_of(text: &str, place: &str, c: &Converted) -> SplitResult<LinearModel>
         return Err(SplitError::mode_unsupported("replace", format!("{place}: the classical solver of a converted model's part is a step of a heat problem without solid cells")));
     }
     let mut step = command::heat_step(&file.instance)?;
-    step.format = c.model.format;
-    for x in step.rows.iter_mut().flatten().map(|(_, a)| a).chain(step.constant.iter_mut()) {
-        *x = step.format.round(*x);
-    }
+    step.round_to(c.model.format);
     Ok(step)
 }
 
@@ -182,7 +179,10 @@ pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
     let arguments = command::arguments(&|name| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()), &|name| flags.contains(&name))?;
     let mut converted = command::partition(&input, &devices, &arguments, &settings.matcher)?;
     let declared = arguments.places_file.as_ref().map(|p| std::fs::read_to_string(p).map_err(|e| SplitError::io(Path::new(p), &e)).and_then(|t| crate::sn::Places::from_text(&t))).transpose()?;
-    let (original, _, _) = command::original(&input, arguments.places, declared)?;
+    let (mut original, _, _) = command::original(&input, arguments.places, declared)?;
+    if let (crate::sn::Original::Linear(step), true) = (&mut original, converted.settings.problem) {
+        step.round_to(converted.model.format);
+    }
     for (k, (part, problem)) in kept.replaced.iter().enumerate() {
         converted = converted.replace_solver(*part, &solver_of(problem, &solver_file(k), &converted)?, &original)?;
     }
