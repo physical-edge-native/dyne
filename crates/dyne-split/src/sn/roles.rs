@@ -158,8 +158,8 @@ impl Label {
 struct Divided {
     graph: OpGraph,
     roles: Roles,
-    /// Per value that is given or computed.
-    role: Vec<Vec<u8>>,
+    /// Per value that is given or computed; empty for the others.
+    role: Vec<RunList<u8>>,
     /// The values the action computation reads of the others, in rising order.
     cut: Vec<ValueId>,
     files: Vec<(String, String)>,
@@ -180,6 +180,7 @@ impl Divided {
         let find = |list: &[ValueId], name: &str, what: &str| {
             list.iter().copied().find(|&v| g.values[v].name == name).ok_or_else(|| SplitError::bad_input("roles", format!("the model has no {what} {name:?}; it has {:?}", list.iter().map(|&v| &g.values[v].name).collect::<Vec<_>>())))
         };
+        // of an input for every number, of a node for all it computes
         let mut label: Vec<Vec<Label>> = vec![Vec::new(); g.values.len()];
         for &v in &g.inputs {
             label[v] = vec![SEVERAL; g.values[v].len()];
@@ -206,25 +207,34 @@ impl Divided {
                     let data = crate::oprun::fold(&g, k)?;
                     g.values[out].kind = Kind::Const { data: data.into(), param: false };
                 }
-                l => label[out] = vec![l; g.values[out].len()],
+                l => label[out] = vec![l],
             }
         }
         let (action, global) = (roles.encoders.len() as u8, roles.encoders.len() as u8 + 1);
-        let role: Vec<Vec<u8>> = label.iter().map(|l| l.iter().map(|&l| match l { STEP => action, SEVERAL | NOTHING => global, Label(k) => k as u8 }).collect()).collect();
+        let role: Vec<RunList<u8>> = label
+            .iter()
+            .enumerate()
+            .map(|(v, l)| {
+                let many = if matches!(g.values[v].kind, Kind::Node(_)) { g.values[v].len() } else { 1 };
+                let mut r = RunList::new();
+                l.iter().for_each(|&l| r.push(match l { STEP => action, SEVERAL | NOTHING => global, Label(k) => k as u8 }, many));
+                r
+            })
+            .collect();
         let nodes = std::mem::take(&mut g.nodes);
         let nodes = nodes.into_iter().filter(|n| matches!(g.values[n.out].kind, Kind::Node(_))).collect();
         crate::sn::attention::only_needed(&mut g, nodes);
         // the values with numbers of the others that a number of the action computation reads
         let mut cut = BTreeSet::new();
         for n in &g.nodes {
-            if role[n.out].first() == Some(&action) {
+            if role[n.out].get(0) == Some(&action) {
                 for v in n.op.operands() {
                     let roots: BTreeSet<ValueId> = match &g.values[v].kind { Kind::View(of) => of.roots().collect(), _ => [v].into() };
-                    cut.extend(roots.into_iter().filter(|&r| !matches!(g.values[r].kind, Kind::Const { .. }) && role[r].iter().any(|&x| x != action)));
+                    cut.extend(roots.into_iter().filter(|&r| !matches!(g.values[r].kind, Kind::Const { .. }) && role[r].runs().any(|(&x, _)| x != action)));
                 }
             }
         }
-        if let Some(e) = roles.encoders.iter().enumerate().find(|(k, _)| !g.nodes.iter().any(|n| role[n.out].first() == Some(&(*k as u8)))).map(|e| e.1) {
+        if let Some(e) = roles.encoders.iter().enumerate().find(|(k, _)| !g.nodes.iter().any(|n| role[n.out].get(0) == Some(&(*k as u8)))).map(|e| e.1) {
             return Err(SplitError::mode_unsupported("--roles-file", format!("nothing is computed from the picture of encoder {:?} alone: the model takes the pictures together from the start", e.name)));
         }
         if g.outputs.iter().any(|&v| (0..g.values[v].len()).any(|e| { let (r, e) = g.root(v, e); role[r].get(e) != Some(&action) })) {
@@ -240,7 +250,7 @@ impl Divided {
     fn worker(&self, g: &OpGraph) -> RunList<usize> {
         let mut w = RunList::new();
         for r in g.point_ranges() {
-            self.role[r.value].iter().for_each(|&x| w.push(usize::from(x), 1));
+            self.role[r.value].runs().for_each(|(&x, n)| w.push(usize::from(x), n));
         }
         w
     }
@@ -248,7 +258,7 @@ impl Divided {
     /// The two halves: what is computed once per picture and instruction, which gives the cut, and one step, which reads it.
     fn halves(&self) -> (OpGraph, OpGraph) {
         let action = self.roles.encoders.len() as u8;
-        let is_step = |g: &OpGraph, v: ValueId| g.values[v].len() > 0 && self.role[v].first() == Some(&action);
+        let is_step = |g: &OpGraph, v: ValueId| g.values[v].len() > 0 && self.role[v].get(0) == Some(&action);
         let (mut once, mut step) = (self.graph.clone(), self.graph.clone());
         let nodes = std::mem::take(&mut once.nodes);
         once.outputs = self.cut.iter().copied().filter(|&v| matches!(once.values[v].kind, Kind::Node(_))).collect();
@@ -392,11 +402,11 @@ fn graph_of(d: &Divided, rate_hz: Rational) -> SplitResult<CouplingGraph> {
     let mut work = vec![(0u64, 0u64); n + 1];
     let g = &d.graph;
     for (k, node) in g.nodes.iter().enumerate() {
-        let bytes = if g.values[node.out].int { 8 } else { g.format.bytes() };
-        for (i, &r) in d.role[node.out].iter().enumerate() {
-            let w = &mut work[usize::from(r)];
-            *w = (w.0 + crate::oprun::cost(g, k, i).0, w.1 + bytes);
-        }
+        let n = g.values[node.out].len() as u64;
+        let Some(&r) = d.role[node.out].get(0) else { continue };
+        // the middle one stands for all: only a convolution's window at the edge of a picture takes less
+        let w = &mut work[usize::from(r)];
+        *w = (w.0 + n * crate::oprun::cost(g, k, n as usize / 2).0, w.1 + n * if g.values[node.out].int { 8 } else { g.format.bytes() });
     }
     let mut field = Field::new(0, Reach::Finite { hops: 1 });
     field.label = "roles".to_string();

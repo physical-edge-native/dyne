@@ -287,7 +287,11 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
         Input::Problem { file, .. } => file.graph().map_err(SplitError::from)?.graph.units().iter().map(|u| u.rate_hz).max(),
         _ => None,
     };
-    let timed = Arguments { settings: Settings { rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
+    let outputs = match input {
+        Input::Operators { graph, .. } => graph.outputs.iter().map(|&v| (graph.values[v].name.clone(), graph.values[v].len())).collect(),
+        _ => Vec::new(),
+    };
+    let timed = Arguments { settings: Settings { outputs, rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
     let mut converted = convert_given(&model, &places, solver, devices, &timed, matcher)?;
     if arguments.rate_hz.is_none() {
         let rate = timed.settings.rate_hz.text();
@@ -373,6 +377,11 @@ pub fn partition_recorded(format: Format, devices: &DeviceMapInput, arguments: &
 /// converted. `E_DYNAMIC_SHAPE` for an open dimension, `E_UNSUPPORTED_DTYPE` when no output is floating point of
 /// 32 or 64 bits.
 pub fn declared_original(onnx: &[u8]) -> SplitResult<Original> {
+    declared(onnx).map(|d| d.0)
+}
+
+/// [`declared_original`], and the output tensors by name and how many numbers each has.
+fn declared(onnx: &[u8]) -> SplitResult<(Original, Vec<(String, usize)>)> {
     use crate::onnx_run::{Pb, Val};
     let mut graph: Option<&[u8]> = None;
     let mut p = Pb::new(onnx);
@@ -413,7 +422,8 @@ pub fn declared_original(onnx: &[u8]) -> SplitResult<Original> {
         (true, _) => Format::F32,
         _ => return Err(SplitError::unsupported_dtype("no floating-point output", "the model's outputs")),
     };
-    Ok(Original::Recorded { format, inputs: count(&inputs)?, outputs: count(&outputs)? })
+    let each = outputs.iter().map(|o| Ok((o.name.clone(), count(std::slice::from_ref(o))?))).collect::<SplitResult<_>>()?;
+    Ok((Original::Recorded { format, inputs: count(&inputs)?, outputs: count(&outputs)? }, each))
 }
 
 /// Whether an ONNX file has the operators of a message-passing model: values gathered and added up again, and no
@@ -596,10 +606,11 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     }
     refuse_for(false, options, flags)?;
     exact_inference(settings)?;
-    let arguments = arguments(&option, &|name| flags.contains(&name))?;
+    let mut arguments = arguments(&option, &|name| flags.contains(&name))?;
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
-    let model = declared_original(&bytes)?;
+    let (model, tensors) = declared(&bytes)?;
     let (inputs, outputs) = model.elements()?;
+    arguments.settings.outputs = tensors;
     let mut converted = convert_given(&model, &given_places(&arguments)?, "neural", devices, &arguments, &settings.matcher)?;
     if arguments.rate_hz.is_none() {
         converted.plan.analysis.notes.push(neutral_rate(&arguments.settings.rate_hz.text()));
@@ -727,7 +738,7 @@ pub fn from_command_line(
     refuse_for_all(options, flags)?;
     refuse_for(false, options, flags)?;
     if let Some(m) = options.iter().find(|(k, v)| *k == "--convert-mode" && *v != "train") {
-        return Err(bad("--convert-mode", format!("train, not {:?}: only an ONNX model of message passing can keep its weights", m.1)));
+        return Err(bad("--convert-mode", format!("train, not {:?}: only an ONNX model of message passing, or one with Attention, can keep its weights", m.1)));
     }
     exact_inference(settings)?;
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());

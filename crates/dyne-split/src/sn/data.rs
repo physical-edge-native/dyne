@@ -339,21 +339,28 @@ pub struct Group {
 }
 
 /// The groups of a model with these output tensors (name, how many numbers), one after the other in every sample of
-/// `want`. A tensor whose numbers never change has the deviation 1.
+/// `want`.
 pub fn groups(outputs: &[(String, usize)], want: &[Vec<f64>]) -> Vec<Group> {
     let mut at = 0;
     outputs
         .iter()
         .map(|(name, n)| {
-            let numbers: Vec<usize> = (at..at + n).collect();
             at += n;
-            let all = || want.iter().flat_map(|w| &w[at - n..at]);
-            let count = (want.len() * n).max(1) as f64;
-            let mean = all().sum::<f64>() / count;
-            let deviation = libm::sqrt(all().map(|v| (v - mean) * (v - mean)).sum::<f64>() / count);
-            Group { name: name.clone(), numbers, deviation: if deviation > 0.0 { deviation } else { 1.0 } }
+            Group::of(name, (at - n..at).collect(), want)
         })
         .collect()
+}
+
+impl Group {
+    /// The numbers at these positions of a sample, with their deviation over `want`; a number that is missing (not a
+    /// number) does not count. Numbers that never change have the deviation 1.
+    pub fn of(name: &str, numbers: Vec<usize>, want: &[Vec<f64>]) -> Group {
+        let all: Vec<f64> = want.iter().flat_map(|w| numbers.iter().map(|&k| w[k])).filter(|v| !v.is_nan()).collect();
+        let count = all.len().max(1) as f64;
+        let mean = all.iter().sum::<f64>() / count;
+        let deviation = libm::sqrt(all.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / count);
+        Group { name: name.to_string(), numbers, deviation: if deviation > 0.0 { deviation } else { 1.0 } }
+    }
 }
 
 /// [`one_minus_relative_l2`] of every group, and of all of them with every group divided by its deviation, so that a

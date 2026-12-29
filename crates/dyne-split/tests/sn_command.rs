@@ -477,3 +477,30 @@ fn the_plan_of_a_conversion_is_made_again_from_its_directory() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn outputs_of_different_units_count_alike_and_each_has_its_measure() {
+    let dir = scratch("units");
+    // per place a small number and a large one, in tensors of their own
+    let nodes = [common::node("Tanh", &["x"], "small", &[]), common::node("Neg", &["x"], "large", &[])];
+    let onnx = common::model_with(&nodes, &[], &[common::Input { name: "x", int: false, dims: &[Some(1), Some(16)] }], &["small", "large"], false, 17);
+    let (model, data, out) = (dir.join("m.onnx"), dir.join("pairs.txt"), dir.join("out"));
+    std::fs::write(&model, onnx).unwrap();
+    std::fs::write(dir.join("elements.txt"), "input image 1 4 4 2\noutput image 1 4 4 2\noutput image 1 4 4 2\n").unwrap();
+    let pairs: String = common::numbers(3, 16 * 80)
+        .chunks_exact(16)
+        .map(|x| x.iter().copied().chain(x.iter().map(|v| 0.001 * (2.0 * v).tanh())).chain(x.iter().map(|v| -3000.0 * v)).map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ") + "\n")
+        .collect();
+    std::fs::write(&data, pairs).unwrap();
+    let text = run(&["partition", s(&model), "--devices", "2", "--ai-mode", "structure-native", "--places", "2x2", "--elements-file", s(&dir.join("elements.txt")), "--data", s(&data), "--metric-threshold", "none", "--max-steps", "400", "-o", s(&out)]).unwrap();
+    let plan = dyne_split::json::parse(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    let e = plan.get("guarantees").unwrap().get("equivalence").unwrap();
+    let number = |v: &dyne_split::json::Value| v.get("value").unwrap().as_str().unwrap().parse::<f64>().unwrap();
+    let groups = e.get("groups").unwrap().as_arr().unwrap();
+    assert_eq!(groups.iter().map(|g| g.get("output").unwrap().as_str().unwrap()).collect::<Vec<_>>(), ["small", "large"]);
+    // both are learned, and the measure of all lies between the two
+    let (small, large, all) = (number(&groups[0]), number(&groups[1]), number(e));
+    assert!(small > 0.6 && large > 0.6 && small.min(large) <= all && all <= small.max(large), "{small} {large} {all}\n{text}");
+    run(&["verify", s(&out)]).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
