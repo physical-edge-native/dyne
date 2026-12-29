@@ -183,6 +183,15 @@ Sorted by the number of models that use the operator, then by occurrences.
   held once as the graph and once more in the matcher. The models with tokens or image rows as units stay far below it
   (SmolVLA 17,595 units, pi0 20,899).
 
+  **One training step of the whole GraphCast** (2026-12-29; stochastic gradient descent, real input, drawn targets), on
+  the same four devices with `--task train --recompute 12 --parameters parameters.txt --train-guarantee deterministic
+  --fallback-plans never`: 256 learned tensors with 35,453,011 numbers. The loss is that of one device, the updated
+  parameters differ by 1.1e-8 (relative L2), and the 6,590,504,368 bytes sent are those of the plan on every interface.
+  The plan took 1,178 s and 10.2 GiB; `dyne run`, which checks and makes the split again and takes the step on the split
+  and on one device, 8,154 s and 12.5 GiB. The step was compared with Dyne on one device, not with JAX. Without the list
+  of learned tensors every stored number is trained, also 41 constants that are NaN in the exported file (the layer
+  normalisation's branch for a count of zero, never taken), and the command reports a result that is not finite.
+
   Earlier on the same day `dyne partition` did not fit pi0 into 15 GiB, and three cuts of it were split instead
   (published weights, fewer layers; **they are not pi0**, and their outputs mean nothing). With 1, 1 and 4 language
   layers they differed from ONNX Runtime by 2.8e-6, 2.8e-6 and 6.5e-6.
