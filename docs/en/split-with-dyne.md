@@ -133,6 +133,12 @@ The point source is 1 at one point in the middle; the smooth one is half a sine 
 | 20 x 20 | 6.90 / 6.90 | 6.90 / 6.90 | 0.48 / 0.99 | 0.48 / 0.99 |
 | 32 x 32 | 10.93 / 10.93 | 10.95 / 10.96 | 0.47 / 1.00 | 0.46 / 0.98 |
 | 64 x 64 | 21.60 / 21.60 | 21.64 / 21.66 | 0.46 / 1.00 | 0.38 / 0.76 |
+| 128 x 128 | 42.89 / 42.89 | 42.95 / 43.02 | 0.46 / 1.00 | does not converge |
+
+In the last case rounding in f32 keeps the residual above 1e-4: measured with 4 parts, it is no smaller after 30,000 rounds
+than after 20,000. A solve that has not converged after its largest number of rounds (`solve_max_exchanges`, 10,000 by
+default) is an error that says why and what to change. The 128 x 128 runs that converged needed 17,000 to 47,000 rounds, so
+a grid of that size needs a larger `solve_max_exchanges`.
 
 In realtime mode the figure in the plan (`guarantees.equivalence.tolerance`, set with `--set tolerance=...`; by default
 1e-5, and 1e-3 in f32) is a **criterion**, not a bound: a run is compared with it, and can miss it without a fault in the
