@@ -157,9 +157,11 @@
 //! more: compare the plans.
 //! `--weights-on-disk` of `dyne train`, and of `dyne run` on a plan for training, is for a model whose parameters do not fit
 //! into the memory of the one process that stands for all devices: each is read while an operator needs it, updated as soon
-//! as its gradient is complete, and written to a file beside the output directory, which is removed at the end. The same
-//! bits, more time, and room on the disk for the parameters and the optimizer's state: one file of them for one step; with
-//! more steps up to two, and two more for every run to compare with.
+//! as its gradient is complete, and written to a file beside the output directory. The same bits, more time, and room on
+//! the disk for the parameters and the optimizer's state: one file of them for one step, up to four at one time for more
+//! steps; the room is looked for at the start. The files, `.OUT.weights-PROCESS-NUMBER.tmp`, are removed at the end and after
+//! an error. A run that is interrupted (Ctrl-C, a signal, a lost machine) leaves them; the next one names them, and they can
+//! be deleted.
 //! `--parameters FILE` names the stored tensors of an ONNX model that are trained, one initializer's name a line (empty
 //! lines and lines that begin with `#` are skipped); the others keep their numbers and need no gradient, nor do
 //! the values that no trained one has a part in: no work, memory or messages are spent or counted for them. The scripts of
@@ -3086,7 +3088,8 @@ pub struct TrainSettings {
     pub input_ranges: Vec<InputRange>,
     /// For a model read as a graph of operators: the parameters are not held in memory. A step reads each from its file
     /// while an operator needs it, and writes the updated ones, with the optimizer's state, into a new file, whose name
-    /// begins with this path and which is removed at the end. The same bits, for a model that does not fit into memory.
+    /// begins with this path. The files are removed at the end and after an error; an interrupted process leaves them. The
+    /// same bits, for a model that does not fit into memory.
     pub weights_on_disk: Option<PathBuf>,
 }
 
