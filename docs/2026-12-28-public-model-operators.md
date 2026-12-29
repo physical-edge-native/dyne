@@ -188,7 +188,7 @@ Sorted by the number of models that use the operator, then by occurrences.
   --fallback-plans never`: 256 learned tensors with 35,453,011 numbers. The loss is that of one device, the updated
   parameters differ by 1.1e-8 (relative L2), and the 6,590,504,368 bytes sent are those of the plan on every interface.
   The plan took 1,178 s and 10.2 GiB; `dyne run`, which checks and makes the split again and takes the step on the split
-  and on one device, 8,154 s and 12.5 GiB. The step was compared with Dyne on one device, not with JAX. Without the list
+  and on one device, 8,154 s and 12.5 GiB. A second run gave the same bits. The step was compared with Dyne on one device, not with JAX. Without the list
   of learned tensors every stored number is trained, also 42 constants that are NaN in the exported file (the layer
   normalisation's branch for a count of zero, never taken), and the command reports a result that is not finite.
 
