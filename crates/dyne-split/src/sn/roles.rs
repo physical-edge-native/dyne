@@ -494,7 +494,7 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
     let parts = device_of_part.len();
     let planned = sent(&d.bytes, &part_of_role, parts);
     let decided = neighbors::Decided { place: vec![Vec::new(); d.roles.roles()], parts: Vec::new(), dropped: Vec::new(), revision: 0 };
-    let facts = Facts { decided: &decided, planned: &planned, part_of_place: &part_of_role, rounds: 1, has_global: true, representative: None };
+    let facts = Facts { decided: &decided, planned: &planned, part_of_place: &part_of_role, rounds: 1, has_global: true, representative: None, number_bytes: 4 };
     inherit::fill(&mut part.plan, &facts, &part.supply, &device_of_part, rate_hz)?;
     let plan = &mut part.plan;
     let g = &mut plan.guarantees;

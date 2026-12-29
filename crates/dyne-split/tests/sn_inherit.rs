@@ -17,7 +17,7 @@ use dyne_split::device_map::DeviceMapInput;
 use dyne_split::onnx_run::Tensor;
 use dyne_split::rational::Rational;
 use dyne_split::sn::inherit::{self, convert, worst_difference, Settings, TOLERANCE};
-use dyne_split::sn::rows::{self, Block, Division, Options, Program, Rows};
+use dyne_split::sn::rows::{self, Block, Division, Options, Program, Rows, Sending};
 use dyne_split::sn::expected::expected_plan;
 use dyne_split::sn::{Conditions, GlobalSetting, PlanKind};
 
@@ -166,6 +166,60 @@ fn on_the_mesh(rounds: usize, keep_edges: bool) -> Vec<u8> {
     model_with(&g.nodes, &g.constants, &[Input { name: "x", int: false, dims: &[Some(v.len()), Some(4)] }], &[&y], false, 18)
 }
 
+/// [`on_the_mesh`] with `keep_edges`, written out as a division computes it that does not exchange in every round:
+/// `owner` is the part of every vertex, `worker` that of every edge (`parts`: the global model). The values of the last
+/// exchange are tables of their own in the graph, so its run needs no division and no exchange.
+fn with_older_values(rounds: usize, owner: &[usize], worker: &[usize], parts: usize, neighbors: usize, global: usize) -> Vec<u8> {
+    let (v, edges) = mesh();
+    let mut g = Graph::default();
+    g.lists("mesh", &edges);
+    g.zeros(v.len());
+    let mut mask = |name: &str, of: &dyn Fn(usize) -> bool| g.constants.push(tensor(name, &[edges.len(), 1], &(0..edges.len()).map(|e| f64::from(u8::from(of(e)))).collect::<Vec<_>>(), false));
+    let from = |e: usize| owner[edges[e].0 as usize];
+    mask("own", &|e| worker[e] == from(e));
+    mask("others", &|e| worker[e] != from(e) && worker[e] != parts);
+    mask("small", &|e| worker[e] != parts);
+    mask("global", &|e| worker[e] == parts);
+    let mut x = g.network("x", 4, WIDTH, true);
+    let features = g.weights(&[edges.len(), 4], 1.0);
+    let mut e = g.network(&features, 4, WIDTH, true);
+    let (mut for_neighbors, mut for_global, mut correction) = (String::new(), String::new(), String::new());
+    for round in 0..rounds {
+        if round % neighbors == 0 {
+            for_neighbors = x.clone();
+        }
+        if round % global == 0 {
+            for_global = x.clone();
+        }
+        let mut read = |list: &str, tables: &[(&str, &str)]| {
+            let mut sum = String::new();
+            for (table, mask) in tables {
+                let a = g.op("Gather", &[table, list], &[int_attr("axis", 0)]);
+                let a = g.op("Mul", &[&a, mask], &[]);
+                sum = if sum.is_empty() { a } else { g.op("Add", &[&sum, &a], &[]) };
+            }
+            sum
+        };
+        let a = read("mesh_from", &[(&x, "own"), (&for_neighbors, "others"), (&for_global, "global")]);
+        let b = read("mesh_to", &[(&x, "small"), (&for_global, "global")]);
+        let joined = g.op("Concat", &[&e, &a, &b], &[int_attr("axis", 1)]);
+        let new = g.network(&joined, 3 * WIDTH, WIDTH, true);
+        let mut add = |mask: &str| {
+            let part = g.op("Mul", &[&new, mask], &[]);
+            g.op("ScatterND", &[&format!("zero{}", v.len()), "mesh_at", &part], &[str_attr("reduction", "add")])
+        };
+        let small = add("small");
+        if round % global == 0 {
+            correction = add("global");
+        }
+        let sum = g.op("Add", &[&small, &correction], &[]);
+        x = g.update(&x, &sum);
+        e = g.op("Add", &[&e, &new], &[]);
+    }
+    let y = g.network(&x, WIDTH, 3, false);
+    model_with(&g.nodes, &g.constants, &[Input { name: "x", int: false, dims: &[Some(v.len()), Some(4)] }], &[&y], false, 18)
+}
+
 /// 410 points around the mesh, 4 values in and 3 out each: to the mesh, two rounds on it, and back.
 fn with_points() -> (Vec<u8>, Vec<[f64; 3]>) {
     let ((v, edges), p) = (mesh(), points(410));
@@ -287,6 +341,120 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
     assert!(e.code.as_str() == "E_BAD_INPUT" && e.message.contains("--global"), "{}", e.message);
     let c = convert(program, &[], &DeviceMapInput::from_nodes(4).unwrap(), &forbid).unwrap();
     assert_eq!((c.kind, c.conditions.global_model, c.plan.global.is_none()), (PlanKind::Distributed, false, true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fewer exchanges on the mesh: the values are those of the same model written out with the last exchange's values, and
+/// what is sent falls as the plan says.
+#[test]
+fn in_a_round_without_an_exchange_the_last_values_are_used() {
+    let dir = scratch("every");
+    let (path, other) = (dir.join("m.onnx"), dir.join("written-out.onnx"));
+    std::fs::write(&path, on_the_mesh(5, true)).unwrap();
+    let program = Program::from_onnx(&path).unwrap();
+    let (x, devices) = (input(&[258, 4], 24, false), DeviceMapInput::from_nodes(4).unwrap());
+    let of = |sending: Sending| convert(program.clone(), &[], &devices, &Settings { representatives: 18, sending, ..Settings::default() }).unwrap();
+    let full = of(Sending::default());
+    let edges = program.edge_spaces()[0];
+    let mut worker = vec![4; program.spaces[edges].rows];
+    full.division.parts.iter().enumerate().for_each(|(p, w)| w.rows[edges].iter().for_each(|&e| worker[e as usize] = p));
+    let (whole, _) = full.run(&[block(&x)], Options::default()).unwrap();
+    let mut seen = vec![whole.clone()];
+    // (5 rounds: an exchange in rounds 1, 3 and 5, or in 1 and 5, or in the first alone)
+    for (neighbors, global, counts) in [(1, 1, (5, 5)), (2, 1, (3, 5)), (4, 1, (2, 5)), (2, 2, (3, 3)), (4, 4, (2, 2)), (1, 2, (5, 3)), (9, 9, (1, 1))] {
+        let c = of(Sending { neighbors, global, half: false });
+        let (got, sent) = c.run(&[block(&x)], Options::default()).unwrap();
+        assert_eq!((&sent, c.part_of_place == full.part_of_place), (&c.planned, true));
+        std::fs::write(&other, with_older_values(5, &full.part_of_place, &worker, 4, neighbors as usize, global as usize)).unwrap();
+        let want = original(&other, &x);
+        assert!(worst_difference(&got, &want) < 2e-5, "{neighbors} {global}: {}", worst_difference(&got, &want));
+        if (neighbors, global) != (1, 1) {
+            assert!(seen.iter().all(|s| worst_difference(&got, s) > 1e-3), "{neighbors} {global}: the values of another row");
+            seen.push(got);
+        }
+        let (now, all) = (c.plan.traffic.per_inference.unwrap(), full.plan.traffic.per_inference.unwrap());
+        assert_eq!((5 * now.interface, 5 * now.summary, 5 * now.correction), (counts.0 * all.interface, counts.1 * all.summary, counts.1 * all.correction));
+        // in 16 bits: half the bytes, nearly the same values, and the same conditions of the kind
+        let h = of(Sending { neighbors, global, half: true });
+        let (rounded, sent) = h.run(&[block(&x)], Options::default()).unwrap();
+        let t = h.plan.traffic.per_inference.unwrap();
+        assert_eq!((2 * t.interface, 2 * t.summary, 2 * t.correction, sent.clipped), (now.interface, now.summary, now.correction, 0));
+        let off = worst_difference(&rounded, &c.run(&[block(&x)], Options::default()).unwrap().0);
+        assert!(off > 1e-6 && off < 1e-2, "{off}");
+        assert_eq!((h.kind, h.conditions), (full.kind, full.conditions));
+        let r = h.plan.round_exchange.as_ref().unwrap();
+        assert_eq!((r.neighbors_every, r.global_every, r.numbers.as_str()), (neighbors, global, "f16"));
+        assert_eq!((h.plan.guarantees.equivalence.as_str(), h.plan.guarantees.equivalence_tolerance), ("task_metric", None));
+        common::decisions_as_interfaces(&h.plan);
+    }
+    assert_eq!((full.plan.round_exchange.is_none(), full.plan.to_json().contains("round_exchange")), (true, false));
+    // rounds with rows of their own for the edges are rounds of the same edges
+    std::fs::write(&path, on_the_mesh(3, false)).unwrap();
+    let c = convert(Program::from_onnx(&path).unwrap(), &[], &devices, &Settings { representatives: 18, sending: Sending { neighbors: 2, global: 2, half: false }, ..Settings::default() }).unwrap();
+    let (_, sent) = c.run(&[block(&x)], Options::default()).unwrap();
+    assert_eq!((sent.by_edges.values().filter(|&&n| n > 0).count(), &sent), (2, &c.planned));
+    assert!(convert(program, &[], &devices, &Settings { representatives: 18, sending: Sending { neighbors: 0, ..Default::default() }, ..Settings::default() }).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same by the command: it asks for data, records the measure, and the directory is verified and run.
+#[test]
+fn a_conversion_that_sends_less_records_its_measure() {
+    let dir = scratch("less");
+    let s = |p: &Path| p.to_str().unwrap().to_string();
+    let (path, places, out) = (dir.join("m.onnx"), dir.join("places.txt"), dir.join("out"));
+    let (bytes, positions) = with_points();
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::write(&places, positions.iter().enumerate().map(|(k, p)| format!("place {k} {} {} {}\n", p[0], p[1], p[2])).collect::<String>()).unwrap();
+    let main = |a: &[&str]| dyne_split::commands::main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    let convert = |more: &[&str], out: &Path| main(&[&["partition", &s(&path), "--devices", "4", "--ai-mode", "structure-native", "--representatives", "18", "--places-file", &s(&places), "-o", &s(out)][..], more].concat());
+    // two samples, with the right outputs and without
+    let xs = [input(&[410, 4], 25, false), input(&[410, 4], 26, false)];
+    let line = |v: &[f64]| v.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ");
+    let with: String = xs.iter().map(|x| line(&x.data) + " " + &line(&original(&path, x)[0].data.iter().map(|&v| f64::from(v)).collect::<Vec<_>>()) + "\n").collect();
+    let without: String = xs.iter().map(|x| line(&x.data) + "\n").collect();
+    std::fs::write(dir.join("with.txt"), with).unwrap();
+    std::fs::write(dir.join("without.txt"), without).unwrap();
+    let less = ["--exchange-every", "2", "--global-exchange-every", "2", "--exchange-format", "f16"];
+    let e = convert(&less, &out).unwrap_err();
+    assert!(e.code.as_str() == "E_BAD_INPUT" && e.message.contains("--data"), "{}", e.message);
+    let value = |data: &str| {
+        let printed = convert(&[&less[..], &["--data", &s(&dir.join(data))]].concat(), &out).unwrap();
+        assert!(printed.contains("neighbours exchange every 2 and the global model every 2 rounds, numbers sent in f16") && printed.contains("an approximation"), "{printed}");
+        let plan = inherit::read_dir(&out).unwrap().0;
+        assert_eq!(expected_plan(&out, &plan).unwrap(), plan);
+        main(&["verify", &s(&out)]).unwrap();
+        plan.guarantees.task_metric.unwrap().value.parse::<f64>().unwrap()
+    };
+    let (a, b) = (value("with.txt"), value("without.txt"));
+    assert!(a < 0.99999 && a > 0.5 && (a - b).abs() < 1e-5, "{a} {b}");
+    // the run sends what the plan says, tells the encoder, the mesh and the decoder apart, and does not claim to agree
+    std::fs::write(dir.join("input_0.pb"), xs[0].to_bytes()).unwrap();
+    let r = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { inputs: Some(dir.clone()), verify_single: true, ..Default::default() }).unwrap();
+    let plan = inherit::read_dir(&out).unwrap().0;
+    common::assert_traffic_as_planned(&plan, &r);
+    assert!(r.equal_to_single.is_none() && r.text.contains("an approximation: not everything is sent") && r.text.contains("sent as the largest one: 0"), "{}", r.text);
+    let sets: Vec<u64> = r.text.lines().filter(|l| l.starts_with("of the bytes between small models")).map(|l| l.rsplit(' ').next().unwrap().parse().unwrap()).collect();
+    assert_eq!((sets.len(), sets.iter().sum::<u64>()), (3, plan.traffic.per_inference.unwrap().interface));
+    // a plan that says it sends otherwise than the files do, or that claims to agree with the original
+    let good = std::fs::read_to_string(out.join("plan.json")).unwrap();
+    for (from, to) in [("\"neighbors_every\":2", "\"neighbors_every\":1"), ("\"numbers\":\"f16\"", "\"numbers\":\"f32\"")] {
+        assert!(good.contains(from));
+        std::fs::write(out.join("plan.json"), good.replacen(from, to, 1)).unwrap();
+        assert_eq!(main(&["verify", &s(&out)]).unwrap_err().code.as_str(), "E_PLAN_INVALID", "{from}");
+    }
+    std::fs::write(out.join("plan.json"), good).unwrap();
+    // the defaults, written out, are the conversion without these options
+    let (plain, same) = (dir.join("plain"), dir.join("same"));
+    convert(&[], &plain).unwrap();
+    convert(&["--exchange-every", "1", "--global-exchange-every", "1", "--exchange-format", "f32"], &same).unwrap();
+    for file in ["plan.json", inherit::FILE, "parts/part-0000.json"] {
+        assert_eq!(std::fs::read(plain.join(file)).unwrap(), std::fs::read(same.join(file)).unwrap());
+    }
+    for more in [["--exchange-every", "0"], ["--exchange-format", "f64"], ["--global-exchange-every", "x"], ["--data", "with.txt"]] {
+        let e = convert(&more, &plain).unwrap_err();
+        assert!(e.code.as_str() == "E_BAD_INPUT" && e.message.contains(more[0]), "{}", e.message);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

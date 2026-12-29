@@ -39,7 +39,7 @@ use crate::resource::Resource;
 use crate::sha256::sha256_hex;
 use crate::sn::neighbors::{self, Decided};
 use crate::sn::places::{PlaceGraph, Places};
-use crate::sn::rows::{self, Block, Division, Options, Program, Rows, Sent, Share};
+use crate::sn::rows::{self, Block, Division, Options, Program, Rows, Sending, Sent, Share};
 use crate::sn::{ranges, Conditions, GlobalSetting, PlanKind};
 
 /// The file that says what every worker computes; it marks a directory as the output of this conversion.
@@ -59,12 +59,15 @@ pub struct Settings {
     pub rate_hz: Rational,
     /// Whether there must be a global model (the default). Without one the result is not structure-native.
     pub global: GlobalSetting,
+    /// What is sent in the rounds on the mesh. Less than everything (not the default) gives another result than the
+    /// original's.
+    pub sending: Sending,
     pub matcher: crate::matching::Settings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { representatives: 0, representative_limit: Rational::new(1, 10).expect("a number"), rate_hz: Rational::new(1, 3600).expect("a number"), global: GlobalSetting::Required, matcher: crate::matching::Settings::default() }
+        Settings { representatives: 0, representative_limit: Rational::new(1, 10).expect("a number"), rate_hz: Rational::new(1, 3600).expect("a number"), global: GlobalSetting::Required, sending: Sending::default(), matcher: crate::matching::Settings::default() }
     }
 }
 
@@ -86,7 +89,7 @@ pub struct Inherited {
     /// How many vertices were declared coarse.
     pub coarse: usize,
     pub decided: Decided,
-    /// What one inference sends, in numbers of 32 bits.
+    /// What one inference sends, in numbers.
     pub planned: Sent,
     pub coupling: CouplingGraph,
     /// `(relative path, content)` of the files besides the plan and the model.
@@ -221,6 +224,9 @@ const SEARCHES: u64 = 8;
 /// would be computed by it; with a global model forbidden, `E_BAD_INPUT` when some edge needs one; the
 /// partitioner's errors.
 pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Inherited> {
+    if settings.sending.neighbors == 0 || settings.sending.global == 0 {
+        return Err(SplitError::bad_input("sending", "an exchange every so many rounds: at least 1"));
+    }
     let ground = Ground::of(&program, positions, settings.representatives, settings.rate_hz)?;
     let n = ground.units.len();
     let share = Rational::from_int(settings.representatives as u64).checked_div(Rational::from_int(n as u64)).unwrap_or(Rational::ONE);
@@ -399,7 +405,7 @@ fn finish(program: Program, ground: &Ground, part_of_place: &[usize], device_of_
     }
     let parts = device_of_part.len();
     let empty = || Share { rows: vec![Vec::new(); p.spaces.len()] };
-    let mut division = Division { parts: vec![empty(); parts], global: None };
+    let mut division = Division { parts: vec![empty(); parts], global: None, sending: settings.sending };
     let mut global = empty();
     for (&s, &f) in &ground.first {
         for r in 0..p.spaces[s].rows {
@@ -467,6 +473,7 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
         representative_limit: Rational::ONE,
         rate_hz,
         global: if plan.global.is_some() { GlobalSetting::Required } else { GlobalSetting::Forbid },
+        sending: sending_of(&v)?,
         matcher,
     };
     let ground = Ground::of(&program, &positions, settings.representatives, rate_hz)?;
@@ -474,12 +481,76 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "graph.dcg", format!("{n} units; the model has {} vertices", ground.units.len())));
     }
     let device_of_part: Vec<String> = plan.parts.iter().map(|p| p.device.clone()).collect();
-    let made = finish(program, &ground, &plan.part_of_units(n)?, &device_of_part, &super::expected::devices(dir, plan)?, &settings)?;
+    let mut made = finish(program, &ground, &plan.part_of_units(n)?, &device_of_part, &super::expected::devices(dir, plan)?, &settings)?;
     super::expected::same_files(dir, &made.artifacts)?;
     if made.coupling != coupling {
         return Err(SplitError::plan_invalid("REQ-SN-5", "graph.dcg", "it is not the graph of the model with this division"));
     }
+    if !settings.sending.is_full() {
+        // the data are not in the directory: the measure is what the conversion found
+        // (but which outputs it is given for follows from the model)
+        let outputs = output_names(&made.program);
+        if plan.guarantees.task_metric.as_ref().is_none_or(|m| m.groups.iter().map(|g| &g.0).ne(&outputs)) {
+            return Err(SplitError::plan_invalid("REQ-SN-1", "guarantees.equivalence.groups", format!("the measure is given for every output of the model, in its order: {outputs:?}")));
+        }
+        made.plan.guarantees.task_metric.clone_from(&plan.guarantees.task_metric);
+    }
     Ok(made.plan)
+}
+
+/// What is sent, as [`FILE`] says it; nothing there means everything.
+fn sending_of(v: &Value) -> SplitResult<Sending> {
+    let Some(r) = v.get("round_exchange") else { return Ok(Sending::default()) };
+    let every = |k: &Value| k.as_u64().filter(|&n| n > 0);
+    match r.as_arr() {
+        Some([a, b, numbers]) => match (every(a), every(b), numbers.as_str()) {
+            (Some(neighbors), Some(global), Some(n @ ("f16" | "f32"))) => Some(Sending { neighbors, global, half: n == "f16" }),
+            _ => None,
+        },
+        _ => None,
+    }
+    .ok_or_else(|| SplitError::bad_input(FILE, "\"round_exchange\" is two numbers of rounds and a number format"))
+}
+
+/// The names of the outputs a measure is given for one by one: none for a model with a single output.
+fn output_names(p: &Program) -> Vec<String> {
+    if p.outputs.len() > 1 { (0..p.outputs.len()).map(|k| format!("output {k}")).collect() } else { Vec::new() }
+}
+
+/// The measure of a conversion that sends less than everything, over all samples of the data: `one_minus_relative_l2`
+/// against the answers in the data, or against the original where there are none.
+fn measure(c: &Inherited, data: &Path) -> SplitResult<crate::plan::TaskMetric> {
+    let p = &c.program;
+    let dims = |v: usize| {
+        let (space, row) = p.shape_of(v);
+        core::iter::once(p.spaces[space].rows).chain(row.iter().copied()).collect::<Vec<usize>>()
+    };
+    let ins: Vec<Vec<usize>> = (0..p.inputs).map(dims).collect();
+    let ports: Vec<(String, usize)> = p.outputs.iter().enumerate().map(|(k, &v)| (format!("output {k}"), dims(v).iter().product())).collect();
+    let bytes = std::fs::read(data).map_err(|e| SplitError::io(data, &e))?;
+    let numbers = |d: &[Vec<usize>]| d.iter().map(|d| d.iter().product::<usize>()).sum();
+    let crate::sn::Data::Given { inputs, answers, sha256, .. } = crate::sn::Data::from_bytes(&bytes, numbers(&ins), ports.iter().map(|p| p.1).sum())? else { unreachable!("read from a file") };
+    let flat = |b: Vec<Block>| b.into_iter().flat_map(|b| b.data).map(f64::from).collect::<Vec<f64>>();
+    let (mut got, mut want) = (Vec::new(), Vec::new());
+    for (k, x) in inputs.into_iter().enumerate() {
+        let mut at = 0;
+        let x: Vec<Block> = ins
+            .iter()
+            .map(|d| {
+                let n: usize = d.iter().product();
+                at += n;
+                Block { dims: d.clone(), data: x[at - n..at].iter().map(|&v| v as f32).collect() }
+            })
+            .collect();
+        got.push(flat(c.run(&x, Options::default())?.0));
+        want.push(match &answers {
+            Some(a) => a[k].clone(),
+            None => flat(rows::run(p, &Division::single(p), &x, Options::default())?.0),
+        });
+    }
+    let (value, each) = crate::sn::data::by_group(&got, &want, &crate::sn::data::groups(&ports, &want));
+    let groups = if ports.len() > 1 { each.into_iter().map(|(name, v)| (name, format!("{v:?}"))).collect() } else { Vec::new() };
+    Ok(crate::plan::TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups })
 }
 
 /// The global model's edges, each counted once however many rounds have rows of their own for it.
@@ -678,18 +749,21 @@ fn same_list(p: &Program, e: usize, list: &std::sync::Arc<Vec<u32>>) -> bool {
 /// What a conversion that keeps the weights says about itself, for its plan.
 pub(crate) struct Facts<'a> {
     pub decided: &'a Decided,
-    /// What one inference sends, in numbers of 32 bits.
+    /// What one inference sends, in numbers.
     pub planned: &'a Sent,
     pub part_of_place: &'a [usize],
     pub rounds: u64,
     pub has_global: bool,
     pub representative: Option<Representative>,
+    /// Bytes of one number that is sent.
+    pub number_bytes: u64,
 }
 
 /// Fills in a plan made by the split what the conversion exchanges: the interfaces, the global model, the traffic and the
 /// parts. Returns whether everything between small models passes an interface between neighbours.
 pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply, device_of_part: &[String], rate_hz: Rational) -> SplitResult<bool> {
     let parts = device_of_part.len();
+    let bytes_of = facts.number_bytes;
     let unmapped = || SplitError::bad_input("parts", "a part's device is not in the device map");
     let device = |id: &str| supply.devices.iter().position(|d| d.id == id).ok_or_else(unmapped);
     let part_devices: Vec<usize> = device_of_part.iter().map(|d| device(d)).collect::<SplitResult<_>>()?;
@@ -697,7 +771,7 @@ pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply,
     let mut rows: Vec<(Rational, Rational)> = vec![(Rational::ZERO, Rational::ZERO); supply.networks.len()];
     let per_second = |bytes: u64| Rational::from_int(bytes).checked_mul(rate_hz).unwrap_or(Rational::ZERO);
     let plus = |a: &mut Rational, b: Rational| *a = a.checked_add(b).unwrap_or(*a);
-    let sent = |from: usize, to: usize| 4 * facts.planned.between.get(&(from, to)).copied().unwrap_or(0);
+    let sent = |from: usize, to: usize| bytes_of * facts.planned.between.get(&(from, to)).copied().unwrap_or(0);
     // the interfaces: the neighbours that exchange values
     let template = plan.interfaces.first().cloned();
     let mut interfaces = Vec::new();
@@ -733,30 +807,30 @@ pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply,
         interfaces.push(i);
     }
     // the reasons recorded per interface follow the interfaces to their new numbers
-    plan.decisions = crate::plan::follow_interfaces(&plan.decisions, &plan.interfaces, &interfaces, 4);
+    plan.decisions = crate::plan::follow_interfaces(&plan.decisions, &plan.interfaces, &interfaces, bytes_of);
     let covered = facts.planned.between.keys().all(|&(a, b)| interfaces.iter().any(|i| (i.a, i.b) == (a.min(b), a.max(b))));
     plan.interfaces = interfaces;
     plan.part_order.clear();
     plan.rounds = facts.rounds;
     // the global model
     // what goes over a network: the part on the global model's device exchanges with it on the device
-    let (mut up_sent, mut down_sent) = (4 * facts.planned.summaries.values().sum::<u64>(), 4 * facts.planned.corrections.values().sum::<u64>());
+    let (mut up_sent, mut down_sent) = (bytes_of * facts.planned.summaries.values().sum::<u64>(), bytes_of * facts.planned.corrections.values().sum::<u64>());
     plan.global = None;
     if facts.has_global {
         let one = |m: &BTreeMap<usize, u64>| m.values().max().copied().unwrap_or(0);
         let (most_up, most_down) = (one(&facts.planned.summaries), one(&facts.planned.corrections));
-        let d = super::global_device(supply, &part_devices, 4 * (most_up + most_down), None, None).ok_or_else(|| SplitError::global_without_coarse("places"))?;
+        let d = super::global_device(supply, &part_devices, bytes_of * (most_up + most_down), None, None).ok_or_else(|| SplitError::global_without_coarse("places"))?;
         let mut links = Vec::with_capacity(parts);
         for (k, &p) in part_devices.iter().enumerate() {
             if p == d {
                 links.push(vec![supply.devices[d].id.clone()]);
-                up_sent -= 4 * facts.planned.summaries.get(&k).copied().unwrap_or(0);
-                down_sent -= 4 * facts.planned.corrections.get(&k).copied().unwrap_or(0);
+                up_sent -= bytes_of * facts.planned.summaries.get(&k).copied().unwrap_or(0);
+                down_sent -= bytes_of * facts.planned.corrections.get(&k).copied().unwrap_or(0);
                 continue;
             }
             let path = supply.paths[p][d].as_ref().ok_or_else(|| SplitError::global_without_coarse("places"))?;
             links.push(path.devices.iter().map(|&x| supply.devices[x].id.clone()).collect());
-            let bytes = 4 * (facts.planned.summaries.get(&k).copied().unwrap_or(0) + facts.planned.corrections.get(&k).copied().unwrap_or(0));
+            let bytes = bytes_of * (facts.planned.summaries.get(&k).copied().unwrap_or(0) + facts.planned.corrections.get(&k).copied().unwrap_or(0));
             for &net in &path.networks {
                 plus(&mut load[net], per_second(8 * bytes));
                 plus(&mut rows[net].1, per_second(bytes));
@@ -771,7 +845,7 @@ pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply,
             correction_per_part: most_down,
             period_steps: 1,
             per_step: "each_inference".to_string(),
-            bytes_per_part: 4 * most_up.max(most_down),
+            bytes_per_part: bytes_of * most_up.max(most_down),
             links,
             units: Vec::new(),
             artifact: Some(FILE.to_string()),
@@ -790,7 +864,7 @@ pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply,
     for ((_, row), (interface, summary)) in plan.traffic.networks.iter_mut().zip(&rows) {
         (row.interface, row.summary) = (*interface, *summary);
     }
-    let between = 4 * facts.planned.between.values().sum::<u64>();
+    let between = bytes_of * facts.planned.between.values().sum::<u64>();
     (plan.traffic.total.interface, plan.traffic.total.summary) = (per_second(between), per_second(up_sent + down_sent));
     plan.traffic.per_inference = Some(PerInference { interface: between, summary: up_sent, correction: down_sent });
     // the parts, by their places
@@ -845,25 +919,37 @@ impl Inherited {
             rounds: self.program.rounds() as u64,
             has_global: self.division.global.is_some(),
             representative: Some(Representative { vertices: self.representatives.len() as u64, edges: global_edges }),
+            number_bytes: self.division.sending.number_bytes(),
         };
         let covered = fill(plan, &facts, supply, device_of_part, rate_hz)?;
-        plan.guarantees.equivalence = "tolerance".to_string();
         plan.guarantees.equivalence_reference = None;
-        plan.guarantees.equivalence_tolerance = Rational::parse("0.0001");
-        plan.guarantees.conversion = Some("inherit".to_string());
-        plan.guarantees.sums = Some("f64".to_string());
+        let sending = self.division.sending;
+        if sending.is_full() {
+            plan.guarantees.equivalence = "tolerance".to_string();
+            plan.guarantees.equivalence_tolerance = Rational::parse("0.0001");
+            plan.guarantees.conversion = Some("inherit".to_string());
+            plan.guarantees.sums = Some("f64".to_string());
+        } else {
+            // another result than the original's: how far, is measured on data ([`convert_file`])
+            plan.guarantees.equivalence = "task_metric".to_string();
+            plan.guarantees.equivalence_tolerance = None;
+            plan.round_exchange = Some(crate::plan::RoundExchange { neighbors_every: sending.neighbors, global_every: sending.global, numbers: if sending.half { "f16" } else { "f32" }.to_string() });
+        }
         // the files
         let list = |r: &[u32]| ranges(&r.iter().map(|&e| e as usize).collect::<Vec<_>>());
         let edges = |share: &Share| J::Arr(self.program.edge_spaces().iter().map(|&s| list(&share.rows[s])).collect());
-        let mut text = J::Obj(vec![
+        let mut members = vec![
             ("vertices", J::Arr(self.program.vertex_spaces().iter().map(|&s| J::Num(self.program.spaces[s].rows as u128)).collect())),
             ("edges", J::Arr(self.program.edge_spaces().iter().map(|&s| J::Num(self.program.spaces[s].rows as u128)).collect())),
             ("coarse", J::Num(self.coarse as u128)),
             ("representatives", ranges(&self.representatives)),
             ("model_sha256", J::Arr(self.program.files.iter().map(|(name, sha)| J::Arr(vec![J::Str(name.clone()), J::Str(sha.clone())])).collect())),
             ("global_edges", self.division.global.as_ref().map_or(J::Null, &edges)),
-        ])
-        .text();
+        ];
+        if let Some(r) = &plan.round_exchange {
+            members.push(("round_exchange", J::Arr(vec![J::Num(u128::from(r.neighbors_every)), J::Num(u128::from(r.global_every)), J::Str(r.numbers.clone())])));
+        }
+        let mut text = J::Obj(members).text();
         text.push('\n');
         if let Some(g) = &mut plan.global {
             g.artifact_sha256 = Some(sha256_hex(text.as_bytes()));
@@ -913,14 +999,25 @@ pub fn worst_difference(got: &[Block], expected: &[Block]) -> f64 {
 
 /// Reads the ONNX file at `path`, converts it and writes the output directory: `Ok(None)` when the model is not
 /// message passing and `required` is not set. `check` is asked once the model is known to be one. The model file and its weights are copied unchanged.
-pub fn convert_file(path: &Path, positions: Option<&Places>, devices: &DeviceMapInput, settings: &Settings, required: bool, check: &dyn Fn() -> SplitResult<()>, out: &Path) -> SplitResult<Option<Inherited>> {
+/// `data`: samples of the input, with the right outputs or without, for the measure of a conversion that sends less than
+/// everything ([`Settings::sending`]); `E_BAD_INPUT` when only one of the two is given.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_file(path: &Path, positions: Option<&Places>, devices: &DeviceMapInput, settings: &Settings, data: Option<&Path>, required: bool, check: &dyn Fn() -> SplitResult<()>, out: &Path) -> SplitResult<Option<Inherited>> {
     let program = match Program::from_onnx(path) {
         Ok(p) => p,
         Err(e) if !required && e.code == crate::error::ErrorCode::ModeUnsupported => return Ok(None),
         Err(e) => return Err(e),
     };
     check()?;
-    let c = convert(program, positions.map_or(&[], |p| &p.pos), devices, settings)?;
+    match (settings.sending.is_full(), data) {
+        (true, Some(_)) => return Err(SplitError::bad_input("--data", "it has no effect on a conversion that keeps the weights and sends everything, whose result is the original's; it is for --exchange-every, --global-exchange-every and --exchange-format f16, or for --convert-mode train")),
+        (false, None) => return Err(SplitError::bad_input("--data", "with fewer exchanges or 16-bit numbers the result is an approximation, and its measure goes into the plan: give samples of the input (with the right outputs, or without: then the original's are taken)")),
+        _ => {}
+    }
+    let mut c = convert(program, positions.map_or(&[], |p| &p.pos), devices, settings)?;
+    if let Some(data) = data {
+        c.plan.guarantees.task_metric = Some(measure(&c, data)?);
+    }
     let staged = crate::error::StagedDir::begin(out)?;
     staged.write("plan.json", c.plan.to_json().as_bytes())?;
     for (name, text) in &c.artifacts {
@@ -964,7 +1061,14 @@ pub fn summary(dir: &Path, c: &Inherited) -> String {
         g.map_or("none".to_string(), |g| format!("on {}, {} edges between {} vertices", g.device, g.representative.map_or(0, |r| r.edges), c.representatives.len()))
     );
     text += &super::command::computes_in("f32", false);
-    text += &format!("weights inherited, nothing trained; {} rounds; to agree with the original within {TOLERANCE:e} (1 + |expected|)\n", c.program.rounds());
+    text += &format!("weights inherited, nothing trained; {} rounds; ", c.program.rounds());
+    text += &match (&c.plan.round_exchange, &c.plan.guarantees.task_metric) {
+        (Some(r), m) => {
+            let measure = m.as_ref().map_or(String::new(), |m| m.groups.iter().fold(format!(": {} = {} on the given data", m.metric, m.value), |s, (output, value)| s + &format!(", {output}: {value}")));
+            format!("on the mesh neighbours exchange every {} and the global model every {} rounds, numbers sent in {}\nan approximation{measure}\n", r.neighbors_every, r.global_every, r.numbers)
+        }
+        _ => format!("to agree with the original within {TOLERANCE:e} (1 + |expected|)\n"),
+    };
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per inference: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);
     }
@@ -996,7 +1100,7 @@ pub fn read_dir(dir: &Path) -> SplitResult<(PartitionPlan, Program, Division)> {
     let n = p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).sum();
     let part_of_place = plan.part_of_units(n)?;
     let empty = || Share { rows: vec![Vec::new(); p.spaces.len()] };
-    let mut division = Division { parts: vec![empty(); plan.parts.len()], global: None };
+    let mut division = Division { parts: vec![empty(); plan.parts.len()], global: None, sending: sending_of(&v)? };
     let bad = || SplitError::bad_input(FILE, "\"global_edges\" does not fit the model");
     let global = v.get("global_edges").ok_or_else(bad)?;
     if let Some(sets) = global.as_arr() {
@@ -1084,9 +1188,10 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     };
     let mut values: Vec<f64> = Vec::new();
     let mut sent = Sent::default();
-    let mut worst = 0.0f64;
+    let (mut worst, mut clipped) = (0.0f64, 0);
     for (name, inputs) in &sets {
         let (outputs, counted) = rows::run(&p, &division, inputs, Options::default())?;
+        clipped += counted.clipped;
         sent = counted;
         if let Some(folder) = &settings.outputs {
             for (k, o) in outputs.iter().enumerate() {
@@ -1100,27 +1205,39 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
         values.extend(outputs.iter().flat_map(|o| o.data.iter().map(|&v| f64::from(v))));
     }
     let count = sets.len() as u64;
+    let size = division.sending.number_bytes();
     let mut text = format!("converted model ({}), weights inherited: {} small models, {} rounds, {count} inferences\n", plan.kind, division.parts.len(), p.rounds());
     let mut measured = Vec::new();
     for (&(from, to), &numbers) in &sent.between {
         let id = plan.interfaces.iter().find(|i| (i.a, i.b) == (from.min(to), from.max(to))).map_or(usize::MAX, |i| i.id);
-        measured.push((id, from, to, 4 * numbers, count));
-        text += &format!("part {from} to part {to}: {} bytes per inference\n", 4 * numbers);
+        measured.push((id, from, to, size * numbers, count));
+        text += &format!("part {from} to part {to}: {} bytes per inference\n", size * numbers);
     }
     if let Some(g) = &plan.global {
         // what goes over a network, as the plan and the statistics count it
-        let away = |m: &BTreeMap<usize, u64>| 4 * m.iter().filter(|(&p, _)| plan.parts[p].device != g.device).map(|(_, v)| v).sum::<u64>();
+        let away = |m: &BTreeMap<usize, u64>| size * m.iter().filter(|(&p, _)| plan.parts[p].device != g.device).map(|(_, v)| v).sum::<u64>();
         text += &format!("global model on {}: {} bytes of summaries, {} bytes of corrections per inference from and to other devices\n", g.device, away(&sent.summaries), away(&sent.corrections));
+    }
+    for (k, (space, numbers)) in p.edge_spaces().iter().filter_map(|s| Some((s, sent.by_edges.get(s)?))).enumerate() {
+        text += &format!("of the bytes between small models, for the edges of set {k} ({} edges): {}\n", p.spaces[*space].rows, size * numbers);
+    }
+    if division.sending.half {
+        text += &format!("numbers beyond the range of 16 bits, sent as the largest one: {clipped} in all inferences\n");
     }
     let mut equal = None;
     if settings.verify_single {
-        equal = Some(worst <= TOLERANCE);
-        text += &format!("against the original model on one device: largest |got - expected| / (1 + |expected|) = {worst:e}, within {TOLERANCE:e}: {}\n", if worst <= TOLERANCE { "yes" } else { "no" });
+        text += &format!("against the original model on one device: largest |got - expected| / (1 + |expected|) = {worst:e}");
+        text += &if division.sending.is_full() {
+            equal = Some(worst <= TOLERANCE);
+            format!(", within {TOLERANCE:e}: {}\n", if worst <= TOLERANCE { "yes" } else { "no" })
+        } else {
+            " (an approximation: not everything is sent)\n".to_string()
+        };
     }
     let values_sha256 = sha256_hex(&values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
     // every inference sends the same; one is a step
     let of = |m: &BTreeMap<usize, u64>, p: usize| u128::from(m.get(&p).copied().unwrap_or(0));
-    let with_global: Vec<(usize, u128)> = (0..plan.parts.len()).map(|p| (p, 4 * u128::from(count) * (of(&sent.summaries, p) + of(&sent.corrections, p)))).collect();
+    let with_global: Vec<(usize, u128)> = (0..plan.parts.len()).map(|p| (p, u128::from(size) * u128::from(count) * (of(&sent.summaries, p) + of(&sent.corrections, p)))).collect();
     let traffic = Some(super::run::counted_traffic(dir, &plan, &measured, &with_global, count)?);
     Ok(RunReport { values, values_sha256, steps: count, measured, equal_to_single: equal, text, traffic, ..RunReport::default() })
 }

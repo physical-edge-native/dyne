@@ -257,57 +257,93 @@ fn pairwise(a: &Block, b: &Block, f: impl Fn(f32, f32) -> f32) -> Block {
     Block { dims, data }
 }
 
+/// The columns of a matrix that are summed at the same time, so that their sums stay in registers.
+const LANES: usize = 32;
+/// The rows whose sums are taken together, and the terms of them that are added before the next row's (a multiple of 4,
+/// so that the terms are grouped as without).
+const ROWS: usize = 64;
+const TERMS: usize = 64;
+
 /// `a` (rows of `k` numbers) times the matrix `w` (`k` by `m`, or `m` by `k` when transposed). Every sum is taken in
 /// 64 bits, in a fixed order, and rounded once.
 fn product(a: &Block, w: &Block, transposed: bool) -> Block {
     let (k, m) = if transposed { (w.dims[1], w.dims[0]) } else { (w.dims[0], w.dims[1]) };
-    let wide: Vec<f64> = if transposed { (0..k).flat_map(|i| (0..m).map(move |j| (i, j))).map(|(i, j)| w.data[j * k + i].into()).collect() } else { w.data.iter().map(|&v| v.into()).collect() };
+    // the matrix in panels of [`LANES`] columns, row after row; the last one is filled up with zeros
+    let mut panels = vec![[0.0f64; LANES]; m.div_ceil(LANES) * k];
+    for i in 0..k {
+        for j in 0..m {
+            panels[j / LANES * k + i][j % LANES] = f64::from(w.data[if transposed { j * k + i } else { i * m + j }]);
+        }
+    }
     let mut dims = a.dims.clone();
     *dims.last_mut().expect("a row") = m;
     let mut data = vec![0.0f32; a.data.len() / k.max(1) * m];
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if std::arch::is_x86_feature_detected!("avx512f") {
         // SAFETY: the processor has the instructions the function is compiled for
-        unsafe { product_rows_avx2(&a.data, &wide, k, m, &mut data) };
+        unsafe { product_rows_avx512(&a.data, &panels, k, m, &mut data) };
+        return Block { dims, data };
+    } else if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has the instructions the function is compiled for
+        unsafe { product_rows_avx2(&a.data, &panels, k, m, &mut data) };
         return Block { dims, data };
     }
-    product_rows(&a.data, &wide, k, m, &mut data);
+    product_rows(&a.data, &panels, k, m, &mut data);
     Block { dims, data }
 }
 
 /// [`product_rows`] compiled for wider registers: the same operations in the same order, so the same bits.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn product_rows_avx2(a: &[f32], w: &[f64], k: usize, m: usize, out: &mut [f32]) {
-    product_rows(a, w, k, m, out);
+unsafe fn product_rows_avx2(a: &[f32], panels: &[[f64; LANES]], k: usize, m: usize, out: &mut [f32]) {
+    product_rows(a, panels, k, m, out);
+}
+
+/// [`product_rows`] compiled for wider registers still, with the same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn product_rows_avx512(a: &[f32], panels: &[[f64; LANES]], k: usize, m: usize, out: &mut [f32]) {
+    product_rows(a, panels, k, m, out);
 }
 
 #[inline(always)]
-fn product_rows(a: &[f32], w: &[f64], k: usize, m: usize, out: &mut [f32]) {
-    let mut sums = vec![0.0f64; m];
-    for (x, y) in a.chunks_exact(k).zip(out.chunks_exact_mut(m)) {
-        sums.fill(0.0);
-        // four rows of the matrix at a time, always in the same order
-        let mut i = 0;
-        while i + 4 <= k {
-            let [p, q, r, s] = [x[i], x[i + 1], x[i + 2], x[i + 3]].map(f64::from);
-            let (wp, rest) = w[i * m..(i + 4) * m].split_at(m);
-            let (wq, rest) = rest.split_at(m);
-            let (wr, ws) = rest.split_at(m);
-            for ((((t, &a), &b), &c), &d) in sums.iter_mut().zip(wp).zip(wq).zip(wr).zip(ws) {
-                *t += (p * a + q * b) + (r * c + s * d);
+fn product_rows(a: &[f32], panels: &[[f64; LANES]], k: usize, m: usize, out: &mut [f32]) {
+    if k == 0 {
+        return;
+    }
+    // some terms of the sums of some rows with one panel after the other: what is read again and again stays in the
+    // processor's first cache
+    let mut sums = [[0.0f64; LANES]; ROWS];
+    for (a, out) in a.chunks(ROWS * k).zip(out.chunks_mut(ROWS * m)) {
+        for (c, panel) in panels.chunks_exact(k).enumerate() {
+            sums.fill([0.0; LANES]);
+            for (at, part) in panel.chunks(TERMS).enumerate() {
+                for (x, sums) in a.chunks_exact(k).zip(&mut sums) {
+                    let x = &x[at * TERMS..at * TERMS + part.len()];
+                    let mut t = *sums;
+                    // four rows of the matrix at a time, always in the same order
+                    let (fours, x4) = (part.chunks_exact(4), x.chunks_exact(4));
+                    let rest = (fours.remainder(), x4.remainder());
+                    for (w, x) in fours.zip(x4) {
+                        let [p, q, r, s] = [x[0], x[1], x[2], x[3]].map(f64::from);
+                        let [wp, wq, wr, ws] = [&w[0], &w[1], &w[2], &w[3]];
+                        for j in 0..LANES {
+                            t[j] += (p * wp[j] + q * wq[j]) + (r * wr[j] + s * ws[j]);
+                        }
+                    }
+                    for (w, &p) in rest.0.iter().zip(rest.1) {
+                        for j in 0..LANES {
+                            t[j] += f64::from(p) * w[j];
+                        }
+                    }
+                    *sums = t;
+                }
             }
-            i += 4;
-        }
-        while i < k {
-            let p = f64::from(x[i]);
-            for (t, &a) in sums.iter_mut().zip(&w[i * m..(i + 1) * m]) {
-                *t += p * a;
+            for (y, sums) in out.chunks_exact_mut(m).zip(&sums) {
+                for (y, &t) in y[c * LANES..].iter_mut().zip(sums) {
+                    *y = t as f32;
+                }
             }
-            i += 1;
-        }
-        for (y, &t) in y.iter_mut().zip(&sums) {
-            *y = t as f32;
         }
     }
 }
@@ -1095,6 +1131,44 @@ pub struct Division {
     pub parts: Vec<Share>,
     /// The edges the global model computes, per space; it holds no vertex.
     pub global: Option<Share>,
+    pub sending: Sending,
+}
+
+/// How often the workers send each other values in the rounds inside one set of vertices (on the mesh), and in which
+/// format. The rounds are counted from 1, and every `n`-th exchanges in the rounds 1, 1 + n, 1 + 2n, ... In the others a
+/// worker goes on with what it received last. Exchanges between two sets of vertices are never left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sending {
+    /// The small models get their neighbours' vertices every so many rounds.
+    pub neighbors: u64,
+    /// The global model gets the vertices at its edges, and the small models its sums, every so many rounds. It computes
+    /// its edges in every round.
+    pub global: u64,
+    /// Every number is sent in 16-bit floating point ([`crate::num::to_half`]) instead of 32 bits. A worker's own
+    /// values are not rounded.
+    pub half: bool,
+}
+
+impl Default for Sending {
+    fn default() -> Self {
+        Sending { neighbors: 1, global: 1, half: false }
+    }
+}
+
+impl Sending {
+    /// Whether the model is computed as it is, but for the order of the sums.
+    pub fn is_full(&self) -> bool {
+        *self == Sending::default()
+    }
+
+    /// Bytes of one number that is sent.
+    pub fn number_bytes(&self) -> u64 {
+        if self.half { 2 } else { 4 }
+    }
+
+    fn due(round: Option<&Round>, every: u64) -> bool {
+        round.is_none_or(|r| (r.number - 1) % every == 0)
+    }
 }
 
 /// What was sent in one run: `(from part, to part, numbers)` between small models, and per part the numbers sent to
@@ -1104,10 +1178,29 @@ pub struct Sent {
     pub between: BTreeMap<(usize, usize), u64>,
     pub summaries: BTreeMap<usize, u64>,
     pub corrections: BTreeMap<usize, u64>,
+    /// The numbers between small models by the edges they are for: the edge space.
+    pub by_edges: BTreeMap<usize, u64>,
+    /// The numbers that were beyond the range of the format they were sent in (counted by who sends them).
+    pub clipped: u64,
+}
+
+impl Sent {
+    fn add(&mut self, other: Sent) {
+        fn all<K: Ord>(to: &mut BTreeMap<K, u64>, from: BTreeMap<K, u64>) {
+            from.into_iter().for_each(|(k, n)| *to.entry(k).or_default() += n);
+        }
+        all(&mut self.between, other.between);
+        all(&mut self.summaries, other.summaries);
+        all(&mut self.corrections, other.corrections);
+        all(&mut self.by_edges, other.by_edges);
+        self.clipped += other.clipped;
+    }
 }
 
 /// The rows of each worker that another worker reads at one gathering, in the order they are sent.
 struct Exchange {
+    /// The first of the edge spaces it is for.
+    edges: usize,
     /// `(from, to)` and the positions in the sender's own rows.
     messages: Vec<((usize, usize), Vec<u32>)>,
     /// Per worker, the numbers of the rows it receives, in the order of the messages to it.
@@ -1117,7 +1210,7 @@ struct Exchange {
 impl Division {
     /// All rows in one share: the model on one device.
     pub fn single(p: &Program) -> Division {
-        Division { parts: vec![Share { rows: p.spaces.iter().map(|s| (0..s.rows as u32).collect()).collect() }], global: None }
+        Division { parts: vec![Share { rows: p.spaces.iter().map(|s| (0..s.rows as u32).collect()).collect() }], global: None, sending: Sending::default() }
     }
 
     fn workers(&self) -> Vec<&Share> {
@@ -1137,7 +1230,8 @@ fn exchanges(p: &Program, d: &Division) -> SplitResult<BTreeMap<usize, Arc<Excha
         }
     }
     let mut holder: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
-    let mut made: Vec<(usize, Vec<(usize, *const Vec<u32>)>, Arc<Exchange>)> = Vec::new();
+    type Lists = Vec<(usize, *const Vec<u32>)>;
+    let mut made: Vec<(usize, Lists, Arc<Exchange>)> = Vec::new();
     let mut out = BTreeMap::new();
     for (v, (first, lists)) in by_value {
         let space = p.value_space[v];
@@ -1159,7 +1253,7 @@ fn exchanges(p: &Program, d: &Division) -> SplitResult<BTreeMap<usize, Arc<Excha
         if held.iter().any(|h| h.0 == u32::MAX) {
             return Err(SplitError::plan_invalid("REQ-SN-5", "parts", "a vertex is in no part"));
         }
-        let mut x = Exchange { messages: Vec::new(), received: vec![Vec::new(); workers.len()] };
+        let mut x = Exchange { edges: lists[0].0, messages: Vec::new(), received: vec![Vec::new(); workers.len()] };
         for (to, share) in workers.iter().enumerate() {
             let mut need: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
             for (e, list) in &lists {
@@ -1183,6 +1277,78 @@ fn exchanges(p: &Program, d: &Division) -> SplitResult<BTreeMap<usize, Arc<Excha
     Ok(out)
 }
 
+/// A round of message passing inside one set of vertices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Round {
+    /// The edge space with the same lists of vertices that comes first: rounds with rows of their own are rounds of
+    /// the same edges.
+    edges: usize,
+    /// From 1.
+    number: u64,
+    /// The how manieth exchange of this round it is.
+    at: usize,
+}
+
+/// The rounds inside sets of vertices, by the operations that gather a value first (`x`: [`exchanges`]) and those that add
+/// up. Empty when every round exchanges. `E_MODE_UNSUPPORTED` when not every round is one exchange of the same values and one sum.
+fn rounds_inside(p: &Program, d: &Division, x: &BTreeMap<usize, Arc<Exchange>>) -> SplitResult<BTreeMap<usize, Round>> {
+    let mut out = BTreeMap::new();
+    if d.sending.neighbors == 1 && d.sending.global == 1 {
+        return Ok(out);
+    }
+    // the edges inside one set, by their lists
+    type Lists<'a> = (usize, *const Vec<u32>, Vec<(usize, *const Vec<u32>)>);
+    let mut first: Vec<(Lists<'_>, usize)> = Vec::new();
+    let mut inside: BTreeMap<usize, usize> = BTreeMap::new();
+    for e in p.edge_spaces() {
+        let Rows::Edges { into, to, reads } = &p.spaces[e].kind else { unreachable!("an edge space") };
+        if !reads.iter().any(|(r, l)| r == into && !Arc::ptr_eq(l, to)) || reads.iter().any(|(r, _)| r != into) {
+            continue;
+        }
+        let key = (*into, Arc::as_ptr(to), reads.iter().map(|(v, l)| (*v, Arc::as_ptr(l))).collect());
+        let known = first.iter().find(|(k, _)| *k == key).map(|k| k.1);
+        inside.insert(e, known.unwrap_or(e));
+        if known.is_none() {
+            first.push((key, e));
+        }
+    }
+    let unlike = |o: &Op| SplitError::mode_unsupported("exchange_every", format!("{}: with fewer exchanges every round on the mesh must read the same kind of values and add up once, so that the last ones can be used again", o.at));
+    // per set of edges: the round, how many exchanges it has had, and what the first round exchanged and added up
+    let mut state: BTreeMap<usize, (u64, usize)> = BTreeMap::new();
+    let mut read: BTreeMap<usize, Vec<(&[usize], &[Vec<u32>])>> = BTreeMap::new();
+    let mut summed: BTreeMap<usize, &[usize]> = BTreeMap::new();
+    for (k, o) in p.ops.iter().enumerate() {
+        match (&o.kind, o.inputs[0]) {
+            (Kind::Gather { .. }, Operand::Value(v)) if x.contains_key(&k) => {
+                // the sets of edges that read this value
+                let readers: BTreeSet<Option<usize>> = p.ops.iter().filter(|o| matches!((&o.kind, o.inputs[0]), (Kind::Gather { .. }, Operand::Value(w)) if w == v)).map(|o| inside.get(&p.value_space[o.out]).copied()).collect();
+                let (1, Some(Some(e))) = (readers.len(), readers.first()) else { continue };
+                let (number, at) = state.entry(*e).or_insert((1, 0));
+                let what = (&p.value_row[v][..], &x[&k].received[..]);
+                let of_first = read.entry(*e).or_default();
+                if *number == 1 {
+                    of_first.push(what);
+                } else if of_first.get(*at) != Some(&what) {
+                    return Err(unlike(o));
+                }
+                out.insert(k, Round { edges: *e, number: *number, at: *at });
+                *at += 1;
+            }
+            (Kind::Scatter { .. }, Operand::Value(v)) => {
+                let Some(&e) = inside.get(&p.value_space[v]) else { continue };
+                let (number, at) = state.entry(e).or_insert((1, 0));
+                if *at == 0 || read.get(&e).map(Vec::len) != Some(*at) || **summed.entry(e).or_insert(&p.value_row[o.out]) != p.value_row[o.out] {
+                    return Err(unlike(o));
+                }
+                out.insert(k, Round { edges: e, number: *number, at: 0 });
+                (*number, *at) = (*number + 1, 0);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 /// What [`run`] may leave out, to see what it does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -1196,19 +1362,23 @@ pub fn planned(p: &Program, d: &Division) -> SplitResult<Sent> {
     let mut sent = Sent::default();
     let global = d.global.as_ref().map(|_| d.parts.len());
     let x = exchanges(p, d)?;
+    let rounds = rounds_inside(p, d, &x)?;
     for (k, o) in p.ops.iter().enumerate() {
         if let (Some(x), Operand::Value(v)) = (x.get(&k), o.inputs[0]) {
             let width = p.value_row[v].iter().product::<usize>() as u64;
             for ((from, to), rows) in &x.messages {
                 let n = rows.len() as u64 * width;
                 if Some(*to) == global {
-                    *sent.summaries.entry(*from).or_default() += n;
-                } else {
+                    if Sending::due(rounds.get(&k), d.sending.global) {
+                        *sent.summaries.entry(*from).or_default() += n;
+                    }
+                } else if Sending::due(rounds.get(&k), d.sending.neighbors) {
                     *sent.between.entry((*from, *to)).or_default() += n;
+                    *sent.by_edges.entry(x.edges).or_default() += n;
                 }
             }
         }
-        if let (Kind::Scatter { list }, Some(share), Operand::Value(v)) = (&o.kind, &d.global, o.inputs[0]) {
+        if let (Kind::Scatter { list }, Some(share), Operand::Value(v), true) = (&o.kind, &d.global, o.inputs[0], Sending::due(rounds.get(&k), d.sending.global)) {
             let width = p.value_row[o.out].iter().product::<usize>() as u64;
             for (part, rows) in corrected(p, d, share, list, p.value_space[v], p.value_space[o.out]) {
                 *sent.corrections.entry(part).or_default() += rows.len() as u64 * width;
@@ -1228,7 +1398,27 @@ fn corrected(p: &Program, d: &Division, share: &Share, list: &[u32], edges: usiz
     d.parts.iter().enumerate().map(|(k, s)| (k, to.iter().copied().filter(|r| s.rows[vertices].binary_search(r).is_ok()).collect::<Vec<u32>>())).filter(|(_, l)| !l.is_empty()).collect()
 }
 
-type Message = Vec<f32>;
+/// Numbers on their way between two workers, in the format they are sent in.
+enum Message {
+    Single(Vec<f32>),
+    Half(Vec<u16>),
+}
+
+impl Message {
+    fn bytes(&self) -> u64 {
+        match self {
+            Message::Single(v) => core::mem::size_of_val(&v[..]) as u64,
+            Message::Half(v) => core::mem::size_of_val(&v[..]) as u64,
+        }
+    }
+
+    fn read(self) -> Vec<f32> {
+        match self {
+            Message::Single(v) => v,
+            Message::Half(v) => v.into_iter().map(crate::num::from_half).collect(),
+        }
+    }
+}
 /// The two ends of a channel, by the worker at the other end.
 type Outgoing = BTreeMap<usize, mpsc::Sender<Message>>;
 type Incoming = BTreeMap<usize, mpsc::Receiver<Message>>;
@@ -1246,6 +1436,7 @@ pub fn run(p: &Program, division: &Division, inputs: &[Block], options: Options)
         }
     }
     let x = exchanges(p, division)?;
+    let rounds = rounds_inside(p, division, &x)?;
     let workers = division.workers();
     let count = workers.len();
     let mut ends: Vec<(Outgoing, Incoming)> = (0..count).map(|_| (BTreeMap::new(), BTreeMap::new())).collect();
@@ -1261,8 +1452,8 @@ pub fn run(p: &Program, division: &Division, inputs: &[Block], options: Options)
             .into_iter()
             .enumerate()
             .map(|(w, (out, inc))| {
-                let (x, workers) = (&x, &workers);
-                scope.spawn(move || Worker { p, division, me: w, share: workers[w], x, out, inc, options, sent: Sent::default() }.run(inputs))
+                let (x, workers, rounds) = (&x, &workers, &rounds);
+                scope.spawn(move || Worker { p, division, me: w, share: workers[w], x, rounds, out, inc, options, sent: Sent::default(), last: BTreeMap::new() }.run(inputs))
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(stopped()))).collect()
@@ -1288,9 +1479,7 @@ pub fn run(p: &Program, division: &Division, inputs: &[Block], options: Options)
                         all.data[r as usize * width..(r as usize + 1) * width].copy_from_slice(&own.data[k * width..(k + 1) * width]);
                     }
                 }
-                sent.between.extend(s.between);
-                sent.summaries.extend(s.summaries);
-                sent.corrections.extend(s.corrections);
+                sent.add(s);
             }
             Err(e) if failed.as_ref().is_none_or(|f: &SplitError| *f == stopped()) => failed = Some(e),
             Err(_) => {}
@@ -1312,10 +1501,14 @@ struct Worker<'a> {
     me: usize,
     share: &'a Share,
     x: &'a BTreeMap<usize, Arc<Exchange>>,
+    rounds: &'a BTreeMap<usize, Round>,
     out: Outgoing,
     inc: Incoming,
     options: Options,
     sent: Sent,
+    /// What was received last, where a later round may use it again: by the edges, the exchange in the round (`None`: a
+    /// correction) and the sender.
+    last: BTreeMap<(usize, Option<usize>, usize), Vec<f32>>,
 }
 
 impl Worker<'_> {
@@ -1323,12 +1516,51 @@ impl Worker<'_> {
         self.me == self.division.parts.len()
     }
 
-    fn send(&self, to: usize, message: Message) -> SplitResult<()> {
+    fn send(&mut self, to: usize, numbers: Vec<f32>) -> SplitResult<()> {
+        let message = if self.division.sending.half {
+            let sent = &mut self.sent;
+            Message::Half(
+                numbers
+                    .into_iter()
+                    .map(|v| {
+                        let (bits, clipped) = crate::num::to_half(v);
+                        sent.clipped += u64::from(clipped);
+                        bits
+                    })
+                    .collect(),
+            )
+        } else {
+            Message::Single(numbers)
+        };
         self.out[&to].send(message).map_err(|_| stopped())
     }
 
-    fn receive(&self, from: usize) -> SplitResult<Message> {
-        self.inc[&from].recv().map_err(|_| stopped())
+    /// The next `count` numbers from a worker.
+    fn receive(&self, from: usize, count: usize) -> SplitResult<Vec<f32>> {
+        let message = self.inc[&from].recv().map_err(|_| stopped())?;
+        if message.bytes() != count as u64 * self.division.sending.number_bytes() {
+            return Err(stopped());
+        }
+        Ok(message.read())
+    }
+
+    /// The numbers of [`Worker::receive`], or in a round without an exchange (`due` is `false`) those that came last.
+    fn received(&mut self, round: Option<&Round>, at: Option<usize>, from: usize, count: usize, due: bool) -> SplitResult<Vec<f32>> {
+        let key = round.map(|r| (r.edges, at, from));
+        if !due {
+            return key.and_then(|k| self.last.get(&k)).filter(|v| v.len() == count).cloned().ok_or_else(stopped);
+        }
+        let numbers = self.receive(from, count)?;
+        if let Some(k) = key {
+            self.last.insert(k, numbers.clone());
+        }
+        Ok(numbers)
+    }
+
+    /// Whether the values for (or from) a worker are exchanged in this round.
+    fn due(&self, round: Option<&Round>, other: usize) -> bool {
+        let (sending, global) = (&self.division.sending, self.division.parts.len());
+        Sending::due(round, if other == global || self.is_global() { sending.global } else { sending.neighbors })
     }
 
     fn run(mut self, inputs: &[Block]) -> SplitResult<(Vec<Block>, Sent)> {
@@ -1345,14 +1577,14 @@ impl Worker<'_> {
                 (Kind::Gather { list }, Operand::PerRow(c)) => p.constants[c].rows(&own.iter().map(|&e| list[e as usize]).collect::<Vec<u32>>()),
                 (Kind::Gather { list }, Operand::Value(v)) => {
                     if let Some(x) = self.x.get(&k) {
-                        let received = self.exchange(x, values[v].as_ref().expect("computed before"))?;
+                        let received = self.exchange(x, self.rounds.get(&k), values[v].as_ref().expect("computed before"))?;
                         halo.insert(v, (x.clone(), received));
                     }
                     let mine = values[v].as_ref().expect("computed before");
                     let (x, others) = &halo[&v];
                     self.gather(own, list, &self.share.rows[p.value_space[v]], mine, &x.received[self.me], others)
                 }
-                (Kind::Scatter { list }, Operand::Value(v)) => self.scatter(o, list, v, values[v].as_ref().expect("computed before"))?,
+                (Kind::Scatter { list }, Operand::Value(v)) => self.scatter(o, self.rounds.get(&k), list, v, values[v].as_ref().expect("computed before"))?,
                 (kind, _) => {
                     let sliced: Vec<Option<Block>> = o.inputs.iter().map(|i| if let Operand::PerRow(c) = i { Some(p.constants[*c].rows(own)) } else { None }).collect();
                     let operands: Vec<&Block> = o
@@ -1379,26 +1611,28 @@ impl Worker<'_> {
     }
 
     /// Sends the rows others read and receives the rows this worker reads.
-    fn exchange(&mut self, x: &Exchange, mine: &Block) -> SplitResult<Block> {
-        let width = mine.width();
-        for ((from, to), at) in x.messages.iter().filter(|((from, _), _)| *from == self.me) {
-            let _ = from;
-            self.send(*to, mine.rows(at).data)?;
+    fn exchange(&mut self, x: &Exchange, round: Option<&Round>, mine: &Block) -> SplitResult<Block> {
+        let (width, me) = (mine.width(), self.me);
+        for ((_, to), at) in x.messages.iter().filter(|((from, _), _)| *from == me) {
+            if self.due(round, *to) {
+                self.send(*to, mine.rows(at).data)?;
+            }
         }
         let mut data = Vec::with_capacity(x.received[self.me].len() * width);
-        for ((from, _), at) in x.messages.iter().filter(|((_, to), _)| *to == self.me) {
-            let message = self.receive(*from)?;
-            if message.len() != at.len() * width {
-                return Err(stopped());
-            }
+        for ((from, _), at) in x.messages.iter().filter(|((_, to), _)| *to == me) {
+            let due = self.due(round, *from);
+            let numbers = self.received(round, round.map(|r| r.at), *from, at.len() * width, due)?;
             // counted by who receives: between small models, or a summary for the global model
-            let n = message.len() as u64;
-            if self.is_global() {
+            let n = numbers.len() as u64;
+            if !due {
+                // nothing was sent
+            } else if self.is_global() {
                 *self.sent.summaries.entry(*from).or_default() += n;
             } else {
                 *self.sent.between.entry((*from, self.me)).or_default() += n;
+                *self.sent.by_edges.entry(x.edges).or_default() += n;
             }
-            data.extend(message);
+            data.extend(numbers);
         }
         let mut dims = mine.dims.clone();
         dims[0] = x.received[self.me].len();
@@ -1426,7 +1660,7 @@ impl Worker<'_> {
 
     /// The sums at this worker's vertices: its own edges in increasing order, then the correction. The global
     /// model sends its sums to the parts that hold the vertices and keeps nothing.
-    fn scatter(&mut self, o: &Op, list: &[u32], from: usize, updates: &Block) -> SplitResult<Block> {
+    fn scatter(&mut self, o: &Op, round: Option<&Round>, list: &[u32], from: usize, updates: &Block) -> SplitResult<Block> {
         let p = self.p;
         let (edges, vertices) = (p.value_space[from], p.value_space[o.out]);
         let width = updates.width();
@@ -1447,7 +1681,12 @@ impl Worker<'_> {
             return Ok(Block { data: rounded(add(&self.share.rows[vertices])?), dims });
         };
         let targets = corrected(p, self.division, global, list, edges, vertices);
+        let due = Sending::due(round, self.division.sending.global);
         if self.is_global() {
+            dims[0] = 0;
+            if !due {
+                return Ok(Block { dims, data: Vec::new() });
+            }
             let mut all: Vec<u32> = targets.iter().flat_map(|(_, r)| r.iter().copied()).collect();
             all.sort_unstable();
             let sums = Block { dims: vec![all.len(), width], data: rounded(add(&all)?) };
@@ -1455,17 +1694,15 @@ impl Worker<'_> {
                 let at: Vec<u32> = rows.iter().map(|r| all.binary_search(r).expect("collected above") as u32).collect();
                 self.send(part, sums.rows(&at).data)?;
             }
-            dims[0] = 0;
             return Ok(Block { dims, data: Vec::new() });
         }
         let rows = &self.share.rows[vertices];
         let mut sums = add(rows)?;
         if let Some((_, to)) = targets.iter().find(|(part, _)| *part == self.me) {
-            let correction = self.receive(self.division.parts.len())?;
-            if correction.len() != to.len() * width {
-                return Err(stopped());
+            let correction = self.received(round, None, self.division.parts.len(), to.len() * width, due)?;
+            if due {
+                *self.sent.corrections.entry(self.me).or_default() += correction.len() as u64;
             }
-            *self.sent.corrections.entry(self.me).or_default() += correction.len() as u64;
             if !self.options.without_corrections {
                 for (r, c) in to.iter().zip(correction.chunks_exact(width)) {
                     let at = rows.binary_search(r).expect("the part holds the vertex");
@@ -1488,10 +1725,22 @@ mod tests {
         let mut draw = |dims: [usize; 2]| Block { dims: dims.to_vec(), data: (0..dims[0] * dims[1]).map(|_| rng.symmetric() as f32).collect() };
         let (a, w) = (draw([3, 11]), draw([11, 7]));
         let got = product(&a, &w, false);
-        let wide: Vec<f64> = w.data.iter().map(|&v| v.into()).collect();
-        let mut plain = vec![0.0f32; 21];
-        product_rows(&a.data, &wide, 11, 7, &mut plain);
-        assert_eq!((got.dims.as_slice(), &got.data), (&[3, 7][..], &plain));
+        assert_eq!(got.dims, [3, 7]);
+        // more columns than one panel holds, and every way it is compiled here
+        let (b, v) = (draw([5, 14]), draw([14, 77]));
+        let mut panels = vec![[0.0f64; LANES]; 3 * 14];
+        (0..14 * 77).for_each(|at| panels[at % 77 / LANES * 14 + at / 77][at % 77 % LANES] = v.data[at].into());
+        let mut plain = vec![0.0f32; 5 * 77];
+        product_rows(&b.data, &panels, 14, 77, &mut plain);
+        // the order of the terms: four rows of the matrix at a time
+        let in_order: Vec<f32> = (0..5 * 77)
+            .map(|at| {
+                let t = |i: usize| f64::from(b.data[at / 77 * 14 + i]) * f64::from(v.data[i * 77 + at % 77]);
+                let fours = (0..3).fold(0.0, |sum, q| sum + ((t(4 * q) + t(4 * q + 1)) + (t(4 * q + 2) + t(4 * q + 3))));
+                (fours + t(12) + t(13)) as f32
+            })
+            .collect();
+        assert_eq!((&plain, &product(&b, &v, false).data), (&in_order, &in_order));
         for r in 0..3 {
             for c in 0..7 {
                 let exact: f64 = (0..11).map(|i| f64::from(a.data[r * 11 + i]) * f64::from(w.data[i * 7 + c])).sum();
