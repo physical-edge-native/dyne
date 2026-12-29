@@ -1205,10 +1205,25 @@ pub fn write_output_files(dir: &Path, input: &Input, devices: &DeviceMapInput, p
 
 /// [`write_output_files`] into a directory that was begun before, with what was written there already.
 fn write_output_into(staged: StagedDir, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, Vec<u8>)], graph: &CouplingGraph) -> Result<(), SplitError> {
-    for (name, bytes) in part.fallback_files.iter().chain(more) {
+    write_split_into(&staged, input, devices, part, graph)?;
+    finish_output(staged, &part.plan, more)
+}
+
+/// The last files of an output directory, the plan among them, and the directory gets its name.
+fn finish_output(staged: StagedDir, plan: &PartitionPlan, more: &[(String, Vec<u8>)]) -> Result<(), SplitError> {
+    for (name, bytes) in more {
         staged.write(name, bytes)?;
     }
-    part.write_into(&staged)?;
+    staged.write("plan.json", plan.to_json().as_bytes())?;
+    staged.commit_output()
+}
+
+/// All files of a split but its plan: what a training step does not change.
+fn write_split_into(staged: &StagedDir, input: &Input, devices: &DeviceMapInput, part: &Partitioned, graph: &CouplingGraph) -> Result<(), SplitError> {
+    for (name, bytes) in &part.fallback_files {
+        staged.write(name, bytes)?;
+    }
+    part.write_parts_into(staged)?;
     staged.write("device.yaml", devices.yaml.as_bytes())?;
     staged.write_pieces("graph.dcg", |out| crate::dcg::text_in_pieces(graph, out))?;
     match input {
@@ -1261,7 +1276,7 @@ fn write_output_into(staged: StagedDir, input: &Input, devices: &DeviceMapInput,
             }
         }
     }
-    staged.commit_output()
+    Ok(())
 }
 
 /// `E_BAD_INPUT` unless a file of initial values is named by a path that stays below the problem's directory.
@@ -2159,7 +2174,7 @@ fn run_training(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitEr
     let steps = TrainSettings { steps: settings.steps.unwrap_or(1), rate: settings.rate, input_seed: settings.input_seed, target_seed: settings.target_seed, verify_single: settings.verify_single, inputs: settings.inputs.clone(), input_ranges: settings.input_ranges.clone(), weights_on_disk: settings.weights_on_disk.clone() };
     let (report, made, step_rate) = if let Input::Operators { .. } = input {
         // (the split is compared before the steps, and of it only what they need stays in memory)
-        crate::operator_train::train_as_planned(input, &devices, &split, &steps, is_the_plan)?
+        crate::operator_train::train_as_planned(input, &devices, &split, &steps, |_, made| is_the_plan(&made.plan))?
     } else {
         let report = train(&input, &devices, &split, &steps)?;
         is_the_plan(&report.partitioned.plan)?;
@@ -3750,17 +3765,32 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             run.input_ranges = ranges()?;
             run.weights_on_disk = set.contains(&"--weights-on-disk").then(|| beside(&out)).transpose()?;
             let input = settings.read_input(&path)?;
-            let report = train(&input, &devices, &settings, &run)?;
+            // (a model of operators: the split is written before the first step, and its graph is not kept during the steps)
+            let (report, plan, staged) = if let Input::Operators { .. } = input {
+                let mut staged = None;
+                let (report, plan, _) = crate::operator_train::train_as_planned(input, &devices, &settings, &run, |input, part| {
+                    let dir = StagedDir::begin(&out)?;
+                    write_split_into(&dir, input, &devices, part, graph_of(input, &settings, part)?.as_ref())?;
+                    staged = Some(dir);
+                    Ok(())
+                })?;
+                (report, plan, staged.expect("written before the first step"))
+            } else {
+                let report = train(&input, &devices, &settings, &run)?;
+                let dir = StagedDir::begin(&out)?;
+                write_split_into(&dir, &input, &devices, &report.partitioned, graph_of(&input, &settings, &report.partitioned)?.as_ref())?;
+                (report.steps(), report.partitioned.plan, dir)
+            };
             let split_only: Vec<(&str, &str)> = options.iter().copied().filter(|(k, _)| !["--steps", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"].contains(k)).collect();
             let flags: Vec<&str> = set.iter().copied().filter(|f| !["--verify-single", "--weights-on-disk"].contains(f)).collect();
             let mut more = vec![("training.json".to_string(), report.to_json(&settings)), (TASK_FILE.to_string(), crate::sn::kept::options_text(&kept_options(&split_only), &flags))];
             more.extend(crate::verify_rules::settings_file(&settings));
-            write_output_of(&out, &input, &devices, &report.partitioned, &more, graph_of(&input, &settings, &report.partitioned)?.as_ref())?;
-            report_warnings(&report.partitioned.plan);
+            finish_output(staged, &plan, &more.into_iter().map(|(name, text)| (name, text.into_bytes())).collect::<Vec<_>>())?;
+            report_warnings(&plan);
             if report.verified == Some(false) {
                 return Err(SplitError::mode_unsupported("task train", format!("the split training does not keep its guarantee ({})", report.text.trim_end().replace('\n', "; "))));
             }
-            Ok(format!("{}: {} parts, {} interfaces\nnote: no plans for the loss of a device are made here; `dyne partition --task train` makes them\n{}", out.display(), report.partitioned.plan.parts.len(), report.partitioned.plan.interfaces.len(), report.text))
+            Ok(format!("{}: {} parts, {} interfaces\nnote: no plans for the loss of a device are made here; `dyne partition --task train` makes them\n{}", out.display(), plan.parts.len(), plan.interfaces.len(), report.text))
         }
         "resource" => {
             allowed(&["-o"])?;

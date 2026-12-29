@@ -163,3 +163,32 @@ fn a_directory_for_training_is_checked_against_its_model() {
     assert_eq!(verify().unwrap_err().code, ErrorCode::PlanInvalid);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `dyne train` writes the split before the first step. A step that fails leaves nothing behind, and an output that was
+/// there as it was.
+#[test]
+fn a_training_that_fails_after_the_split_leaves_no_output() {
+    let dir = scratch("fails");
+    let model = dir.join("m.onnx");
+    write_model(&model);
+    let out = dir.join("out");
+    let train = |more: &[&str]| dyne(&[&["train", text(&model), "--devices", "2", "--grain", "axis:2", "-o", text(&out)], more].concat());
+    let names = |of: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(of).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    let missing = dir.join("no-such-folder");
+    assert!(train(&["--inputs", text(&missing)]).is_err());
+    assert_eq!(names(&dir), ["m.onnx"]);
+    train(&[]).unwrap();
+    let (files, before) = (names(&out), std::fs::read(out.join("plan.json")).unwrap());
+    for name in ["graph.dcg", "plan.json", "resource.yaml", "device.yaml", "training.json", "task.json", "model.units", "model.shapes"] {
+        assert!(files.iter().any(|f| f == name), "{name} is missing among {files:?}");
+    }
+    assert!(train(&["--steps", "2", "--inputs", text(&missing)]).is_err());
+    assert_eq!((names(&dir), names(&out)), (vec!["m.onnx".to_string(), "out".to_string()], files));
+    assert_eq!(std::fs::read(out.join("plan.json")).unwrap(), before);
+    dyne(&["verify", text(&out)]).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
