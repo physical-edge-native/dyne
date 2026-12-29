@@ -918,10 +918,11 @@ fn the_statistics_say_who_was_late_and_what_was_exchanged() {
         // without a fault nobody is late; with messages lost the receivers are, and `interfaces` counts those
         let (said, t) = run("events: []");
         assert!(list(&t, "late_steps").iter().all(|l| l.ends_with("\"not_computed\":0,\"on_older_values\":0")) && !said.contains("older value"), "{said}");
-        let (_, t) = run("drop_rate: 0.1\nseed: 3");
+        assert!(!said.contains("were lost"));
+        let (said, t) = run("drop_rate: 0.1\nseed: 3");
         let older: u64 = list(&t, "late_steps").iter().map(|l| number(&format!("{l},"), "on_older_values")).sum();
         let missed: u64 = list(&t, "interfaces").iter().map(|l| number(&format!("{l},"), "missed")).sum();
-        assert!(older > 0 && older <= missed, "{older} {missed}");
+        assert!(older > 0 && older <= missed && said.contains(&format!("\n{missed} messages were lost and not sent again")), "{older} {missed} {said}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

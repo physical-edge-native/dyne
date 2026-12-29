@@ -1175,6 +1175,11 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     for w in &behind {
         text += &std::format!("{w}\n");
     }
+    // (in the exact mode a lost message is sent again and changes nothing)
+    let missed: u64 = stats.interfaces.iter().map(|i| i.2).sum();
+    if missed > 0 {
+        text += &std::format!("{missed} messages were lost and not sent again: their receivers went on with older values, so the result can differ from that of a run without losses\n");
+    }
     for l in stats.late_steps.iter().filter(|l| l.not_computed + l.on_older_values > 0) {
         text += &std::format!("part {} on {}, plan from step {}: {} steps not computed, {} steps on an older value\n", l.part, l.device, l.plan_from_step, l.not_computed, l.on_older_values);
     }
