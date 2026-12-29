@@ -927,6 +927,87 @@ fn the_statistics_say_who_was_late_and_what_was_exchanged() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A realtime run without events is the run without self-healing, bit for bit: a message arrives after its sender's
+/// computation and its path's latency in both, for every equation and number format, and the record replays. Transport by a
+/// flow that changes has no realtime run, and both say so.
+#[test]
+fn a_realtime_run_without_events_has_the_plain_runs_messages() {
+    let dir = scratch("same-lateness");
+    let (out, stats, quiet, record) = (dir.join("out"), dir.join("stats.json"), dir.join("quiet.yaml"), dir.join("record"));
+    std::fs::write(&quiet, "events: []\n").unwrap();
+    let file = |kind: &str, more: &str| format!("[problem]\nkind = \"{kind}\"\ngrid = [9, 6]\nspacing = 0.1\ndt = 0.02\nsteps = 30\n{more}\n[boundary]\nkind = \"periodic\"\n");
+    let (flow, turning) = (file("advection_upwind", "[flow]\nvelocity = [1, -0.5]"), file("advection_upwind", "[flow]\nvelocity_schedule = [[0, 1, 0.5], [12, -1, 0.5]]"));
+    let split = |text: &str, format: &str, latency: &str, flops: &str| {
+        std::fs::write(dir.join("p.toml"), text).unwrap();
+        let ids = ["a", "b", "c"];
+        std::fs::write(dir.join("device.yaml"), format!("networks:\n  - {{id: lan, kind: wired, latency_s: {latency}, devices: [a, b, c]}}\ndevices:\n{}", ids.map(|d| format!("  - {{id: {d}, class: cpu, numeric: {format}, flops: {flops}}}\n")).concat())).unwrap();
+        ok(&["partition", s(&dir.join("p.toml")), "--devices", s(&dir.join("device.yaml")), "--mode", "realtime", "--set", "latency_factor=1", "--allow-unverified", "-o", s(&out)]);
+    };
+    let digest = |said: &str| said.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+    for text in [flow.clone(), file("heat", "[coefficients]\nalpha = 0.05"), file("vibration", "[coefficients]\nk = 100\nm = 1")] {
+        for format in ["f64", "f32"] {
+            let mut finals = Vec::new();
+            // in time; in time by the latency, but a step late with the computation; late by the latency
+            for (latency, flops, late) in [("0.001", "1000000000", false), ("0.018", "20000", true), ("0.03", "1000000000", true)] {
+                split(&text, format, latency, flops);
+                let plain = ok(&["run", s(&out)]);
+                let healing = ok(&["run", s(&out), "--runtime", s(&quiet), "--stats", s(&stats), "--record", s(&record)]);
+                assert_eq!(digest(&plain), digest(&healing), "{format} {latency}: {text}\n{plain}{healing}");
+                assert_eq!(plain.contains(" 0 late, "), !late, "{plain}");
+                assert_eq!(read(&stats).contains("\"on_older_values\":30}"), late, "{}", read(&stats));
+                ok(&["replay", s(&record.join("record.txt"))]);
+                finals.push(digest(&plain));
+            }
+            assert_ne!(finals[0], finals[2]);
+        }
+    }
+    split(&turning, "f64", "0.001", "1000000000");
+    for more in [&[][..], &["--runtime", s(&quiet)]] {
+        let e = fails(&[&["run", s(&out)], more].concat(), "E_MODE_UNSUPPORTED");
+        assert!(e.contains("a flow that changes during the run has no realtime run yet"), "{e}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A device that is back before its loss was noticed has nothing to go on with, and so sends nothing: its neighbours are on
+/// older values as long as it does not compute, as if it were still away. And two plans that begin at the same step are
+/// told apart by their number.
+#[test]
+fn a_device_that_is_back_with_nothing_sends_nothing() {
+    let dir = scratch("nothing-to-send");
+    let (out, stats, file) = (dir.join("out"), dir.join("stats.json"), dir.join("runtime.yaml"));
+    std::fs::write(dir.join("heat.toml"), HEAT.replace("[18, 12]", "[12, 8]").replace("steps = 40", "steps = 60")).unwrap();
+    std::fs::write(dir.join("device.yaml"), "networks:\n  - {id: lan, kind: wired, latency_s: 0.0001, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    let split = |more: &[&str]| ok(&[&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("device.yaml")), "-o", s(&out)], more].concat());
+    let run = |events: &str| {
+        std::fs::write(&file, format!("step_s: 0.05\nheartbeat_interval_s: 0.1\nheartbeat_timeout_s: 0.35\nevents:\n{events}\n")).unwrap();
+        ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats)]);
+        read(&stats)
+    };
+    let list = |t: &str, key: &str| -> Vec<String> { t.split(&format!("\"{key}\":[")).nth(1).unwrap().split(']').next().unwrap().split("},{").map(|x| x.trim_matches(['{', '}']).to_string()).collect() };
+    let number = |x: &str, key: &str| x.split(&format!("\"{key}\":")).nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap();
+    split(&["--mode", "realtime", "--set", "latency_factor=1", "--recovery", "reconstruct"]);
+    let of_first = |t: &str| {
+        let late: Vec<(u64, u64)> = list(t, "late_steps").iter().filter(|l| number(l, "plan") == 0).map(|l| (number(l, "not_computed"), number(l, "on_older_values"))).collect();
+        let sent: Vec<u64> = list(t, "exchanged").iter().filter(|e| number(e, "plan") == 0).map(|e| number(e, "exchanges")).collect();
+        (late, sent)
+    };
+    // b stops after 21 steps and is back two steps later, still unnoticed
+    let (late, sent) = of_first(&run("  - {step: 20, stop_device: b}\n  - {step: 22, start_device: b}"));
+    let away = late[1].0;
+    assert!(away > 2 && late == [(0, away), (away, 0)], "{late:?}");
+    assert_eq!(sent, [21 + away, 21], "{late:?}");
+    // the same without the return, for as long as the plan lasts
+    let (late, sent) = of_first(&run("  - {step: 20, stop_device: b}"));
+    assert!(late == [(0, late[1].0), (late[1].0, 0)] && sent[1] == 21, "{late:?} {sent:?}");
+    // back to the start before anything was saved: the second plan begins at step 0, too
+    split(&["--recovery", "rollback", "--checkpoint-interval", "50"]);
+    let t = run("  - {step: 10, stop_device: b}");
+    let plans: std::collections::BTreeSet<(u64, u64)> = list(&t, "exchanged").iter().chain(&list(&t, "late_steps")).filter(|x| !x.is_empty()).map(|e| (number(e, "plan"), number(e, "plan_from_step"))).collect();
+    assert!(plans.contains(&(0, 0)) && t.contains("\"plan\":\"replans/0001-step-0.json\""), "{plans:?} {t}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The same for a device that has no part, only copies of the others' saves: nobody misses it, but its copies are gone. A
 /// run that would need one of them is not told that it has it.
 #[test]

@@ -307,6 +307,8 @@ fn problem_goes_on(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile
     let what = std::format!("the self-healing run of \"{}\"", file.kind);
     if file.kind != "advection_upwind" {
         crate::heal_run::builtin_goes_on(file)?;
+    } else if plan.mode == "realtime" {
+        crate::realtime_run::transport_solver(file)?;
     }
     crate::formats::one_float(plan, &what).map(|_| ())
 }
@@ -825,8 +827,8 @@ fn number_json(x: f64) -> String {
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
 /// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
 /// per network and in total, in the plan's four classes: [`RunStats::traffic`]), `without_effect` (events the run ended before), `strangers` (heartbeats of devices the device map does not list,
-/// by their name), `status[] = {code, step, at_s, message}`, `late_steps[] = {plan_from_step, part, device, not_computed,
-/// on_older_values}` ([`crate::heal::LateSteps`]), `exchanged[] = {plan_from_step, interface, from, to, exchanges, bytes}`
+/// by their name), `status[] = {code, step, at_s, message}`, `late_steps[] = {plan, plan_from_step, part, device, not_computed,
+/// on_older_values}` ([`crate::heal::LateSteps`]), `exchanged[] = {plan, plan_from_step, interface, from, to, exchanges, bytes}`
 /// ([`crate::heal::Exchanged`]), `single_device_format` (the number format of the one device the run is compared with; null
 /// for a model with a format of its own).
 pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(usize, String)]) -> String {
@@ -874,9 +876,9 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out += &std::format!("\"without_effect\":{},", list(stats.without_effect.iter().map(|e| s(e)).collect()));
     let status = stats.warnings.iter().map(|w| std::format!("{{\"code\":{},\"step\":{},\"at_s\":{},\"message\":{}}}", s(&w.code), w.step, secs(w.at_ns), s(&w.message)));
     out += &std::format!("\"status\":{},", list(status.collect()));
-    let late = stats.late_steps.iter().map(|l| std::format!("{{\"plan_from_step\":{},\"part\":{},\"device\":{},\"not_computed\":{},\"on_older_values\":{}}}", l.plan_from_step, l.part, s(&l.device), l.not_computed, l.on_older_values));
+    let late = stats.late_steps.iter().map(|l| std::format!("{{\"plan\":{},\"plan_from_step\":{},\"part\":{},\"device\":{},\"not_computed\":{},\"on_older_values\":{}}}", l.plan, l.plan_from_step, l.part, s(&l.device), l.not_computed, l.on_older_values));
     out += &std::format!("\"late_steps\":{},", list(late.collect()));
-    let exchanged = stats.exchanged.iter().map(|e| std::format!("{{\"plan_from_step\":{},\"interface\":{},\"from\":{},\"to\":{},\"exchanges\":{},\"bytes\":{}}}", e.plan_from_step, e.interface, e.from, e.to, e.exchanges, e.bytes));
+    let exchanged = stats.exchanged.iter().map(|e| std::format!("{{\"plan\":{},\"plan_from_step\":{},\"interface\":{},\"from\":{},\"to\":{},\"exchanges\":{},\"bytes\":{}}}", e.plan, e.plan_from_step, e.interface, e.from, e.to, e.exchanges, e.bytes));
     out += &std::format!("\"exchanged\":{},", list(exchanged.collect()));
     out += &std::format!("\"single_device_format\":{}}}\n", stats.single_device_format.as_deref().map_or("null".to_string(), s));
     out
@@ -892,7 +894,7 @@ const PROBLEM_F32: &str = "problem f32";
 /// `arithmetic` is the format of the devices.
 fn problem_stepper(file: &crate::problem_file::ProblemFile, arithmetic: Arithmetic) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
     if file.kind == "advection_upwind" {
-        return Ok(std::boxed::Box::new(crate::heal_run::AdvectionStepper { arithmetic, ..crate::heal_run::AdvectionStepper::from_problem(file)? }));
+        return Ok(std::boxed::Box::new(crate::heal_run::AdvectionStepper::from_problem(file)?.in_arithmetic(arithmetic)));
     }
     Ok(std::boxed::Box::new(BuiltinStepper { arithmetic, ..BuiltinStepper::from_problem(file)? }))
 }
