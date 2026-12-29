@@ -124,25 +124,93 @@ fn difference(reference: &Advance, step: &Advance) -> Difference {
 }
 
 /// The files of a training that keeps its parameters on disk ([`TrainSettings::weights_on_disk`]): one per step and run
-/// whose result another step or a comparison reads.
+/// whose result another step or a comparison reads. Their names are `BASE.weights-PROCESS-NUMBER.tmp`, and a name that is
+/// taken is passed over: a file that is there is never written.
 struct Files<'a> {
     base: Option<&'a std::path::Path>,
     format: Format,
+    /// the numbers of one file
     numbers: usize,
-    made: usize,
+    /// how many files there may be at one time
+    room: usize,
+    /// the number in the last name, the files made, and the most of them there were at one time
+    name: usize,
+    made: std::vec::Vec<std::path::PathBuf>,
+    most: usize,
 }
 
 impl Files<'_> {
-    fn new<'a>(graph: &OpGraph, optimizer: Optimizer, run: &'a TrainSettings) -> Files<'a> {
-        Files { base: run.weights_on_disk.as_deref(), format: graph.format, numbers: Storage::numbers(graph, optimizer), made: 0 }
+    fn new<'a>(graph: &OpGraph, optimizer: Optimizer, guarantee: TrainGuarantee, run: &'a TrainSettings) -> Files<'a> {
+        Files { base: run.weights_on_disk.as_deref(), format: graph.format, numbers: Storage::numbers(graph, optimizer), room: files_at_once(run.steps, guarantee, run.verify_single), name: 0, made: Vec::new(), most: 0 }
     }
 
+    /// A new file of `numbers` numbers.
+    fn create(&mut self, base: &std::path::Path, numbers: usize) -> SplitResult<NumbersFile> {
+        loop {
+            self.name += 1;
+            let mut path = std::ffi::OsString::from(base);
+            path.push(format!(".weights-{}-{}.tmp", std::process::id(), self.name));
+            let path = std::path::PathBuf::from(path);
+            // (what is there now is another run's, or was left by one; so is what appears between the two lines)
+            if path.exists() {
+                continue;
+            }
+            match NumbersFile::create(&path, self.format, numbers) {
+                Err(_) if path.exists() => continue,
+                Ok(file) => {
+                    self.made.push(path);
+                    self.most = self.most.max(self.made.iter().filter(|p| p.exists()).count());
+                    return Ok(file);
+                }
+                e => return e,
+            }
+        }
+    }
+
+    /// The file of the next run.
     fn next(&mut self) -> SplitResult<Option<NumbersFile>> {
-        let Some(base) = self.base else { return Ok(None) };
-        self.made += 1;
-        let mut path = std::ffi::OsString::from(base);
-        path.push(format!(".weights-{}-{}.tmp", std::process::id(), self.made));
-        NumbersFile::create(std::path::Path::new(&path), self.format, self.numbers).map(Some)
+        self.base.map(|base| self.create(base, self.numbers)).transpose()
+    }
+
+    /// Whether there is room for all files that exist at one time; the error names what interrupted runs may have left.
+    fn check_room(&mut self) -> SplitResult<()> {
+        let Some(base) = self.base else { return Ok(()) };
+        match self.create(base, self.numbers * self.room) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let what = if self.room > 1 { format!(" ({} files at one time)", self.room) } else { String::new() };
+                Err(SplitError { message: format!("{}{what}{}", e.message, self.left().iter().map(|n| format!("; {n}")).collect::<String>()), ..e })
+            }
+        }
+    }
+
+    /// The files of this name that are there and are not this run's, as notes for the user.
+    fn left(&self) -> Vec<String> {
+        let Some((parent, name)) = self.base.and_then(|b| Some((b.parent()?, b.file_name()?.to_str()?))) else { return Vec::new() };
+        let mut found: Vec<(std::path::PathBuf, u64)> = std::fs::read_dir(parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|f| f.file_name().to_str().and_then(|n| n.strip_prefix(name)).is_some_and(|n| n.starts_with(".weights-") && n.ends_with(".tmp")))
+            .map(|f| (f.path(), f.metadata().map_or(0, |m| m.len())))
+            .filter(|f| !self.made.contains(&f.0))
+            .collect();
+        found.sort();
+        found.iter().map(|(path, bytes)| format!("{} ({bytes} bytes) is from a run that was interrupted, or from one that is running now; if none is, delete it", path.display())).collect()
+    }
+}
+
+/// How many files of parameters a training has at one time: a step reads the last one and writes the next; a run to compare
+/// with has its own if another step follows, and under `deterministic`, where it goes its own way, reads its last one too.
+fn files_at_once(steps: u64, guarantee: TrainGuarantee, verify_single: bool) -> usize {
+    let deterministic = guarantee == TrainGuarantee::Deterministic;
+    match (steps, deterministic, verify_single) {
+        (0 | 1, _, _) => 1,
+        (2, false, _) => 2,
+        (2, true, _) => 3,
+        (_, false, false) => 2,
+        (_, false, true) => 3,
+        (_, true, _) => 4,
     }
 }
 
@@ -286,7 +354,7 @@ fn checked(graph: &OpGraph, settings: &PartitionSettings, run: &TrainSettings) -
         .map(|x| x.1)
         .ok_or_else(|| SplitError::bad_input("--optimizer", format!("sgd, momentum or adam, not {:?}", settings.optimizer)))?;
     // room on the disk is looked for now, too: splitting a large model takes minutes
-    drop(Files::new(graph, optimizer, run).next()?);
+    Files::new(graph, optimizer, guarantee, run).check_room()?;
     Ok((guarantee, optimizer))
 }
 
@@ -326,7 +394,8 @@ fn take_steps(
     let mut single_run: Option<(OpGraph, Kept, Option<NumbersFile>)> = None;
     let mut again_run: Option<(OpGraph, Kept, Option<NumbersFile>)> = None;
     // with the parameters on disk: the file of `model` (none before the first step: they are the model's own)
-    let mut files = Files::new(graph, optimizer, run);
+    let mut files = Files::new(graph, optimizer, guarantee, run);
+    files.left().iter().for_each(|note| text += &format!("note: {note}\n"));
     let mut model_file: Option<NumbersFile> = None;
     let on_disk = run.weights_on_disk.is_some();
     let mut losses = Vec::new();
@@ -400,7 +469,7 @@ fn take_steps(
     let parameters_sha256 = digest(&model)?;
     if model_file.take().is_some() {
         let bytes = files.numbers as u64 * graph.format.bytes();
-        text += &format!("the parameters were kept on disk while the steps ran: {bytes} bytes a file, {} file(s) made in turn and removed; one process stood for all devices, and their memory in the plan is that of devices that hold their parameters\n", files.made);
+        text += &format!("the parameters were kept on disk while the steps ran: {bytes} bytes a file, {} made, at most {} at one time, all removed; one process stood for all devices, and their memory in the plan is that of devices that hold their parameters\n", files.made.len(), files.most);
     }
     for (k, loss) in losses.iter().enumerate() {
         text += &format!("step {}: loss before the step {loss:e}\n", k + 1);

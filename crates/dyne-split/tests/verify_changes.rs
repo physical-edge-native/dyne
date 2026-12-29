@@ -187,6 +187,13 @@ fn a_problem_in_realtime_mode() {
     check("realtime", "p.toml", &problem("heat", "alpha = 0.2"), &["--mode", "realtime", "--set", "latency_factor=5"]);
 }
 
+/// The exchange prepared for a flow that turns round is part of the plan.
+#[test]
+fn a_problem_whose_flow_turns_round() {
+    let flow = "[problem]\nkind = \"advection_upwind\"\ngrid = [12, 4]\nspacing = 1\ndt = 0.05\nsteps = 40\n\n[flow]\nvelocity_schedule = [[0, 5, 2], [20, -5, 2]]\n";
+    check("flow", "p.toml", flow.as_bytes(), &["--fallback-plans", "never"]);
+}
+
 #[test]
 fn a_problem_solved_by_iteration() {
     check("poisson", "p.toml", &problem("poisson", ""), &[]);
@@ -218,6 +225,42 @@ fn a_problem_in_fixed_point() {
     let guide = |text: &str, name: &str| text.split(&format!("\"{name}\":\"")).nth(1).unwrap().split('"').next().unwrap().to_string();
     std::fs::write(&file, now.replace(&guide(&now, "bound"), &guide(&now, "bound_guide"))).unwrap();
     assert!(verify(&out).unwrap_err().to_json().contains("guarantees.fixed_point"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What the plan says of the loss of a device in its decisions is compared with its list of fallback plans.
+#[test]
+fn what_a_plan_says_of_the_loss_of_a_device_is_compared() {
+    let dir = scratch("loss");
+    let input = dir.join("p.toml");
+    std::fs::write(&input, problem("heat", "alpha = 0.2")).unwrap();
+    // (devices and options, whether a device has no plan, how many plans were made and for how many devices)
+    for (k, (more, single, made, devices)) in [(&["--devices", "1"][..], true, 0, 1), (&["--devices", "3"], false, 3, 3), (&["--devices", "3", "--fallback-plans", "never"], false, 0, 3)].into_iter().enumerate() {
+        let out = dir.join(format!("out{k}"));
+        dyne(&[&["partition", input.to_str().unwrap(), "-o", out.to_str().unwrap()][..], more].concat());
+        let file = out.join("plan.json");
+        let good = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(good.contains("\"W_NO_FALLBACK\""), single, "{good}");
+        verify(&out).unwrap_or_else(|e| panic!("{}", e.to_json()));
+        let counted = format!("{{\"name\":\"fallback_plans\",\"value\":\"{made}\"}},{{\"name\":\"devices\",\"value\":\"{devices}\"}}");
+        assert!(good.contains(&counted), "{good}");
+        let mut changes = vec![
+            good.replace(&counted, &counted.replacen(&format!("\"{made}\""), "\"2\"", 1)),
+            good.replace(&counted, &counted.replace(&format!("\"devices\",\"value\":\"{devices}\""), "\"devices\",\"value\":\"7\"")),
+        ];
+        if single {
+            changes.push(good.replace("\"W_NO_FALLBACK\"", "\"REQ-HEAL-2\""));
+            changes.push(good.replace("{\"name\":\"count\",\"value\":\"1\"}", "{\"name\":\"count\",\"value\":\"2\"}"));
+        } else {
+            changes.push(good.replacen("\"rule\":\"REQ-HEAL-1\"", "\"rule\":\"W_NO_FALLBACK\"", 1));
+        }
+        for bad in changes {
+            assert_ne!(bad, good);
+            std::fs::write(&file, bad).unwrap();
+            let e = verify(&out).expect_err("a changed statement").to_json();
+            assert!(e.contains("REQ-HEAL-1") && e.contains("\"decisions\""), "{e}");
+        }
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

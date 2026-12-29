@@ -250,7 +250,8 @@ impl<'a> Rewriter<'a> {
     fn attention(&self, out: usize) -> SplitResult<Option<Attention>> {
         let Op::MatMul { a, .. } = &self.g.nodes[out].op else { return Ok(None) };
         let Kind::Node(softmax) = self.g.values[*a].kind else { return Ok(None) };
-        let Op::Softmax { x, .. } = &self.g.nodes[softmax].op else { return Ok(None) };
+        // (a tensor put together here has no number among the original's nodes)
+        let Some(Op::Softmax { x, .. }) = self.g.nodes.get(softmax).map(|n| &n.op) else { return Ok(None) };
         let (mut at, mut chain) = (*x, Vec::new());
         let score = loop {
             let Kind::Node(k) = self.g.values[at].kind else { return Ok(None) };
@@ -273,6 +274,23 @@ impl<'a> Rewriter<'a> {
         let places = |v: ValueId| (0..self.g.values[v].len()).map(|e| self.label(v, e) & !MIXED).filter(|&l| l != FREE).collect::<BTreeSet<u32>>();
         let (rows, cols) = (places(*a), places(*b));
         Ok((cols.len() > 1 || (cols.len() == 1 && rows.len() > 1)).then_some(Attention { score, chain, softmax, out }))
+    }
+
+    /// Gives a weight matrix that reads tokens put together from several tensors (a stored class token beside the patches,
+    /// say) one tensor to read, each number where its token is: what is computed from a token is then found alike for all.
+    fn join_tokens(&mut self, k: usize) {
+        let Op::MatMul { a, b, .. } = self.g.nodes[k].op else { return };
+        let Kind::View(of) = &self.g.values[a].kind else { return };
+        if self.g.is_variable(b) || of.roots().collect::<BTreeSet<ValueId>>().len() < 2 {
+            return;
+        }
+        let (n, dims, name) = (self.g.values[a].len(), self.g.values[a].dims.clone(), format!("{}/tokens", self.g.nodes[k].name));
+        let labels = (0..n).map(|e| self.label(a, e)).collect();
+        let out = self.add_value(name.clone(), dims, Kind::Node(usize::MAX));
+        self.labels[out] = labels;
+        self.nodes.push(OpNode { name, onnx_op: self.g.nodes[k].onnx_op.clone(), op: Op::Reduce { x: a, base: (0..n as u32).collect(), offs: vec![0], mean: false }, out });
+        let Op::MatMul { a, .. } = &mut self.g.nodes[k].op else { unreachable!() };
+        *a = out;
     }
 
     fn add_value(&mut self, name: String, dims: Vec<usize>, kind: Kind) -> ValueId {
@@ -844,11 +862,12 @@ pub fn rewrite(g: &OpGraph, place_of_input: &[Option<usize>], places: &Places, g
             s.fold(k)?;
             continue;
         }
+        s.join_tokens(k);
         match s.attention(k)? {
             Some(t) => s.convert(&t)?,
             None => {
                 s.labels[node.out] = s.places_of(k);
-                s.nodes.push(node.clone());
+                s.nodes.push(s.g.nodes[k].clone());
             }
         }
     }

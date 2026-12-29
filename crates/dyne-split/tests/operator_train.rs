@@ -247,12 +247,25 @@ fn parameters_on_disk_change_nothing_but_where_they_are() {
         let lines = |t: &str| t.lines().filter(|l| !l.starts_with("the parameters were kept on disk")).map(str::to_string).collect::<Vec<_>>();
         assert_eq!(lines(&memory.text), lines(&disk.text), "{what}");
         assert!(lines(&disk.text).len() + 1 == disk.text.lines().count() && !memory.text.contains("on disk"), "{}", disk.text);
+        // as many files at one time as room was looked for at the start
+        let deterministic = guarantee == "deterministic";
+        let room = match steps { 1 => 1, 2 if deterministic => 3, 2 => 2, _ if deterministic => 4, _ => 3 };
+        assert!(disk.text.contains(&format!("at most {room} at one time")), "{what}: {}", disk.text);
         cases += 1;
     }
     assert_eq!(cases, 7);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name()).collect();
     assert_eq!(left, ["m.onnx"]);
+    // files that an interrupted run left, with this process's number too, stop nothing: they are named and stay as they are
+    let old = [format!(".out.weights-{}-1.tmp", std::process::id()), ".out.weights-1-7.tmp".to_string()].map(|n| dir.join(n));
+    old.iter().for_each(|p| std::fs::write(p, b"left").unwrap());
+    std::fs::write(dir.join(".outer.weights-1-7.tmp"), b"another output's").unwrap();
+    let again = TrainSettings { steps: 2, weights_on_disk: Some(dir.join(".out")), ..TrainSettings::default() };
+    let text = train(&source, &DeviceMapInput::from_nodes(1).unwrap(), &settings("sgd", "bit_exact"), &again).unwrap().text;
+    assert_eq!(text.matches("(4 bytes) is from a run that was interrupted").count(), 2, "{text}");
+    assert!(old.iter().all(|p| text.contains(p.to_str().unwrap()) && std::fs::read(p).unwrap() == b"left"), "{text}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
     // no room for the file: an error, and nothing left
     let nowhere = TrainSettings { weights_on_disk: Some(dir.join("no-such-directory/.out")), ..TrainSettings::default() };
     assert!(train(&source, &DeviceMapInput::from_nodes(1).unwrap(), &settings("sgd", "bit_exact"), &nowhere).is_err());
