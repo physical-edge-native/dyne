@@ -433,14 +433,20 @@ impl Stability {
 }
 
 /// The plan's guarantees.
+/// What a plan with a global component says of its tolerance to the plain single-device solution. Two runs that both
+/// end at a relative residual of at most `r`, for the same right-hand side, have residuals that differ by at most
+/// `2r`; how far the solutions then differ depends on the problem.
+const TOLERANCE_IS_A_CRITERION: &str = "tolerance_to_plain_single_device is a criterion, not a bound: the solver bounds each run's residual, not the difference of the two solutions; `dyne run` with --verify-single measures that difference and compares it with this tolerance";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guarantees {
     /// `bit_exact` in exact mode; `tolerance` in realtime mode, with the relative L2 error allowed against one
     /// device in `equivalence_tolerance` and no reference (REQ-EX-2).
     pub equivalence: String,
     /// With a global component: what the split run equals bit for bit (`two_level_single_device`: the same
-    /// iteration with the same parts, summaries and coarse solve, run on one device), and the tolerance within
-    /// which it reaches the solution of the plain single-device iteration. With a part whose solver was replaced by
+    /// iteration with the same parts, summaries and coarse solve, run on one device), and the tolerance by which
+    /// its difference from the solution of the plain single-device iteration is judged: a criterion, not a bound,
+    /// because the solver bounds the residual of each run and not the difference of two solutions. With a part whose solver was replaced by
     /// a network: [`SAME_SOLVERS`], and no tolerance to the solver it had. `None` otherwise.
     pub equivalence_reference: Option<String>,
     pub equivalence_tolerance: Option<Ratio>,
@@ -1245,6 +1251,9 @@ pub fn build_plan_with_means(
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
     if let (true, Some(format)) = (options.values_in_device_format, options.model_dtype) {
         analysis.notes.push(format!("every device computes in {}, as the setting compute_format asks, whatever its own format", format.name()));
+    }
+    if !realtime && global.is_some() {
+        analysis.notes.push(TOLERANCE_IS_A_CRITERION.to_string());
     }
     // what the bytes of values in f32 are
     let module = |p: usize| supply.modules.get(m.parts[p].device).is_some_and(Option::is_some);
