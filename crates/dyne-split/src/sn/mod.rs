@@ -35,6 +35,7 @@
 use std::prelude::v1::*;
 use std::{format, vec};
 
+pub mod attention;
 pub mod check;
 pub mod command;
 pub mod data;
@@ -51,6 +52,7 @@ pub mod replace;
 pub mod rows;
 pub mod run;
 pub mod stability;
+pub mod tokens;
 pub mod train;
 
 pub use check::Structure;
@@ -164,6 +166,12 @@ pub struct Elements {
 }
 
 impl Elements {
+    /// The same count of numbers at every one of `n` places, place by place; `None` if they do not divide evenly.
+    pub fn even(n: usize, inputs: usize, outputs: usize) -> Option<Elements> {
+        let of = |numbers: usize| (n > 0 && numbers % n == 0).then(|| (0..numbers).map(|e| Some(e / (numbers / n))).collect());
+        Some(Elements { inputs: of(inputs)?, outputs: of(outputs)? })
+    }
+
     /// The places of an image stored as `channels × height × width` (rows of pixels, colour by colour), cut into
     /// square patches of `patch` pixels: the patch of a pixel, patches numbered row by row. `E_BAD_INPUT` if the
     /// patches do not tile the image.
@@ -1468,6 +1476,7 @@ impl Converted {
             seed: e.seed,
             batch: e.batch,
             steps: e.steps,
+            groups: Vec::new(),
         });
         // the structure, the conditions and the kind
         let pairs: Vec<(usize, usize)> = self.plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
