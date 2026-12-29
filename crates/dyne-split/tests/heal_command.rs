@@ -803,6 +803,33 @@ fn a_device_that_is_back_before_its_loss_was_noticed() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The same for a device that has no part, only copies of the others' saves: nobody misses it, but its copies are gone. A
+/// run that would need one of them is not told that it has it.
+#[test]
+fn copies_of_a_save_are_gone_with_a_device_that_is_back_at_once() {
+    let dir = scratch("copies");
+    let map: String = [("a", 1000), ("b", 1_000_000_000), ("c", 1_000_000_000), ("d", 1000)].iter().map(|(d, f)| format!("  - {{id: {d}, class: cpu, flops: {f}}}\n")).collect();
+    std::fs::write(dir.join("device.yaml"), format!("networks:\n  - {{id: cable, kind: wired, devices: [a, b, c, d]}}\ndevices:\n{map}")).unwrap();
+    std::fs::write(dir.join("heat.toml"), HEAT).unwrap();
+    let (out, stats) = (dir.join("out"), dir.join("stats.json"));
+    ok(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("device.yaml")), "--set", "parts=auto", "--recovery", "rollback", "--replicas", "2", "--allow-no-fallback", "--checkpoint-interval", "5", "-o", s(&out)]);
+    let plan = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap();
+    assert_eq!(plan.parts.iter().map(|p| (p.device.as_str(), p.checkpoint_on.join(" "))).collect::<Vec<_>>(), [("b", "a c".to_string())]);
+    // the part's device and one copy are lost; the other copy is on a
+    let both = "  - {step: 14, stop_device: b}\n  - {step: 14, stop_device: c}\n";
+    let file = dir.join("runtime.yaml");
+    let run = ["run", s(&out), "--runtime", s(&file), "--verify-single", "--stats", s(&stats)];
+    std::fs::write(&file, format!("events:\n{both}")).unwrap();
+    assert!(ok(&run).contains("bit for bit: yes") && read(&stats).contains("\"to_step\":10}"));
+    let blink = |stop: u64| format!("events:\n  - {{step: {stop}, stop_device: a}}\n  - {{step: {}, start_device: a}}\n{both}", stop + 1);
+    std::fs::write(&file, blink(12)).unwrap();
+    assert!(fails(&run, "E_NO_FALLBACK").contains("the save of step 10"));
+    // away before the save was made, it has the copy
+    std::fs::write(&file, blink(7)).unwrap();
+    assert!(ok(&run).contains("bit for bit: yes") && read(&stats).contains("\"to_step\":10}"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The transport and the solve by iteration on devices that compute in 32 bits: under self-healing, with every message
 /// in time, they have the bits of the run without it, whose reference is one such device; and a solve that cannot
 /// succeed is refused, or says why, in this format as well.
