@@ -480,8 +480,8 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
         assert_eq!(plan.matches(&format!("\"target\":{target}")).count(), 1, "{target}");
     }
     assert!(plan.contains("\"fixed_point\":{\"format\":\"q15.16\",\"steps\":300,\"operations\":3,\"bound\":\""), "{plan}");
-    // with the short form, the bound worked out for the run's arithmetic, which holds
-    assert!(plan.contains("\"magnitude\":\"1/1\",\"bound_worked_out\":\""), "{plan}");
+    // with it a guide value under a name of its own
+    assert!(plan.contains("\",\"bound_guide\":\"") && plan.contains("\",\"magnitude\":\"1/1\""), "{plan}");
     let report = ok(&["run", s(&out), "--verify-single"]);
     assert!(report.contains("number formats: part 0 on m0: q15.16; part 1 on m1: f64; part 2 on m2: q7.24\n"), "{report}");
     assert!(report.contains("equal to the same number formats on one device bit for bit: yes\n"), "{report}");
@@ -1059,9 +1059,19 @@ fn an_iterative_solve_ends_at_the_tolerance_that_was_set_and_states_its_iteratio
     let stats = dir.join("one.json");
     ok(&["run", s(&one), "--stats", s(&stats)]);
     assert!(read(&stats).contains("\"tolerance\":1e-8"), "{}", read(&stats));
+    // the plan says it in an entry of its own, with one part and with four, and with or without settings
+    assert!(read(&one.join("plan.json")).contains("\"solver\":{\"tolerance\":\"1/100000000\",\"max_rounds\":10000}"));
+    let usual = dir.join("usual").join("plan.json");
+    let stated = "\"solver\":{\"tolerance\":\"1/1000000\",\"max_rounds\":10000}";
+    assert!(read(&usual).contains(stated));
+    // an entry that says something else than the interfaces is found, also when the settings are not there to compare
+    std::fs::write(&usual, read(&usual).replace(stated, &stated.replace("10000}", "9000}"))).unwrap();
+    let e = fails(&["verify", s(&dir.join("usual"))], "E_PLAN_INVALID");
+    assert!(e.contains("per_step") || e.contains("solver"), "{e}");
     // a heat run in the exact mode sends what its plan states, class by class
     let out = dir.join("heat");
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
+    assert!(!read(&out.join("plan.json")).contains("\"solver\":{"));
     ok(&["run", s(&out), "--steps", "7", "--stats", s(&stats)]);
     let planned = read(&out.join("plan.json"));
     let measured = read(&stats);
@@ -1524,5 +1534,67 @@ fn a_second_split_into_a_directory_is_only_the_second() {
     let e = fails(&["partition", s(&heat), "--devices", "2", "-o", s(&own)], "E_BAD_INPUT");
     assert!(e.contains("not from a split"), "{e}");
     assert_eq!(files(&own), [("parts/list.txt".to_string(), b"mine".to_vec())]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `solve_rounds`: the plan counts so many rounds of an iterative solve per step, in its traffic, its networks' load, its
+/// power and its deadline. With the number the run takes, the plan's interface traffic is what the run measures.
+#[test]
+fn the_rounds_of_a_solve_are_counted_as_often_as_the_setting_says() {
+    use dyne_split::plan::PartitionPlan;
+    use dyne_split::rational::Rational;
+    let dir = scratch("rounds");
+    let (poisson, map) = (dir.join("poisson.toml"), dir.join("device.yaml"));
+    std::fs::write(&poisson, "[problem]\nkind = \"poisson\"\ngrid = [12, 12]\nspacing = 0.05\ndt = 1\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let devices = |flops: u64| format!("networks:\n  - {{id: radio, kind: wireless, bandwidth_bps: 1000000, latency_s: 0.001, energy_j_per_bit: 0.000001, devices: [a, b, c]}}\ndevices:\n{}", ["a", "b", "c"].map(|d| format!("  - {{id: {d}, class: mcu, flops: {flops}, memory_bytes: 1000000}}\n")).concat());
+    std::fs::write(&map, devices(1_000_000)).unwrap();
+    let split = |name: &str, more: &[&str]| -> (std::path::PathBuf, PartitionPlan) {
+        let out = dir.join(name);
+        ok(&[&["partition", s(&poisson), "--devices", s(&map), "-o", s(&out)][..], more].concat());
+        ok(&["verify", s(&out)]);
+        let plan = PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap();
+        assert_eq!(PartitionPlan::from_json(&plan.to_json()).unwrap(), plan);
+        (out, plan)
+    };
+    let basis = |p: &PartitionPlan| p.decisions.iter().find(|d| d.rule == "REQ-TRAF-1").unwrap().evidence.clone();
+    let (out, one) = split("one", &[]);
+    assert!(one.solver.unwrap().counted_rounds.is_none() && basis(&one)[0].1 == "one_iteration_per_step");
+    let stats = dir.join("stats.json");
+    ok(&["run", s(&out), "--stats", s(&stats)]);
+    let taken: u64 = between(&read(&stats), "\"iterations\":", ",").parse().unwrap();
+    let (out, many) = split("many", &["--set", &format!("solve_rounds={taken}")]);
+    assert_eq!(many.solver.unwrap().counted_rounds, Some(taken));
+    assert_eq!((basis(&many)[0].1.as_str(), basis(&many)[1].1.clone()), ("counted_rounds_per_step", taken.to_string()));
+    // the same parts and exchanges, and `taken` times as much of them per second
+    let times = |x: Rational| x.checked_mul(Rational::from_int(taken)).unwrap();
+    assert_eq!(many.parts, one.parts);
+    assert_eq!((many.traffic.total.interface, many.traffic.total.summary), (times(one.traffic.total.interface), times(one.traffic.total.summary)));
+    assert!(one.networks[0].load_bps > 0 && many.networks[0].load_bps.abs_diff(taken * one.networks[0].load_bps) <= taken);
+    for (m, o) in many.interfaces.iter().zip(&one.interfaces) {
+        assert_eq!((m.exchange, m.bytes, m.power_w), (o.exchange, o.bytes, times(o.power_w)));
+    }
+    ok(&["run", s(&out), "--stats", s(&stats)]);
+    let total = format!("\"interface\":\"{}\"", many.traffic.total.interface.text());
+    assert!(between(&read(&stats), "\"traffic\":", ",\"values\":").contains(&total), "{total}: {}", read(&stats));
+    // without the file of the settings the plan is checked by what it says itself
+    std::fs::remove_file(out.join("settings.txt")).unwrap();
+    ok(&["verify", s(&out)]);
+    // the power budget, and in realtime mode the deadline (given, or a step) and the network, count the rounds
+    let refused = |more: &[&str], code: &str| fails(&[&["partition", s(&poisson), "--devices", s(&map), "-o", s(&dir.join("none"))][..], more].concat(), code);
+    let budget = format!("power_budget_w={}", one.interfaces.iter().map(|i| i.power_w.to_f64()).sum::<f64>() * 2.0);
+    split("budget", &["--set", &budget]);
+    refused(&["--set", &budget, "--set", "solve_rounds=1000"], "E_INFEASIBLE_POWER");
+    std::fs::write(&map, devices(20_000)).unwrap();
+    let realtime = ["--mode", "realtime", "--set", "latency_factor=1"];
+    split("realtime", &[&realtime[..], &["--set", "solve_rounds=10"]].concat());
+    split("deadline", &[&realtime[..], &["--set", "solve_rounds=10", "--set", "deadline_s=1"]].concat());
+    for more in [&["--set", "solve_rounds=1000"][..], &["--set", "solve_rounds=1000", "--set", "deadline_s=1"]] {
+        assert!(refused(&[&realtime[..], more].concat(), "E_INFEASIBLE_COMPUTE").contains("1000 rounds"));
+    }
+    // more than the solve may take, none, and a problem that is not solved by iteration
+    refused(&["--set", "solve_rounds=10001"], "E_BAD_INPUT");
+    refused(&["--set", "solve_rounds=0"], "E_BAD_INPUT");
+    std::fs::write(&poisson, HEAT).unwrap();
+    refused(&["--set", "solve_rounds=3"], "E_BAD_INPUT");
     std::fs::remove_dir_all(&dir).unwrap();
 }

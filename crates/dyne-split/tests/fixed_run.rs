@@ -58,8 +58,8 @@ fn the_converted_step_stays_within_its_bound() {
     let model = MixedDiffusion::new(&pf, vec![Some(formats[0]); 16 * 12]).unwrap();
     let bound = model.error_bound(60).unwrap();
     assert!(bound < 0.01, "{bound}");
-    assert_eq!(model.recorded_bound(60), 60.0 * 5.0 / 131072.0);
-    assert!(bound >= model.recorded_bound(60));
+    assert_eq!(model.bound_guide(60), 60.0 * 5.0 / 131072.0);
+    assert!(bound >= model.bound_guide(60));
     assert!(model.error_bound(120).unwrap() > bound);
 }
 
@@ -193,10 +193,9 @@ fn a_value_that_leaves_its_format_is_an_error() {
     }
 }
 
-/// The bound a plan records as worked out is one: the measured difference is within it where it is above the short
-/// form. And a problem with a tiny largest value has one too.
+/// The bound a plan records is one: the measured difference is within it where it is above the guide value. And a problem with a tiny largest value has one too.
 #[test]
-fn a_plans_worked_out_bound_holds() {
+fn a_plans_bound_holds() {
     use dyne_split::commands::{partition, Input, PartitionSettings};
     let map = dyne_split::device_map::DeviceMapInput::from_yaml("networks:\n  - {id: lan, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu, numeric: q9.8, flops: 1000}\n  - {id: b, class: cpu, numeric: q9.8, flops: 1000}\n").unwrap();
     let start: Vec<f64> = (0..16).map(|v| if v < 8 { 300.0 } else { 20.0 }).collect();
@@ -207,12 +206,12 @@ fn a_plans_worked_out_bound_holds() {
     let run = dyne_split::builtin_run::run_heat_fixed(&model, &file.instance, &start, &table, 20).unwrap();
     let one = run_single(&file.graph().unwrap().graph.to_problem(), &model.floating(), 20).unwrap().values;
     let measured = largest_difference(run.states.last().unwrap(), &one);
-    let bound = recorded.bound_worked_out.unwrap().to_f64();
-    assert!(measured > recorded.bound.to_f64() && measured <= bound && bound >= model.error_bound(20).unwrap(), "{measured} {bound}");
+    let bound = recorded.bound.unwrap().to_f64();
+    assert!(measured > recorded.bound_guide.to_f64() && measured <= bound && bound >= model.error_bound(20).unwrap(), "{measured} {bound}");
     let tiny: Vec<f64> = start.iter().map(|x| x * 1e-25 / 900.0).collect();
     let (file, ..) = from_values("[16]", ("0.1", "0.0025"), "0.7", "insulated", 20, &tiny, &[0; 16], &[q]);
     let made = partition(&Input::Problem { file, text: String::new() }, &map, &PartitionSettings::default()).unwrap();
     let recorded = made.plan.guarantees.fixed_point.unwrap();
     let largest = tiny.iter().fold(0.0f64, |m, x| m.max(*x));
-    assert!(recorded.magnitude.to_f64() >= largest && recorded.magnitude.to_f64() < 1.01 * largest && recorded.bound_worked_out.is_some());
+    assert!(recorded.magnitude.to_f64() >= largest && recorded.magnitude.to_f64() < 1.01 * largest && recorded.bound.is_some());
 }

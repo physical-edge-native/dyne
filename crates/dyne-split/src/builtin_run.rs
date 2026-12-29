@@ -575,11 +575,12 @@ pub fn run_builtin_plan(
     run_builtin_in(arithmetic, kind, instance, initial, Some(&table), steps)
 }
 
-/// The form `kind`'s run exchanges in against the form every interface of `plan` was counted in.
+/// The form `kind`'s run exchanges in against the form every interface of `plan` was counted in. (Heat exchanges
+/// values in the realtime mode, [`crate::realtime_run`].)
 #[cfg(feature = "std")]
 pub fn check_form(kind: &str, plan: &crate::plan::PartitionPlan) -> Result<(), SplitError> {
     use crate::plan::Form;
-    let runs = if kind == "lbm" { Form::Values } else { Form::Flux };
+    let runs = if kind == "lbm" || kind == "heat" && plan.mode == "realtime" { Form::Values } else { Form::Flux };
     for i in &plan.interfaces {
         // an interface that is not a flux interface carries values in either form
         let planned = i.exchange.form;

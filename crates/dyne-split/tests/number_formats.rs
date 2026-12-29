@@ -367,19 +367,19 @@ fn an_exact_split_takes_devices_of_one_format() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// With a part in fixed point the realtime run sends values both ways: the plan counts those, claims no shared flux,
-/// and the run and `dyne verify` agree with it. The exact run has one flux per face, as without such a part.
+/// The realtime run of heat sends values both ways, with a part in fixed point or without: the plan counts those, claims
+/// no shared flux, and the run and `dyne verify` agree with it. The exact run has one flux per face.
 #[test]
 fn a_plan_with_a_fixed_point_part_counts_the_values_it_sends() {
     for mode in ["exact", "realtime"] {
         for format in ["q15.16", "f64"] {
-            let form = if mode == "realtime" && format != "f64" { "values" } else { "flux" };
+            let form = if mode == "realtime" { "values" } else { "flux" };
             let dir = scratch(&format!("form-{mode}-{format}"));
             let out = split(&dir, "heat", &devices("cpu", [None, Some(format)]), &["--mode", mode]);
             let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
             assert_eq!(plan.matches("\"numeric\":").count(), 2);
             assert!(plan.contains(&format!("\"form\":\"{form}\"")), "{mode} {format}: {plan}");
-            // (in realtime mode the two sides can use a flux in different steps: nothing is claimed to be conserved)
+            assert_eq!(plan.contains("conservation is not guaranteed") && plan.contains("not_guaranteed"), mode == "realtime", "{mode} {format}: {plan}");
             assert_eq!(plan.contains("shared_flux"), form == "flux" && mode == "exact", "{mode} {format}: {plan}");
             // (it compares what was sent with the plan, byte for byte)
             runs(&["run", s(&out), "--steps", "5"]);
@@ -445,20 +445,20 @@ fn the_conversions_bound_holds_with_late_and_lost_messages() {
 }
 
 /// In exact mode the owner of a cut face computes its flux and both sides apply it, in fixed point too. In realtime
-/// mode a plan with a part in fixed point exchanges values and says so, and no plan claims conservation. The cut has
+/// mode a plan exchanges values and says so, and claims no conservation. The cut has
 /// corners, where values and fluxes are different numbers of bytes.
 #[test]
 fn a_plan_with_fixed_point_states_what_its_run_sends() {
     for (name, formats) in [("mixed", ["q15.16", "f64", "q7.24"]), ("all", ["q15.16", "q3.20", "q7.24"]), ("float", ["f64", "f64", "f64"])] {
         for mode in ["exact", "realtime"] {
-            let form = if name == "float" || mode == "exact" { "flux" } else { "values" };
+            let form = if mode == "exact" { "flux" } else { "values" };
             let dir = scratch(&format!("form-{name}-{mode}"));
             let map: String = formats.iter().enumerate().map(|(i, f)| format!("  - {{id: m{i}, class: mcu, flops: 1000000000, numeric: {f}}}\n")).collect();
             let map = format!("networks:\n  - {{id: radio, kind: wireless, latency_s: 0.0001, devices: [m0, m1, m2]}}\ndevices:\n{map}");
             let out = split(&dir, "heat", &map, &["--mode", mode]);
             let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
             assert!(!plan.interfaces.is_empty() && plan.interfaces.iter().all(|i| i.exchange.form.name() == form), "{form} {mode}");
-            // in realtime mode the two sides use a flux at different steps, so nothing is kept to the last unit
+            // in realtime mode the two sides use values of different ages, so nothing is kept to the last unit
             assert_eq!(!plan.guarantees.conservation.is_empty(), mode == "exact", "{form} {mode}");
             let report = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap();
             assert_eq!(report.equal_to_single, Some(true), "{}", report.text);

@@ -164,7 +164,7 @@ pub fn without(graph: &CouplingGraph, suspended: &[Suspended]) -> Result<(Coupli
     Ok((reduced, old))
 }
 
-fn ranges(mut units: Vec<u64>) -> Vec<(u64, u64)> {
+pub(crate) fn ranges(mut units: Vec<u64>) -> Vec<(u64, u64)> {
     units.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::new();
     for u in units {
@@ -182,6 +182,11 @@ pub fn lift_plan(plan: &mut PartitionPlan, old: &[u64], suspended: &[Suspended],
     for p in plan.parts.iter_mut() {
         let units: Vec<u64> = p.units.iter().flat_map(|&(a, b)| a..=b).map(|u| old[u as usize]).collect();
         p.units = ranges(units);
+    }
+    for r in plan.interfaces.iter_mut().filter_map(|i| i.if_reversed.as_mut()) {
+        for units in [&mut r.units_a_to_b, &mut r.units_b_to_a] {
+            *units = ranges(units.iter().flat_map(|&(a, b)| a..=b).map(|u| old[u as usize]).collect());
+        }
     }
     if let Some(g) = plan.global.as_mut() {
         g.units = ranges(g.units.iter().flat_map(|&(a, b)| a..=b).map(|u| old[u as usize]).collect());

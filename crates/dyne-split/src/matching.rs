@@ -4645,6 +4645,14 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
 }
 
 impl Demand {
+    /// Every unit is updated `n` times as often: a solve by iteration that takes `n` rounds in one step.
+    pub(crate) fn count_rounds(&mut self, n: u64) -> Result<(), SplitError> {
+        for (u, x) in self.units.iter_mut().enumerate() {
+            x.rate_hz = x.rate_hz.checked_mul(Ratio::from_int(n)).ok_or_else(|| bad_input(&format!("graph.units[{u}].rate_hz"), format!("{n} times the rate does not fit an exact 128-bit fraction")))?;
+        }
+        Ok(())
+    }
+
     /// What a coupling graph asks for. Fields are numbered by their position in the graph's field list; a field's
     /// name here is its number, never its label, so that a label cannot change a decision or the plan.
     pub fn from_graph(graph: &crate::coupling::CouplingGraph) -> Demand {
