@@ -51,6 +51,7 @@ impl<T: PartialEq> RunList<T> {
     }
 
     /// The list of these entries, if they are at most `most` runs.
+    #[cfg(feature = "std")]
     pub(crate) fn of_slice(entries: &[T], most: usize) -> Option<RunList<T>>
     where
         T: Copy,
@@ -69,6 +70,7 @@ impl<T: PartialEq> RunList<T> {
     }
 
     /// Every entry in order, written out.
+    #[cfg(feature = "std")]
     pub(crate) fn to_vec(&self) -> Vec<T>
     where
         T: Copy,
