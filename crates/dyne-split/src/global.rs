@@ -64,6 +64,7 @@ use crate::builtin_run::Arithmetic;
 use crate::error::SplitError;
 use crate::exec::Measured;
 use crate::matching::Demand;
+use crate::norm::Measure;
 use crate::plan::{PartitionPlan, PerStep};
 
 /// The result of [`solve_plan`].
@@ -120,21 +121,6 @@ pub(crate) fn weights(f: Arithmetic, demand: &Demand) -> Vec<Vec<(usize, f64)>> 
     w
 }
 
-/// The 2-norm of the right-hand side, squared, summed in unit order (the scale a residual is measured against).
-pub(crate) fn scale_of(f: Arithmetic, rhs: &[f64]) -> f64 {
-    let mut s = 0.0f64;
-    for c in rhs {
-        s = f.add(s, f.mul(*c, *c));
-    }
-    s.max(f64::MIN_POSITIVE)
-}
-
-/// Whether the residual, given as the sum of its squares, is within `tolerance` relative to the right-hand side
-/// (2-norms, in `f64`): `sqrt(sum r²) <= tolerance * sqrt(sum c²)`.
-pub(crate) fn converged(residual_squares: f64, tolerance: f64, rhs_squares: f64) -> bool {
-    libm::sqrt(residual_squares) <= tolerance * libm::sqrt(rhs_squares)
-}
-
 /// The Jacobi iteration on one device: sweeps until the residual's 2-norm is at most `tolerance` times the
 /// right-hand side's 2-norm, or `max_sweeps` sweeps. Returns the values, the sweeps and whether it
 /// converged.
@@ -150,24 +136,26 @@ pub fn solve_single(demand: &Demand, rhs: &[f64], tolerance: f64, max_sweeps: u6
 pub fn solve_single_in(f: Arithmetic, demand: &Demand, rhs: &[f64], tolerance: f64, max_sweeps: u64) -> (Vec<f64>, u64, bool) {
     let n = demand.units.len();
     assert_eq!(rhs.len(), n, "one right-hand side value per unit");
+    // (a right-hand side the format cannot hold is not solved: the split solve says why)
+    let Ok(measure) = Measure::of(f, rhs) else { return (vec![0.0; n], 0, false) };
     let rhs = &f.all(rhs)[..];
     let w = weights(f, demand);
-    let scale = scale_of(f, rhs);
     let mut u = vec![0.0f64; n];
     let mut sweeps = 0;
     loop {
         let mut next = vec![0.0f64; n];
-        let mut squares = 0.0f64;
+        let (mut squares, mut largest) = (0.0f64, 0.0f64);
         for i in 0..n {
             let mut x = rhs[i];
             for &(j, wij) in &w[i] {
                 x = f.add(x, f.mul(wij, u[j]));
             }
             let r = f.sub(x, u[i]);
-            squares = f.add(squares, f.mul(r, r));
+            squares = f.add(squares, measure.square(r));
+            largest = largest.max(r.abs());
             next[i] = x;
         }
-        if converged(squares, tolerance, scale) {
+        if measure.converged(measure.of_part(squares, largest), tolerance) {
             return (u, sweeps, true);
         }
         if sweeps == max_sweeps {
@@ -207,8 +195,13 @@ pub(crate) fn why_not_converged(demand: &Demand, plan: &PartitionPlan, rhs: &[f6
     demand.edges.iter().for_each(|e| terms[e.dst] += 1);
     let (name, unit) = if ar == Arithmetic::F32 { ("f32", f64::from(f32::EPSILON) / 2.0) } else { ("f64", f64::EPSILON / 2.0) };
     let of_rounding = f64::from(terms.into_iter().max().unwrap_or(0) + 3) * unit;
-    let largest = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let largest = |v: &[f64]| crate::norm::largest(v.iter().copied());
+    if !residual_max.is_finite() || values.iter().any(|x| !x.is_finite()) {
+        let wide = if ar == Arithmetic::F32 { ", or compute in f64" } else { "" };
+        return Ok(format!("the values left the range of {name}: more rounds do not help; choose units in which the source and the solution are of ordinary size{wide}"));
+    }
+    let by = crate::norm::factor(Arithmetic::F64, largest(values).max(largest(&rhs)));
+    let norm = |v: &[f64]| v.iter().map(|x| (x * by) * (x * by)).sum::<f64>().sqrt();
     let stuck = residual_max <= of_rounding * (largest(&rhs) + 2.0 * largest(values));
     // the relative residual that rounding can make, as one digit, and above the tolerance that was missed
     let reachable = of_rounding * (1.0 + 2.0 * norm(values) / norm(&rhs));
@@ -252,6 +245,7 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
         return Err(SplitError::mode_unsupported(plan.mode.clone(), format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
     }
     let ar = arithmetic_of(plan)?;
+    let measure = Measure::of(ar, rhs)?;
     let rhs = &ar.all(rhs)[..];
     let table = plan.exchange_table(demand)?;
     let part = &table.part;
@@ -266,7 +260,6 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
     }
     let (tolerance, max_exchanges) = convergence_of(plan);
     let w = weights(ar, demand);
-    let scale = scale_of(ar, rhs);
     let mut mine: Vec<Vec<usize>> = vec![Vec::new(); np];
     for (u, &p) in part.iter().enumerate() {
         mine[p].push(u);
@@ -360,9 +353,10 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
                 }
                 let ri = ar.sub(x, own[p][&i]);
                 sums[p] = ar.add(sums[p], ri);
-                squares[p] = ar.add(squares[p], ar.mul(ri, ri));
+                squares[p] = ar.add(squares[p], measure.square(ri));
                 local_max = local_max.max(ri.abs());
             }
+            squares[p] = measure.of_part(squares[p], local_max);
             rmax = rmax.max(local_max);
             if global.is_some() {
                 run.summaries += 1;
@@ -384,7 +378,7 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
         for sq in &squares {
             total = ar.add(total, *sq);
         }
-        if converged(total, tolerance, scale) {
+        if measure.converged(total, tolerance) {
             run.converged = true;
             break;
         }
@@ -446,7 +440,7 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
 pub struct Iteration {
     weights: Vec<Vec<(usize, f64)>>,
     rhs: Vec<f64>,
-    scale: f64,
+    measure: Measure,
 }
 
 impl Iteration {
@@ -458,8 +452,8 @@ impl Iteration {
         if demand.fields.len() != 1 {
             return Err(SplitError::mode_unsupported("exact", format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
         }
-        let scale = scale_of(Arithmetic::F64, &rhs);
-        Ok(Iteration { weights: weights(Arithmetic::F64, demand), rhs, scale })
+        let measure = Measure::of(Arithmetic::F64, &rhs)?;
+        Ok(Iteration { weights: weights(Arithmetic::F64, demand), rhs, measure })
     }
 
     pub fn units(&self) -> usize {
@@ -474,15 +468,15 @@ impl Iteration {
     /// The residuals of `state`: their sum per part of `part` (`parts` parts), whether their 2-norm is within
     /// `tolerance` of the right-hand side's, and the largest magnitude.
     pub fn residual(&self, state: &[f64], part: &[usize], parts: usize, tolerance: f64) -> (Vec<f64>, bool, f64) {
-        let (mut sums, mut squares, mut largest) = (vec![0.0f64; parts], vec![0.0f64; parts], 0.0f64);
+        let (mut sums, mut squares, mut largest) = (vec![0.0f64; parts], vec![0.0f64; parts], vec![0.0f64; parts]);
         for i in 0..self.rhs.len() {
             let r = self.sweep_unit(i, |j| state[j]) - state[i];
             sums[part[i]] += r;
-            squares[part[i]] += r * r;
-            largest = largest.max(r.abs());
+            squares[part[i]] += self.measure.square(r);
+            largest[part[i]] = largest[part[i]].max(r.abs());
         }
-        let total = squares.iter().fold(0.0f64, |a, x| a + x);
-        (sums, converged(total, tolerance, self.scale), largest)
+        let total = squares.iter().zip(&largest).fold(0.0f64, |a, (&x, &most)| a + self.measure.of_part(x, most));
+        (sums, self.measure.converged(total, tolerance), largest.into_iter().fold(0.0, f64::max))
     }
 
     fn sweep_unit(&self, i: usize, value: impl Fn(usize) -> f64) -> f64 {
@@ -585,12 +579,12 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
         return Err(SplitError::mode_unsupported(plan.mode.clone(), format!("the iterative solve handles one field and the graph has {}", demand.fields.len())));
     }
     let ar = arithmetic_of(plan)?;
+    let measure = Measure::of(ar, rhs)?;
     let rhs = &ar.all(rhs)[..];
     let part = plan.part_of_units(n)?;
     let np = plan.parts.len();
     let (tolerance, max_exchanges) = convergence_of(plan);
     let w = weights(ar, demand);
-    let scale = scale_of(ar, rhs);
     let mut coarse = vec![vec![0.0f64; np]; np];
     for i in 0..n {
         coarse[part[i]][part[i]] = ar.add(coarse[part[i]][part[i]], 1.0);
@@ -604,6 +598,7 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
         iterations += 1;
         let mut sums = vec![0.0f64; np];
         let mut squares = vec![0.0f64; np];
+        let mut largest = vec![0.0f64; np];
         for i in 0..n {
             let mut x = rhs[i];
             for &(j, wij) in &w[i] {
@@ -611,13 +606,14 @@ pub fn solve_two_level_single(demand: &Demand, plan: &PartitionPlan, rhs: &[f64]
             }
             let ri = ar.sub(x, u[i]);
             sums[part[i]] = ar.add(sums[part[i]], ri);
-            squares[part[i]] = ar.add(squares[part[i]], ar.mul(ri, ri));
+            squares[part[i]] = ar.add(squares[part[i]], measure.square(ri));
+            largest[part[i]] = largest[part[i]].max(ri.abs());
         }
         let mut total = 0.0f64;
-        for sq in &squares {
-            total = ar.add(total, *sq);
+        for (sq, &most) in squares.iter().zip(&largest) {
+            total = ar.add(total, measure.of_part(*sq, most));
         }
-        if converged(total, tolerance, scale) {
+        if measure.converged(total, tolerance) {
             return Ok((u, iterations, true));
         }
         if iterations >= max_exchanges {

@@ -2776,7 +2776,9 @@ impl Ending<'_, '_> {
                     }
                     if let Some(r) = &mut against {
                         let d = r.get(e) - x;
-                        off = (off.0 + d * d, off.1 + x * x);
+                        // (a difference whose square vanishes is still one)
+                        let square = if d != 0.0 && d * d == 0.0 { f64::from_bits(1) } else { d * d };
+                        off = (off.0 + square, off.1 + x * x);
                     }
                     put_numbers(f, &[g], &mut bytes);
                 }

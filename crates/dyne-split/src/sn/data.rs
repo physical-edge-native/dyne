@@ -315,14 +315,7 @@ pub fn samples(data: &Data, n: usize, outputs: usize) -> SplitResult<Samples> {
 /// `1 − ‖got − want‖₂ / ‖want‖₂` over all values of all samples, summed in order. When `want` is all zero: 1 if
 /// `got` is too, else 0.
 pub fn one_minus_relative_l2(got: &[Vec<f64>], want: &[Vec<f64>]) -> f64 {
-    let mut diff = 0.0f64;
-    let mut norm = 0.0f64;
-    for (g, w) in got.iter().zip(want) {
-        for (a, b) in g.iter().zip(w) {
-            diff += (a - b) * (a - b);
-            norm += b * b;
-        }
-    }
+    let (diff, norm) = crate::norm::difference_squares(got.iter().zip(want).flat_map(|(g, w)| g.iter().copied().zip(w.iter().copied())));
     if norm == 0.0 {
         return if diff == 0.0 { 1.0 } else { 0.0 };
     }
@@ -463,6 +456,8 @@ mod tests {
     fn the_measure_is_one_for_equal_outputs() {
         let w = vec![vec![3.0, 4.0]];
         assert_eq!(one_minus_relative_l2(&w, &w), 1.0);
+        // answers whose squares vanish are still answers
+        assert_eq!(one_minus_relative_l2(&[vec![0.0, 0.0]], &[vec![1e-170, 1e-180]]), 0.0);
         assert_eq!(one_minus_relative_l2(&[vec![0.0, 0.0]], &w), 0.0);
         assert!((one_minus_relative_l2(&[vec![3.0, 4.5]], &w) - 0.9).abs() < 1e-15);
     }
