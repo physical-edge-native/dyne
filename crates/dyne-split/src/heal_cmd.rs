@@ -825,7 +825,10 @@ fn number_json(x: f64) -> String {
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
 /// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
 /// per network and in total, in the plan's four classes: [`RunStats::traffic`]), `without_effect` (events the run ended before), `strangers` (heartbeats of devices the device map does not list,
-/// by their name), `status[] = {code, step, at_s, message}`.
+/// by their name), `status[] = {code, step, at_s, message}`, `late_steps[] = {plan_from_step, part, device, not_computed,
+/// on_older_values}` ([`crate::heal::LateSteps`]), `exchanged[] = {plan_from_step, interface, from, to, exchanges, bytes}`
+/// ([`crate::heal::Exchanged`]), `single_device_format` (the number format of the one device the run is compared with; null
+/// for a model with a format of its own).
 pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(usize, String)]) -> String {
     let s = |x: &str| Json::Str(x.to_string()).to_json();
     let secs = |ns: u64| number_json(ns as f64 / NS_PER_S as f64);
@@ -870,7 +873,12 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out += &std::format!("\"strangers\":{{{}}},", stats.strangers.iter().map(|(id, n)| std::format!("{}:{n}", s(id))).collect::<Vec<_>>().join(","));
     out += &std::format!("\"without_effect\":{},", list(stats.without_effect.iter().map(|e| s(e)).collect()));
     let status = stats.warnings.iter().map(|w| std::format!("{{\"code\":{},\"step\":{},\"at_s\":{},\"message\":{}}}", s(&w.code), w.step, secs(w.at_ns), s(&w.message)));
-    out += &std::format!("\"status\":{}}}\n", list(status.collect()));
+    out += &std::format!("\"status\":{},", list(status.collect()));
+    let late = stats.late_steps.iter().map(|l| std::format!("{{\"plan_from_step\":{},\"part\":{},\"device\":{},\"not_computed\":{},\"on_older_values\":{}}}", l.plan_from_step, l.part, s(&l.device), l.not_computed, l.on_older_values));
+    out += &std::format!("\"late_steps\":{},", list(late.collect()));
+    let exchanged = stats.exchanged.iter().map(|e| std::format!("{{\"plan_from_step\":{},\"interface\":{},\"from\":{},\"to\":{},\"exchanges\":{},\"bytes\":{}}}", e.plan_from_step, e.interface, e.from, e.to, e.exchanges, e.bytes));
+    out += &std::format!("\"exchanged\":{},", list(exchanged.collect()));
+    out += &std::format!("\"single_device_format\":{}}}\n", stats.single_device_format.as_deref().map_or("null".to_string(), s));
     out
 }
 
@@ -1142,9 +1150,12 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     unreached.extend(rt.faults.iter().filter(|f| f.0 >= steps).map(|f| f.4.clone()));
     // the plans made while running, readable after the run
     let plans = write_replans(dir, &run, "step")?;
+    let last_mode = run.plan().mode.clone();
     let parts = run.plan().parts.len();
     let (mut stats, mut record, state) = run.finish();
     stats.without_effect = unreached.clone();
+    let format = matches!(&input, Input::Problem { .. }).then(|| if model.starts_with(PROBLEM_F32) { Arithmetic::F32 } else { Arithmetic::F64 });
+    stats.single_device_format = format.map(|f| f.name().to_string());
     record.model = model;
     // the hash and the values printed are those of `dyne run`: one value per unit for wave and vibration (the
     // state also holds the value one step earlier), all of the state otherwise
@@ -1163,6 +1174,14 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let mut text = if behind.is_empty() { std::format!("{parts} parts ran {steps} steps; sha256 of the final values {sha}\n") } else { std::format!("{} of {parts} parts ran {steps} steps; sha256 of the values at the end, some of them old, {sha}\n", parts - behind.len().min(parts)) };
     for w in &behind {
         text += &std::format!("{w}\n");
+    }
+    // (in the exact mode a lost message is sent again and changes nothing)
+    let missed: u64 = stats.interfaces.iter().map(|i| i.2).sum();
+    if missed > 0 {
+        text += &std::format!("{missed} messages were lost and not sent again: their receivers went on with older values, so the result can differ from that of a run without losses\n");
+    }
+    for l in stats.late_steps.iter().filter(|l| l.not_computed + l.on_older_values > 0) {
+        text += &std::format!("part {} on {}, plan from step {}: {} steps not computed, {} steps on an older value\n", l.part, l.device, l.plan_from_step, l.not_computed, l.on_older_values);
     }
     for (id, n) in &stats.strangers {
         text += &std::format!("{n} heartbeats of {id}, which the device map does not list: ignored\n");
@@ -1187,6 +1206,9 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
                 reference[u * w] = b.plus(reference[u * w], v);
             }
             reference = b.step(s, &reference, &alone)?;
+        }
+        if let Some(f) = format.filter(|f| *f == Arithmetic::F32 || last_mode == "realtime") {
+            text += &crate::commands::single_device_text(f.name());
         }
         let equal = reference.iter().zip(&state).all(|(a, b)| a.to_bits() == b.to_bits());
         // two runs that blew up in the same way are equal and wrong: that is never a yes

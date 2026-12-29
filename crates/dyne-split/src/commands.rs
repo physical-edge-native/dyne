@@ -1794,11 +1794,13 @@ impl RunReport {
     /// ```text
     /// {"equal_to_single":true|false|null,"fallback_runtime":"...",
     ///  "interfaces":[{"bytes_per_exchange":B,"exchanges":N,"from":PART,"interface":I,"to":PART},...],
+    ///  "single_device_format":"f64",
     ///  "solve":{...},"steps":N,"substeps":M,"traffic":{"networks":[...],"total":{...}}|null,
     ///  "values":[...],"values_bits":["..."],"values_sha256":"..."}
     /// ```
     ///
-    /// `fallback_runtime` is there when another runtime ran a part of the model: its name and version.
+    /// `single_device_format` is there for a problem, and for a network in the mode `realtime`: the number format in which the
+    /// one device computes that the run is compared with. `fallback_runtime` is there when another runtime ran a part of the model: its name and version.
     /// `training` is there for a plan of the task `train` (what `training.json` of `dyne train` holds). `solve` is
     /// there for a problem solved by iteration ([`SolveStats`]), `substeps` for a heat problem with
     /// places that take small steps of their own (the most small steps within one step). `traffic` is what the
@@ -1821,6 +1823,7 @@ impl RunReport {
         let training = self.training.as_ref().map_or(String::new(), |t| format!("\"training\":{},", t.trim_end()));
         let substeps = self.substeps.map_or(String::new(), |m| format!("\"substeps\":{m},"));
         let runtime = self.fallback_runtime.as_ref().map_or(String::new(), |r| format!("\"fallback_runtime\":\"{r}\","));
+        let format = self.single_device_format.as_ref().map_or(String::new(), |f| format!("\"single_device_format\":\"{f}\","));
         // a count that failed is its error, never a bare null
         let traffic = match (&self.traffic, &self.traffic_error) {
             (Some(t), _) => t.to_json(),
@@ -1828,7 +1831,7 @@ impl RunReport {
             (None, None) => "null".to_string(),
         };
         format!(
-            "{{\"equal_to_single\":{},{runtime}\"interfaces\":[{}],{solve}\"steps\":{},{substeps}\"traffic\":{traffic},{training}\"values\":[{}],\"values_bits\":[{}],\"values_sha256\":\"{}\"}}\n",
+            "{{\"equal_to_single\":{},{runtime}\"interfaces\":[{}],{format}{solve}\"steps\":{},{substeps}\"traffic\":{traffic},{training}\"values\":[{}],\"values_bits\":[{}],\"values_sha256\":\"{}\"}}\n",
             self.equal_to_single.map_or("null".to_string(), |e| e.to_string()),
             interfaces.join(","),
             self.steps,
@@ -1859,6 +1862,8 @@ pub struct RunReport {
     pub measured: Vec<(usize, usize, usize, u64, u64)>,
     /// With `verify_single`: whether the comparison held (see the module's table); `None` without it.
     pub equal_to_single: Option<bool>,
+    /// The number format of the one device the run is, or would be, compared with, where the run says it.
+    pub single_device_format: Option<String>,
     /// The lines the command prints.
     pub text: String,
     /// For a problem solved by iteration: how the solve went.
@@ -2614,6 +2619,9 @@ fn run_network_realtime(plan: &PartitionPlan, out: &Output, bytes: &[u8], resour
     }
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
     text += &deliveries_text(&run.deliveries, &delay, &compute);
+    // (a network has a data type of its own, whatever the devices')
+    let reference = dense_of(bytes, "model.dynm")?.numeric().name();
+    text += &single_device_text(&reference);
     text += &format!(
         "relative L2 difference of all units from one device at the same step: {:e} (largest over the steps {:e})\nrelative L2 difference of the output from one device's inference: {error:e}; within the tolerance {tolerance:e}: {}\n",
         run.final_error,
@@ -2622,7 +2630,21 @@ fn run_network_realtime(plan: &PartitionPlan, out: &Output, bytes: &[u8], resour
     );
     // (one direction of an interface can be several flows)
     let measured = run.deliveries.iter().zip(&table.flows).map(|(d, f)| (d.interface, d.from, d.to, table.flow_bytes(&problem, f), d.sent)).collect();
-    Ok(finished(plan, Some(rate), RunReport { values: run.values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(within), text, ..RunReport::default() }))
+    Ok(finished(plan, Some(rate), RunReport { values: run.values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(within), single_device_format: Some(reference.to_string()), text, ..RunReport::default() }))
+}
+
+/// The format of the one device a realtime run in `formats` is compared with: the parts' own, or `f64` where they differ or
+/// one computes in fixed point.
+fn single_device_format(formats: &crate::formats::Formats) -> crate::builtin_run::Arithmetic {
+    match formats {
+        crate::formats::Formats::Floats(all) if all.windows(2).all(|x| x[0] == x[1]) => all.first().copied().unwrap_or_default(),
+        _ => crate::builtin_run::Arithmetic::F64,
+    }
+}
+
+/// The line that says it.
+pub(crate) fn single_device_text(format: &str) -> String {
+    format!("number format of the one device compared with: {format}\n")
 }
 
 /// The run of a plan of the mode `realtime` (REQ-EX-2): every part advances by its own clock and uses the newest
@@ -2655,6 +2677,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     let formats = crate::formats::problem_run(plan, &pf.kind)?;
+    let reference = single_device_format(&formats).name();
     // (transport by a flow sends values, whatever the form)
     if pf.kind != "advection_upwind" {
         crate::builtin_run::check_form(&pf.kind, plan)?;
@@ -2686,6 +2709,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its sender's computation and its path's latency\n";
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
     text += &deliveries_text(&run.deliveries, &delay, &compute);
+    text += &single_device_text(reference);
     text += &format!(
         "relative L2 difference of the final state from one device: {:e} (largest over the steps {:e}); within the tolerance {:e}: {}\n",
         run.final_error,
@@ -2694,7 +2718,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         yes(run.within)
     );
     let measured = messages_sent(plan, &run.deliveries);
-    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), text, ..RunReport::default() }))
+    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), single_device_format: Some(reference.to_string()), text, ..RunReport::default() }))
 }
 
 /// The realtime run of a Poisson problem ([`crate::global_realtime`]): one round of the solve per time step of the problem,
@@ -2739,6 +2763,8 @@ fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, de
     if !run.converged {
         text += &format!("{}\n", crate::global::why_not_converged(&out.demand, plan, &crate::solvers::poisson_rhs(pf), &run.values, run.residual_max)?);
     }
+    let reference = single_device_format(&crate::formats::problem_run(plan, &pf.kind)?).name();
+    text += &single_device_text(reference);
     text += &format!(
         "relative L2 difference from the solve on one device ({} sweeps{}): {:e}; within the tolerance {:e}: {}\n",
         run.single_sweeps,
@@ -2761,7 +2787,7 @@ fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, de
         without_global: None,
     };
     let equal_to_single = settings.verify_single.then_some(run.converged && run.within);
-    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values: run.values, values_sha256, steps: 1, measured, equal_to_single, text, solve: Some(solve), ..RunReport::default() }))
+    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values: run.values, values_sha256, steps: 1, measured, equal_to_single, single_device_format: Some(reference.to_string()), text, solve: Some(solve), ..RunReport::default() }))
 }
 
 fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource_yaml: Option<&str>, settings: &RunSettings) -> Result<RunReport, SplitError> {
@@ -2791,6 +2817,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     let mut no_bound: Option<String> = None;
     let (mut solve, mut substeps): (Option<SolveStats>, Option<u32>) = (None, None);
     let mut inferences = None;
+    let mut single_device_format = None;
     if let Model::Problem(pf) = model {
         // a problem has no data type of its own: every part computes in its device's format, or nothing runs
         let arithmetic = match crate::formats::problem_run(plan, &pf.kind)? {
@@ -2800,6 +2827,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
         let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
         let pattern: Vec<f64> = pf.initial_state()?;
         steps = settings.steps.unwrap_or(pf.steps);
+        single_device_format = Some(arithmetic.name().to_string());
         text += &format!("problem: {}, {} steps, initial {}\n", pf.kind, steps, initial_name(&pf));
         if arithmetic != crate::builtin_run::Arithmetic::F64 {
             text += &format!("number format of all devices, and of the one device compared with: {}\n", arithmetic.name());
@@ -3018,7 +3046,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
             text += &format!("equal to one device bit for bit: {}\n", yes(e));
         }
     }
-    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: equal, text, solve, substeps, inferences, ..RunReport::default() }))
+    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: equal, single_device_format, text, solve, substeps, inferences, ..RunReport::default() }))
 }
 
 /// What [`run_tiled_lbm`] found.

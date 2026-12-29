@@ -36,6 +36,8 @@ use crate::sn::run::SplitOutput;
 #[derive(Default)]
 struct Sent {
     steps: u64,
+    /// The first step under the plan.
+    from_step: u64,
     /// `(from part, to part)`: exchanged values, summed over the steps.
     values: BTreeMap<(usize, usize), u64>,
     /// Per part: the values of its summaries and corrections, summed over the steps.
@@ -322,6 +324,7 @@ impl<C: Clock> LiveRun<C> {
             // everybody has these values now, and holds them where the new plan says
             self.save(to, &written);
         }
+        self.sent.from_step = self.step;
         let plan = self.live.plan();
         let units_of = |parts: &[usize]| -> Vec<u64> { parts.iter().flat_map(|&p| plan.parts[p].units.iter().flat_map(|&(a, b)| a..=b)).collect() };
         let changed = !revised.moved.is_empty() || plan.parts != before.parts || plan.interfaces != before.interfaces || plan.global != before.global || revised.stopped != self.stats_stopped(&before);
@@ -363,6 +366,9 @@ impl<C: Clock> LiveRun<C> {
                 (id, from, to, v * bytes, rounds)
             })
             .collect();
+        for &(id, from, to, bytes, rounds) in measured.iter().filter(|m| m.0 != usize::MAX) {
+            self.stats.exchanged.push(crate::heal::Exchanged { plan_from_step: sent.from_step, interface: id, from, to, exchanges: sent.steps * rounds, bytes: bytes * rounds });
+        }
         let with_global: Vec<(usize, u128)> = sent.with_global.iter().map(|(&p, &v)| (p, u128::from(v * bytes))).collect();
         // (counted as one step, so that the figures are sums, and shared out at the end)
         let t = crate::sn::run::traffic_on(&self.resource, plan, &measured, &with_global, 1, self.rate)?;
