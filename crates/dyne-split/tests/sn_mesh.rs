@@ -170,9 +170,10 @@ fn a_recorded_model_on_a_refined_icosahedron_is_converted_to_the_end_and_runs_sp
     assert_eq!(e.code.as_str(), "E_BAD_INPUT");
 }
 
-/// The full size of the mesh: five refinements, 10,242 vertices. Slow; run with `--release -- --ignored`.
+/// The full size of the mesh: five refinements, 10,242 vertices. A second or two in a release build, as `ci-check.sh`
+/// makes it.
 #[test]
-#[ignore]
+#[cfg_attr(debug_assertions, ignore = "slow in a debug build: cargo test --release -p dyne-split --test sn_mesh")]
 fn the_procedure_runs_at_the_size_of_five_refinements() {
     let (places, c) = convert_mesh(5, 2, 8, 3, 1, 4);
     assert_eq!(places.len(), 10_242);
