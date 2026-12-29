@@ -927,41 +927,79 @@ fn the_statistics_say_who_was_late_and_what_was_exchanged() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A realtime run without events is the run without self-healing, bit for bit: a message arrives after its sender's
-/// computation and its path's latency in both, for every equation and number format, and the record replays. Transport by a
-/// flow that changes has no realtime run, and both say so.
+/// A realtime run without events is the run without self-healing, for every built-in equation and number format: a message
+/// arrives after its sender's computation and its path's latency in both, the values are the same bit for bit, and so is the
+/// comparison with one device, by the plan's tolerance. The record replays. Transport by a flow that changes has no realtime
+/// run, and both say so.
 #[test]
-fn a_realtime_run_without_events_has_the_plain_runs_messages() {
+fn a_realtime_run_without_events_is_the_plain_run() {
     let dir = scratch("same-lateness");
-    let (out, stats, quiet, record) = (dir.join("out"), dir.join("stats.json"), dir.join("quiet.yaml"), dir.join("record"));
+    let (out, plain_stats, stats, quiet, record) = (dir.join("out"), dir.join("plain.json"), dir.join("stats.json"), dir.join("quiet.yaml"), dir.join("record"));
     std::fs::write(&quiet, "events: []\n").unwrap();
-    let file = |kind: &str, more: &str| format!("[problem]\nkind = \"{kind}\"\ngrid = [9, 6]\nspacing = 0.1\ndt = 0.02\nsteps = 30\n{more}\n[boundary]\nkind = \"periodic\"\n");
-    let (flow, turning) = (file("advection_upwind", "[flow]\nvelocity = [1, -0.5]"), file("advection_upwind", "[flow]\nvelocity_schedule = [[0, 1, 0.5], [12, -1, 0.5]]"));
-    let split = |text: &str, format: &str, latency: &str, flops: &str| {
+    let file = |kind: &str, steps: u32, boundary: &str, more: &str| format!("[problem]\nkind = \"{kind}\"\ngrid = [9, 6]\nspacing = 0.1\ndt = 0.02\nsteps = {steps}\n{more}\n[boundary]\nkind = \"{boundary}\"\n");
+    let split = |text: &str, format: &str, latency: &str, flops: &str, tolerance: &str| {
         std::fs::write(dir.join("p.toml"), text).unwrap();
         let ids = ["a", "b", "c"];
         std::fs::write(dir.join("device.yaml"), format!("networks:\n  - {{id: lan, kind: wired, latency_s: {latency}, devices: [a, b, c]}}\ndevices:\n{}", ids.map(|d| format!("  - {{id: {d}, class: cpu, numeric: {format}, flops: {flops}}}\n")).concat())).unwrap();
-        ok(&["partition", s(&dir.join("p.toml")), "--devices", s(&dir.join("device.yaml")), "--mode", "realtime", "--set", "latency_factor=1", "--allow-unverified", "-o", s(&out)]);
+        ok(&["partition", s(&dir.join("p.toml")), "--devices", s(&dir.join("device.yaml")), "--mode", "realtime", "--set", "latency_factor=1", "--set", &format!("tolerance={tolerance}"), "--allow-unverified", "-o", s(&out)]);
     };
-    let digest = |said: &str| said.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
-    for text in [flow.clone(), file("heat", "[coefficients]\nalpha = 0.05"), file("vibration", "[coefficients]\nk = 100\nm = 1")] {
+    // the values, what one device says to them, and the traffic
+    let entry = |t: &str, from: &str, to: &str| t.split(from).nth(1).unwrap_or_else(|| panic!("{from}: {t}")).split(to).next().unwrap().to_string();
+    let compared = |more: &[&str]| {
+        let o = dyne(&[&["run", s(&out), "--verify-single"], more].concat());
+        let said = text(&o.stdout) + &text(&o.stderr);
+        let line = entry(&said, "relative L2 difference", ": yes").split(": NO").next().unwrap().to_string();
+        let number = |x: &str| x.split([' ', ';']).next().unwrap().to_string();
+        (o.status.success(), number(&entry(&line, ": ", "#")), entry(&line, "within the tolerance ", "#"))
+    };
+    let late_enough = [("0.0001", "1000000000", false), ("0.018", "20000", true), ("0.03", "1000000000", true)];
+    // (a message of the solve or of the airflow has to be there within a step for the split to be made)
+    let within_a_step = |flops: &'static str| [("0.0001", "1000000000", false), ("0.018", flops, true), ("0.019", flops, true)];
+    let cases = [
+        (file("heat", 30, "periodic", "[coefficients]\nalpha = 0.05"), late_enough),
+        (file("wave", 30, "fixed", "[coefficients]\nc = 1"), late_enough),
+        (file("vibration", 30, "periodic", "[coefficients]\nk = 100\nm = 1"), late_enough),
+        (file("advection_upwind", 30, "periodic", "[flow]\nvelocity = [1, -0.5]"), late_enough),
+        (file("lbm", 30, "periodic", "[coefficients]\ntau = 0.8"), within_a_step("300000")),
+        (file("poisson", 1, "fixed", ""), within_a_step("40000")),
+    ];
+    let mut verdicts = std::collections::BTreeSet::new();
+    for (problem, times) in &cases {
+        let solve = problem.contains("poisson");
         for format in ["f64", "f32"] {
             let mut finals = Vec::new();
-            // in time; in time by the latency, but a step late with the computation; late by the latency
-            for (latency, flops, late) in [("0.001", "1000000000", false), ("0.018", "20000", true), ("0.03", "1000000000", true)] {
-                split(&text, format, latency, flops);
-                let plain = ok(&["run", s(&out)]);
-                let healing = ok(&["run", s(&out), "--runtime", s(&quiet), "--stats", s(&stats), "--record", s(&record)]);
-                assert_eq!(digest(&plain), digest(&healing), "{format} {latency}: {text}\n{plain}{healing}");
-                assert_eq!(plain.contains(" 0 late, "), !late, "{plain}");
-                assert_eq!(read(&stats).contains("\"on_older_values\":30}"), late, "{}", read(&stats));
-                ok(&["replay", s(&record.join("record.txt"))]);
-                finals.push(digest(&plain));
+            for &(latency, flops, late) in times {
+                let tolerance = if latency == "0.018" { "1/2" } else { "1/100000" };
+                split(problem, format, latency, flops, tolerance);
+                let said = ok(&["run", s(&out), "--stats", s(&plain_stats)]);
+                let mut args = vec!["run", s(&out), "--runtime", s(&quiet), "--stats", s(&stats)];
+                if !solve {
+                    args.extend(["--record", s(&record)]);
+                }
+                ok(&args);
+                let (plain, healing) = (read(&plain_stats), read(&stats));
+                for (from, to, other) in [("\"values_sha256\":", ",", ","), ("\"traffic\":", ",\"values\"", ",\"strangers\""), ("\"single_device_format\":", ",", "}")] {
+                    assert_eq!(entry(&plain, from, to).trim_end_matches(['}', '\n']), entry(&healing, from, other).trim_end_matches(['}', '\n']), "{from} {format} {latency}: {problem}");
+                }
+                assert_eq!(said.lines().any(|l| l.contains(" sent, ") && !l.contains(" 0 late, ")), late, "{said}");
+                assert_eq!(healing.contains("\"on_older_values\":0}"), !late, "{healing}");
+                let (one, other) = (compared(&[]), compared(&["--runtime", s(&quiet)]));
+                assert_eq!(one, other, "{format} {latency}: {problem}");
+                // (two solves end at a residual each: in time, too, they can be further apart than a small tolerance)
+                if !solve {
+                    verdicts.insert((late, one.0));
+                }
+                if !solve {
+                    ok(&["replay", s(&record.join("record.txt"))]);
+                }
+                finals.push(entry(&plain, "\"values_sha256\":\"", "\""));
             }
-            assert_ne!(finals[0], finals[2]);
+            assert_ne!(finals[0], finals[2], "{problem}");
         }
     }
-    split(&turning, "f64", "0.001", "1000000000");
+    // late and near enough, late and too far, in time
+    assert_eq!(verdicts.into_iter().collect::<Vec<_>>(), [(false, true), (true, false), (true, true)]);
+    split(&file("advection_upwind", 30, "periodic", "[flow]\nvelocity_schedule = [[0, 1, 0.5], [12, -1, 0.5]]"), "f64", "0.001", "1000000000", "1/100");
     for more in [&[][..], &["--runtime", s(&quiet)]] {
         let e = fails(&[&["run", s(&out)], more].concat(), "E_MODE_UNSUPPORTED");
         assert!(e.contains("a flow that changes during the run has no realtime run yet"), "{e}");
