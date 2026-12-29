@@ -160,7 +160,8 @@
 //! bits, more time, and room on the disk for the parameters and the optimizer's state: one file of them for one step; with
 //! more steps up to two, and two more for every run to compare with.
 //! `--parameters FILE` names the stored tensors of an ONNX model that are trained, one initializer's name a line (empty
-//! lines and lines that begin with `#` are skipped); the others keep their numbers and need no gradient. The scripts of
+//! lines and lines that begin with `#` are skipped); the others keep their numbers and need no gradient, nor do
+//! the values that no trained one has a part in: no work, memory or messages are spent or counted for them. The scripts of
 //! `python/dyne_export` write such a list, `parameters.txt`, beside the model. Without the option every stored tensor of
 //! floating-point numbers is trained. The plan's notes say which; the output directory keeps the list as
 //! `model.parameters`.
@@ -651,7 +652,13 @@ impl PartitionSettings {
     /// Trains what the settings' list names, if there is one.
     fn choose_parameters(&self, input: &mut Input) -> Result<(), SplitError> {
         if let (Some(file), Input::Operators { graph, .. }) = (&self.parameters, input) {
-            graph.train_only(&parameters_of(file)?)?;
+            let names = parameters_of(file)?;
+            graph.train_only(&names).map_err(|e| {
+                // the line of the name the error quotes
+                let line = read_text(file).ok().and_then(|text| text.lines().enumerate().filter(|(_, l)| !l.is_empty() && e.message.contains(&format!("{l:?}"))).last().map(|x| x.0));
+                let place = line.map_or(file.display().to_string(), |l| format!("{}, line {}", file.display(), l + 1));
+                SplitError::bad_input(place, e.message.trim_start_matches("bad input at list of parameters: "))
+            })?;
         }
         Ok(())
     }

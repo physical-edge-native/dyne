@@ -290,6 +290,8 @@ struct Terms<'g> {
     on: bool,
     /// Whether a part sends sums of terms: then the terms are counted at the end, from who reads what.
     summed: bool,
+    /// Per value: whether it takes gradient terms at all ([`OpGraph::graded`]).
+    takes: Vec<bool>,
     /// With sums, per value: whether nodes that give it terms read it, and whether others do.
     read_as: Vec<(bool, bool)>,
     /// With sums, for the values of which both are true: the elements a unit gives terms to, by (the unit that computed
@@ -326,7 +328,7 @@ impl Terms<'_> {
 
     /// Whether elements of `v` take gradient terms on the device that computed them.
     fn graded(&self, v: ValueId) -> bool {
-        self.on && !self.g.values[v].int && matches!(self.g.values[v].kind, Kind::Node(_))
+        self.on && self.takes[v] && matches!(self.g.values[v].kind, Kind::Node(_))
     }
 
     /// `unit` reads number `e` of the stored tensor `v`: if it is the first, the gradient is added there.
@@ -717,7 +719,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
     };
     // per stored value: which elements are read, and the units that read any of it
     let mut read: Vec<ReadBy> = vec![ReadBy::All(NONE); g.values.len()];
-    let mut terms = Terms { g, on: options.train && !as_blocks, summed: options.guarantee == TrainGuarantee::Deterministic, read_as: Vec::new(), given: BTreeMap::new(), added_by: vec![AddedBy::All(NONE); if options.train { g.values.len() } else { 0 }], count: BTreeMap::new(), chosen: BTreeMap::new(), param_reads: BTreeMap::new(), looked_up: BTreeMap::new() };
+    let mut terms = Terms { g, on: options.train && !as_blocks, summed: options.guarantee == TrainGuarantee::Deterministic, takes: g.graded(), read_as: Vec::new(), given: BTreeMap::new(), added_by: vec![AddedBy::All(NONE); if options.train { g.values.len() } else { 0 }], count: BTreeMap::new(), chosen: BTreeMap::new(), param_reads: BTreeMap::new(), looked_up: BTreeMap::new() };
     if terms.on && terms.summed {
         terms.read_as = vec![(false, false); g.values.len()];
         for (k, node) in g.nodes.iter().enumerate() {
@@ -900,6 +902,8 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         units.error_span = step.as_ref().and_then(|s| s.errors[k]);
         // a node computed twice counts twice
         let times = 1 + u64::from(step.as_ref().is_some_and(|s| s.again[k]));
+        // (what no parameter has a part in has no backward computation)
+        let backwards = options.train && (g.values[out].int || terms.takes[out]);
         // the node's range of points, if it has one of its own
         let own_range = if elementwise { None } else { range_of_value.get(&out).copied() };
         // the tables of an element-by-element operator, and the other two of any, are filled element by element below
@@ -1034,7 +1038,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         let unit = units.assign(g, &ranges, r, i, placed(out, i, position), along.is_some());
                         owner[out].push(unit as u32);
                         let (forward, backward) = work[sp];
-                        units.count(unit, forward * times + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
+                        units.count(unit, forward * times + if backwards { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
                         if !taps[sp].is_empty() {
                             readers[*w].insert(unit);
                         }
@@ -1364,7 +1368,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             if !walked && !matches!(node.op, Op::Conv { .. }) {
                 for i in 0..len {
                     let (forward, backward) = cost(g, k, i);
-                    units.count(u64::from(owner[out].at(i)), forward * times + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
+                    units.count(u64::from(owner[out].at(i)), forward * times + if backwards { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
                 }
             }
         }
@@ -1395,11 +1399,11 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
         };
         // whether each reading of an element gives back one term in training, or none (a comparison, whole numbers)
         let gives = !matches!(node.op, Op::Binary { f: Binary::Equal | Binary::Greater | Binary::GreaterOrEqual | Binary::LessOrEqual | Binary::And, .. });
-        let trains = terms.on && !g.values[out].int;
+        let trains = terms.on && terms.takes[out];
         if let (Some(reads), true, true) = (direct, len > 0, by_rows) {
             walked = false;
             let work = cost(g, k, 0);
-            let work = work.0 * times + if options.train { work.1 } else { 0 };
+            let work = work.0 * times + if backwards { work.1 } else { 0 };
             let is_stored = |v: ValueId| matches!(g.values[v].kind, Kind::Const { .. });
             // couplings and readers of elements next to each other are mostly the same: put together before they are
             // added
@@ -1534,7 +1538,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         label[out].push(position);
                         let unit = units.assign(g, &ranges, r, i, placed(out, i, position), true);
                         owners.push(unit as u32);
-                        units.count(unit, work.0 * times + if options.train { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
+                        units.count(unit, work.0 * times + if backwards { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
                         for &(o, n) in &rows {
                             reads(unit, i, 1, *x, first + o, n)?;
                         }
@@ -1549,7 +1553,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                         label[out].push_steps(position, 0, *row);
                         owners.push_steps(unit as u32, 0, *row);
                         let work = cost(g, k, i);
-                        units.count_several(*row as u64, unit, work.0 * times + if options.train { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
+                        units.count_several(*row as u64, unit, work.0 * times + if backwards { work.1 } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
                         reads(unit, i, *row, *data, i, *row)?;
                         for &from in &list[start[r_out] as usize..start[r_out + 1] as usize] {
                             reads(unit, i, *row, *updates, from as usize * row, *row)?;
@@ -1602,7 +1606,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
             }
             let (forward, backward) = cost(g, k, i);
             let unit = u64::from(owner[out].at(i));
-            units.count(unit, forward * times + if options.train { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
+            units.count(unit, forward * times + if backwards { backward } else { 0 }, bytes_of(out), g.values[out].int, out_span.as_deref());
             // the weight a value is multiplied by: its partner in a product of a Conv or a MatMul
             let mut strengths: Vec<((usize, usize), Option<f64>)> = Vec::new();
             if paired {
@@ -1655,7 +1659,7 @@ fn build(g: &OpGraph, options: &Options, as_blocks: bool, by_rows: bool) -> Spli
                 }
             }
             // (a look-up by indices known only in the run is counted below)
-            if terms.on && !g.values[out].int && !matches!(node.op, Op::Lookup { .. }) {
+            if terms.on && terms.takes[out] && !matches!(node.op, Op::Lookup { .. }) {
                 raw.iter().for_each(|&(v, e)| terms.read(v, e, unit));
                 let home_of = |(v, e): (usize, usize)| owner[v].get(e).filter(|&u| u != NONE).map(|u| u64::from(u));
                 // the gradient goes to one of several elements, by their values: to every unit with a candidate, once
