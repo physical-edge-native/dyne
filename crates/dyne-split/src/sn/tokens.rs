@@ -171,12 +171,12 @@ fn sent(bytes: &[u64], devices: usize, parts: usize) -> Sent {
 /// The largest `|got − expected| / (1 + |expected|)` and the relative L2 distance, for each output.
 pub(crate) fn differences(got: &[Tensor], expected: &[Tensor]) -> Vec<(f64, f64)> {
     got.iter().zip(expected).map(|(g, e)| {
-        let (mut worst, mut off, mut size) = (0.0f64, 0.0, 0.0);
+        let mut worst = 0.0f64;
         for (&g, &e) in g.data.iter().zip(&e.data) {
             let d = (g - e).abs();
             worst = if d.is_nan() { f64::INFINITY } else { worst.max(d / (1.0 + e.abs())) };
-            (off, size) = (off + d * d, size + e * e);
         }
+        let (off, size) = crate::norm::difference_squares(g.data.iter().copied().zip(e.data.iter().copied()));
         (worst, if off == 0.0 { 0.0 } else { libm::sqrt(off / size) })
     }).collect()
 }

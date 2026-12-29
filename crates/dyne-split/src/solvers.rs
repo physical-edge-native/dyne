@@ -373,6 +373,26 @@ pub fn poisson_constants(instance: &crate::template::ProblemInstance, f: &[f64])
     f.iter().map(|x| scale * x).collect()
 }
 
+/// Whether the constants of the Poisson iteration can stand for the source term of `file`. They are `dx² f / (2 d)`, and
+/// for a very small or very large spacing or source that is 0 or not finite although the source is neither: a solve of
+/// them would give a wrong answer without a sign of it. Every run of a Poisson problem asks this first; what the
+/// devices' own format can hold is asked by the solve itself.
+#[cfg(feature = "std")]
+pub fn check_poisson_source(file: &ProblemFile) -> Result<(), SplitError> {
+    let source = file.initial_state().map_err(|e| SplitError::bad_input(e.place.clone(), e.reason.clone()))?;
+    check_source(&file.instance, &source)
+}
+
+#[cfg(feature = "std")]
+fn check_source(instance: &crate::template::ProblemInstance, source: &[f64]) -> Result<(), SplitError> {
+    let of = |v: &[f64]| crate::norm::largest(v.iter().copied());
+    let (largest, constants) = (of(source), of(&poisson_constants(instance, source)));
+    if largest != 0.0 && !(constants >= f64::MIN_POSITIVE && constants.is_finite()) {
+        return Err(SplitError::bad_input("[problem] spacing", format!("spacing² times the source, divided by twice the number of axes, is {constants:e} at its largest (spacing {:e}, largest source {largest:e}): a 64-bit number cannot hold it in full, so choose other units", instance.spacing.to_f64())));
+    }
+    Ok(())
+}
+
 /// Solves `-laplace(u) = f` on `instance`'s grid as `plan` says, from the source term at every grid point: the
 /// checked way to [`crate::global::solve_plan`], which sees only the graph. In the graph an edge that is kept at 0
 /// and an insulated edge look the same (no coupling leaves the grid), and the solve treats both as 0 outside; so
@@ -380,6 +400,7 @@ pub fn poisson_constants(instance: &crate::template::ProblemInstance, f: &[f64])
 #[cfg(feature = "std")]
 pub fn solve_poisson(instance: &crate::template::ProblemInstance, demand: &crate::matching::Demand, plan: &crate::plan::PartitionPlan, source: &[f64], use_global: bool) -> Result<crate::global::GlobalRun, SplitError> {
     check_poisson(instance)?;
+    check_source(instance, source)?;
     crate::global::solve_plan(demand, plan, &poisson_constants(instance, source), use_global)
 }
 

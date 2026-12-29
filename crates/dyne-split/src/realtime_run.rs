@@ -165,12 +165,7 @@ impl Channel {
 }
 
 pub(crate) fn relative_l2(x: &[f64], reference: &[f64]) -> f64 {
-    let mut d = 0.0;
-    let mut r = 0.0;
-    for (a, b) in x.iter().zip(reference) {
-        d += (a - b) * (a - b);
-        r += b * b;
-    }
+    let (d, r) = crate::norm::difference_squares(x.iter().copied().zip(reference.iter().copied()));
     if r == 0.0 {
         if d == 0.0 {
             0.0

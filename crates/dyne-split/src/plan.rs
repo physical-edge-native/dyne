@@ -440,7 +440,7 @@ const TWO_LEVEL: &str = "two_level_single_device";
 /// number of the system is not known. Two runs that both end at a relative residual of at most `r`, for the same
 /// right-hand side, have residuals that differ by at most `2r`; how far the solutions then differ depends on the
 /// problem ([`difference_bound`]).
-const TOLERANCE_IS_A_CRITERION: &str = "tolerance_to_plain_single_device is a criterion, not a bound: the solver bounds each run's residual, not the difference of the two solutions; `dyne run` with --verify-single measures that difference and compares it with this tolerance";
+const TOLERANCE_IS_A_CRITERION: &str = "tolerance_to_plain_single_device is a criterion, not a bound: the solver bounds each run's residual, not the difference of the two solutions; a run with --verify-single measures that difference, where `dyne run` can run the problem";
 /// The same where it is known ([`PlanOptions::condition_bound`]).
 const TOLERANCE_IS_A_BOUND: &str = "tolerance_to_plain_single_device is a bound on the relative L2 difference of the two solutions: 2 x condition number x solve tolerance, with an allowance for rounding in it. The difference is usually far smaller: `dyne run` with --verify-single measures it, and fails above the bound";
 /// The same where the bound would not be below 1.
@@ -2534,6 +2534,9 @@ pub struct Partitioned {
     /// `(relative path, bytes)` of the modules that are the artifacts of parts on microcontrollers
     /// ([`crate::part_module::add_modules`]).
     pub modules: Vec<(String, Vec<u8>)>,
+    /// The files of the plans for the loss of a device, `(relative path, content)`: the plans the plan's `fallbacks`
+    /// name, their parts' descriptions and modules, and the settings they were made with (`healing.yaml`). Filled by [`crate::commands::partition`].
+    pub fallback_files: Vec<(String, Vec<u8>)>,
     /// For a model of operators: the coupling graph that was split, with the unit of every point.
     #[cfg(feature = "std")]
     pub operators: Option<std::sync::Arc<crate::opcoupling::OpCoupling>>,
@@ -2752,7 +2755,7 @@ fn partition_or_describe(
     }
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
-    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand: alloc::sync::Arc::new(demand), supply })
+    Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), fallback_files: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand: alloc::sync::Arc::new(demand), supply })
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as

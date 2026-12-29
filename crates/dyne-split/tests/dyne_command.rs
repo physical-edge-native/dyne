@@ -3,6 +3,10 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
+#[path = "common/dense_files.rs"]
+#[allow(dead_code)]
+mod dense_files;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -78,18 +82,6 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
-/// The plan in `text` without what `dyne partition` adds to the split for the loss of a device: the fallback plans it
-/// names, and the decisions about them.
-fn split_alone(text: &str) -> String {
-    let mut plan = dyne_split::plan::PartitionPlan::from_json(text).unwrap();
-    assert!(!plan.fallbacks.is_empty() || !plan.single_points.is_empty());
-    (plan.fallbacks, plan.single_points) = (Vec::new(), Vec::new());
-    let before = plan.decisions.len();
-    plan.decisions.retain(|d| d.rule != "W_NO_FALLBACK" && !d.evidence.iter().any(|e| e.0 == "fallback_plans"));
-    assert!(plan.decisions.len() < before);
-    plan.to_json()
-}
-
 fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap()
 }
@@ -112,15 +104,15 @@ fn a_problem_goes_from_file_to_plan_to_a_checked_run() {
     assert_eq!(read(&out.join("device.yaml")), MAP);
     assert_eq!(read(&out.join("problem.toml")), HEAT);
 
-    // the library gives the same split as the command, which adds the plans for the loss of a device
+    // the library gives the same split as the command, with the plans for the loss of a device
     let input = Input::read(&heat).unwrap();
     let devices = DeviceMapInput::from_yaml(MAP).unwrap();
     let part = commands::partition(&input, &devices, &PartitionSettings::default()).unwrap();
-    assert_eq!(part.plan.to_json(), split_alone(&read(&out.join("plan.json"))));
+    assert_eq!(part.plan.to_json(), read(&out.join("plan.json")));
     assert_eq!(part.resource_yaml, read(&out.join("resource.yaml")));
     let again = dir.join("again");
     commands::write_output(&again, &input, &devices, &part).unwrap();
-    assert_eq!(read(&again.join("plan.json")), split_alone(&read(&out.join("plan.json"))));
+    assert_eq!(read(&again.join("plan.json")), read(&out.join("plan.json")));
     for name in ["graph.dcg", "resource.yaml", "parts/part-0000.json"] {
         assert_eq!(read(&again.join(name)), read(&out.join(name)), "{name}");
     }
@@ -190,16 +182,8 @@ fn a_network_a_graph_and_a_poisson_problem() {
     ok(&["verify", s(&from_graph)]);
     assert!(fails(&["run", s(&from_graph)], "E_MODE_UNSUPPORTED").contains("no arithmetic"));
     // the command and the library's call for a graph given directly write the same plan, byte for byte
-    let g = dyne_split::dcg::read_file(&graph).unwrap();
-    let direct = dyne_split::plan::partition_graph(
-        &g,
-        &DeviceMapInput::from_nodes(2).unwrap(),
-        &dyne_split::matching::Settings::default(),
-        &dyne_split::plan::Provenance::direct(),
-        &dyne_split::plan::PlanOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(split_alone(&read(&from_graph.join("plan.json"))), direct.plan.to_json());
+    let direct = commands::partition(&Input::Graph { graph: dyne_split::dcg::read_file(&graph).unwrap() }, &DeviceMapInput::from_nodes(2).unwrap(), &PartitionSettings { fallback_plans: Some(true), ..PartitionSettings::default() }).unwrap();
+    assert_eq!(read(&from_graph.join("plan.json")), direct.plan.to_json());
     // a plan of a version this code does not read is refused as such
     let versioned = read(&from_graph.join("plan.json")).replacen("\"version\":1", "\"version\":99", 1);
     std::fs::write(from_graph.join("plan.json"), versioned).unwrap();
@@ -1383,6 +1367,13 @@ fn a_solve_that_does_not_converge_is_an_error() {
         let e = fails(&[&["run", s(&few)][..], more].concat(), "E_MODE_UNSUPPORTED");
         assert!(e.contains("did not reach the plan's tolerance"), "{e}");
     }
+    // in f64 only rounds were missing, in either mode, and the error says so
+    let late = dir.join("late");
+    ok(&["partition", s(&poisson), "--devices", "3", "--mode", "realtime", "--set", "solve_max_exchanges=5", "-o", s(&late)]);
+    for (out, mode) in [(&few, "exact"), (&late, "realtime")] {
+        let e = fails(&["run", s(out)], "E_MODE_UNSUPPORTED");
+        assert!(e.contains(&format!("mode {mode} cannot")) && e.contains("split again with more than 5 rounds (--set solve_max_exchanges)") && !e.contains("f32"), "{e}");
+    }
     // the statistics of what was run are there all the same
     assert!(read(&stats).contains("\"converged\":false"));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1675,5 +1666,59 @@ fn the_rounds_of_a_solve_are_counted_as_often_as_the_setting_says() {
     refused(&["--set", "solve_rounds=0"], "E_BAD_INPUT");
     std::fs::write(&poisson, HEAT).unwrap();
     refused(&["--set", "solve_rounds=3"], "E_BAD_INPUT");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The command is a wrapper: for the default, `always` and `never`, and with self-healing, its plan and its
+/// plans for the loss of a device are byte for byte those of the library's function with the same settings.
+#[test]
+fn the_command_writes_the_plan_of_the_librarys_split() {
+    let dir = scratch("library-plan");
+    let (heat, graph, map) = (dir.join("heat.toml"), dir.join("heat.dcg"), dir.join("device.yaml"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&map, MAP).unwrap();
+    let layer = |n_in, n_out, act| dense_files::Layer { n_in, n_out, form: dense_files::Form::MatMul, bias: true, act };
+    let onnx = dense_files::write_model(&dir.join("in"), "net.onnx", &[layer(16, 24, Some("Relu")), layer(24, 5, None)], false, 9, dense_files::Place::External { file: "net.bin", pad: 0 });
+    ok(&["analyze", s(&heat), "-o", s(&graph)]);
+    let devices = DeviceMapInput::from_yaml(MAP).unwrap();
+    let healing = dyne_split::heal_cmd::heal_of(Some("rollback"), Some(7), None, false, false).unwrap();
+    for (k, input) in [s(&heat), MODEL, s(&onnx), s(&graph)].into_iter().enumerate() {
+        for (n, (more, heal, fallback_plans)) in [
+            (&[][..], None, None),
+            (&["--fallback-plans", "always"][..], None, Some(true)),
+            (&["--fallback-plans", "never"][..], None, Some(false)),
+            (&["--recovery", "rollback", "--checkpoint-interval", "7"][..], healing.clone(), None),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|&(n, _)| k == 0 || n < 3)
+        {
+            let out = dir.join(format!("out-{k}-{n}"));
+            let o = as_typed(&[&["partition", input, "--devices", s(&map), "-o", s(&out)][..], more].concat());
+            assert!(o.status.success(), "{input} {more:?}: {}", text(&o.stderr));
+            let settings = PartitionSettings { heal, fallback_plans, ..PartitionSettings::default() };
+            let read_input = settings.read_input(Path::new(input)).unwrap();
+            let part = commands::partition(&read_input, &devices, &settings).unwrap();
+            assert_eq!(part.plan.to_json(), read(&out.join("plan.json")), "{input} {more:?}");
+            assert_eq!(part.fallback_files.is_empty(), fallback_plans == Some(false), "{input} {more:?}");
+            // (`healing.yaml` also keeps the options of the command)
+            for (name, bytes) in part.fallback_files.iter().filter(|f| f.0 != "healing.yaml") {
+                assert_eq!(bytes, &std::fs::read(out.join(name)).unwrap(), "{input} {more:?}: {name}");
+            }
+            assert!(part.plan.fallbacks.iter().all(|(_, path)| part.fallback_files.iter().any(|(name, _)| name == path)));
+            // and the library writes them as well
+            let again = dir.join("again");
+            commands::write_output(&again, &read_input, &devices, &part).unwrap();
+            ok(&["verify", s(&again)]);
+            for (_, path) in &part.plan.fallbacks {
+                assert_eq!(read(&again.join(path)), read(&out.join(path)));
+            }
+            std::fs::remove_dir_all(&again).unwrap();
+        }
+    }
+    // above 100 devices nothing is made without being asked, and the plan says so
+    let part = commands::partition(&Input::read(&heat).unwrap(), &DeviceMapInput::from_nodes(101).unwrap(), &PartitionSettings::default()).unwrap();
+    assert!(part.plan.fallbacks.is_empty() && part.fallback_files.is_empty());
+    assert!(part.plan.to_json().contains("no fallback plans were made (101 devices"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

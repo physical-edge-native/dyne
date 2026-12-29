@@ -301,7 +301,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     };
     let settings = PartitionSettings { task: "train".to_string(), ..settings.clone() };
     let (guarantee, optimizer) = checked(graph, &settings, run)?;
-    let mut partitioned = crate::commands::partition(input, devices, &settings)?;
+    let mut partitioned = crate::commands::partition_alone(input, devices, &settings)?;
     // the points run where the plan puts them: the numbers of the parts stand for the devices
     let part = crate::commands::part_of_points(&partitioned)?;
     let steps = take_steps(graph, &part, &mut partitioned.plan, &settings, guarantee, optimizer, run)?;
@@ -325,7 +325,7 @@ pub(crate) fn train_as_planned(
     };
     let settings = PartitionSettings { task: "train".to_string(), ..settings.clone() };
     let (guarantee, optimizer) = checked(graph, &settings, run)?;
-    let partitioned = crate::commands::partition(&input, devices, &settings)?;
+    let partitioned = crate::commands::partition_alone(&input, devices, &settings)?;
     is_the_plan(&partitioned.plan)?;
     let part = crate::commands::part_of_points(&partitioned)?;
     let rate = crate::traffic::step_rate(&partitioned.demand);

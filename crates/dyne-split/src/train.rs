@@ -248,13 +248,8 @@ impl Difference {
 /// Measures `step` against `reference`: the relative difference of the loss and the relative L2 difference of the
 /// updated parameters. Both are 0 for a bit-exact step. The sums of squares run over the parameters in order.
 pub fn difference(reference: &Step, step: &Step) -> Difference {
-    let (mut num, mut den) = (0.0f64, 0.0f64);
-    for (a, b) in reference.updated.layers.iter().zip(&step.updated.layers) {
-        for (x, y) in a.w.iter().chain(&a.bias).zip(b.w.iter().chain(&b.bias)) {
-            num += (y - x) * (y - x);
-            den += x * x;
-        }
-    }
+    let pairs = reference.updated.layers.iter().zip(&step.updated.layers).flat_map(|(a, b)| b.w.iter().chain(&b.bias).copied().zip(a.w.iter().chain(&a.bias).copied()));
+    let (num, den) = crate::norm::difference_squares(pairs);
     let rel = |d: f64, r: f64| if d == 0.0 { 0.0 } else { d / r };
     Difference {
         loss_relative: rel((step.loss - reference.loss).abs(), reference.loss.abs()),
