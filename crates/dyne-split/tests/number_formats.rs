@@ -13,8 +13,12 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// Runs `dyne` with these arguments. The tests here are not about the plans for the loss of a device, which
+/// `dyne partition` makes without being asked and which take one more split per device, so they turn them off.
 fn dyne(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).output().unwrap()
+    let asked = ["--fallback-plans", "--recovery", "--replicas", "--checkpoint-interval", "--global-replica", "--allow-no-fallback"];
+    let never: &[&str] = if args.first() == Some(&"partition") && !args.iter().any(|a| asked.contains(a)) { &["--fallback-plans", "never"] } else { &[] };
+    Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).args(never).output().unwrap()
 }
 
 fn text(bytes: &[u8]) -> String {

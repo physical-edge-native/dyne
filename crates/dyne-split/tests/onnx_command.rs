@@ -20,8 +20,12 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// Runs `dyne` with these arguments. The tests here are not about the plans for the loss of a device, which
+/// `dyne partition` makes without being asked and which take one more split per device, so they turn them off.
 fn dyne(args: &[&str]) -> (Option<i32>, String, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).output().unwrap();
+    let asked = ["--fallback-plans", "--recovery", "--replicas", "--checkpoint-interval", "--global-replica", "--allow-no-fallback"];
+    let never: &[&str] = if args.first() == Some(&"partition") && !args.iter().any(|a| asked.contains(a)) { &["--fallback-plans", "never"] } else { &[] };
+    let o = Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).args(never).output().unwrap();
     (o.status.code(), String::from_utf8_lossy(&o.stdout).replace('\r', ""), String::from_utf8_lossy(&o.stderr).replace('\r', ""))
 }
 
@@ -642,20 +646,20 @@ fn where_rows_do_not_fit_the_other_axes_are_tried_in_order() {
     assert!(plan("rows").contains("along axis 2 of the inputs") && !plan("rows").contains("were tried before"));
     // (64 devices and no plans for their loss: this is about the units)
     // no device holds a row: units along the channels fit
-    let rows = fails(&["partition", s(&model), "--devices", s(&tight), "--fallback-plans", "never", "--grain", "axis:2", "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
+    let rows = fails(&["partition", s(&model), "--devices", s(&tight), "--grain", "axis:2", "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
     assert!(!rows.contains("tried"), "{rows}");
     let out = dir.join("channels");
-    ok(&["partition", s(&model), "--devices", s(&tight), "--fallback-plans", "never", "-o", s(&out)]);
+    ok(&["partition", s(&model), "--devices", s(&tight), "-o", s(&out)]);
     assert!(plan("channels").contains("along axis 1 of the inputs") && plan("channels").contains("units along axis:2 were tried before: E_INFEASIBLE_MEMORY"), "{}", plan("channels"));
     ok(&["verify", s(&out)]);
     assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"));
     // it is the split `--grain axis:1` gives, and the same every time
     let asked = dir.join("asked");
-    ok(&["partition", s(&model), "--devices", s(&tight), "--fallback-plans", "never", "--grain", "axis:1", "-o", s(&asked)]);
+    ok(&["partition", s(&model), "--devices", s(&tight), "--grain", "axis:1", "-o", s(&asked)]);
     for name in ["graph.dcg", "model.units"] {
         assert_eq!(read(&asked.join(name)), read(&out.join(name)), "{name}");
     }
-    ok(&["partition", s(&model), "--devices", s(&tight), "--fallback-plans", "never", "-o", s(&dir.join("again"))]);
+    ok(&["partition", s(&model), "--devices", s(&tight), "-o", s(&dir.join("again"))]);
     assert_eq!(plan("again"), plan("channels"));
     // the fallback plans are over the plan's units
     let few = map(3, 4_000_000);

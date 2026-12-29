@@ -40,7 +40,16 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// Runs `dyne` with these arguments. The tests here are not about the plans for the loss of a device, which
+/// `dyne partition` makes without being asked and which take one more split per device, so they turn them off.
 fn dyne(args: &[&str]) -> Output {
+    let asked = ["--fallback-plans", "--recovery", "--replicas", "--checkpoint-interval", "--global-replica", "--allow-no-fallback"];
+    let never: &[&str] = if args.first() == Some(&"partition") && !args.iter().any(|a| asked.contains(a)) { &["--fallback-plans", "never"] } else { &[] };
+    Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).args(never).output().unwrap()
+}
+
+/// Runs `dyne` with these arguments and no others.
+fn as_typed(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).output().unwrap()
 }
 
@@ -92,7 +101,10 @@ fn a_problem_goes_from_file_to_plan_to_a_checked_run() {
     std::fs::write(&heat, HEAT).unwrap();
     std::fs::write(&map, MAP).unwrap();
 
-    let printed = ok(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    // (as it is typed, with the plans for the loss of a device)
+    let o = as_typed(&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let printed = text(&o.stdout);
     assert!(printed.contains("3 parts") && printed.contains("part 0 on "), "{printed}");
     let mut names: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
@@ -165,12 +177,12 @@ fn a_network_a_graph_and_a_poisson_problem() {
     std::fs::write(&heat, HEAT).unwrap();
     let (graph, from_graph) = (dir.join("g.dcg"), dir.join("from-graph"));
     ok(&["analyze", s(&heat), "-o", s(&graph)]);
-    ok(&["partition", s(&graph), "--devices", "2", "-o", s(&from_graph)]);
+    ok(&["partition", s(&graph), "--devices", "2", "--fallback-plans", "always", "-o", s(&from_graph)]);
     assert!(!from_graph.join("parts").exists() && !from_graph.join("problem.toml").exists());
     assert!(read(&from_graph.join("plan.json")).contains("\"status\":\"not_applicable\""));
     // the graph's file as the option of that name gives the same plan; the option takes nothing else, and one input
     let by_option = dir.join("by-option");
-    ok(&["partition", "--from-graph", s(&graph), "--devices", "2", "-o", s(&by_option)]);
+    ok(&["partition", "--from-graph", s(&graph), "--devices", "2", "--fallback-plans", "always", "-o", s(&by_option)]);
     assert_eq!(read(&by_option.join("plan.json")), read(&from_graph.join("plan.json")));
     fails(&["partition", "--from-graph", s(&graph), "-o", s(&by_option)], "E_NO_DEVICE_MAP");
     fails(&["partition", "--from-graph", s(&heat), "--devices", "2", "-o", s(&dir.join("none"))], "E_BAD_INPUT");
@@ -287,7 +299,7 @@ fn warnings_the_flux_form_and_a_flow_that_reverses() {
     let small = dir.join("small.yaml");
     std::fs::write(&small, "networks:\n  - {id: c, kind: wired, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu, memory_bytes: 600}\n").unwrap();
     let warned = dir.join("warned");
-    let o = dyne(&["partition", s(&heat), "--devices", s(&small), "-o", s(&warned)]);
+    let o = as_typed(&["partition", s(&heat), "--devices", s(&small), "-o", s(&warned)]);
     assert!(o.status.success(), "{}", text(&o.stderr));
     let err = text(&o.stderr);
     // (and b cannot hold everything when a is lost)
