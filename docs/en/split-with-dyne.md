@@ -136,9 +136,11 @@ The point source is 1 at one point in the middle; the smooth one is half a sine 
 | 128 x 128 | 42.89 / 42.89 | 42.95 / 43.02 | 0.46 / 1.00 | does not converge |
 
 In the last case rounding in f32 keeps the residual above 1e-4: measured with 4 parts, it is no smaller after 30,000 rounds
-than after 20,000. A solve that has not converged after its largest number of rounds (`solve_max_exchanges`, 10,000 by
-default) is an error that says why and what to change. The 128 x 128 runs that converged needed 17,000 to 47,000 rounds, so
-a grid of that size needs a larger `solve_max_exchanges`.
+than after 20,000. A solve that has not converged after its largest number of rounds is an error that says why and what to
+change. That number is 10,000, or more where the grid and the tolerance ask for it: twice the rounds the plain iteration
+needs. For 128 x 128 points and 1e-6 those are about 46,600, and `dyne partition` prints a note. Measured there: 46,585
+rounds for the plain iteration with the smooth source, 20,070 with the coarse component on 4 parts; with the point source
+33,704 and 32,294. `--set solve_max_exchanges=...` sets another limit.
 
 In realtime mode the figure in the plan (`guarantees.equivalence.tolerance`, set with `--set tolerance=...`; by default
 1e-5, and 1e-3 in f32) is a **criterion**, not a bound: a run is compared with it, and can miss it without a fault in the

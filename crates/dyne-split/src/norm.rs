@@ -19,8 +19,9 @@ pub(crate) fn largest(v: impl Iterator<Item = f64>) -> f64 {
 
 /// The power of two that numbers with the largest magnitude `largest` are multiplied by before they are squared in the
 /// format `f`: 1 while `largest` is between `2^-30` and `2^40` in `f32`, `2^-300` and `2^300` in `f64`, and else the one
-/// that brings it to between 1 and 2. In that range the squares of numbers down to `2^-44` (`f32`) or `2^-237` (`f64`)
-/// of the largest are normal numbers, and `2^40` of the largest squares have a finite sum. 1 for 0 and for infinity.
+/// that brings it to between 1 and 2. At the lower limit the squares of numbers down to `2^-33` (`f32`) or `2^-211`
+/// (`f64`) of the largest are normal numbers, and those down to `2^-44` and `2^-237` are above 0; at the upper limit
+/// `2^40` of the largest squares have a finite sum. 1 for 0 and for infinity.
 pub(crate) fn factor(f: Arithmetic, largest: f64) -> f64 {
     let (low, high) = match f {
         Arithmetic::F32 => (-30, 40),

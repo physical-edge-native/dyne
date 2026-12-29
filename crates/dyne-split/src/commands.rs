@@ -119,7 +119,7 @@
 //! | `energy_weight` | a number, 0 or more | `0` | the weight of energy in the objective |
 //! | `solve_tolerance` | above 0, below 1 | `1/1000000`, and `1/10000` when all parts compute in f32 | a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which it ends |
 //! | `compute_format` | `f32` | every device's own `numeric` | a problem file: all devices compute in this format, so that devices of different formats take part in one exact split; the bits are those of one device in `f32` |
-//! | `solve_max_exchanges` | a whole number | `10000` | the same: the most exchanges it may take |
+//! | `solve_max_exchanges` | a whole number | `10000`, or twice the rounds that the grid and the tolerance ask for if that is more | the same: the most exchanges it may take |
 //! | `solve_rounds` | a whole number, at most `solve_max_exchanges` | one round | the same: the rounds of one step that load, deadline, power and traffic of the plan are counted for |
 //! | `prune_zero_weights` | `true` or `false` | `false` | a dense network: a weight of exactly zero gives no coupling, and the run (split and on one device) does not read the value it would multiply |
 //! | `tolerance` | above 0, below 1 | `1/100000`; `1/1000` with a fixed-point device, and for `poisson` with all parts in f32 | realtime mode: the criterion for the relative L2 difference from one device, which the plan records and `run` reports against |
@@ -568,7 +568,7 @@ pub struct PartitionSettings {
     pub recurrent: bool,
     /// For a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which the
     /// solve ends (`--set solve_tolerance`; by default 1/1000000, or 1/10000 when all parts compute in f32), and the most exchanges it may take
-    /// (`--set solve_max_exchanges`, 10000 by default). The plan records both in its entry `solver` and the run reads them there.
+    /// (`--set solve_max_exchanges`; by default 10000, or more where the problem needs it: [`crate::plan::rounds_allowed`]). The plan records both in its entry `solver` and the run reads them there.
     pub solve_tolerance: Option<Rational>,
     pub solve_max_exchanges: Option<u64>,
     /// The same: the rounds of one step the plan's load, deadline, power and traffic are counted for (`--set
@@ -835,12 +835,17 @@ impl PartitionSettings {
         if let Some(n) = self.solve_max_exchanges {
             plan_options.max_exchanges = n;
         }
+        plan_options.rounds_from_condition = self.solve_max_exchanges.is_none();
         plan_options.solve_rounds = self.solve_rounds;
         if !file.velocity_schedule.entries.is_empty() && file.instance.solid.is_none() {
             plan_options.next_to = crate::flow_run::next_to(&file.instance);
         }
-        if let Some(n) = self.solve_rounds.filter(|&n| n > plan_options.max_exchanges) {
-            return Err(SplitError::bad_input("--set solve_rounds", format!("{n} rounds are more than the solve may take ({}, solve_max_exchanges)", plan_options.max_exchanges)));
+        let most = match plan_options.condition_bound.filter(|_| plan_options.rounds_from_condition) {
+            Some(k) => crate::plan::rounds_allowed(plan_options.max_exchanges, k, plan_options.tolerance),
+            None => plan_options.max_exchanges,
+        };
+        if let Some(n) = self.solve_rounds.filter(|&n| n > most) {
+            return Err(SplitError::bad_input("--set solve_rounds", format!("{n} rounds are more than the solve may take ({most}, solve_max_exchanges)")));
         }
         Ok(plan_options)
     }
@@ -3656,6 +3661,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 }
             }
             if let Input::Problem { file, .. } = &input {
+                for n in part.plan.analysis.notes.iter().filter(|n| n.starts_with(crate::plan::ROUNDS_DERIVED)) {
+                    text += &format!("note: {n}\n");
+                }
                 text += &crate::formats::note(&part.plan, &file.kind);
                 text += &crate::heal_cmd::run_note(&part.plan, file);
             } else if matches!(input, Input::Graph { .. }) {
