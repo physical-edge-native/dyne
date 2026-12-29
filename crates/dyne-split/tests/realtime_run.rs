@@ -241,7 +241,7 @@ fn a_real_time_run_goes_on_from_a_saved_state() {
     for (kind, inst, initial) in problems() {
         let t = table(kind, &inst, 4);
         let whole = run_builtin(kind, &inst, &initial, Some(&t), 30).unwrap();
-        let (_, saved) = run_builtin_from(kind, &inst, &BuiltinState::initial(kind, &initial), Some(&t), 12).unwrap();
+        let (_, saved) = run_builtin_from(kind, &inst, &BuiltinState::initial(kind, &inst, &initial), Some(&t), 12).unwrap();
         assert_eq!(saved.step, 12);
         let in_time = |_: usize, s: u64| Some(s);
         let options = RealtimeOptions { tolerance: TOLERANCE, arrival: &in_time };
@@ -281,7 +281,7 @@ fn one_step_at_a_time_keeps_the_messages_in_flight() {
         let arrival = |i: usize, s: u64| if drops.lost(i, s, 0) { None } else { Some(s + 2 + (i % 2) as u64) };
         let options = RealtimeOptions { tolerance: 1.0, arrival: &arrival };
         let whole = run_builtin_realtime(kind, &inst, &initial, &t, 25, &options).unwrap();
-        let mut state = RealtimeState::new(BuiltinState::initial(kind, &initial));
+        let mut state = RealtimeState::new(BuiltinState::initial(kind, &inst, &initial));
         let mut flying = 0;
         let (mut lost, mut sent) = (0, 0);
         for step in 0..25usize {
@@ -299,7 +299,7 @@ fn one_step_at_a_time_keeps_the_messages_in_flight() {
         let exact = run_builtin(kind, &inst, &initial, Some(&t), 25).unwrap();
         assert_ne!(whole.states[24], exact.states[24], "{kind}");
         // in pieces of several steps too
-        let mut state = RealtimeState::new(BuiltinState::initial(kind, &initial));
+        let mut state = RealtimeState::new(BuiltinState::initial(kind, &inst, &initial));
         let mut at = 0;
         for steps in [7u64, 0, 11, 7] {
             let (piece, next) = run_builtin_realtime_step(kind, &inst, &state, &t, steps, &options).unwrap();

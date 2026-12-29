@@ -299,7 +299,7 @@ impl Stepper for AdvectionStepper {
 /// from a given state ([`crate::builtin_run::run_builtin_from`]).
 ///
 /// A state holds per unit: the value (`heat`); the value and the value one step earlier (`wave`, `vibration`:
-/// two numbers per unit, because the next step needs both); the 19 populations (`lbm`).
+/// two numbers per unit, because the next step needs both); the 19 populations (`lbm`; 9 on a 2D grid).
 pub struct BuiltinStepper {
     pub kind: String,
     pub instance: crate::template::ProblemInstance,
@@ -348,7 +348,7 @@ impl Stepper for BuiltinStepper {
     fn width(&self) -> usize {
         match self.kind.as_str() {
             "wave" | "vibration" => 2,
-            "lbm" => 19,
+            "lbm" => crate::lattice::Lattice::for_axes(self.instance.grid.len()).map_or(1, |l| l.q),
             _ => 1,
         }
     }
@@ -362,7 +362,7 @@ impl Stepper for BuiltinStepper {
         flipped(self.arithmetic, value, bit)
     }
     fn initial(&self) -> Vec<f64> {
-        self.pack(&crate::builtin_run::BuiltinState::initial_in(self.arithmetic, &self.kind, &self.initial))
+        self.pack(&crate::builtin_run::BuiltinState::initial_in(self.arithmetic, &self.kind, &self.instance, &self.initial))
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
         crate::builtin_run::check_form(&self.kind, plan)?;

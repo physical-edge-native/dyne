@@ -35,7 +35,7 @@
 //! otherwise: the split was then decided for another flow.
 //!
 //! In three dimensions the airflow is the nineteen-direction scheme of `flow3d-core`; in two dimensions it is the
-//! nine-direction scheme written here ([`d2q9`]), with the same fixed order of operations. The exchange table may
+//! nine-direction scheme there (`flow3d_core::d2q9`), with the same fixed order of operations. The exchange table may
 //! be the airflow's own plan (one unit per cell) or the plan of the two-field template
 //! `template::equations::lbm_with_scalar` (the airflow's units, then the scalar's; a cell's two units share a
 //! group, so they are on the same part).
@@ -47,131 +47,15 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use flow3d_core::{Cell, Q};
-
-use crate::builtin_run::{unsupported, Grid, Nb};
+use crate::builtin_run::{unsupported, Arithmetic, Grid, Nb};
 use crate::error::SplitError;
 use crate::exec::ExchangeTable;
-use crate::template::{Boundary, ProblemInstance};
+use crate::lattice::{Lattice, Populations, MOST};
+use crate::template::ProblemInstance;
 
-/// The nine-direction lattice Boltzmann arithmetic in two dimensions (BGK), in a fixed order of operations:
-/// `rho = ((f0 + f1) + ...)`, `j` likewise, `u = j / rho`,
-/// `feq_i = (w_i * rho) * (((1 + 3 cu) + (4.5 cu) cu) - 1.5 usq)`, `f*_i = f_i - omega * (f_i - feq_i)`.
-pub mod d2q9 {
-    /// Number of lattice velocities.
-    pub const Q: usize = 9;
-    /// The velocities: rest, then pairs that point in opposite directions.
-    pub const C: [[i32; 3]; Q] = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [1, 1, 0], [-1, -1, 0], [1, -1, 0], [-1, 1, 0]];
-
-    pub fn weights() -> [f64; Q] {
-        let mut w = [1.0 / 36.0; Q];
-        w[0] = 4.0 / 9.0;
-        for wi in w.iter_mut().take(5).skip(1) {
-            *wi = 1.0 / 9.0;
-        }
-        w
-    }
-
-    pub const fn opp(i: usize) -> usize {
-        if i == 0 {
-            0
-        } else if i % 2 == 1 {
-            i + 1
-        } else {
-            i - 1
-        }
-    }
-
-    pub fn equilibrium(rho: f64, u: [f64; 3], out: &mut [f64]) {
-        let w = weights();
-        let usq = u[0] * u[0] + u[1] * u[1];
-        for i in 0..Q {
-            let cu = C[i][0] as f64 * u[0] + C[i][1] as f64 * u[1];
-            out[i] = (w[i] * rho) * (((1.0 + 3.0 * cu) + (4.5 * cu) * cu) - 1.5 * usq);
-        }
-    }
-
-    pub fn moments(f: &[f64]) -> (f64, [f64; 3]) {
-        let mut rho = f[0];
-        for v in &f[1..Q] {
-            rho += *v;
-        }
-        let mut j = [f[0] * C[0][0] as f64, f[0] * C[0][1] as f64];
-        for i in 1..Q {
-            for a in 0..2 {
-                j[a] += f[i] * C[i][a] as f64;
-            }
-        }
-        (rho, [j[0] / rho, j[1] / rho, 0.0])
-    }
-
-    pub fn post_collision(f: &[f64], omega: f64, out: &mut [f64]) {
-        let (rho, u) = moments(f);
-        let mut feq = [0.0; Q];
-        equilibrium(rho, u, &mut feq);
-        for i in 0..Q {
-            out[i] = f[i] - omega * (f[i] - feq[i]);
-        }
-    }
-}
-
-/// The lattice of a run: nineteen directions in 3D, nine in 2D. Populations are kept in arrays of nineteen; in 2D
-/// only the first nine are used.
-#[derive(Clone, Copy)]
-struct Lattice {
-    q: usize,
-    ndim: usize,
-}
-
-impl Lattice {
-    fn c(&self, i: usize) -> [i32; 3] {
-        if self.ndim == 2 {
-            d2q9::C[i]
-        } else {
-            flow3d_core::C[i]
-        }
-    }
-
-    fn opp(&self, i: usize) -> usize {
-        if self.ndim == 2 {
-            d2q9::opp(i)
-        } else {
-            flow3d_core::opp(i)
-        }
-    }
-
-    fn rest(&self, rho: f64) -> [f64; Q] {
-        let mut e = [0.0; Q];
-        if self.ndim == 2 {
-            d2q9::equilibrium(rho, [0.0; 3], &mut e);
-        } else {
-            flow3d_core::equilibrium(rho, [0.0; 3], &mut e);
-        }
-        e
-    }
-
-    fn velocity(&self, f: &[f64; Q]) -> [f64; 3] {
-        if self.ndim == 2 {
-            d2q9::moments(f).1
-        } else {
-            flow3d_core::moments(f).1
-        }
-    }
-
-    fn collide(&self, f: &[f64; Q], omega: f64) -> [f64; Q] {
-        let mut o = [0.0; Q];
-        if self.ndim == 2 {
-            d2q9::post_collision(f, omega, &mut o);
-        } else {
-            flow3d_core::post_collision(Cell::Fluid, f, omega, [0.0; 3], &mut o);
-        }
-        o
-    }
-
-    /// The largest velocity component the carried scalar's step is stable for: `1 / d`.
-    fn limit(&self) -> f64 {
-        1.0 / self.ndim as f64
-    }
+/// The largest velocity component the carried scalar's step is stable for: `1 / d`.
+fn limit(lat: Lattice) -> f64 {
+    1.0 / lat.ndim as f64
 }
 
 /// What went over one directed exchange (one flow of the table).
@@ -195,7 +79,7 @@ pub struct TransportMeasured {
 pub struct TransportRun {
     /// The scalar of every unit after every step.
     pub scalar: Vec<Vec<f64>>,
-    /// The airflow's populations after the last step (19 per unit).
+    /// The airflow's populations after the last step (19 per unit in 3D, 9 in 2D).
     pub air: Vec<f64>,
     pub measured: Vec<TransportMeasured>,
     /// How many times a cut face changed the direction in which it carries the scalar.
@@ -203,22 +87,12 @@ pub struct TransportRun {
 }
 
 fn check(instance: &ProblemInstance, density: &[f64], scalar: &[f64], n: usize) -> Result<(f64, Lattice), SplitError> {
-    let ndim = instance.grid.len();
-    if ndim != 2 && ndim != 3 {
-        return Err(unsupported("the lattice Boltzmann arithmetic is for 2D (nine directions) and 3D (nineteen)"));
-    }
-    if instance.boundary == Boundary::Fixed {
-        return Err(unsupported("a fixed boundary for the lattice Boltzmann method"));
-    }
+    let (lat, tau) = Lattice::of(instance, &unsupported)?;
     crate::template::check_stability(&crate::template::equations::lbm(), instance, false)?;
-    let tau = instance.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("[coefficients] tau", "this coefficient is required"))?;
-    if tau.values.is_some() {
-        return Err(unsupported("a coefficient given per place"));
-    }
     if density.len() != n || scalar.len() != n {
         return Err(SplitError::bad_input("initial", format!("{} densities and {} scalar values for {n} cells", density.len(), scalar.len())));
     }
-    Ok((1.0 / tau.reference.to_f64(), Lattice { q: if ndim == 2 { d2q9::Q } else { Q }, ndim }))
+    Ok((1.0 / tau, lat))
 }
 
 /// Every cell's neighbours: the upper and lower one along each axis, and the source of every population.
@@ -226,7 +100,7 @@ struct Cells {
     n: usize,
     upper: Vec<[Nb; 3]>,
     lower: Vec<[Nb; 3]>,
-    source: Vec<[Nb; Q]>,
+    source: Vec<[Nb; MOST]>,
 }
 
 fn cells(instance: &ProblemInstance, lat: Lattice) -> Result<Cells, SplitError> {
@@ -243,7 +117,7 @@ fn cells(instance: &ProblemInstance, lat: Lattice) -> Result<Cells, SplitError> 
     let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of };
     let mut upper = vec![[Nb::None; 3]; n];
     let mut lower = vec![[Nb::None; 3]; n];
-    let mut source = vec![[Nb::None; Q]; n];
+    let mut source = vec![[Nb::None; MOST]; n];
     for v in 0..n {
         for a in 0..lat.ndim {
             let mut off = [0i32; 3];
@@ -285,7 +159,7 @@ fn assumed_speed(instance: &ProblemInstance) -> Result<Option<f64>, SplitError> 
 /// The two checks of a step's velocities: the scheme's stability, then the plan's assumption.
 fn check_speeds(step: u64, u: &[[f64; 3]], lat: Lattice, assumed: Option<f64>) -> Result<(), SplitError> {
     let above = |limit: f64| u.iter().position(|u| u.iter().any(|x| !(x.abs() <= limit)));
-    if let Some(v) = above(lat.limit()) {
+    if let Some(v) = above(limit(lat)) {
         return Err(too_fast(step, v, u[v], lat));
     }
     if let Some((limit, v)) = assumed.and_then(|limit| above(limit).map(|v| (limit, v))) {
@@ -309,7 +183,7 @@ pub fn run_transport_single(instance: &ProblemInstance, density: &[f64], scalar:
     let assumed = assumed_speed(instance)?;
     let cl = cells(instance, lat)?;
     let n = cl.n;
-    let mut f: Vec<[f64; Q]> = density.iter().map(|&rho| lat.rest(rho)).collect();
+    let mut f: Vec<Populations> = density.iter().map(|&rho| lat.at_rest(Arithmetic::F64, rho)).collect();
     let mut c = scalar.to_vec();
     let mut out = Vec::with_capacity(steps as usize);
     for step in 0..steps {
@@ -331,8 +205,8 @@ pub fn run_transport_single(instance: &ProblemInstance, density: &[f64], scalar:
             }
             next_c[v] = c[v] + acc;
         }
-        let post: Vec<[f64; Q]> = f.iter().map(|p| lat.collide(p, omega)).collect();
-        let mut next_f = vec![[0.0f64; Q]; n];
+        let post: Vec<Populations> = f.iter().map(|p| lat.collide(Arithmetic::F64, p, omega)).collect();
+        let mut next_f = vec![[0.0f64; MOST]; n];
         for v in 0..n {
             for i in 0..lat.q {
                 next_f[v][i] = match cl.source[v][i] {
@@ -389,7 +263,7 @@ pub fn run_transport(instance: &ProblemInstance, density: &[f64], scalar: &[f64]
             scalar_silent_steps: 0,
         })
         .collect();
-    let mut f: Vec<[f64; Q]> = density.iter().map(|&rho| lat.rest(rho)).collect();
+    let mut f: Vec<Populations> = density.iter().map(|&rho| lat.at_rest(Arithmetic::F64, rho)).collect();
     let mut c = scalar.to_vec();
     let mut out = Vec::with_capacity(steps as usize);
     // the direction every cut face last carried the scalar in: 1 (lo to hi), -1
@@ -400,7 +274,7 @@ pub fn run_transport(instance: &ProblemInstance, density: &[f64], scalar: &[f64]
     };
     for step in 0..steps {
         // 1. the airflow's exchange: every part receives the populations of the cells next to it
-        let mut air_halo: Vec<BTreeMap<usize, [f64; Q]>> = vec![BTreeMap::new(); table.parts];
+        let mut air_halo: Vec<BTreeMap<usize, Populations>> = vec![BTreeMap::new(); table.parts];
         for (i, fl) in table.flows.iter().enumerate() {
             for &w in &air_units[i] {
                 air_halo[fl.to].insert(w, f[w]);
@@ -408,7 +282,7 @@ pub fn run_transport(instance: &ProblemInstance, density: &[f64], scalar: &[f64]
             measured[i].exchanges += 1;
         }
         // the populations of `w` as part `p` has them
-        let air = |p: usize, v: usize, w: usize| -> Result<[f64; Q], SplitError> {
+        let air = |p: usize, v: usize, w: usize| -> Result<Populations, SplitError> {
             if part[w] == p {
                 Ok(f[w])
             } else {
@@ -491,15 +365,15 @@ pub fn run_transport(instance: &ProblemInstance, density: &[f64], scalar: &[f64]
             next_c[v] = c[v] + acc;
         }
         // 4. the airflow's step: every part collides its own cells and the received ones
-        let own: Vec<[f64; Q]> = f.iter().map(|p| lat.collide(p, omega)).collect();
-        let mut next_f = vec![[0.0f64; Q]; n];
+        let own: Vec<Populations> = f.iter().map(|p| lat.collide(Arithmetic::F64, p, omega)).collect();
+        let mut next_f = vec![[0.0f64; MOST]; n];
         for v in 0..n {
             for i in 0..lat.q {
                 next_f[v][i] = match cl.source[v][i] {
                     Nb::Itself => own[v][i],
                     Nb::None => own[v][lat.opp(i)],
                     Nb::Unit(w) if part[w] == part[v] => own[w][i],
-                    Nb::Unit(w) => lat.collide(&air(part[v], v, w)?, omega)[i],
+                    Nb::Unit(w) => lat.collide(Arithmetic::F64, &air(part[v], v, w)?, omega)[i],
                 };
             }
         }

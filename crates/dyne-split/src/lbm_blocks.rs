@@ -9,7 +9,7 @@
 //!   `template::equations::lbm` (a cell at a wall has fewer inputs);
 //! - a block is coupled to the blocks whose cells its cells read: across its faces and its edges (a corner is read by
 //!   none of the nineteen directions);
-//! - the bytes are 152 per cell that is read, and a cell read by several blocks of one part goes there once: the
+//! - the bytes are 152 per cell that is read (72 on a 2D grid, whose blocks are one cell high), and a cell read by several blocks of one part goes there once: the
 //!   graph lists which cells which blocks read ([`crate::coupling::Sends`]), so the bytes the plan counts for an
 //!   interface are the bytes of its border cells.
 //!
@@ -18,7 +18,7 @@
 //! arithmetic of [`crate::lbm_digest`]: every part computes its blocks, and the digest of the state is that of the run
 //! on one device.
 //!
-//! Limits: those of [`crate::lbm_digest`] (three dimensions, no solid cells, no fixed boundary, one `tau`).
+//! Limits: those of [`crate::lbm_digest`] (no solid cells, no fixed boundary, one `tau`).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -33,9 +33,6 @@ use crate::lbm_digest::Box3;
 use crate::rational::Rational;
 use crate::template::{Boundary, ProblemInstance};
 
-/// Bytes of one cell's nineteen populations.
-const CELL_BYTES: u64 = 19 * 8;
-
 /// The blocks of a grid: `counts[a]` along axis `a`, numbered with x fastest, as even as the sizes allow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockGrid {
@@ -48,13 +45,13 @@ pub struct BlockGrid {
 impl BlockGrid {
     /// Blocks of at most `edge` cells along every axis.
     pub fn new(instance: &ProblemInstance, edge: usize) -> Result<BlockGrid, SplitError> {
-        if instance.grid.len() != 3 {
-            return Err(SplitError::mode_unsupported("exact", "blocks of cells are for the three-dimensional lattice Boltzmann method"));
+        if !matches!(instance.grid.len(), 2 | 3) {
+            return Err(SplitError::mode_unsupported("exact", "blocks of cells are for the lattice Boltzmann method on 2D and 3D grids"));
         }
         if edge == 0 {
             return Err(SplitError::bad_input("block edge", "a block has at least one cell along every axis"));
         }
-        let grid = [instance.grid[0] as usize, instance.grid[1] as usize, instance.grid[2] as usize];
+        let grid = crate::lbm_digest::grid3(instance);
         let counts = grid.map(|n| n.div_ceil(edge));
         Ok(BlockGrid { grid, counts, boxes: Box3::tiling(grid, counts) })
     }
@@ -76,13 +73,13 @@ impl BlockGrid {
     }
 }
 
-/// The offsets a cell's populations travel along: faces and edges.
-fn directions() -> Vec<[i64; 3]> {
+/// The offsets a cell's populations travel along: faces and edges (2D: the four sides and the four corners of the plane).
+fn directions(ndim: usize) -> Vec<[i64; 3]> {
     let mut out = Vec::new();
     for z in -1..=1i64 {
         for y in -1..=1i64 {
             for x in -1..=1i64 {
-                if (1..=2).contains(&(x.abs() + y.abs() + z.abs())) {
+                if (ndim == 3 || z == 0) && (1..=2).contains(&(x.abs() + y.abs() + z.abs())) {
                     out.push([x, y, z]);
                 }
             }
@@ -91,15 +88,15 @@ fn directions() -> Vec<[i64; 3]> {
     out
 }
 
-/// The coupling graph of `instance` (the built-in `lbm` in three dimensions) with one unit per block of `blocks`.
+/// The coupling graph of `instance` (the built-in `lbm`) with one unit per block of `blocks`.
 /// See the module's description.
 pub fn block_graph(instance: &ProblemInstance, blocks: &BlockGrid) -> Result<CouplingGraph, SplitError> {
     crate::lbm_digest::check(instance)?;
     let periodic = instance.boundary == Boundary::Periodic;
-    let template = crate::template::equations::lbm();
+    let template = crate::lbm_digest::template(instance);
     let f = &template.fields[0];
     let rate = Rational::ONE.checked_div(instance.dt).ok_or_else(|| SplitError::bad_input("dt", "1 / dt does not fit an exact 128-bit fraction"))?;
-    let dirs = directions();
+    let dirs = directions(instance.grid.len());
     let mut units = Vec::with_capacity(blocks.boxes.len());
     let mut couplings: Vec<Coupling> = Vec::new();
     let mut sends: Vec<Sends> = Vec::new();
@@ -146,7 +143,7 @@ pub fn block_graph(instance: &ProblemInstance, blocks: &BlockGrid) -> Result<Cou
                     readers.sort_unstable();
                     readers.dedup();
                     if !readers.is_empty() {
-                        *by_readers.entry(readers).or_insert(0) += x.2 * y.2 * z.2 * CELL_BYTES;
+                        *by_readers.entry(readers).or_insert(0) += x.2 * y.2 * z.2 * f.memory;
                     }
                 }
             }
@@ -182,11 +179,17 @@ pub fn plan_blocks(
 ) -> Result<(BlockGrid, crate::plan::Partitioned), SplitError> {
     let blocks = BlockGrid::new(instance, edge)?;
     let graph = block_graph(instance, &blocks)?;
-    let (stability, _) = crate::plan::instance_stability(&crate::template::equations::lbm(), instance, options.allow_unverified)?;
+    let template = crate::lbm_digest::template(instance);
+    let (stability, _) = crate::plan::instance_stability(&template, instance, options.allow_unverified)?;
     let [x, y, z] = blocks.counts;
-    let note = format!("a unit is a block of at most {edge} x {edge} x {edge} cells: {x} x {y} x {z} blocks for {} x {} x {} cells", blocks.grid[0], blocks.grid[1], blocks.grid[2]);
+    let [gx, gy, gz] = blocks.grid;
+    let note = if instance.grid.len() == 2 {
+        format!("a unit is a block of at most {edge} x {edge} cells: {x} x {y} blocks for {gx} x {gy} cells")
+    } else {
+        format!("a unit is a block of at most {edge} x {edge} x {edge} cells: {x} x {y} x {z} blocks for {gx} x {gy} x {gz} cells")
+    };
     let provenance = crate::plan::Provenance {
-        template_sha256: Some(crate::template::equations::lbm().sha256_hex()),
+        template_sha256: Some(template.sha256_hex()),
         instance_sha256: Some(instance.sha256_hex()),
         notes: vec![note],
         stability,

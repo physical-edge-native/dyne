@@ -29,7 +29,7 @@
 //! | `heat` | `alpha` | |
 //! | `wave` | `c` | |
 //! | `vibration` | `k`, `m` | |
-//! | `lbm` | `tau` | |
+//! | `lbm` | `tau` | nine directions on a 2D grid (`lbm2d` is another name for that), nineteen on a 3D one |
 //! | `anisotropic_diffusion` | `alpha_x`, `alpha_y`, `alpha_z` (those of the grid's axes) | |
 //! | `advection_upwind` | none | `[flow] velocity = [10, -2]`: metres per second along each axis, with sign |
 //! | `poisson` | none | `[boundary] kind = "fixed"` for a solve (the value outside the grid is 0) |
@@ -237,6 +237,9 @@ impl Initial {
 impl ProblemFile {
     /// The equation's template.
     pub fn template(&self) -> Template {
+        if self.kind == "lbm" {
+            return crate::entries::template_on("lbm", self.instance.grid.len()).expect("a built-in equation");
+        }
         crate::entries::equation_template(&self.kind, self.source_every).expect("checked by parse")
     }
 
@@ -695,6 +698,8 @@ pub fn parse(text: &str) -> Result<ProblemFile, GraphError> {
         (None, None) => None,
         _ => return Err(GraphError::new("[initial]", "`file` and `sha256` go together")),
     };
+    // `lbm` on a 2D grid is the nine-direction method: the two names are one problem, which the runs know as `lbm`
+    let kind = if kind == "lbm2d" && instance.grid.len() == 2 { "lbm".to_string() } else { kind };
     Ok(ProblemFile { kind, instance, steps: steps.ok_or_else(|| missing("steps"))?, source_every, initial, velocity_schedule, voxel, initial_file, initial_values: None })
 }
 
@@ -842,7 +847,7 @@ kind = "box"             # "box" | "voxel_file"
         fixed.boundary = Boundary::Fixed;
         let cases: Vec<(String, Template, ProblemInstance)> = vec![
             (file("vibration", "", "k = 40000\nm = 1", ""), equations::vibration(), base().with("k", r(40000, 1)).with("m", r(1, 1))),
-            (file("lbm", "", "tau = 0.8", ""), equations::lbm(), base().with("tau", r(4, 5))),
+            (file("lbm", "", "tau = 0.8", ""), equations::lbm2d(), base().with("tau", r(4, 5))),
             (
                 file("anisotropic_diffusion", "", "alpha_x = 0.5\nalpha_y = 0.05", ""),
                 equations::anisotropic_diffusion(),

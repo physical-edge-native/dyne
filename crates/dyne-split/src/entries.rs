@@ -38,6 +38,15 @@ pub fn builtin_template(kind: &str) -> Option<Template> {
     }
 }
 
+/// The template of `kind` on a grid of `axes` axes: the lattice Boltzmann method keeps and sends nine populations per cell
+/// in two dimensions and nineteen in three.
+pub fn template_on(kind: &str, axes: usize) -> Option<Template> {
+    match (kind, axes) {
+        ("lbm", 2) => Some(equations::lbm2d()),
+        _ => builtin_template(kind),
+    }
+}
+
 /// The names [`equation_template`] knows.
 pub const EQUATIONS: [&str; 12] = [
     "heat",
@@ -74,7 +83,7 @@ pub fn equation_template(kind: &str, source_every: u32) -> Option<Template> {
 /// Entry 1: the coupling graph of a built-in solver (`heat` needs the coefficient `alpha`; `wave`: `c`;
 /// `vibration`: `k` and `m`; `lbm`: `tau`).
 pub fn builtin(kind: &str, instance: &ProblemInstance) -> Result<Instantiated, GraphError> {
-    let Some(t) = builtin_template(kind) else {
+    let Some(t) = template_on(kind, instance.grid.len()) else {
         return Err(GraphError::new("problem.kind", format!("\"{kind}\" is not one of \"heat\", \"wave\", \"vibration\", \"lbm\"")));
     };
     instantiate(&t, instance)

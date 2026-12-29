@@ -198,7 +198,7 @@ fn every_run_takes_the_small_steps_or_refuses() {
     assert_eq!(planned.states, expected);
     assert!(planned.measured.iter().any(|m| m.bytes > 0));
     // in pieces, under different splits
-    let (first, half) = run_builtin_from("heat", &inst, &BuiltinState::initial("heat", &initial), Some(&table), 25).unwrap();
+    let (first, half) = run_builtin_from("heat", &inst, &BuiltinState::initial("heat", &inst, &initial), Some(&table), 25).unwrap();
     assert_eq!(first.states[..], expected[..25]);
     assert_eq!(half.step, 25);
     let (rest, end) = run_builtin_from("heat", &inst, &half, None, 35).unwrap();

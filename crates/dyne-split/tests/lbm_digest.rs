@@ -63,6 +63,6 @@ fn bad_inputs_are_refused() {
     assert_eq!(code(run_lbm_digest(&inst, &density, &boxes[..1], 1, 0).unwrap_err()), "E_BAD_INPUT");
     let slow = ProblemInstance::new(&[6, 6, 4], r(1, 1), r(1, 1)).with("tau", r(1, 2));
     assert_eq!(code(run_lbm_digest_single(&slow, &density, 1, 0).unwrap_err()), "E_UNSTABLE");
-    let flat = ProblemInstance::new(&[6, 6], r(1, 1), r(1, 1)).with("tau", r(3, 5));
-    assert_eq!(code(run_lbm_digest_single(&flat, &density, 1, 0).unwrap_err()), "E_MODE_UNSUPPORTED");
+    let line = ProblemInstance::new(&[36], r(1, 1), r(1, 1)).with("tau", r(3, 5));
+    assert_eq!(code(run_lbm_digest_single(&line, &density, 1, 0).unwrap_err()), "E_MODE_UNSUPPORTED");
 }
