@@ -22,7 +22,11 @@ fn map(devices: usize, numeric: &str) -> String {
 }
 
 fn split(devices: usize, numeric: &str) -> Partitioned {
-    let mut inst = ProblemInstance::new(&[12, 12], Rational::ONE, Rational::ONE);
+    split_grid(&[12, 12], devices, numeric)
+}
+
+fn split_grid(grid: &[u32], devices: usize, numeric: &str) -> Partitioned {
+    let mut inst = ProblemInstance::new(grid, Rational::ONE, Rational::ONE);
     inst.boundary = Boundary::Fixed;
     let options = PlanOptions { tolerance: Rational::new(1, 10_000).unwrap(), ..PlanOptions::default() };
     partition_instance(&equations::poisson(), &inst, &DeviceMapInput::from_yaml(&map(devices, numeric)).unwrap(), &Settings::default(), &options).unwrap_or_else(|e| panic!("{}", e.to_json()))
@@ -80,6 +84,43 @@ fn the_rounds_of_a_run_that_can_change_its_plan_do_not_end_early_either() {
         assert!(rounds > 20 && state.iter().all(|&x| x > 0.0), "{unit:e}: {rounds}");
     }
     assert!(Iteration::new(&p.demand, vec![1e-310; 144]).is_err());
+}
+
+/// One round at a time ([`Iteration`]) and in one go ([`solve_plan`]): the same rounds, residuals and values bit for bit,
+/// in both formats, on a plane and in space (where the weight 1/6 is another number in each format), with the global
+/// component and without. The source is not a power of two.
+#[test]
+fn round_by_round_is_the_solve_in_one_go() {
+    for grid in [&[12u32, 10][..], &[7, 6, 5]] {
+        let n = grid.iter().product::<u32>() as usize;
+        let rhs: Vec<f64> = (0..n).map(|i| 0.1 * (1 + i % 7) as f64).collect();
+        let mut ends = Vec::new();
+        for (numeric, ar) in [("f32", Arithmetic::F32), ("f64", Arithmetic::F64)] {
+            let p = split_grid(grid, 3, numeric);
+            let table = p.plan.exchange_table(&p.demand).unwrap();
+            for use_global in [true, false] {
+                let solved = solve_plan(&p.demand, &p.plan, &rhs, use_global).unwrap();
+                let it = Iteration::new_in(ar, &p.demand, rhs.clone()).unwrap();
+                let (mut state, mut history) = (vec![0.0; n], Vec::new());
+                loop {
+                    let (_, within, largest) = it.residual(&state, &table.part, table.parts, 1e-4);
+                    history.push(largest.to_bits());
+                    if within {
+                        break;
+                    }
+                    state = it.round(&state, &table, use_global && history.len() > 1).unwrap();
+                }
+                assert!(solved.converged && history.len() > 10, "{grid:?}, {numeric}, {use_global}");
+                assert_eq!(history, solved.residual_history.iter().map(|r| r.to_bits()).collect::<Vec<_>>(), "{grid:?}, {numeric}, {use_global}");
+                assert!(state.iter().zip(&solved.values).all(|(a, b)| a.to_bits() == b.to_bits()), "{grid:?}, {numeric}, {use_global}");
+                ends.push(state);
+            }
+        }
+        // (the two formats do not give the same numbers, so the comparison above says something)
+        assert!(ends[0] != ends[2] && ends[1] != ends[3]);
+        let small = vec![1e-39; n];
+        assert!(Iteration::new_in(Arithmetic::F32, &split_grid(grid, 3, "f32").demand, small).is_err());
+    }
 }
 
 /// What the format cannot hold is an error with a reason in every solve, never zeros called a solution.
