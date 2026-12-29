@@ -137,10 +137,13 @@ changes of them alone, against the same sum over the joints.
 |---|---:|---:|---:|---:|---:|---:|
 | SmolVLA | 0 | 45.6 % | 39.3 % | 2.3 % | 11.8 % | 0.2 % |
 | SmolVLA | 3 | 61.5 % | 48.1 % | 16.2 % | 24.1 % | 0.4 % |
+| pi0 | 0 | 36.9 % | 28.4 % | 5.2 % | 19.9 % | 0.04 % |
+| pi0 | 3 | 74.4 % | 69.4 % | 40.5 % | 39.3 % | 0.06 % |
 
-**The filling values hardly move SmolVLA's joints.** What they change is almost only their own outputs, which nobody uses.
+**The filling values hardly move the joints.** What they change is almost only their own outputs, which nobody uses.
 Of the inputs without a place the pictures move the joints most. The shares within a distance and the responses to far
-inputs are the same as above to the digits shown (they count the joints only in both cases). pi0 was not measured this way yet.
+inputs are the same as above to the digits shown (they count the joints only in both cases).
+The two samples differ much, so no single number describes a model.
 
 ## Limits
 
