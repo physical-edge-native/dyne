@@ -713,6 +713,9 @@ pub struct PlanOptions {
     /// are; [`partition_instance`] sets this): see [`Demand::values_in_device_format`]. With `model_dtype` as well,
     /// every device computes in that format, whatever its own (`--set compute_format=f32`).
     pub values_in_device_format: bool,
+    /// [`PlanOptions::tolerance`] for a plan whose parts all compute in 32-bit floating point, where rounding can keep
+    /// a residual above a smaller one however long the solve runs.
+    pub single_tolerance: Ratio,
     /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
     /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
     /// mode. The plan of a realtime split says so.
@@ -725,7 +728,7 @@ pub struct PlanOptions {
     /// A bound worked out for that run's arithmetic, recorded beside the short form as `bound_worked_out`.
     pub fixed_point_bound_worked_out: Option<Ratio>,
     /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2). `None`: 1/100000, or 1/1000
-    /// when a part's target is a fixed-point format.
+    /// when a part's target is a fixed-point format, or for an iterative solve whose parts all compute in f32.
     pub realtime_tolerance: Option<Ratio>,
     /// The most small steps a place takes within one step (local time steps, REQ-ST-5); 1 without. The exchange
     /// stays once per whole step. Recorded as the plan's `substeps` when above 1.
@@ -764,6 +767,7 @@ impl Default for PlanOptions {
             fixed_point_bound_worked_out: None,
             values_in_fixed_point: false,
             values_in_device_format: false,
+            single_tolerance: ratio(1, 10_000),
             weighted_mean: false,
             modules: None,
             fixed_point_modules: false,
@@ -866,6 +870,15 @@ impl PlanOptions {
     fn computes_single(&self, supply: &Supply, d: usize) -> bool {
         self.values_in_device_format && crate::device_graph::target_numeric(supply.devices[d].numeric, self.model_dtype) == crate::device_map::Numeric::F32
     }
+
+    /// The tolerance of an iterative solve over the parts of `m`.
+    pub(crate) fn tolerance_of(&self, supply: &Supply, m: &Matching) -> Ratio {
+        if m.parts.iter().all(|p| self.computes_single(supply, p.device)) {
+            self.single_tolerance
+        } else {
+            self.tolerance
+        }
+    }
 }
 
 /// The plan and the files that go with it.
@@ -896,6 +909,7 @@ pub fn build_plan_with_means(
     let field_id = |f: usize| -> u64 { options.field_ids.as_ref().map_or(f as u64, |ids| ids[f]) };
     let dev_id = |d: usize| supply.devices[d].id.clone();
     let step = m.step_rate_hz;
+    let tolerance = options.tolerance_of(supply, m);
     // interfaces
     let mut interfaces: Vec<PlanInterface> = Vec::with_capacity(m.interfaces.len());
     let both_compute = options.values_in_fixed_point && m.parts.iter().any(|p| in_fixed_point(supply, p.device, options));
@@ -916,7 +930,7 @@ pub fn build_plan_with_means(
         }
         let period = period.max(1);
         let per_step = if i.iterative {
-            PerStep::UntilConverged { tolerance: options.tolerance, max_exchanges: options.max_exchanges }
+            PerStep::UntilConverged { tolerance, max_exchanges: options.max_exchanges }
         } else {
             PerStep::Times(1)
         };
@@ -1129,9 +1143,11 @@ pub fn build_plan_with_means(
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| "two_level_single_device".to_string()) },
         equivalence_tolerance: if realtime {
             let fixed = m.parts.iter().any(|p| in_fixed_point(supply, p.device, options));
-            Some(options.realtime_tolerance.unwrap_or(if fixed { ratio(1, 1000) } else { ratio(1, 100_000) }))
+            // a solve in f32 ends at a larger residual, and two such solves agree to about that: ten times it, as in f64
+            let coarse = global.is_some() && m.parts.iter().all(|p| options.computes_single(supply, p.device));
+            Some(options.realtime_tolerance.unwrap_or(if fixed || coarse { ratio(1, 1000) } else { ratio(1, 100_000) }))
         } else {
-            global.as_ref().map(|_| options.tolerance)
+            global.as_ref().map(|_| tolerance)
         },
         task_metric: None,
         conversion: None,

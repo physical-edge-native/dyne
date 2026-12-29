@@ -116,11 +116,11 @@
 //! | `latency_factor` | a whole number | `10` | realtime mode: how many times the network's latency a cut edge's timescale must be |
 //! | `power_budget_w` | watts | none | the most power the exchange may take |
 //! | `energy_weight` | a number, 0 or more | `0` | the weight of energy in the objective |
-//! | `solve_tolerance` | above 0, below 1 | `1/1000000` | a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which it ends |
+//! | `solve_tolerance` | above 0, below 1 | `1/1000000`, and `1/10000` when all parts compute in f32 | a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which it ends |
 //! | `compute_format` | `f32` | every device's own `numeric` | a problem file: all devices compute in this format, so that devices of different formats take part in one exact split; the bits are those of one device in `f32` |
 //! | `solve_max_exchanges` | a whole number | `10000` | the same: the most exchanges it may take |
 //! | `prune_zero_weights` | `true` or `false` | `false` | a dense network: a weight of exactly zero gives no coupling, and the run (split and on one device) does not read the value it would multiply |
-//! | `tolerance` | above 0, below 1 | `1/100000`, with a fixed-point device `1/1000` | realtime mode: the criterion for the relative L2 difference from one device, which the plan records and `run` reports against |
+//! | `tolerance` | above 0, below 1 | `1/100000`; `1/1000` with a fixed-point device, and for `poisson` with all parts in f32 | realtime mode: the criterion for the relative L2 difference from one device, which the plan records and `run` reports against |
 //!
 //! The flags: `--allow-unverified` goes on when a field's stability cannot be verified (the plan then says
 //! `unverified`) instead of stopping with `E_STABILITY_UNVERIFIED`; `--allow-suspended` lets a first split leave
@@ -520,7 +520,7 @@ pub struct PartitionSettings {
     /// gain is certified to be below 1, or with `allow_unverified` ([`crate::sn::stability`]).
     pub recurrent: bool,
     /// For a problem solved by iteration (`poisson`): the residual, relative to the right-hand side, at which the
-    /// solve ends (`--set solve_tolerance`, 1/1000000 by default), and the most exchanges it may take
+    /// solve ends (`--set solve_tolerance`; by default 1/1000000, or 1/10000 when all parts compute in f32), and the most exchanges it may take
     /// (`--set solve_max_exchanges`, 10000 by default). The plan's interfaces record both and the run reads them.
     pub solve_tolerance: Option<Rational>,
     pub solve_max_exchanges: Option<u64>,
@@ -742,6 +742,7 @@ impl PartitionSettings {
         plan_options.weighted_mean = file.kind == "heat" || file.kind == "advection_upwind";
         if let Some(t) = self.solve_tolerance {
             plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
+            plan_options.single_tolerance = plan_options.tolerance;
         }
         if let Some(n) = self.solve_max_exchanges {
             plan_options.max_exchanges = n;
@@ -987,9 +988,10 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             if let Some(f) = part.plan.guarantees.fixed_point.as_mut() {
                 f.bound_worked_out = worked_out;
             }
-            if part.plan.interfaces.is_empty() && settings.solve_text().is_some() {
+            let tolerance = plan_options.tolerance_of(&part.supply, &part.matching);
+            if part.plan.interfaces.is_empty() && file.kind == "poisson" && (settings.solve_text().is_some() || tolerance != PlanOptions::default().tolerance) {
                 // a plan states them on its interfaces; one part has none
-                crate::global::state_convergence(&mut part.plan, plan_options.tolerance, plan_options.max_exchanges);
+                crate::global::state_convergence(&mut part.plan, tolerance, plan_options.max_exchanges);
             }
             Ok(part)
         }

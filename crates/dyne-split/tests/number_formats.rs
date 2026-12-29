@@ -570,8 +570,8 @@ fn the_other_equations_run_in_32_bits_too() {
     }
 }
 
-/// In `f32` the residual of a larger problem stops falling above the default tolerance; the run says so, says what
-/// to do, and with a larger tolerance it converges.
+/// In `f32` the residual of a larger problem stops falling above the tolerance that is the default in `f64`; the run
+/// says so and says what to do. The default in `f32` is a larger one, with which it converges.
 #[test]
 fn a_solve_that_32_bits_cannot_bring_within_the_tolerance_says_what_to_do() {
     let dir = scratch("poisson-32");
@@ -579,7 +579,7 @@ fn a_solve_that_32_bits_cannot_bring_within_the_tolerance_says_what_to_do() {
     std::fs::write(&model, problem("poisson").replace("[12, 8]", "[24, 24]")).unwrap();
     std::fs::write(&map, devices("gpu", [None, None])).unwrap();
     let mut ran = Vec::new();
-    for (name, more) in [("small", &["--set", "solve_max_exchanges=3000"][..]), ("large", &["--set", "solve_tolerance=1e-4"][..])] {
+    for (name, more) in [("small", &["--set", "solve_max_exchanges=3000", "--set", "solve_tolerance=1e-6"][..]), ("large", &[][..])] {
         let out = dir.join(name);
         runs(&[&["partition", s(&model), "--devices", s(&map), "-o", s(&out)][..], more].concat());
         ran.push(dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap());
@@ -715,14 +715,7 @@ fn every_device_can_compute_in_32_bits_whatever_its_own_format() {
         let alone = dyne_split::commands::run(&alone, &Default::default()).unwrap();
         for mode in ["exact", "realtime"] {
             let dir = scratch(&format!("all-32-{kind}-{mode}"));
-            let mut more = vec!["--mode", mode, "--set", "compute_format=f32"];
-            if kind == "poisson" {
-                more.extend(["--set", "solve_tolerance=1e-4"]);
-            }
-            if kind == "poisson" && mode == "realtime" {
-                // (both solves end at that residual, so they agree no better)
-                more.extend(["--set", "tolerance=1e-2"]);
-            }
+            let more = vec!["--mode", mode, "--set", "compute_format=f32"];
             let out = split(&dir, kind, &map(&own), &more);
             runs(&["verify", s(&out)]);
             let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
@@ -761,5 +754,42 @@ fn every_device_can_compute_in_32_bits_whatever_its_own_format() {
     (args[1], args[7]) = (s(&body), "compute_format=f32");
     let o = dyne(&args);
     assert!(!o.status.success() && text(&o.stderr).contains("compute_format"), "{}", text(&o.stderr));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The tolerance at which a solve ends when none is given: 1e-6, and 1e-4 where all parts compute in `f32`, also on one
+/// device, which has no interface to state it on. The realtime criterion is ten times it. A given one stays.
+#[test]
+fn a_solve_in_32_bits_ends_at_a_larger_default_tolerance() {
+    let dir = scratch("default-tolerance");
+    let (model, map) = (dir.join("problem.toml"), dir.join("device.yaml"));
+    std::fs::write(&model, problem("poisson").replace("[12, 8]", "[32, 32]")).unwrap();
+    let one = "version: 1\nnetworks: []\ndevices:\n  - {id: left, class: gpu, flops: 1000000000, memory_bytes: 1000000";
+    let cases = [
+        (devices("gpu", [None, None]), &[][..], 1e-4),
+        (devices("gpu", [Some("f64"), Some("f64")]), &[][..], 1e-6),
+        (devices("gpu", [Some("f64"), Some("f64")]), &["--set", "compute_format=f32"][..], 1e-4),
+        (devices("gpu", [None, None]), &["--set", "solve_tolerance=1e-3"][..], 1e-3),
+        (format!("{one}}}\n"), &["--allow-no-fallback"][..], 1e-4),
+        (format!("{one}, numeric: f64}}\n"), &["--allow-no-fallback"][..], 1e-6),
+    ];
+    for (k, (devices, more, expected)) in cases.into_iter().enumerate() {
+        std::fs::write(&map, devices).unwrap();
+        let out = dir.join(format!("out-{k}"));
+        runs(&[&["partition", s(&model), "--devices", s(&map), "-o", s(&out)][..], more].concat());
+        runs(&["verify", s(&out)]);
+        let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+        assert_eq!(dyne_split::global::convergence_of(&plan).0, expected, "case {k}");
+        let ran = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap();
+        assert_eq!(ran.equal_to_single, Some(true), "case {k}: {}", ran.text);
+    }
+    for (format, criterion) in [("f32", (1, 1000)), ("f64", (1, 100_000))] {
+        std::fs::write(&map, devices("gpu", [Some(format), Some(format)])).unwrap();
+        let out = dir.join(format!("realtime-{format}"));
+        runs(&["partition", s(&model), "--devices", s(&map), "--mode", "realtime", "-o", s(&out)]);
+        let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+        assert_eq!(plan.guarantees.equivalence_tolerance, dyne_split::rational::Rational::new(criterion.0, criterion.1), "{format}");
+        assert!(runs(&["run", s(&out), "--verify-single"]).contains(&format!("within the tolerance {:e}: yes", criterion.0 as f64 / criterion.1 as f64)), "{format}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
