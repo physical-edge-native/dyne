@@ -942,7 +942,7 @@ fn fallback_plans_are_made_without_being_asked() {
     // the same split with the plans left out
     let (bare, said, _) = split(s(&map), &["--fallback-plans", "never"]);
     assert!(bare.same_split(&plan) && bare.fallbacks.is_empty() && bare.single_points.is_empty() && !out.join("fallback").exists());
-    assert!(said.contains("no fallback plans were made (--fallback-plans never)") && made(&bare) == ["0"], "{said}");
+    assert!(said.contains("no fallback plans were made beforehand (--fallback-plans never)") && made(&bare) == ["0"], "{said}");
     // one device: a warning, and with a setting of self-healing the error
     let (one, said, warned) = split("1", &[]);
     assert_eq!(one.single_points.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["node0"]);

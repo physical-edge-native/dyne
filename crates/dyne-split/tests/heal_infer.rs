@@ -33,6 +33,23 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// What the split of a network says about a loss: there is no state to save, whatever was asked for, and a realtime plan
+/// has no run that goes on.
+#[test]
+fn the_split_of_a_network_says_what_a_loss_means() {
+    let dir = scratch("said");
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/models/test-67-48-48-8.dynm");
+    let split = |more: &[&str]| ok(&[&["partition", model, "--devices", s(&dir.join("device.yaml")), "-o", s(&dir.join("out"))][..], more].concat());
+    for more in [&[][..], &["--recovery", "rollback"][..]] {
+        let said = split(more);
+        assert!(said.contains("one inference leaves no state to save") && !said.contains("--recovery") && !said.contains("cannot go on"), "{more:?}: {said}");
+    }
+    let said = split(&["--mode", "realtime", "--set", "latency_factor=1"]);
+    let run = dyne(&["run", s(&dir.join("out")), "--runtime", s(&dir.join("loss.yaml"))]);
+    assert!(said.contains("note: `dyne run --runtime` cannot go on") && String::from_utf8_lossy(&run.stderr).contains("E_MODE_UNSUPPORTED"), "{said}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Answers with and without a loss, in directories made with and without a self-healing option.
 fn a_loss_changes_no_answer(dir: &Path, model: &str, name: &str, options: &[&str]) {
     let out = dir.join(name);

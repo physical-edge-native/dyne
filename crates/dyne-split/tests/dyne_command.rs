@@ -1712,6 +1712,6 @@ fn the_command_writes_the_plan_of_the_librarys_split() {
     // above 100 devices nothing is made without being asked, and the plan says so
     let part = commands::partition(&Input::read(&heat).unwrap(), &DeviceMapInput::from_nodes(101).unwrap(), &PartitionSettings::default()).unwrap();
     assert!(part.plan.fallbacks.is_empty() && part.fallback_files.is_empty());
-    assert!(part.plan.to_json().contains("no fallback plans were made (101 devices"));
+    assert!(part.plan.to_json().contains("no fallback plans were made beforehand (101 devices"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
