@@ -10,7 +10,7 @@ use dyne_split::matching::Settings;
 use dyne_split::plan::{partition_graph, PlanOptions, Provenance};
 use dyne_split::rational::Rational;
 use dyne_split::dense::Arithmetic;
-use dyne_split::train::{partition_for_training, training_memory, difference, sgd_step, sgd_step_on_plan, sgd_step_on_plan_with, training_graph, training_unit_compute, training_unit_memory, DenseLayer, Network, Optimizer, TrainGuarantee};
+use dyne_split::train::{partition_for_training, partition_for_training_under, step_traffic, training_memory, difference, sgd_step, sgd_step_on_plan, sgd_step_on_plan_with, training_graph, training_unit_compute, training_unit_memory, DenseLayer, Network, Optimizer, TrainGuarantee};
 
 /// Deterministic numbers in (-1, 1).
 fn numbers(seed: u64, n: usize) -> Vec<f64> {
@@ -275,4 +275,40 @@ fn a_32_bit_network_is_planned_with_the_bytes_its_step_sends_in_both_directions(
     }
     // four bytes a value against eight: half the traffic, and four samples send four times one sample's
     assert_eq!((2 * per_value[0], 2 * per_value[1], 4 * per_value[0]), (per_value[2], per_value[3], per_value[1]));
+}
+
+/// Under the guarantee `deterministic` the graph lists the sums the step sends, for any division, and the plan counts them
+/// everywhere: in each direction, in the traffic and in what the bandwidth has to carry.
+#[test]
+fn a_plan_under_the_deterministic_guarantee_counts_the_sums_its_step_sends() {
+    let settings = Settings { explain: false, ..Settings::default() };
+    let rate = Rational::new(10, 1).unwrap();
+    let net = network(&[8, 16, 12, 4]);
+    let (x, t): (Vec<_>, Vec<_>) = (0..3).map(|s| (numbers(200 + s, 8), numbers(300 + s, 4))).unzip();
+    let devices = two_devices(training_memory(&net, 3, Optimizer::Sgd).total());
+    let mut loads = Vec::new();
+    for guarantee in [TrainGuarantee::BitExact, TrainGuarantee::Deterministic] {
+        let graph = dyne_split::train::training_graph_under(&net, rate, 3, Optimizer::Sgd, guarantee).unwrap();
+        for parts in [2, 3] {
+            let part: Vec<usize> = (0..net.units()).map(|u| (u * 7919 + 13) / 5 % parts).collect();
+            let counted = dyne_split::train_traffic::bytes_between(&graph, &part, parts);
+            let sent = step_traffic(&net, &part, 3, guarantee);
+            let both: Vec<(usize, usize, u64)> = (0..parts).flat_map(|a| (a + 1..parts).map(move |b| (a, b))).map(|(a, b)| (a, b, counted[a * parts + b] + counted[b * parts + a])).collect();
+            assert_eq!(both, sent.iter().map(|&(a, b, f, g)| (a, b, f + g)).collect::<Vec<_>>());
+        }
+        let mut p = partition_for_training_under(&net, &devices, &settings, rate, 3, Optimizer::Sgd, guarantee).unwrap();
+        assert_eq!(p.plan.interfaces.len(), 1);
+        let (planned, plan) = (p.plan.interfaces[0].exchange.clone(), p.plan.clone());
+        let device = |part: usize| p.matching.device[p.matching.part.iter().position(|&q| q == part).unwrap()];
+        let (a, b) = (device(0), device(1));
+        let step = sgd_step_on_plan_with(&net, &mut p, &x, &t, 0.01, guarantee).unwrap();
+        let one_way = |from: usize, to: usize| step.forward_bytes[from * step.devices + to] + step.backward_bytes[from * step.devices + to];
+        assert_eq!((planned.bytes_a_to_b, planned.bytes_b_to_a), (one_way(a, b), one_way(b, a)), "{guarantee:?}");
+        assert_eq!(plan.traffic.total.interface, Rational::new(10 * (one_way(a, b) + one_way(b, a)) as u128, 1).unwrap());
+        // the step changes nothing in what the plan counted
+        assert_eq!((&p.plan.traffic, &p.plan.networks), (&plan.traffic, &plan.networks));
+        assert_eq!((p.plan.interfaces[0].power_w, p.plan.interfaces[0].transfer_s), (plan.interfaces[0].power_w, plan.interfaces[0].transfer_s));
+        loads.push(plan.networks[0].load_bps);
+    }
+    assert!(2 * loads[1] < loads[0], "{loads:?}");
 }

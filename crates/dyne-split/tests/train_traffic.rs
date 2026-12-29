@@ -11,6 +11,7 @@ use dyne_split::opcoupling::{coupling_graph, Grain, Options};
 use dyne_split::opgraph::OpGraph;
 use dyne_split::oprun::{sgd_step_split, sgd_step_split_in};
 use dyne_split::optrain::{training_coupling, training_coupling_with_blocks};
+use dyne_split::plan::PartitionPlan;
 use dyne_split::rational::Rational;
 use dyne_split::train::{Optimizer, TrainGuarantee};
 use dyne_split::train_traffic::bytes_between;
@@ -153,4 +154,58 @@ fn the_forward_couplings_stay_and_shared_weights_join_units() {
     // the graph survives its file, and with blocks the forward couplings stay blocks
     assert_eq!(dyne_split::dcg::from_text(&dyne_split::dcg::to_text(&training.graph)).unwrap(), training.graph);
     assert!(!training_coupling_with_blocks(&g, &options, Optimizer::Adam).unwrap().graph.blocks().is_empty());
+}
+
+/// Holds a plan for training against itself: the interfaces' bytes are the plan's traffic, per network and in total, and the networks'
+/// load, with the power and the time that follow from them. Returns the bytes of a step.
+fn adds_up(json: &str) -> u64 {
+    let plan = PartitionPlan::from_json(json).unwrap();
+    let bytes = |on: &dyn Fn(&str) -> bool| plan.interfaces.iter().filter(|i| i.networks.iter().any(|n| on(n))).map(|i| i.bytes).sum::<u64>();
+    // (a step per second)
+    assert_eq!(plan.traffic.total.interface, Rational::from_int(bytes(&|_| true)));
+    for ((id, row), net) in plan.traffic.networks.iter().zip(&plan.networks) {
+        assert_eq!((id, row.interface), (&net.id, Rational::from_int(bytes(&|n| n == id))));
+        assert_eq!(net.load_bps, 8 * bytes(&|n| n == id));
+        for i in plan.interfaces.iter().filter(|i| i.networks == [id.clone()]) {
+            assert_eq!(i.transfer_s, Rational::new(8 * i.bytes as u128, net.capacity_bps as u128).unwrap());
+        }
+    }
+    for i in &plan.interfaces {
+        let (forward, backward) = i.training.unwrap();
+        assert_eq!(i.bytes, forward + backward);
+    }
+    bytes(&|_| true)
+}
+
+/// Tokens that share a layer's weights and nothing else: the sum of the gradient terms goes to the weights' home against
+/// the direction of every value between the two parts. The plan states it in its interface, its traffic and its load.
+#[test]
+fn a_plan_for_training_adds_up_where_only_a_sum_goes_back() {
+    let dir = std::env::temp_dir().join(format!("dyne-train-traffic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let dyne = |args: &[&str]| dyne_split::commands::main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
+    let nodes = [node("MatMul", &["x", "w"], "m", &[]), node("Tanh", &["m"], "y", &[])];
+    let tokens = model(&nodes, &[tensor("w", &[4, 3], &numbers(1, 12), false)], &[4, 4], false);
+    std::fs::write(path("tokens.onnx"), tokens).unwrap();
+    std::fs::write(path("pool.onnx"), image("MaxPool")).unwrap();
+    let mut sent = Vec::new();
+    for (model, grain) in [("tokens", "axis:0"), ("pool", "element"), ("pool", "axis:2")] {
+        for guarantee in ["bit_exact", "deterministic"] {
+            let (made, trained) = (path(&format!("{model}-{}-{guarantee}-plan", &grain[..4])), path(&format!("{model}-{}-{guarantee}-run", &grain[..4])));
+            let with = [&path(&format!("{model}.onnx")), "--devices", "2", "--grain", grain, "--train-guarantee", guarantee, "-o"];
+            dyne(&[&["partition", "--task", "train"], &with[..], &[&made]].concat());
+            dyne(&[&["train", "--steps", "1"], &with[..], &[&trained]].concat());
+            let bytes = [&made, &trained].map(|out| {
+                dyne(&["verify", out]);
+                adds_up(&std::fs::read_to_string(std::path::Path::new(out).join("plan.json")).unwrap())
+            });
+            // the largest of a window gets the whole gradient: the run sends less than can be said before it
+            assert!(if model == "tokens" { bytes[0] == bytes[1] } else { bytes[0] >= bytes[1] }, "{model}, {grain}, {guarantee}: {bytes:?}");
+            sent.push(bytes[0]);
+        }
+    }
+    // two rows on each device give 2 terms for each of 12 weights, or one sum; the weights go out once more
+    assert_eq!(sent[..2], [4 * 12 * (2 + 1), 4 * 12 * (1 + 1)]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

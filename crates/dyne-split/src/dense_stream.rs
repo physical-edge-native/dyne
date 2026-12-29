@@ -1061,6 +1061,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
             }
         }
     }
+    debug_assert!(crate::plan::traffic_disagrees(&files.plan, &matching).is_none(), "{:?}", crate::plan::traffic_disagrees(&files.plan, &matching));
     Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), fallback_files: Vec::new(), operators: None, graph: None, resource_yaml, matching, demand: alloc::sync::Arc::new(rows), supply })
 }
 

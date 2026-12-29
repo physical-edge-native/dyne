@@ -147,7 +147,7 @@
 //! library entry is [`crate::sn::command::partition`].
 //!
 //! **The task** (`--task infer|train`, `infer` by default) says what the split is counted for. For `train` the
-//! input is a network and the graph that is split is [`crate::train::training_graph`]: per unit the memory of
+//! input is a network and the graph that is split is [`crate::train::training_graph_under`]: per unit the memory of
 //! weights, gradients, the optimizer's state (`--optimizer sgd|momentum|adam`) and the activations kept for the
 //! backward pass (times `--batch`), the work of the forward and the backward pass, and on every coupling the
 //! gradient going back. `graph.dcg` in the output is that graph. `--train-guarantee bit_exact|deterministic`
@@ -1089,9 +1089,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         };
         settings.recompute_applies()?;
         let net = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
-        let mut part = crate::train::partition_for_training(&net, devices, &matcher, Rational::ONE, settings.batch, settings.optimizer()?)?;
-        // what a step will send forward and backward (REQ-AI-2)
         let guarantee = settings.train_guarantee.as_deref().and_then(crate::train::TrainGuarantee::from_name).unwrap_or(crate::train::TrainGuarantee::BitExact);
+        let mut part = crate::train::partition_for_training_under(&net, devices, &matcher, Rational::ONE, settings.batch, settings.optimizer()?, guarantee)?;
+        // what a step will send forward and backward (REQ-AI-2)
         part.plan.set_training(&crate::train::step_traffic(&net, &part.matching.part, settings.batch, guarantee))?;
         part.plan.task = "train".to_string();
         part.plan.guarantees.training = Some(guarantee.name().to_string());
@@ -1161,7 +1161,7 @@ pub fn write_output_with(dir: &Path, input: &Input, devices: &DeviceMapInput, pa
 }
 
 /// The coupling graph `part` is a split of: for a model of operators the one the split carries, for the task
-/// `train` the network's training graph ([`crate::train::training_graph`]), else the input's own ([`Input::graph`]).
+/// `train` the network's training graph ([`crate::train::training_graph_under`]), else the input's own ([`Input::graph`]).
 pub fn graph_of<'a>(input: &Input, settings: &PartitionSettings, part: &'a Partitioned) -> Result<Cow<'a, CouplingGraph>, SplitError> {
     if let Some(graph) = &part.graph {
         return Ok(Cow::Borrowed(graph));
@@ -1170,7 +1170,8 @@ pub fn graph_of<'a>(input: &Input, settings: &PartitionSettings, part: &'a Parti
         (Some(c), _, _) => return Ok(Cow::Borrowed(&c.graph)),
         (None, "train", Input::Network { bytes }) => {
             let net = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
-            crate::train::training_graph(&net, Rational::ONE, settings.batch, settings.optimizer()?)?
+            let guarantee = settings.train_guarantee.as_deref().and_then(crate::train::TrainGuarantee::from_name).unwrap_or(crate::train::TrainGuarantee::BitExact);
+            crate::train::training_graph_under(&net, Rational::ONE, settings.batch, settings.optimizer()?, guarantee)?
         }
         // a plan with pruned weights says so itself: the graph is made again without them
         (None, _, Input::Network { bytes }) if is_pruned(&part.plan) => crate::blocks::dense_graph_with(&dense_of(bytes, "model")?, Rational::ONE, true)?,
@@ -1736,7 +1737,7 @@ fn training_traffic_of(dir: &Path, out: &Output) -> Result<std::boxed::Box<crate
     match input {
         Input::Network { bytes } => {
             let net = crate::dense::Network::from_mlp(&*load_network(&bytes, "model")?)?;
-            if crate::dcg::sha256_hex(&crate::train::training_graph(&net, Rational::ONE, split.batch, split.optimizer()?)?) != *graph_sha256 {
+            if crate::dcg::sha256_hex(&crate::train::training_graph_under(&net, Rational::ONE, split.batch, split.optimizer()?, guarantee)?) != *graph_sha256 {
                 return Err(other());
             }
             Ok(std::boxed::Box::new(move |part: &[usize], _| Ok(Some(crate::train::step_traffic(&net, part, split.batch, guarantee)))))

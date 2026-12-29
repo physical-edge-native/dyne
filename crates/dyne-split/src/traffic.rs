@@ -106,10 +106,10 @@ pub fn measured_traffic_at(plan: &PartitionPlan, run: &RunCounts<'_>, steps_per_
 /// terms the plan's interfaces carry after a run ([`PartitionPlan::set_training`]). All of it is `interface`; every
 /// step sends the same.
 ///
-/// It equals the plan's figure where the plan can count exactly. A step sends less under the guarantee
-/// `deterministic` (sums in place of single terms) and for an operator that passes its gradient to one of several
-/// values (a maximum: counted for all of them); it sends more for a look-up by indices that are known only when the
-/// model runs (its table is not counted, [`crate::train_traffic`]).
+/// It is the traffic the plan states after the run. The plan made before the run states the same where it can count
+/// exactly: a step sends less than that for an operator that passes its gradient to one of several values (a maximum:
+/// counted for all of them), and more or less for a look-up by indices that are known only when the model runs
+/// ([`crate::train_traffic`]).
 pub fn training_traffic(plan: &PartitionPlan, steps_per_second: Ratio) -> Result<Traffic, SplitError> {
     let mut measured = alloc::vec::Vec::new();
     for i in &plan.interfaces {
