@@ -25,7 +25,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-29.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::prelude::v1::*;
 use std::{format, vec};
@@ -160,15 +160,12 @@ struct Divided {
     roles: Roles,
     /// Per value that is given or computed; empty for the others.
     role: Vec<RunList<u8>>,
-    /// The values the action computation reads of the others, in rising order.
-    cut: Vec<ValueId>,
-    files: Vec<(String, String)>,
-}
-
-/// One inference: the outputs, and what the workers sent each other.
-struct Ran {
-    outputs: Vec<Tensor>,
+    /// Per worker: what it computes. Its inputs are the model's that it reads and the values it receives; its outputs are what
+    /// the others read of it (of the action computation: the model's outputs).
+    own: Vec<OpGraph>,
+    /// `bytes[a * workers + b]`: what worker `a` sends worker `b` in one inference, each number once.
     bytes: Vec<u64>,
+    files: Vec<(String, String)>,
 }
 
 impl Divided {
@@ -224,87 +221,47 @@ impl Divided {
         let nodes = std::mem::take(&mut g.nodes);
         let nodes = nodes.into_iter().filter(|n| matches!(g.values[n.out].kind, Kind::Node(_))).collect();
         crate::sn::attention::only_needed(&mut g, nodes);
-        // the values with numbers of the others that a number of the action computation reads
-        let mut cut = BTreeSet::new();
-        for n in &g.nodes {
-            if role[n.out].get(0) == Some(&action) {
-                for v in n.op.operands() {
-                    let roots: BTreeSet<ValueId> = match &g.values[v].kind { Kind::View(of) => of.roots().collect(), _ => [v].into() };
-                    cut.extend(roots.into_iter().filter(|&r| !matches!(g.values[r].kind, Kind::Const { .. }) && role[r].runs().any(|(&x, _)| x != action)));
-                }
-            }
-        }
         if let Some(e) = roles.encoders.iter().enumerate().find(|(k, _)| !g.nodes.iter().any(|n| role[n.out].get(0) == Some(&(*k as u8)))).map(|e| e.1) {
             return Err(SplitError::mode_unsupported("--roles-file", format!("nothing is computed from the picture of encoder {:?} alone: the model takes the pictures together from the start", e.name)));
         }
         if g.outputs.iter().any(|&v| (0..g.values[v].len()).any(|e| { let (r, e) = g.root(v, e); role[r].get(e) != Some(&action) })) {
             return Err(SplitError::mode_unsupported("--roles-file", "an output of the model is not of the action computation"));
         }
-        Ok(Divided { files: tokens::hashes(model)?, graph: g, roles, role, cut: cut.into_iter().collect() })
+        let (own, bytes) = apart(&g, &role, roles.encoders.len() + 2);
+        if let Some(e) = roles.encoders.iter().enumerate().find(|(k, _)| bytes[k * (roles.encoders.len() + 2) + usize::from(action)] > 0).map(|e| e.1) {
+            return Err(SplitError::mode_unsupported("--roles-file", format!("the action computation reads the tokens of encoder {:?} directly, not through the global model", e.name)));
+        }
+        Ok(Divided { files: tokens::hashes(model)?, graph: g, roles, role, own, bytes })
     }
 
     fn workers(&self) -> usize {
         self.roles.roles() + 1
     }
 
-    fn worker(&self, g: &OpGraph) -> RunList<usize> {
-        let mut w = RunList::new();
-        for r in g.point_ranges() {
-            self.role[r.value].runs().for_each(|(&x, n)| w.push(usize::from(x), n));
-        }
-        w
-    }
-
-    /// The two halves: what is computed once per picture and instruction, which gives the cut, and one step, which reads it.
-    fn halves(&self) -> (OpGraph, OpGraph) {
-        let action = self.roles.encoders.len() as u8;
-        let is_step = |g: &OpGraph, v: ValueId| g.values[v].len() > 0 && self.role[v].get(0) == Some(&action);
-        let (mut once, mut step) = (self.graph.clone(), self.graph.clone());
-        let nodes = std::mem::take(&mut once.nodes);
-        once.outputs = self.cut.iter().copied().filter(|&v| matches!(once.values[v].kind, Kind::Node(_))).collect();
-        crate::sn::attention::only_needed(&mut once, nodes.into_iter().filter(|n| !is_step(&self.graph, n.out)).collect());
-        let nodes = std::mem::take(&mut step.nodes);
-        for &v in &self.cut {
-            if matches!(step.values[v].kind, Kind::Node(_)) {
-                step.values[v].kind = Kind::Input;
-                step.inputs.push(v);
-            }
-        }
-        crate::sn::attention::only_needed(&mut step, nodes.into_iter().filter(|n| is_step(&self.graph, n.out)).collect());
-        (once, step)
-    }
-
-    /// Runs the workers: the encoders and the global model once, the action computation for every step. `bytes`: from
-    /// worker to worker, over all of it.
-    fn run(&self, inputs: &[Tensor]) -> SplitResult<Ran> {
-        let (once, step) = self.halves();
-        let n = self.workers();
-        let mut bytes = vec![0; n * n];
-        let mut add = |run: &crate::oprun::SplitRun| {
-            for a in 0..run.devices {
-                for b in 0..run.devices {
-                    bytes[a * n + b] += run.bytes[a * run.devices + b];
-                }
-            }
+    /// Runs the workers: the encoders and the global model once, the action computation for every step. Every worker computes
+    /// its own graph from what it is given and what it received.
+    fn run(&self, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
+        let mut known: BTreeMap<ValueId, Tensor> = self.graph.inputs.iter().copied().zip(inputs.iter().cloned()).collect();
+        let compute = |g: &OpGraph, known: &BTreeMap<ValueId, Tensor>| {
+            let given: Vec<Tensor> = g.inputs.iter().map(|v| known[v].clone()).collect();
+            crate::oprun::infer(g, &given)
         };
-        let first = crate::oprun::infer_split(&once, &self.worker(&once), inputs)?;
-        add(&first);
-        let worker = self.worker(&step);
-        let mut given: Vec<Tensor> = inputs.iter().cloned().chain(first.outputs).collect();
+        let action = self.roles.encoders.len();
+        for r in (0..self.workers()).filter(|&r| r != action) {
+            let out = compute(&self.own[r], &known)?;
+            known.extend(self.own[r].outputs.iter().copied().zip(out));
+        }
+        let mut given = inputs.to_vec();
         let mut outputs = Vec::new();
-        self.each_step(&mut given, &mut |k, given| {
-            let run = crate::oprun::infer_split(&step, &worker, given)?;
-            // what comes from the others is kept from the first step on
-            if k == 0 {
-                add(&run);
-            }
-            outputs = run.outputs;
+        self.each_step(&mut given, &mut |_, given| {
+            known.extend(self.graph.inputs.iter().copied().zip(given.iter().cloned()));
+            outputs = compute(&self.own[action], &known)?;
             Ok(outputs.clone())
         })?;
-        if self.roles.repeat.is_some() {
-            outputs.push(given[self.input(&self.roles.repeat.as_ref().expect("checked").x)].clone());
+        if let Some(l) = &self.roles.repeat {
+            outputs.push(given[self.input(&l.x)].clone());
         }
-        Ok(Ran { outputs, bytes })
+        Ok(outputs)
     }
 
     /// The original on one device: every step computes everything.
@@ -350,6 +307,58 @@ impl Divided {
             Tensor::new(if value.int { Dtype::I64 } else { dtype }, value.dims.clone(), data).map_err(Into::into)
         }).collect()
     }
+}
+
+/// The graph of every worker and the bytes from worker to worker.
+fn apart(g: &OpGraph, role: &[RunList<u8>], workers: usize) -> (Vec<OpGraph>, Vec<u64>) {
+    let of = |v: ValueId| match g.values[v].kind { Kind::Node(_) => role[v].get(0).map(|&r| usize::from(r)), _ => None };
+    // per worker: the given and the received values it reads, and of the received ones which numbers
+    let mut reads: Vec<BTreeMap<ValueId, Vec<bool>>> = vec![BTreeMap::new(); workers];
+    for n in &g.nodes {
+        let r = of(n.out).expect("a computed value has a role");
+        for v in n.op.operands() {
+            let mut roots: Vec<ValueId> = match &g.values[v].kind { Kind::View(of) => of.roots().collect(), _ => vec![v] };
+            roots.sort_unstable();
+            roots.dedup();
+            roots.retain(|&q| matches!(g.values[q].kind, Kind::Input) || of(q).is_some_and(|q| q != r));
+            for &q in &roots {
+                reads[r].entry(q).or_insert_with(|| vec![false; g.values[q].len()]);
+            }
+            if roots.iter().any(|&q| of(q).is_some()) {
+                for e in 0..g.values[v].len() {
+                    let (q, e) = g.root(v, e);
+                    if let Some(read) = reads[r].get_mut(&q) {
+                        read[e] = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut bytes = vec![0; workers * workers];
+    let mut read_by_others: BTreeSet<ValueId> = BTreeSet::new();
+    for (r, list) in reads.iter().enumerate() {
+        for (&v, read) in list {
+            if let Some(from) = of(v) {
+                read_by_others.insert(v);
+                bytes[from * workers + r] += read.iter().filter(|&&x| x).count() as u64 * if g.values[v].int { 8 } else { g.format.bytes() };
+            }
+        }
+    }
+    let own = (0..workers).map(|r| {
+        let mut own = g.clone();
+        let nodes = std::mem::take(&mut own.nodes).into_iter().filter(|n| of(n.out) == Some(r)).collect();
+        own.inputs = reads[r].keys().copied().collect();
+        for &v in &own.inputs {
+            own.values[v].kind = Kind::Input;
+        }
+        // the action computation gives the model's outputs, the others what is read of them
+        if r + 2 != workers {
+            own.outputs = read_by_others.iter().copied().filter(|&v| of(v) == Some(r)).collect();
+        }
+        crate::sn::attention::only_needed(&mut own, nodes);
+        own
+    }).collect();
+    (own, bytes)
 }
 
 /// What the numbers node `k` computes depend on, taken as a whole: a node that reads the tokens of two cameras side by side is
@@ -415,7 +424,7 @@ fn work_of_role(d: &Divided, role: u8) -> (u64, u64) {
 }
 
 /// The bytes of the stored numbers, by the roles that read them.
-fn weights_of_roles(d: &Divided) -> std::collections::BTreeMap<Vec<u8>, u64> {
+fn weights_of_roles(d: &Divided) -> BTreeMap<Vec<u8>, u64> {
     let g = &d.graph;
     let mut read: Vec<BTreeSet<u8>> = vec![BTreeSet::new(); g.values.len()];
     for n in &g.nodes {
@@ -427,7 +436,7 @@ fn weights_of_roles(d: &Divided) -> std::collections::BTreeMap<Vec<u8>, u64> {
             }
         }
     }
-    let mut out = std::collections::BTreeMap::new();
+    let mut out = BTreeMap::new();
     for (value, roles) in g.values.iter().zip(read) {
         if let (Kind::Const { data, .. }, false) = (&value.kind, roles.is_empty()) {
             *out.entry(roles.into_iter().collect()).or_default() += data.len() as u64 * g.format.bytes();
@@ -483,12 +492,7 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
     let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
     let part_of_role = part.plan.part_of_units(d.roles.roles())?;
     let parts = device_of_part.len();
-    // the amounts do not depend on the input
-    let ran = d.run(&d.drawn(0)?)?;
-    let planned = sent(&ran.bytes, &part_of_role, parts);
-    if let Some((a, b)) = planned.between.keys().next() {
-        return Err(SplitError::mode_unsupported("--roles-file", format!("part {a} sends numbers to part {b} without the global model: the action computation reads an encoder's tokens directly")));
-    }
+    let planned = sent(&d.bytes, &part_of_role, parts);
     let decided = neighbors::Decided { place: vec![Vec::new(); d.roles.roles()], parts: Vec::new(), dropped: Vec::new(), revision: 0 };
     let facts = Facts { decided: &decided, planned: &planned, part_of_place: &part_of_role, rounds: 1, has_global: true, representative: None };
     inherit::fill(&mut part.plan, &facts, &part.supply, &device_of_part, rate_hz)?;
@@ -500,13 +504,13 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
     g.conversion = Some("inherit".to_string());
     g.sums = Some(d.graph.format.name().to_string());
     let line = |v: J| { let mut s = v.text(); s.push('\n'); s };
-    let sizes = |r: usize| J::Num(u128::from(ran.bytes[r * d.workers() + d.workers() - 1]));
+    let sizes = |r: usize| J::Num(u128::from(d.bytes[r * d.workers() + d.workers() - 1]));
     let file = line(J::Obj(vec![
         ("form", J::Str("roles".to_string())),
         ("steps", J::Num(steps as u128)),
         ("encoders", J::Arr(d.roles.encoders.iter().enumerate().map(|(k, e)| J::Obj(vec![("name", J::Str(e.name.clone())), ("part", J::Num(part_of_role[k] as u128)), ("summary_bytes", sizes(k))])).collect())),
         ("action_part", J::Num(part_of_role[d.roles.encoders.len()] as u128)),
-        ("correction_bytes", J::Num(u128::from(ran.bytes[(d.workers() - 1) * d.workers() + d.roles.encoders.len()]))),
+        ("correction_bytes", J::Num(u128::from(d.bytes[(d.workers() - 1) * d.workers() + d.roles.encoders.len()]))),
         // what the device of the global model needs besides what is planned for its part
         ("global_memory_bytes", J::Num(u128::from(work_of_role(&d, d.workers() as u8 - 1).1 + weights_of_roles(&d).iter().filter(|(r, _)| r.contains(&(d.workers() as u8 - 1))).map(|(_, b)| b).sum::<u64>()))),
         ("model_sha256", tokens::files_json(&d.files)),
@@ -639,22 +643,23 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
         Some(folder) => crate::model_inputs::input_sets(folder, d.graph.inputs.len())?,
         None => vec![(String::new(), d.drawn(settings.input_seed)?)],
     };
-    let (mut values, mut counted, mut worst) = (Vec::new(), Sent::default(), 0.0f64);
+    // every number that crosses is sent once in an inference, whatever the input
+    let counted = sent(&d.bytes, &part_of_role, plan.parts.len());
+    let (mut values, mut worst) = (Vec::new(), 0.0f64);
     for (name, inputs) in &sets {
         if let Some((k, t)) = inputs.iter().enumerate().find(|(k, t)| t.dims != d.graph.values[d.graph.inputs[*k]].dims) {
             return Err(SplitError::bad_input("--inputs", format!("input {k} of {name:?} has the shape {:?}; the model reads {:?}", t.dims, d.graph.values[d.graph.inputs[k]].dims)));
         }
-        let ran = d.run(inputs)?;
-        counted = sent(&ran.bytes, &part_of_role, plan.parts.len());
+        let outputs = d.run(inputs)?;
         if let Some(folder) = &settings.outputs {
-            for (k, t) in ran.outputs.iter().enumerate() {
+            for (k, t) in outputs.iter().enumerate() {
                 crate::error::write_file_atomic(folder.join(name).join(format!("output_{k}.pb")), &t.to_bytes())?;
             }
         }
         if settings.verify_single {
-            worst = tokens::differences(&ran.outputs, &d.original(inputs)?).iter().fold(worst, |w, d| w.max(d.0));
+            worst = tokens::differences(&outputs, &d.original(inputs)?).iter().fold(worst, |w, d| w.max(d.0));
         }
-        values.extend(ran.outputs.iter().flat_map(|t| t.data.iter().copied()));
+        values.extend(outputs.iter().flat_map(|t| t.data.iter().copied()));
     }
     let count = sets.len() as u64;
     let steps = d.roles.repeat.as_ref().map_or(1, |l| l.steps);
