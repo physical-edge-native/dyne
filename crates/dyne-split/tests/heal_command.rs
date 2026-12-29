@@ -960,6 +960,35 @@ fn fallback_plans_are_made_without_being_asked() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A solve under self-healing that does not converge says why, as one without it does, and a source that vanishes in
+/// 64-bit numbers is refused before the solve, with and without events.
+#[test]
+fn a_solve_that_fails_under_self_healing_says_why() {
+    let dir = scratch("solve-why");
+    let file = |spacing: &str, source: &str| format!("[problem]\nkind = \"poisson\"\ngrid = [12, 10]\nspacing = {spacing}\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n{source}");
+    let (problem, out) = (dir.join("poisson.toml"), dir.join("out"));
+    std::fs::write(dir.join("calm.yaml"), "version: 1\n").unwrap();
+    std::fs::write(dir.join("loss.yaml"), "events:\n  - {step: 3, stop_device: node1}\n").unwrap();
+    std::fs::write(&problem, file("0.05", "")).unwrap();
+    ok(&["partition", s(&problem), "--devices", "3", "--set", "solve_max_exchanges=5", "-o", s(&out)]);
+    let plain = fails(&["run", s(&out)], "E_MODE_UNSUPPORTED");
+    let why = "the residual was still larger than what rounding can make";
+    assert!(plain.contains(why), "{plain}");
+    for runtime in ["calm.yaml", "loss.yaml"] {
+        let e = fails(&["run", s(&out), "--runtime", s(&dir.join(runtime))], "E_MODE_UNSUPPORTED");
+        assert!(e.contains(why), "{runtime}: {e}");
+    }
+    // spacing squared times the source is below what 64 bits hold
+    let source: Vec<u8> = std::iter::repeat_n(1e-310f64.to_le_bytes(), 120).flatten().collect();
+    std::fs::write(dir.join("source.f64"), &source).unwrap();
+    std::fs::write(&problem, file("1e-10", &format!("\n[initial]\nfile = \"source.f64\"\nsha256 = \"{}\"\n", dyne_split::sha256::sha256_hex(&source)))).unwrap();
+    ok(&["partition", s(&problem), "--devices", "3", "-o", s(&out)]);
+    for runtime in ["calm.yaml", "loss.yaml"] {
+        fails(&["run", s(&out), "--runtime", s(&dir.join(runtime))], "E_BAD_INPUT");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// How far a device must move to count as moved is a setting; a heartbeat of a device nobody listed changes nothing
 /// and is counted.
 #[test]

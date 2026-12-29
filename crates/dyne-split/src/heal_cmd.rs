@@ -1509,6 +1509,8 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     if file.instance.boundary != crate::template::Boundary::Fixed {
         return Err(SplitError::mode_unsupported("exact", "a poisson problem is solved with the boundary \"fixed\" only (the value outside the grid is 0)"));
     }
+    // (a right-hand side that vanishes in 64 bits would end at once, with zeros)
+    crate::solvers::check_poisson_source(file)?;
     let mut heal = HealSettings::default();
     let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
     // what this run cannot do is refused by its name
@@ -1578,6 +1580,9 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
         solved.sweeps,
         if solved.converged { "yes" } else { "NO" }
     );
+    if !solved.converged {
+        text += &std::format!("{}\n", crate::global::why_not_converged(&demand, plan, &rhs, &solved.values, solved.residual_max)?);
+    }
     if let Some(k) = lost {
         text += &std::format!("the global component's actor stopped after iteration {k}; the parts went on without its correction\n");
     }
@@ -1699,6 +1704,10 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
         stats.steps_computed,
         if converged { "yes" } else { "NO" }
     );
+    if let (false, Some(&residual)) = (converged, residuals.last()) {
+        let demand = Demand::from_graph(&crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?);
+        text += &std::format!("{}\n", crate::global::why_not_converged(&demand, &last, &crate::solvers::poisson_rhs(file), &state, residual)?);
+    }
     text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len());
     for e in &unreached {
         text += &std::format!("did not happen, the solve ended before it: {e}\n");
