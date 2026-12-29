@@ -272,6 +272,17 @@ impl Form {
     }
 }
 
+/// An exchange both ways that is prepared for a change at run time: the units whose values are sent, as inclusive ranges,
+/// and their bytes. For a problem whose flow changes by a schedule these are all units next to the other part; otherwise
+/// the planned direction as it is, and back the units that read across.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    pub units_a_to_b: Vec<(u64, u64)>,
+    pub units_b_to_a: Vec<(u64, u64)>,
+    pub bytes_a_to_b: u64,
+    pub bytes_b_to_a: u64,
+}
+
 /// One interface of the plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanInterface {
@@ -294,11 +305,10 @@ pub struct PlanInterface {
     /// sending units, field of the receiving units, period)`, field numbers. `exchange.period_steps` is the
     /// shortest of them. In `plan.json` it is `exchange.field_periods`.
     pub field_periods: Vec<(u64, u64, u64)>,
-    /// For an interface whose values go one way: the bytes of the both-ways exchange to switch to when the
-    /// dependence turns round at run time (a flow that reverses, REQ-FLOW-3), as (a to b, b to a): the planned
-    /// direction as it is, and back one value per unit that reads across. `None` for a both-ways interface. In
-    /// `plan.json` it is `exchange.if_reversed`.
-    pub if_reversed: Option<(u64, u64)>,
+    /// The both-ways exchange to switch to when the dependence turns round at run time (a flow that reverses,
+    /// REQ-FLOW-3): the run takes it from here. `None` for an interface that exchanges both ways already and needs
+    /// nothing more. In `plan.json` it is `exchange.if_reversed`.
+    pub if_reversed: Option<Prepared>,
     /// One training step's traffic over the interface, when the plan is for training (REQ-AI-2): bytes of unit
     /// values and bytes of gradient terms, each both ways together. `None` for a plan that is not for training.
     /// In `plan.json` they are `forward_bytes` and `backward_bytes`.
@@ -724,6 +734,9 @@ pub struct PlanOptions {
     /// For a field solved by iteration: the rounds of one step that the load, the deadline, the power and the traffic are
     /// counted for. `None`: one.
     pub solve_rounds: Option<u64>,
+    /// For a problem whose flow changes by a schedule: the pairs of units next to each other, whichever way the flow
+    /// runs. The exchange prepared at an interface ([`Prepared`]) then covers every unit next to the other part.
+    pub next_to: Vec<(usize, usize)>,
     /// The parts on microcontrollers are modules that ask for this ([`crate::part_module`]); `None`: the model has
     /// no modules, and a part needs what its units need.
     pub modules: Option<crate::matching::ModuleSizes>,
@@ -772,6 +785,7 @@ impl Default for PlanOptions {
             values_in_realtime: false,
             weighted_mean: false,
             solve_rounds: None,
+            next_to: Vec::new(),
             modules: None,
             fixed_point_modules: false,
             realtime_tolerance: None,
@@ -868,6 +882,37 @@ fn per_step_json(p: PerStep) -> J {
     }
 }
 
+/// The both-ways exchange prepared at interface `i` ([`Prepared`]).
+fn prepared(i: &crate::matching::InterfaceInfo, direction: Flow, m: &Matching, options: &PlanOptions) -> Option<Prepared> {
+    let ranges = |units: &[usize]| crate::suspend::ranges(units.iter().map(|&u| u as u64).collect());
+    // (nothing in a neural network can turn round)
+    if options.solver == "neural" {
+        return None;
+    }
+    if options.next_to.is_empty() {
+        return match direction {
+            Flow::AToB => Some(Prepared { units_a_to_b: ranges(&i.a_to_b.units), units_b_to_a: ranges(&i.a_to_b.readers), bytes_a_to_b: i.a_to_b.bytes, bytes_b_to_a: i.a_to_b.reader_bytes }),
+            Flow::BToA => Some(Prepared { units_a_to_b: ranges(&i.b_to_a.readers), units_b_to_a: ranges(&i.b_to_a.units), bytes_a_to_b: i.b_to_a.reader_bytes, bytes_b_to_a: i.b_to_a.bytes }),
+            Flow::Both => None,
+        };
+    }
+    // the flow has a schedule: every unit next to the other part, whichever way it comes to run
+    let border = |from: usize, to: usize| -> Vec<usize> {
+        let mut units: Vec<usize> = options.next_to.iter().flat_map(|&(u, w)| [(u, w), (w, u)]).filter(|&(u, w)| m.part[u] == from && m.part[w] == to).map(|x| x.0).collect();
+        units.sort_unstable();
+        units.dedup();
+        units
+    };
+    let (ab, ba) = (border(i.a, i.b), border(i.b, i.a));
+    if direction == Flow::Both && ab == i.a_to_b.units && ba == i.b_to_a.units {
+        return None;
+    }
+    // (one value per unit, of the size of those the plan sends)
+    let sent = if i.a_to_b.units.is_empty() { &i.b_to_a } else { &i.a_to_b };
+    let value = sent.bytes / (sent.units.len() as u64).max(1);
+    Some(Prepared { bytes_a_to_b: value * ab.len() as u64, bytes_b_to_a: value * ba.len() as u64, units_a_to_b: ranges(&ab), units_b_to_a: ranges(&ba) })
+}
+
 /// The plan and the files that go with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanFiles {
@@ -949,13 +994,7 @@ pub fn build_plan_with_means(
                 form: if i.kind == Kind::Flux && i.fields.iter().any(|&f| demand.fields[f].flux_form) { Form::Flux } else { Form::Values },
             },
             field_periods: i.field_periods.iter().map(|&(a, b, p)| (field_id(a), field_id(b), p)).collect(),
-            if_reversed: match direction {
-                // (nothing in a neural network can turn round)
-                _ if options.solver == "neural" => None,
-                Flow::AToB => Some((i.a_to_b.bytes, i.a_to_b.reader_bytes)),
-                Flow::BToA => Some((i.b_to_a.reader_bytes, i.b_to_a.bytes)),
-                Flow::Both => None,
-            },
+            if_reversed: prepared(i, direction, m, options),
             training: None,
             power_w,
             latency_s,
@@ -1831,7 +1870,15 @@ impl PartitionPlan {
                             ("form", J::s(i.exchange.form.name())),
                             (
                                 "if_reversed",
-                                i.if_reversed.map_or(J::Null, |(ab, ba)| J::Obj(vec![("direction", J::s("both")), ("bytes_a_to_b", J::Num(ab as u128)), ("bytes_b_to_a", J::Num(ba as u128))])),
+                                i.if_reversed.as_ref().map_or(J::Null, |r| {
+                                    J::Obj(vec![
+                                        ("direction", J::s("both")),
+                                        ("bytes_a_to_b", J::Num(r.bytes_a_to_b as u128)),
+                                        ("bytes_b_to_a", J::Num(r.bytes_b_to_a as u128)),
+                                        ("units_a_to_b", ranges_json(&r.units_a_to_b)),
+                                        ("units_b_to_a", ranges_json(&r.units_b_to_a)),
+                                    ])
+                                }),
                             ),
                             (
                                 "field_periods",
@@ -2986,6 +3033,16 @@ impl PartitionPlan {
         fn list<'a>(v: &'a Value, place: &str, key: &'static str) -> Result<&'a [Value], SplitError> {
             get(v, place, key)?.as_arr().ok_or_else(|| SplitError::bad_input(format!("plan.json: {place}.{key}"), "a list is expected".to_string()))
         }
+        fn ranges_of(v: &Value, place: &str, key: &'static str) -> Result<Vec<(u64, u64)>, SplitError> {
+            let bad = |why: &str| SplitError::bad_input(format!("plan.json: {place}.{key}"), why.to_string());
+            list(v, place, key)?
+                .iter()
+                .map(|r| match r.as_arr() {
+                    Some([a, b]) => a.as_u64().zip(b.as_u64()).filter(|(a, b)| a <= b).ok_or_else(|| bad("a range is two whole numbers, first no larger than last")),
+                    _ => Err(bad("a range is a list of two numbers")),
+                })
+                .collect()
+        }
         fn strings(v: &Value, place: &str, key: &'static str) -> Result<Vec<String>, SplitError> {
             list(v, place, key)?
                 .iter()
@@ -3013,16 +3070,7 @@ impl PartitionPlan {
         let analysis = Analysis { method: text_of(analysis, "analysis", "method")?, notes: strings(analysis, "analysis", "notes")? };
         let mut parts = Vec::new();
         for p in list(&root, "", "parts")? {
-            let mut units = Vec::new();
-            for r in list(p, "parts[]", "units")? {
-                match r.as_arr() {
-                    Some([a, b]) => match (a.as_u64(), b.as_u64()) {
-                        (Some(a), Some(b)) if a <= b => units.push((a, b)),
-                        _ => return Err(bad("parts[].units", "a range is two whole numbers, first no larger than last")),
-                    },
-                    _ => return Err(bad("parts[].units", "a range is a list of two numbers")),
-                }
-            }
+            let units = ranges_of(p, "parts[]", "units")?;
             parts.push(PlanPart {
                 id: num(p, "parts[]", "id")? as usize,
                 device: text_of(p, "parts[]", "device")?,
@@ -3092,7 +3140,12 @@ impl PartitionPlan {
                 field_periods.push((num(fp, "interfaces[].exchange.field_periods[]", "from_field")?, num(fp, "interfaces[].exchange.field_periods[]", "to_field")?, num(fp, "interfaces[].exchange.field_periods[]", "period_steps")?));
             }
             let rev = get(x, place, "if_reversed")?;
-            let if_reversed = if rev.is_null() { None } else { Some((num(rev, "interfaces[].exchange.if_reversed", "bytes_a_to_b")?, num(rev, "interfaces[].exchange.if_reversed", "bytes_b_to_a")?)) };
+            let if_reversed = if rev.is_null() {
+                None
+            } else {
+                let place = "interfaces[].exchange.if_reversed";
+                Some(Prepared { units_a_to_b: ranges_of(rev, place, "units_a_to_b")?, units_b_to_a: ranges_of(rev, place, "units_b_to_a")?, bytes_a_to_b: num(rev, place, "bytes_a_to_b")?, bytes_b_to_a: num(rev, place, "bytes_b_to_a")? })
+            };
             let (fwd, bwd) = (get(i, "interfaces[]", "forward_bytes")?, get(i, "interfaces[]", "backward_bytes")?);
             let training = match (fwd.as_u64(), bwd.as_u64()) {
                 (Some(f), Some(b)) => Some((f, b)),
@@ -3422,19 +3475,18 @@ impl PartitionPlan {
     /// a run switches to, at the same step on both sides, when the dependence across an interface turns round.
     pub fn exchange_table_both_ways(&self, demand: &Demand) -> Result<crate::exec::ExchangeTable, SplitError> {
         let mut table = self.exchange_table(demand)?;
-        let mut extra: alloc::collections::BTreeMap<(usize, usize, usize, u64), alloc::collections::BTreeSet<usize>> = Default::default();
-        for f in &table.flows {
-            if self.interfaces[f.interface].exchange.direction == Flow::Both {
-                continue;
-            }
-            for e in &demand.edges {
-                if table.part[e.src] == f.from && table.part[e.dst] == f.to && f.units.binary_search(&e.src).is_ok() {
-                    extra.entry((f.interface, f.to, f.from, f.period_steps)).or_default().insert(e.dst);
+        for i in &self.interfaces {
+            let Some(r) = &i.if_reversed else { continue };
+            table.flows.retain(|f| f.interface != i.id);
+            for (from, to, units) in [(i.a, i.b, &r.units_a_to_b), (i.b, i.a, &r.units_b_to_a)] {
+                let units: Vec<usize> = units.iter().flat_map(|&(a, b)| a as usize..=b as usize).collect();
+                if let Some(&u) = units.iter().find(|&&u| table.part.get(u) != Some(&from)) {
+                    return Err(SplitError::plan_invalid("REQ-FLOW-3", format!("interfaces[{}].exchange.if_reversed", i.id), format!("unit {u} is not of part {from}, which is to send it")));
+                }
+                if !units.is_empty() {
+                    table.flows.push(crate::exec::Flow { interface: i.id, from, to, units, period_steps: i.exchange.period_steps, phase_steps: 0 });
                 }
             }
-        }
-        for ((interface, from, to, period), units) in extra {
-            table.flows.push(crate::exec::Flow { interface, from, to, units: units.into_iter().collect(), period_steps: period, phase_steps: 0 });
         }
         table.flows.sort_by_key(|f| (f.from, f.to));
         Ok(table)

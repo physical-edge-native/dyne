@@ -333,7 +333,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
             None => {
                 not_compared.push("the bytes of a training step, which `dyne train` measured");
                 for (w, i) in want.interfaces.iter_mut().zip(&plan.interfaces) {
-                    (w.training, w.bytes, w.if_reversed) = (i.training, i.bytes, i.if_reversed);
+                    (w.training, w.bytes, w.if_reversed) = (i.training, i.bytes, i.if_reversed.clone());
                     w.exchange.direction = i.exchange.direction;
                 }
             }

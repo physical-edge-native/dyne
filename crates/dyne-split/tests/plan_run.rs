@@ -115,8 +115,8 @@ fn neighbours_both_ways_one_way_and_a_wide_stencil() {
     assert_eq!(PartitionPlan::from_json(&up.to_json()).unwrap(), up);
     assert_eq!(run_and_check(&d, &up, 50), [(0, 1, 1, 8, 50)]);
     // the both-ways exchange prepared for a flow that turns round: the planned value down, one value back
-    assert_eq!(up.interfaces[0].if_reversed, Some((8, 8)));
-    assert!(up.to_json().contains(r#""if_reversed":{"direction":"both","bytes_a_to_b":8,"bytes_b_to_a":8}"#));
+    assert_eq!(up.interfaces[0].if_reversed, Some(dyne_split::plan::Prepared { units_a_to_b: vec![(15, 15)], units_b_to_a: vec![(16, 16)], bytes_a_to_b: 8, bytes_b_to_a: 8 }));
+    assert!(up.to_json().contains(r#""if_reversed":{"direction":"both","bytes_a_to_b":8,"bytes_b_to_a":8,"units_a_to_b":[[15,15]],"units_b_to_a":[[16,16]]}"#));
     let both = up.exchange_table_both_ways(&d).unwrap();
     assert_eq!(both.flows.iter().map(|f| (f.from, f.to, f.units.clone())).collect::<Vec<_>>(), [(0, 1, vec![15]), (1, 0, vec![16])]);
     // a training step's traffic recorded on the interface

@@ -739,6 +739,9 @@ impl PartitionSettings {
             plan_options.max_exchanges = n;
         }
         plan_options.solve_rounds = self.solve_rounds;
+        if !file.velocity_schedule.entries.is_empty() && file.instance.solid.is_none() {
+            plan_options.next_to = crate::flow_run::next_to(&file.instance);
+        }
         if let Some(n) = self.solve_rounds.filter(|&n| n > plan_options.max_exchanges) {
             return Err(SplitError::bad_input("--set solve_rounds", format!("{n} rounds are more than the solve may take ({}, solve_max_exchanges)", plan_options.max_exchanges)));
         }
@@ -2703,8 +2706,9 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 values = solved.values;
             }
             "advection_upwind" if !pf.velocity_schedule.entries.is_empty() => {
-                // a flow that changes during the run: the interfaces switch to both ways when it reverses
-                let split = crate::flow_run::run_advection_tables_in(arithmetic, &pf.instance, &pf.velocity_schedule, &pattern, &table, None, steps)?;
+                // a flow that changes during the run: the interfaces switch to the both-ways exchange of the plan when it reverses
+                let reversed = out.plan.exchange_table_both_ways(&out.demand)?;
+                let split = crate::flow_run::run_advection_tables_in(arithmetic, &pf.instance, &pf.velocity_schedule, &pattern, &table, Some(&reversed), steps)?;
                 for sw in &split.switches {
                     text += &format!("step {}: parts {} and {} exchange both ways from here on (the flow reversed)\n", sw.step, sw.a, sw.b);
                 }
