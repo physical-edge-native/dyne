@@ -189,7 +189,7 @@ Sorted by the number of models that use the operator, then by occurrences.
   parameters differ by 1.1e-8 (relative L2), and the 6,590,504,368 bytes sent are those of the plan on every interface.
   The plan took 1,178 s and 10.2 GiB; `dyne run`, which checks and makes the split again and takes the step on the split
   and on one device, 8,154 s and 12.5 GiB. The step was compared with Dyne on one device, not with JAX. Without the list
-  of learned tensors every stored number is trained, also 41 constants that are NaN in the exported file (the layer
+  of learned tensors every stored number is trained, also 42 constants that are NaN in the exported file (the layer
   normalisation's branch for a count of zero, never taken), and the command reports a result that is not finite.
 
   Earlier on the same day `dyne partition` did not fit pi0 into 15 GiB, and three cuts of it were split instead
