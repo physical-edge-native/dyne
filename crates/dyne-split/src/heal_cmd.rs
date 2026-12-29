@@ -1610,7 +1610,8 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     let changing = rt.given.iter().any(|k| !["version", "events"].contains(&k.as_str())) || !rt.events.is_empty() || !rt.faults.is_empty();
     // (in the realtime mode the messages have their times, whatever happens to the devices)
     if changing || plan.mode == "realtime" {
-        if args.verify_single && changing {
+        // (times of the clock and the heartbeats, and messages sent again, change neither the plan nor the values)
+        if args.verify_single && !(rt.events.is_empty() && rt.faults.is_empty()) {
             return refuse("--verify-single together with events of devices (the plan changes, and with it the iteration's bits; the residual says how good the solution is)");
         }
         return iterate_under_healing(dir, plan, file, args, rt, heal, changing);
@@ -1668,12 +1669,18 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     text += &std::format!("{} parts ran {} steps; sha256 of the final values {sha}\n", plan.parts.len(), args.steps.unwrap_or(file.steps));
     if args.verify_single {
         // the reference: the same iteration with every value on one device
-        let single = if has_global { crate::global::solve_two_level_single(&demand, plan, &rhs)?.0 } else { crate::global::solve_single_in(crate::formats::one_float(plan, "the solve by iteration")?, &demand, &rhs, crate::global::convergence_of(plan).0, crate::global::convergence_of(plan).1 - 1).0 };
-        let (line, finite) = crate::commands::largest_line(&solved.values);
-        let equal = finite && single.iter().zip(&solved.values).all(|(a, b)| a.to_bits() == b.to_bits());
-        text += &std::format!("{line}equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });
+        text += &same_iteration_text(plan, &demand, &rhs, &solved.values)?;
     }
     Ok(text)
+}
+
+/// The comparison of a solve in the synchronous mode with the same iteration on one device.
+fn same_iteration_text(plan: &PartitionPlan, demand: &Demand, rhs: &[f64], values: &[f64]) -> Result<String, SplitError> {
+    let (tolerance, most) = crate::global::convergence_of(plan);
+    let single = if plan.global.is_some() { crate::global::solve_two_level_single(demand, plan, rhs)?.0 } else { crate::global::solve_single_in(crate::formats::one_float(plan, "the solve by iteration")?, demand, rhs, tolerance, most - 1).0 };
+    let (line, finite) = crate::commands::largest_line(values);
+    let equal = finite && single.iter().zip(values).all(|(a, b)| a.to_bits() == b.to_bits());
+    Ok(std::format!("{line}equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" }))
 }
 
 /// [`run_iterated`] with a clock, heartbeats and events: the iteration under the self-healing run
@@ -1814,9 +1821,11 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     }
     text += &std::format!("{} parts ran {} steps; sha256 of the final values {sha}\n", last.parts.len(), args.steps.unwrap_or(file.steps));
     if args.verify_single {
-        // (the synchronous mode does not come here without events)
-        let demand = Demand::from_graph(&crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?);
-        let (single, single_sweeps, _) = crate::global::solve_single_in(format, &demand, &crate::solvers::poisson_rhs(file), tolerance, max_exchanges);
+        let (demand, rhs) = (Demand::from_graph(&crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?), crate::solvers::poisson_rhs(file));
+        if !realtime {
+            return Ok(text + &same_iteration_text(plan, &demand, &rhs, &state)?);
+        }
+        let (single, single_sweeps, _) = crate::global::solve_single_in(format, &demand, &rhs, tolerance, max_exchanges);
         let (line, finite) = crate::commands::largest_line(&state);
         text += &crate::commands::single_device_text(format.name());
         text += &line;
