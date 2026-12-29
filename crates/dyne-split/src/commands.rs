@@ -471,7 +471,7 @@ pub(crate) fn with_fixed_grain(input: &Input, devices: &DeviceMapInput, settings
     if let Input::Operators { graph, grain, made, .. } = &input {
         let all = crate::opgrain::candidates(graph, *grain)?;
         if all.len() > 1 {
-            let part = partition(&input, devices, settings)?;
+            let part = partition_alone(&input, devices, settings)?;
             let training = settings.training()?;
             for g in all {
                 if part.operators.as_ref().is_some_and(|c| made.has(g, training, c)) {
@@ -528,7 +528,7 @@ pub fn analyze_input(input: &Input, out: &Path) -> Result<CouplingGraph, SplitEr
 }
 
 /// The settings of `dyne partition` besides the input and the device map.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PartitionSettings {
     /// `exact` or `realtime` (the same as the matcher's setting `mode`).
     pub mode: String,
@@ -587,6 +587,14 @@ pub struct PartitionSettings {
     /// The built solver for microcontrollers (the bytes of `--actor FILE`); `None`: the one in this library
     /// ([`crate::part_module::solver`]).
     pub actor: Option<Vec<u8>>,
+    /// The settings of self-healing (`--recovery` and its companions, [`crate::heal_cmd::heal_of`]): the split
+    /// prepares for the loss of every device, and a device whose loss leaves no plan is `E_NO_FALLBACK`. `None`:
+    /// nobody asked for it, and [`PartitionSettings::fallback_plans`] decides.
+    pub heal: Option<crate::heal::HealSettings>,
+    /// Without [`PartitionSettings::heal`]: whether plans for the loss of every device are made (`--fallback-plans
+    /// always` or `never`). `None`: for up to [`crate::heal_cmd::ALWAYS_UP_TO`] devices. Nothing is saved then, and a
+    /// device whose loss leaves no plan is the warning `W_NO_FALLBACK`.
+    pub fallback_plans: Option<bool>,
     /// The keys given with [`PartitionSettings::set`], to refuse a repeat. Public so that a caller in another crate
     /// can write `PartitionSettings { mode: ..., ..Default::default() }`; leave it empty.
     pub given: Vec<String>,
@@ -618,6 +626,8 @@ impl Default for PartitionSettings {
             compute_format: None,
             tolerance: None,
             actor: None,
+            heal: None,
+            fallback_plans: None,
             given: Vec::new(),
         }
     }
@@ -906,7 +916,24 @@ impl PartitionSettings {
 ///
 /// With `recurrent` the stability of applying the network again and again is decided first and recorded in
 /// `guarantees.stability`; `E_STABILITY_UNVERIFIED` when it cannot be verified and that is not allowed.
+///
+/// The result is the whole of what the command `dyne partition` writes: its plan also names the plans for the loss of
+/// each device ([`PartitionSettings::heal`], [`PartitionSettings::fallback_plans`]), whose files are in
+/// [`Partitioned::fallback_files`]. [`partition_alone`] makes the split without them.
 pub fn partition(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Partitioned, SplitError> {
+    let mut files = Vec::new();
+    let mut part = crate::heal_cmd::partition_into(input, devices, settings, crate::heal::Files { without_demand: false, take: &mut |name, bytes| {
+        files.push((name, bytes));
+        Ok(())
+    } })?;
+    files.extend(crate::heal_cmd::kept_files(settings, devices.map.devices.len()));
+    part.fallback_files = files;
+    Ok(part)
+}
+
+/// The split of [`partition`] alone: no plans for the loss of a device, and nothing in the plan about them. The runs
+/// under self-healing make their splits with it.
+pub fn partition_alone(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Result<Partitioned, SplitError> {
     settings.grain_applies(input)?;
     settings.training_applies()?;
     let stability = if settings.recurrent { Some(recurrent_stability(input, settings.allow_unverified)?) } else { None };
@@ -1167,8 +1194,12 @@ pub fn write_output_of(dir: &Path, input: &Input, devices: &DeviceMapInput, part
 
 /// [`write_output_of`] with files of any content.
 pub fn write_output_files(dir: &Path, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, Vec<u8>)], graph: &CouplingGraph) -> Result<(), SplitError> {
-    let staged = StagedDir::begin(dir)?;
-    for (name, bytes) in more {
+    write_output_into(StagedDir::begin(dir)?, input, devices, part, more, graph)
+}
+
+/// [`write_output_files`] into a directory that was begun before, with what was written there already.
+fn write_output_into(staged: StagedDir, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, Vec<u8>)], graph: &CouplingGraph) -> Result<(), SplitError> {
+    for (name, bytes) in part.fallback_files.iter().chain(more) {
         staged.write(name, bytes)?;
     }
     part.write_into(&staged)?;
@@ -3294,7 +3325,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let guarantee = TrainGuarantee::from_name(settings.train_guarantee.as_deref().unwrap_or("bit_exact"))
         .ok_or_else(|| SplitError::bad_input("--train-guarantee", "bit_exact or deterministic"))?;
     let optimizer = settings.optimizer()?;
-    let mut part = partition(input, devices, &settings)?;
+    let mut part = partition_alone(input, devices, &settings)?;
     let start = crate::dense::Network::from_mlp(&*load_network(bytes, "model")?)?;
     let (n_in, n_out) = (start.layers.first().map_or(0, |l| l.n_in), start.layers.last().map_or(0, |l| l.n_out));
     let batch = settings.batch as usize;
@@ -3590,31 +3621,30 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             if settings.actor.is_some() && !devices.map.devices.iter().any(crate::part_module::takes_module) {
                 return Err(SplitError::bad_input("--actor", "the solver is for microcontrollers and fixed-point devices; the device map has none"));
             }
-            let heal = crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, set.contains(&"--allow-no-fallback"), set.contains(&"--global-replica"))?;
-            let choice = option("--fallback-plans");
-            if heal.is_some() && choice == Some("never") {
-                return Err(SplitError::bad_input("--fallback-plans", "never, and the options of self-healing ask for the plans"));
+            settings.heal = crate::heal_cmd::heal_of(option("--recovery"), number("--checkpoint-interval")?, number("--replicas")?, set.contains(&"--allow-no-fallback"), set.contains(&"--global-replica"))?;
+            settings.fallback_plans = option("--fallback-plans")
+                .map(|v| match v {
+                    "always" => Ok(true),
+                    "never" => Ok(false),
+                    _ => Err(SplitError::bad_input("--fallback-plans", format!("always or never, not {v:?}"))),
+                })
+                .transpose()?;
+            // [`partition`], except that the plans for the loss of a device go to their files as they are made
+            let staged = StagedDir::begin(&out)?;
+            let mut part = crate::heal_cmd::partition_into(&input, &devices, &settings, crate::heal::Files { without_demand: true, take: &mut |name, bytes| staged.write(name, &bytes) })?;
+            // the split is made: writing it needs the graph again, and no longer the matcher's copy of it
+            part.demand = Default::default();
+            let mut kept: Vec<(String, Vec<u8>)> = Vec::new();
+            // the options its split was counted with, by which `dyne run` also knows a directory for training
+            if settings.task == "train" {
+                kept.push((TASK_FILE.to_string(), crate::sn::kept::options_text(&kept_options(&options), &set).into_bytes()));
             }
-            if heal.is_some() && settings.recompute != 0 {
-                return Err(SplitError::mode_unsupported("--recompute", "training under self-healing keeps every value: give --recompute without the options of self-healing"));
+            // and other settings than the defaults, for `dyne verify`
+            kept.extend(crate::verify_rules::settings_file(&settings).map(|(name, text)| (name, text.into_bytes())));
+            if let Some(heal) = crate::heal_cmd::prepares_with(&settings, devices.map.devices.len()) {
+                kept.push(("healing.yaml".to_string(), crate::heal_cmd::healing_yaml(&heal, &kept_options(&options), &set).into_bytes()));
             }
-            // without an option of self-healing the plans are made all the same for a map that is not too large
-            let by_default = crate::heal_cmd::plans_by_default(choice, devices.map.devices.len())?;
-            let part = match heal.or(by_default.then(crate::heal_cmd::unasked)) {
-                Some(heal) => crate::heal_cmd::partition(&out, &input, &devices, &settings, &heal, &kept_options(&options), &set)?,
-                None => {
-                    let mut part = crate::heal_cmd::partition_plain(&input, &devices, &settings)?;
-                    crate::heal_cmd::note_unprepared(&mut part.plan, devices.map.devices.len(), choice);
-                    // the split is made: writing it needs the graph again, and no longer the matcher's copy of it
-                    part.demand = Default::default();
-                    // a plan for training keeps the options its split was counted with, for `dyne run`
-                    let mut kept = if settings.task == "train" { vec![(TASK_FILE.to_string(), crate::sn::kept::options_text(&kept_options(&options), &set))] } else { Vec::new() };
-                    // and one with other settings than the defaults keeps them, for `dyne verify`
-                    kept.extend(crate::verify_rules::settings_file(&settings));
-                    write_output_of(&out, &input, &devices, &part, &kept, graph_of(&input, &settings, &part)?.as_ref())?;
-                    part
-                }
-            };
+            write_output_into(staged, &input, &devices, &part, &kept, graph_of(&input, &settings, &part)?.as_ref())?;
             // warnings are in the plan's decisions and, as chapter 16 of the instructions says, on standard error
             report_warnings(&part.plan);
             let mut text = format!("{}: {} parts, {} interfaces, global component: {}\n", out.display(), part.plan.parts.len(), part.plan.interfaces.len(), if part.plan.global.is_some() { "yes" } else { "none" });

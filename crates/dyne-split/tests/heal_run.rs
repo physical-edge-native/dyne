@@ -5,7 +5,7 @@
 
 use dyne_split::builtin_run::run_builtin_single;
 use dyne_split::clock::MockClock;
-use dyne_split::commands::{partition, Input, PartitionSettings};
+use dyne_split::commands::{partition, partition_alone, Input, PartitionSettings};
 use dyne_split::device_map::DeviceMapInput;
 use dyne_split::error::ErrorCode;
 use dyne_split::heal::{partition_with_fallbacks, Cause, HealSettings, Recovery, SwitchTo};
@@ -57,7 +57,7 @@ type Run<'a> = HealRun<'a, MockClock, BuiltinStepper>;
 fn start<'a>(input: &'a Input, settings: &'a PartitionSettings, heal: HealSettings, clock: &MockClock, map: &str) -> Run<'a> {
     let devices = DeviceMapInput::from_yaml(map).unwrap();
     let prepared = partition_with_fallbacks(input, &devices, settings, &heal).unwrap();
-    HealRun::new(prepared, devices, heal, BuiltinStepper::from_problem(&file()).unwrap(), clock.clone(), Box::new(move |d| partition(input, d, settings))).unwrap()
+    HealRun::new(prepared, devices, heal, BuiltinStepper::from_problem(&file()).unwrap(), clock.clone(), Box::new(move |d| partition_alone(input, d, settings))).unwrap()
 }
 
 /// Steps until step `until` has been computed, 10 ms of mock time per round; returns the rounds that waited.
@@ -180,7 +180,7 @@ fn made_up_state_is_a_straight_line_between_what_the_neighbours_hold_with_the_re
     assert_eq!(prepared.recovery, Recovery::Reconstruct);
     let stepper = BuiltinStepper::from_problem(&rod).unwrap();
     let exact = run_builtin_single("heat", &stepper.instance, &stepper.initial, 60).unwrap();
-    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings))).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition_alone(&input, d, &settings))).unwrap();
     while run.next_step() < 25 {
         run.step().unwrap();
         clock.advance_ms(10);
@@ -262,7 +262,7 @@ fn a_device_that_returns_or_joins_gets_its_share_at_one_step() {
     let causes: Vec<&str> = stats.switches.iter().filter(|s| s.changed).map(|s| s.cause.name()).collect();
     assert_eq!(causes, ["device_lost", "device_returned", "device_joined"]);
     // the plan after a join is the plan of a first split of the new device map
-    let fresh = partition(&input, &DeviceMapInput::from_yaml(&four).unwrap(), &settings).unwrap();
+    let fresh = partition_alone(&input, &DeviceMapInput::from_yaml(&four).unwrap(), &settings).unwrap();
     let last = record.plans.last().unwrap();
     assert_eq!(last.1, fresh.plan.part_of_units(last.1.len()).unwrap());
     // a switch moves states before its step is computed, and the step numbers only grow
@@ -334,7 +334,7 @@ fn wave_and_vibration_go_back_and_end_with_the_same_bits() {
         let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
         let stepper = BuiltinStepper::from_problem(&file).unwrap();
         let exact = run_builtin_single(kind, &stepper.instance, &stepper.initial, 20).unwrap().pop().unwrap();
-                let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition(&input, d, &settings))).unwrap();
+                let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition_alone(&input, d, &settings))).unwrap();
         while run.next_step() < 20 {
             if run.next_step() == 13 && run.stats().rollbacks.is_empty() {
                 run.lose("b");
@@ -411,7 +411,7 @@ fn realtime(latency: &str, every_nth: Option<u64>, lose: bool) -> (dyne_split::h
     let clock = MockClock::new();
     let devices = DeviceMapInput::from_yaml(&THREE.replace("kind: wired,", &format!("kind: wired, latency_s: {latency},"))).unwrap();
     let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
-    let mut run = HealRun::new(prepared, devices, heal, BuiltinStepper::from_problem(&rod).unwrap(), clock.clone(), Box::new(|d| partition(&input, d, &settings))).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, BuiltinStepper::from_problem(&rod).unwrap(), clock.clone(), Box::new(|d| partition_alone(&input, d, &settings))).unwrap();
     assert_eq!(run.mode(), "realtime");
     run.set_drops(dyne_split::heal_run::Drops { every_nth, ..Default::default() });
     while run.next_step() < 60 {
