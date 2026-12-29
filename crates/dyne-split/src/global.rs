@@ -192,6 +192,42 @@ pub fn solve_plan(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], use_global
     solve_plan_with(demand, plan, rhs, &GlobalOptions { use_global, global_until: None })
 }
 
+/// Why a solve that used up its rounds did not reach the plan's tolerance, and what to do: one line for the reader.
+/// `values` and `residual_max` are what it ended with.
+///
+/// A value of the residual is a sum of at most `terms + 2` numbers, so rounding can make it as large as
+/// `(terms + 3) e` times the magnitudes in it, `e` being the format's unit of rounding. A residual that is no larger
+/// than that need not fall any further, whatever the number of rounds; a larger one was still on its way.
+#[cfg(feature = "std")]
+pub(crate) fn why_not_converged(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], values: &[f64], residual_max: f64) -> Result<alloc::string::String, SplitError> {
+    let ar = arithmetic_of(plan)?;
+    let (tolerance, rounds) = convergence_of(plan);
+    let rhs = ar.all(rhs);
+    let mut terms = vec![0u32; demand.units.len()];
+    demand.edges.iter().for_each(|e| terms[e.dst] += 1);
+    let (name, unit) = if ar == Arithmetic::F32 { ("f32", f64::from(f32::EPSILON) / 2.0) } else { ("f64", f64::EPSILON / 2.0) };
+    let of_rounding = f64::from(terms.into_iter().max().unwrap_or(0) + 3) * unit;
+    let largest = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let stuck = residual_max <= of_rounding * (largest(&rhs) + 2.0 * largest(values));
+    // the relative residual that rounding can make, as one digit, and above the tolerance that was missed
+    let reachable = of_rounding * (1.0 + 2.0 * norm(values) / norm(&rhs));
+    let larger = {
+        let x = reachable.max(2.0 * tolerance);
+        let power = x.log10().floor();
+        format!("{}e{power}", (x / 10f64.powf(power) - 1e-9).ceil())
+    };
+    let wide = if ar == Arithmetic::F32 { ", or compute in f64 (`numeric: f64` for the devices, and no compute_format=f32)" } else { "" };
+    let larger = if larger.parse::<f64>().is_ok_and(|t| t < 1.0) { format!("split again with a larger tolerance (--set solve_tolerance={larger}){wide}") } else { format!("split again with a larger tolerance (--set solve_tolerance){wide}") };
+    Ok(if stuck {
+        format!("the residual that is left is no larger than what rounding in {name} can make here, so more rounds need not make it smaller, and the tolerance {tolerance:e} may be out of reach: {larger}")
+    } else if reachable > tolerance {
+        format!("the residual was still larger than what rounding can make: more than {rounds} rounds bring it down (--set solve_max_exchanges), but rounding in {name} may keep it above the tolerance {tolerance:e}: {larger}")
+    } else {
+        format!("the residual was still larger than what rounding can make: split again with more than {rounds} rounds (--set solve_max_exchanges) or a larger tolerance than {tolerance:e} (--set solve_tolerance)")
+    })
+}
+
 /// The floating-point format of the plan's parts, which must be one; the global component computes in it too.
 pub(crate) fn arithmetic_of(plan: &PartitionPlan) -> Result<Arithmetic, SplitError> {
     #[cfg(feature = "std")]

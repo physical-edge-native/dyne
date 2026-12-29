@@ -2665,7 +2665,10 @@ fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, de
         text += &format!("part {} and the global component on {}: {} summaries, {} answers, {} late, {} lost\n", s.part, plan.global.as_ref().map_or("", |g| &g.device), s.summaries, s.corrections, s.late, s.lost);
     }
     if run.converged && !run.within {
-        text += "the solves end at a residual, and on this grid that leaves a larger difference: split again with a smaller tolerance (--set solve_tolerance=1e-8)\n";
+        text += &format!("the solves end at a residual, and on this grid that leaves a larger difference: split again with a smaller tolerance than {tolerance:e} (--set solve_tolerance), in f64 if the devices compute in f32\n");
+    }
+    if !run.converged {
+        text += &format!("{}\n", crate::global::why_not_converged(&out.demand, plan, &crate::solvers::poisson_rhs(pf), &run.values, run.residual_max)?);
     }
     text += &format!(
         "relative L2 difference from the solve on one device ({} sweeps{}): {:e}; within the tolerance {:e}: {}\n",
@@ -2817,8 +2820,8 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     solved.sweeps,
                     yes(solved.converged)
                 );
-                if !solved.converged && arithmetic == crate::builtin_run::Arithmetic::F32 {
-                    text += "in f32, rounding can keep the residual above a small tolerance however long the solve runs: split again with a larger one (--set solve_tolerance=1e-4), or state `numeric: f64` for the devices\n";
+                if !solved.converged {
+                    text += &format!("{}\n", crate::global::why_not_converged(&out.demand, &out.plan, &rhs, &solved.values, solved.residual_max)?);
                 }
                 // the settings the solve ended by: the plan's
                 let (tolerance, max_exchanges) = crate::global::convergence_of(&out.plan);
@@ -3446,7 +3449,8 @@ fn beside(out: &Path) -> Result<PathBuf, SplitError> {
 
 /// The error of a solve that used up its iterations: what it has is not the solution the plan promises.
 fn not_converged(text: &str) -> SplitError {
-    SplitError::mode_unsupported("exact", format!("the solve did not reach the plan's tolerance within its largest number of exchanges ({})", text.trim_end().replace('\n', "; ")))
+    let mode = if text.contains("\nmode realtime: ") { "realtime" } else { "exact" };
+    SplitError::mode_unsupported(mode, format!("the solve did not reach the plan's tolerance within its largest number of exchanges ({})", text.trim_end().replace('\n', "; ")))
 }
 
 /// Runs one command line (without the program's name) and returns what it prints on the standard output.

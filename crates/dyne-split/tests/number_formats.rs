@@ -613,6 +613,20 @@ fn a_solve_that_32_bits_cannot_bring_within_the_tolerance_says_what_to_do() {
     let hint = "--set solve_tolerance=";
     assert!(ran[0].equal_to_single == Some(false) && ran[0].text.contains(hint) && ran[0].text.contains("within the plan's tolerance: NO"), "{}", ran[0].text);
     assert!(ran[1].equal_to_single == Some(true) && !ran[1].text.contains(hint), "{}", ran[1].text);
+    // it stopped at its largest number of rounds, on rounding; the tolerance it proposes is one the solve reaches
+    assert!(ran[0].text.contains("no larger than what rounding in f32 can make here") && ran[0].text.contains("compute in f64"), "{}", ran[0].text);
+    let proposed = ran[0].text.split(hint).nth(1).unwrap().split(')').next().unwrap().to_string();
+    assert!(proposed.parse::<f64>().unwrap() > 1e-6, "{proposed}");
+    let retry = |name: &str, set: &[&str]| {
+        let out = dir.join(name);
+        runs(&[&["partition", s(&model), "--devices", s(&map), "-o", s(&out)][..], set].concat());
+        dyne_split::commands::run(&out, &dyne_split::commands::RunSettings::default()).unwrap().text
+    };
+    let again = retry("proposed", &["--set", "solve_max_exchanges=3000", "--set", &format!("solve_tolerance={proposed}")]);
+    assert!(again.contains("within the plan's tolerance: yes"), "{again}");
+    // too few rounds is another reason, with another way out
+    let few = retry("few", &["--set", "solve_max_exchanges=20"]);
+    assert!(few.contains("within the plan's tolerance: NO") && few.contains("still larger than what rounding can make") && few.contains("more than 20 rounds"), "{few}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
