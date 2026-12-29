@@ -53,7 +53,7 @@ def prepared(path, rotation, height, width):
         scale = max(width / image.width, height / image.height)
         w, h = width / scale, height / scale
         left, top = (image.width - w) / 2, (image.height - h) / 2
-        piece = image.resize((width, height), Image.Resampling.BICUBIC, box=(left, top, left + w, top + h))
+        piece = image.resize((width, height), Image.Resampling.BICUBIC, box=(max(left, 0), max(top, 0), min(left + w, image.width), min(top + h, image.height)))
     values = np.asarray(piece, dtype=np.float32) / 255
     return ((values - np.asarray(pairs.MEAN, np.float32)) / np.asarray(pairs.DEVIATION, np.float32)).transpose(2, 0, 1)
 
