@@ -314,7 +314,7 @@ fn the_command_splits_and_runs_a_model_with_its_weights_in_a_separate_file() {
     let analysed = net.analyse(Rational::ONE, &Limits::default()).unwrap();
     let graph = dyne_split::dcg::read_file(&out.join("graph.dcg")).unwrap();
     assert_eq!(graph.blocks().len(), 3);
-    assert_eq!(graph, analysed.graph);
+    assert_eq!(graph, *analysed.graph);
     assert_eq!(graph.blocks()[0].weights.file, "net.bin");
     let plan = PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
     assert_eq!(plan.input.graph_sha256, dyne_split::dcg::sha256_hex(&graph));
