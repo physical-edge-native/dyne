@@ -69,6 +69,18 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+/// The plan in `text` without what `dyne partition` adds to the split for the loss of a device: the fallback plans it
+/// names, and the decisions about them.
+fn split_alone(text: &str) -> String {
+    let mut plan = dyne_split::plan::PartitionPlan::from_json(text).unwrap();
+    assert!(!plan.fallbacks.is_empty() || !plan.single_points.is_empty());
+    (plan.fallbacks, plan.single_points) = (Vec::new(), Vec::new());
+    let before = plan.decisions.len();
+    plan.decisions.retain(|d| d.rule != "W_NO_FALLBACK" && !d.evidence.iter().any(|e| e.0 == "fallback_plans"));
+    assert!(plan.decisions.len() < before);
+    plan.to_json()
+}
+
 fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap()
 }
@@ -84,19 +96,20 @@ fn a_problem_goes_from_file_to_plan_to_a_checked_run() {
     assert!(printed.contains("3 parts") && printed.contains("part 0 on "), "{printed}");
     let mut names: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["device.yaml", "graph.dcg", "parts", "plan.json", "problem.toml", "resource.yaml"]);
+    assert_eq!(names, ["device.yaml", "fallback", "graph.dcg", "healing.yaml", "parts", "plan.json", "problem.toml", "resource.yaml"]);
     assert_eq!(read(&out.join("device.yaml")), MAP);
     assert_eq!(read(&out.join("problem.toml")), HEAT);
 
-    // the library gives the same bytes as the command
+    // the library gives the same split as the command, which adds the plans for the loss of a device
     let input = Input::read(&heat).unwrap();
     let devices = DeviceMapInput::from_yaml(MAP).unwrap();
     let part = commands::partition(&input, &devices, &PartitionSettings::default()).unwrap();
-    assert_eq!(part.plan.to_json(), read(&out.join("plan.json")));
+    assert_eq!(part.plan.to_json(), split_alone(&read(&out.join("plan.json"))));
     assert_eq!(part.resource_yaml, read(&out.join("resource.yaml")));
     let again = dir.join("again");
     commands::write_output(&again, &input, &devices, &part).unwrap();
-    for name in ["plan.json", "graph.dcg", "resource.yaml", "parts/part-0000.json"] {
+    assert_eq!(read(&again.join("plan.json")), split_alone(&read(&out.join("plan.json"))));
+    for name in ["graph.dcg", "resource.yaml", "parts/part-0000.json"] {
         assert_eq!(read(&again.join(name)), read(&out.join(name)), "{name}");
     }
     // and `analyze` writes the graph the plan was made from
@@ -174,7 +187,7 @@ fn a_network_a_graph_and_a_poisson_problem() {
         &dyne_split::plan::PlanOptions::default(),
     )
     .unwrap();
-    assert_eq!(read(&from_graph.join("plan.json")), direct.plan.to_json());
+    assert_eq!(split_alone(&read(&from_graph.join("plan.json"))), direct.plan.to_json());
     // a plan of a version this code does not read is refused as such
     let versioned = read(&from_graph.join("plan.json")).replacen("\"version\":1", "\"version\":99", 1);
     std::fs::write(from_graph.join("plan.json"), versioned).unwrap();
@@ -277,10 +290,11 @@ fn warnings_the_flux_form_and_a_flow_that_reverses() {
     let o = dyne(&["partition", s(&heat), "--devices", s(&small), "-o", s(&warned)]);
     assert!(o.status.success(), "{}", text(&o.stderr));
     let err = text(&o.stderr);
-    assert_eq!(err.trim_end().lines().count(), 1, "{err}");
+    // (and b cannot hold everything when a is lost)
+    assert!(err.trim_end().lines().count() == 2 && err.contains("{\"code\":\"W_NO_FALLBACK\"") && err.contains("\"devices\":\"a\""), "{err}");
     assert!(err.starts_with("{\"code\":\"W_IMBALANCE\",\"message\":\"") && err.contains("\"balance_tolerance\":\"1/10\""), "{err}");
     let plan = dyne_split::plan::PartitionPlan::from_json(&read(&warned.join("plan.json"))).unwrap();
-    assert_eq!(commands::plan_warnings(&plan).len(), 1);
+    assert_eq!(commands::plan_warnings(&plan).len(), 2);
     assert!(read(&warned.join("plan.json")).contains("W_IMBALANCE"));
 
     // upwind advection whose flow reverses half way: every step equals one device

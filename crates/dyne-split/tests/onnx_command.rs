@@ -640,21 +640,22 @@ fn where_rows_do_not_fit_the_other_axes_are_tried_in_order() {
     // enough memory: rows, and nothing else was tried
     ok(&["partition", s(&model), "--devices", s(&roomy), "-o", s(&dir.join("rows"))]);
     assert!(plan("rows").contains("along axis 2 of the inputs") && !plan("rows").contains("were tried before"));
+    // (64 devices and no plans for their loss: this is about the units)
     // no device holds a row: units along the channels fit
-    let rows = fails(&["partition", s(&model), "--devices", s(&tight), "--grain", "axis:2", "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
+    let rows = fails(&["partition", s(&model), "--devices", s(&tight), "--fallback-plans", "never", "--grain", "axis:2", "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
     assert!(!rows.contains("tried"), "{rows}");
     let out = dir.join("channels");
-    ok(&["partition", s(&model), "--devices", s(&tight), "-o", s(&out)]);
+    ok(&["partition", s(&model), "--devices", s(&tight), "--fallback-plans", "never", "-o", s(&out)]);
     assert!(plan("channels").contains("along axis 1 of the inputs") && plan("channels").contains("units along axis:2 were tried before: E_INFEASIBLE_MEMORY"), "{}", plan("channels"));
     ok(&["verify", s(&out)]);
     assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes"));
     // it is the split `--grain axis:1` gives, and the same every time
     let asked = dir.join("asked");
-    ok(&["partition", s(&model), "--devices", s(&tight), "--grain", "axis:1", "-o", s(&asked)]);
+    ok(&["partition", s(&model), "--devices", s(&tight), "--fallback-plans", "never", "--grain", "axis:1", "-o", s(&asked)]);
     for name in ["graph.dcg", "model.units"] {
         assert_eq!(read(&asked.join(name)), read(&out.join(name)), "{name}");
     }
-    ok(&["partition", s(&model), "--devices", s(&tight), "-o", s(&dir.join("again"))]);
+    ok(&["partition", s(&model), "--devices", s(&tight), "--fallback-plans", "never", "-o", s(&dir.join("again"))]);
     assert_eq!(plan("again"), plan("channels"));
     // the fallback plans are over the plan's units
     let few = map(3, 4_000_000);
