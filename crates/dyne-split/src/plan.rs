@@ -1756,7 +1756,7 @@ fn decisions(
             source: vec!["device".to_string()],
             evidence: vec![("other_format_devices".to_string(), ids.join(","))],
             alternatives: Vec::new(),
-            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and an exact run over both would not give the bits of one device.", ids.join(", ")),
+            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and a run in the synchronous mode (`exact`) over both would not give the bits of one device.", ids.join(", ")),
         });
     }
     for (code, message, evidence) in &m.refused {
@@ -1927,7 +1927,7 @@ fn decisions(
                 source: vec!["equation".to_string()],
                 evidence: vec![("strength_max".to_string(), info.strength_max.text()), ("strength_mean_all_edges".to_string(), fixed_text(mean_strength))],
                 alternatives: Vec::new(),
-                text: format!("An edge of strength {} is cut, at least {k} times the mean {}. In exact mode this does not change the result.", info.strength_max.text(), fixed_text(mean_strength)),
+                text: format!("An edge of strength {} is cut, at least {k} times the mean {}. In the synchronous mode (`exact`) this does not change the result.", info.strength_max.text(), fixed_text(mean_strength)),
             });
         }
     }
@@ -1939,11 +1939,11 @@ fn decisions(
             evidence: vec![("method".to_string(), options.stability.method.clone())],
             alternatives: Vec::new(),
             text: if options.weighted_mean && interfaces.iter().all(|i| i.exchange.form == Form::Values) {
-                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive: the values stay within the initial ones (and 0 at a fixed edge). How far the run is from the exact one is not bounded by that.")
+                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive: the values stay within the initial ones (and 0 at a fixed edge). How far the run is from that of the synchronous mode (`exact`) is not bounded by that.")
             } else if !interfaces.is_empty() && interfaces.iter().all(|i| matches!(i.exchange.per_step, PerStep::UntilConverged { .. })) {
                 format!("The stability of the realtime run is not verified: {LATE_VALUES}. The field is solved by iteration: sweeps with older values converge to the same solution in more rounds, and the run says at its end whether the residual is within the tolerance.")
             } else {
-                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from the exact one without bound.")
+                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from that of the synchronous mode (`exact`) without bound.")
             },
         });
     }
