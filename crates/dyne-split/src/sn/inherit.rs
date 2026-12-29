@@ -448,6 +448,11 @@ fn finish(program: Program, ground: &Ground, part_of_place: &[usize], device_of_
 /// positions in `graph.dcg` and `device.yaml`, without searching for a division. `E_PLAN_INVALID` when a file
 /// besides the plan is not the one that belongs to it.
 pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings) -> SplitResult<PartitionPlan> {
+    match super::roles::form_of(dir).as_deref() {
+        Some("attention") => return super::tokens::expected(dir, plan, matcher),
+        Some("roles") => return super::roles::expected(dir, plan, matcher),
+        _ => {}
+    }
     let program = Program::from_onnx(&dir.join("model.onnx"))?;
     let coupling = crate::dcg::read_file(&dir.join("graph.dcg"))?;
     let n = coupling.len();
@@ -669,124 +674,178 @@ fn same_list(p: &Program, e: usize, list: &std::sync::Arc<Vec<u32>>) -> bool {
     matches!(&p.spaces[e].kind, Rows::Edges { to, .. } if std::sync::Arc::ptr_eq(to, list))
 }
 
+/// What a conversion that keeps the weights says about itself, for its plan.
+pub(crate) struct Facts<'a> {
+    pub decided: &'a Decided,
+    /// What one inference sends, in numbers of 32 bits.
+    pub planned: &'a Sent,
+    pub part_of_place: &'a [usize],
+    pub rounds: u64,
+    pub has_global: bool,
+    pub representative: Option<Representative>,
+}
+
+/// Fills in a plan made by the split what the conversion exchanges: the interfaces, the global model, the traffic and the
+/// parts. Returns whether everything between small models passes an interface between neighbours.
+pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply, device_of_part: &[String], rate_hz: Rational) -> SplitResult<bool> {
+    let parts = device_of_part.len();
+    let unmapped = || SplitError::bad_input("parts", "a part's device is not in the device map");
+    let device = |id: &str| supply.devices.iter().position(|d| d.id == id).ok_or_else(unmapped);
+    let part_devices: Vec<usize> = device_of_part.iter().map(|d| device(d)).collect::<SplitResult<_>>()?;
+    let mut load: Vec<Rational> = vec![Rational::ZERO; supply.networks.len()];
+    let mut rows: Vec<(Rational, Rational)> = vec![(Rational::ZERO, Rational::ZERO); supply.networks.len()];
+    let per_second = |bytes: u64| Rational::from_int(bytes).checked_mul(rate_hz).unwrap_or(Rational::ZERO);
+    let plus = |a: &mut Rational, b: Rational| *a = a.checked_add(b).unwrap_or(*a);
+    let sent = |from: usize, to: usize| 4 * facts.planned.between.get(&(from, to)).copied().unwrap_or(0);
+    // the interfaces: the neighbours that exchange values
+    let template = plan.interfaces.first().cloned();
+    let mut interfaces = Vec::new();
+    for pair in &facts.decided.parts {
+        let (to_b, to_a) = (sent(pair.a, pair.b), sent(pair.b, pair.a));
+        if to_a + to_b == 0 {
+            continue;
+        }
+        let Some(mut i) = plan.interfaces.iter().find(|i| (i.a, i.b) == (pair.a, pair.b)).or(template.as_ref()).cloned() else {
+            return Err(SplitError::plan_invalid("REQ-SN-5", "interfaces", "two parts exchange values and the split has no interface"));
+        };
+        let same = device_of_part[pair.a] == device_of_part[pair.b];
+        i.id = interfaces.len();
+        (i.a, i.b) = (pair.a, pair.b);
+        (i.kind, i.owner, i.if_reversed) = (Kind::Info, None, None);
+        i.variables = pair.a_to_b.len().max(pair.b_to_a.len()) as u64;
+        i.bytes = to_a.max(to_b);
+        i.rate_hz = rate_hz;
+        i.link = if same { vec![device_of_part[pair.a].clone()] } else { vec![device_of_part[pair.a].clone(), device_of_part[pair.b].clone()] };
+        i.networks = pair.network.iter().cloned().collect();
+        (i.exchange.bytes_a_to_b, i.exchange.bytes_b_to_a) = (to_b, to_a);
+        i.exchange.direction = match (to_b > 0, to_a > 0) {
+            (true, false) => crate::plan::Flow::AToB,
+            (false, true) => crate::plan::Flow::BToA,
+            _ => crate::plan::Flow::Both,
+        };
+        let network = pair.network.as_ref().and_then(|id| supply.networks.iter().position(|x| &x.id == id));
+        i.transfer_s = network.map_or(Rational::ZERO, |k| Rational::new(u128::from(to_a + to_b) * 8, u128::from(supply.networks[k].capacity_bps.max(1))).unwrap_or(Rational::ZERO));
+        if let Some(k) = network {
+            plus(&mut load[k], per_second(8 * (to_a + to_b)));
+            plus(&mut rows[k].0, per_second(to_a + to_b));
+        }
+        interfaces.push(i);
+    }
+    // the reasons recorded per interface follow the interfaces to their new numbers
+    plan.decisions = crate::plan::follow_interfaces(&plan.decisions, &plan.interfaces, &interfaces, 4);
+    let covered = facts.planned.between.keys().all(|&(a, b)| interfaces.iter().any(|i| (i.a, i.b) == (a.min(b), a.max(b))));
+    plan.interfaces = interfaces;
+    plan.part_order.clear();
+    plan.rounds = facts.rounds;
+    // the global model
+    // what goes over a network: the part on the global model's device exchanges with it on the device
+    let (mut up_sent, mut down_sent) = (4 * facts.planned.summaries.values().sum::<u64>(), 4 * facts.planned.corrections.values().sum::<u64>());
+    plan.global = None;
+    if facts.has_global {
+        let one = |m: &BTreeMap<usize, u64>| m.values().max().copied().unwrap_or(0);
+        let (most_up, most_down) = (one(&facts.planned.summaries), one(&facts.planned.corrections));
+        let d = super::global_device(supply, &part_devices, 4 * (most_up + most_down), None).ok_or_else(|| SplitError::global_without_coarse("places"))?;
+        let mut links = Vec::with_capacity(parts);
+        for (k, &p) in part_devices.iter().enumerate() {
+            if p == d {
+                links.push(vec![supply.devices[d].id.clone()]);
+                up_sent -= 4 * facts.planned.summaries.get(&k).copied().unwrap_or(0);
+                down_sent -= 4 * facts.planned.corrections.get(&k).copied().unwrap_or(0);
+                continue;
+            }
+            let path = supply.paths[p][d].as_ref().ok_or_else(|| SplitError::global_without_coarse("places"))?;
+            links.push(path.devices.iter().map(|&x| supply.devices[x].id.clone()).collect());
+            let bytes = 4 * (facts.planned.summaries.get(&k).copied().unwrap_or(0) + facts.planned.corrections.get(&k).copied().unwrap_or(0));
+            for &net in &path.networks {
+                plus(&mut load[net], per_second(8 * bytes));
+                plus(&mut rows[net].1, per_second(bytes));
+            }
+        }
+        plan.global = Some(PlanGlobal {
+            kind: "global_model".to_string(),
+            device: supply.devices[d].id.clone(),
+            fields: vec![0],
+            summary_per_part: most_up,
+            summary_dimension: facts.planned.summaries.values().sum(),
+            correction_per_part: most_down,
+            period_steps: 1,
+            per_step: "each_inference".to_string(),
+            bytes_per_part: 4 * most_up.max(most_down),
+            links,
+            units: Vec::new(),
+            artifact: Some(FILE.to_string()),
+            artifact_sha256: None,
+            form: None,
+            representative: facts.representative,
+            replica: None,
+        });
+    }
+    plan.networks = supply
+        .networks
+        .iter()
+        .zip(&load)
+        .map(|(net, l)| PlanNetwork { id: net.id.clone(), load_bps: l.num().div_ceil(l.den()).min(u128::from(u64::MAX)) as u64, capacity_bps: net.capacity_bps })
+        .collect();
+    for ((_, row), (interface, summary)) in plan.traffic.networks.iter_mut().zip(&rows) {
+        (row.interface, row.summary) = (*interface, *summary);
+    }
+    let between = 4 * facts.planned.between.values().sum::<u64>();
+    (plan.traffic.total.interface, plan.traffic.total.summary) = (per_second(between), per_second(up_sent + down_sent));
+    plan.traffic.per_inference = Some(PerInference { interface: between, summary: up_sent, correction: down_sent });
+    // the parts, by their places
+    for part in &mut plan.parts {
+        let own: Vec<u64> = facts.part_of_place.iter().enumerate().filter(|(_, &q)| q == part.id).map(|(i, _)| i as u64).collect();
+        part.units.clear();
+        for i in own {
+            match part.units.last_mut() {
+                Some(r) if r.1 + 1 == i => r.1 = i,
+                _ => part.units.push((i, i)),
+            }
+        }
+    }
+    Ok(covered)
+}
+
+/// Finds the four conditions of a filled plan and writes them and the kind into it. `covered`: from [`fill`]; `wired`: no worker
+/// reads more than it may.
+pub(crate) fn conditions(plan: &mut PartitionPlan, resource: &Resource, device_of_part: &[String], covered: bool, wired: bool) -> (Conditions, PlanKind) {
+    // the conditions, each as it was found
+    let graph = resource.graph();
+    let real = |id: &str| graph.device(id).is_some();
+    let links_real = plan.interfaces.iter().all(|i| match i.link.as_slice() {
+        [_] => true,
+        [a, b] => match (graph.device(a), graph.device(b)) {
+            (Some(x), Some(y)) => graph.direct(x, y).is_some_and(|k| i.networks == [graph.networks[k].id.clone()]),
+            _ => false,
+        },
+        _ => false,
+    });
+    let c = Conditions {
+        device_mapping: device_of_part.iter().all(|d| real(d)) && links_real && plan.global.as_ref().is_none_or(|g| real(&g.device) && g.links.iter().all(|l| !l.is_empty())),
+        matching: true,
+        // every value that goes from one small model to another passes an interface between neighbours, and no edge
+        // reads more than its worker may
+        neighbor_only: covered && wired,
+        global_model: plan.global.is_some() && wired,
+    };
+    let kind = PlanKind::of(&c, true, plan.global.is_some());
+    plan.kind = kind.name().to_string();
+    plan.structure_native = crate::plan::StructureNative { device_mapping: c.device_mapping, matching: c.matching, neighbor_only: c.neighbor_only, global_model: c.global_model };
+    (c, kind)
+}
+
 impl Inherited {
     fn fill_plan(&mut self, resource: &Resource, supply: &Supply, device_of_part: &[String], global_edges: u64, rate_hz: Rational) -> SplitResult<()> {
         let plan = &mut self.plan;
-        let parts = device_of_part.len();
-        let unmapped = || SplitError::bad_input("parts", "a part's device is not in the device map");
-        let device = |id: &str| supply.devices.iter().position(|d| d.id == id).ok_or_else(unmapped);
-        let part_devices: Vec<usize> = device_of_part.iter().map(|d| device(d)).collect::<SplitResult<_>>()?;
-        let mut load: Vec<Rational> = vec![Rational::ZERO; supply.networks.len()];
-        let mut rows: Vec<(Rational, Rational)> = vec![(Rational::ZERO, Rational::ZERO); supply.networks.len()];
-        let per_second = |bytes: u64| Rational::from_int(bytes).checked_mul(rate_hz).unwrap_or(Rational::ZERO);
-        let plus = |a: &mut Rational, b: Rational| *a = a.checked_add(b).unwrap_or(*a);
-        let sent = |from: usize, to: usize| 4 * self.planned.between.get(&(from, to)).copied().unwrap_or(0);
-        // the interfaces: the neighbours that exchange values
-        let template = plan.interfaces.first().cloned();
-        let mut interfaces = Vec::new();
-        for pair in &self.decided.parts {
-            let (to_b, to_a) = (sent(pair.a, pair.b), sent(pair.b, pair.a));
-            if to_a + to_b == 0 {
-                continue;
-            }
-            let Some(mut i) = plan.interfaces.iter().find(|i| (i.a, i.b) == (pair.a, pair.b)).or(template.as_ref()).cloned() else {
-                return Err(SplitError::plan_invalid("REQ-SN-5", "interfaces", "two parts exchange values and the split has no interface"));
-            };
-            let same = device_of_part[pair.a] == device_of_part[pair.b];
-            i.id = interfaces.len();
-            (i.a, i.b) = (pair.a, pair.b);
-            (i.kind, i.owner, i.if_reversed) = (Kind::Info, None, None);
-            i.variables = pair.a_to_b.len().max(pair.b_to_a.len()) as u64;
-            i.bytes = to_a.max(to_b);
-            i.rate_hz = rate_hz;
-            i.link = if same { vec![device_of_part[pair.a].clone()] } else { vec![device_of_part[pair.a].clone(), device_of_part[pair.b].clone()] };
-            i.networks = pair.network.iter().cloned().collect();
-            (i.exchange.bytes_a_to_b, i.exchange.bytes_b_to_a) = (to_b, to_a);
-            i.exchange.direction = match (to_b > 0, to_a > 0) {
-                (true, false) => crate::plan::Flow::AToB,
-                (false, true) => crate::plan::Flow::BToA,
-                _ => crate::plan::Flow::Both,
-            };
-            let network = pair.network.as_ref().and_then(|id| supply.networks.iter().position(|x| &x.id == id));
-            i.transfer_s = network.map_or(Rational::ZERO, |k| Rational::new(u128::from(to_a + to_b) * 8, u128::from(supply.networks[k].capacity_bps.max(1))).unwrap_or(Rational::ZERO));
-            if let Some(k) = network {
-                plus(&mut load[k], per_second(8 * (to_a + to_b)));
-                plus(&mut rows[k].0, per_second(to_a + to_b));
-            }
-            interfaces.push(i);
-        }
-        // the reasons recorded per interface follow the interfaces to their new numbers
-        plan.decisions = crate::plan::follow_interfaces(&plan.decisions, &plan.interfaces, &interfaces, 4);
-        let covered = self.planned.between.keys().all(|&(a, b)| interfaces.iter().any(|i| (i.a, i.b) == (a.min(b), a.max(b))));
-        plan.interfaces = interfaces;
-        plan.part_order.clear();
-        plan.rounds = self.program.rounds() as u64;
-        // the global model
-        // what goes over a network: the part on the global model's device exchanges with it on the device
-        let (mut up_sent, mut down_sent) = (4 * self.planned.summaries.values().sum::<u64>(), 4 * self.planned.corrections.values().sum::<u64>());
-        plan.global = None;
-        if self.division.global.is_some() {
-            let one = |m: &BTreeMap<usize, u64>| m.values().max().copied().unwrap_or(0);
-            let (most_up, most_down) = (one(&self.planned.summaries), one(&self.planned.corrections));
-            let d = super::global_device(supply, &part_devices, 4 * (most_up + most_down), None).ok_or_else(|| SplitError::global_without_coarse("places"))?;
-            let mut links = Vec::with_capacity(parts);
-            for (k, &p) in part_devices.iter().enumerate() {
-                if p == d {
-                    links.push(vec![supply.devices[d].id.clone()]);
-                    up_sent -= 4 * self.planned.summaries.get(&k).copied().unwrap_or(0);
-                    down_sent -= 4 * self.planned.corrections.get(&k).copied().unwrap_or(0);
-                    continue;
-                }
-                let path = supply.paths[p][d].as_ref().ok_or_else(|| SplitError::global_without_coarse("places"))?;
-                links.push(path.devices.iter().map(|&x| supply.devices[x].id.clone()).collect());
-                let bytes = 4 * (self.planned.summaries.get(&k).copied().unwrap_or(0) + self.planned.corrections.get(&k).copied().unwrap_or(0));
-                for &net in &path.networks {
-                    plus(&mut load[net], per_second(8 * bytes));
-                    plus(&mut rows[net].1, per_second(bytes));
-                }
-            }
-            plan.global = Some(PlanGlobal {
-                kind: "global_model".to_string(),
-                device: supply.devices[d].id.clone(),
-                fields: vec![0],
-                summary_per_part: most_up,
-                summary_dimension: self.planned.summaries.values().sum(),
-                correction_per_part: most_down,
-                period_steps: 1,
-                per_step: "each_inference".to_string(),
-                bytes_per_part: 4 * most_up.max(most_down),
-                links,
-                units: Vec::new(),
-                artifact: Some(FILE.to_string()),
-                artifact_sha256: None,
-                form: None,
-                representative: Some(Representative { vertices: self.representatives.len() as u64, edges: global_edges }),
-                replica: None,
-            });
-        }
-        plan.networks = supply
-            .networks
-            .iter()
-            .zip(&load)
-            .map(|(net, l)| PlanNetwork { id: net.id.clone(), load_bps: l.num().div_ceil(l.den()).min(u128::from(u64::MAX)) as u64, capacity_bps: net.capacity_bps })
-            .collect();
-        for ((_, row), (interface, summary)) in plan.traffic.networks.iter_mut().zip(&rows) {
-            (row.interface, row.summary) = (*interface, *summary);
-        }
-        let between = 4 * self.planned.between.values().sum::<u64>();
-        (plan.traffic.total.interface, plan.traffic.total.summary) = (per_second(between), per_second(up_sent + down_sent));
-        plan.traffic.per_inference = Some(PerInference { interface: between, summary: up_sent, correction: down_sent });
-        // the parts, by their places
-        for part in &mut plan.parts {
-            let own: Vec<u64> = self.part_of_place.iter().enumerate().filter(|(_, &q)| q == part.id).map(|(i, _)| i as u64).collect();
-            part.units.clear();
-            for i in own {
-                match part.units.last_mut() {
-                    Some(r) if r.1 + 1 == i => r.1 = i,
-                    _ => part.units.push((i, i)),
-                }
-            }
-        }
+        let facts = Facts {
+            decided: &self.decided,
+            planned: &self.planned,
+            part_of_place: &self.part_of_place,
+            rounds: self.program.rounds() as u64,
+            has_global: self.division.global.is_some(),
+            representative: Some(Representative { vertices: self.representatives.len() as u64, edges: global_edges }),
+        };
+        let covered = fill(plan, &facts, supply, device_of_part, rate_hz)?;
         plan.guarantees.equivalence = "tolerance".to_string();
         plan.guarantees.equivalence_reference = None;
         plan.guarantees.equivalence_tolerance = Rational::parse("0.0001");
@@ -826,31 +885,10 @@ impl Inherited {
             part.artifact_sha256 = Some(sha256_hex(text.as_bytes()));
             self.artifacts.push((path, text));
         }
-        // the conditions, each as it was found
+        // no edge reads more than its worker may
         let pairs: Vec<(usize, usize)> = plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
         let wired = wiring(&self.program, &self.division, &self.part_of_place, &pairs, &self.representatives).is_none();
-        let graph = resource.graph();
-        let real = |id: &str| graph.device(id).is_some();
-        let links_real = plan.interfaces.iter().all(|i| match i.link.as_slice() {
-            [_] => true,
-            [a, b] => match (graph.device(a), graph.device(b)) {
-                (Some(x), Some(y)) => graph.direct(x, y).is_some_and(|k| i.networks == [graph.networks[k].id.clone()]),
-                _ => false,
-            },
-            _ => false,
-        });
-        self.conditions = Conditions {
-            device_mapping: device_of_part.iter().all(|d| real(d)) && links_real && plan.global.as_ref().is_none_or(|g| real(&g.device) && g.links.iter().all(|l| !l.is_empty())),
-            matching: true,
-            // every value that goes from one small model to another passes an interface between neighbours, and no edge
-            // reads more than its worker may
-            neighbor_only: covered && wired,
-            global_model: plan.global.is_some() && wired,
-        };
-        self.kind = PlanKind::of(&self.conditions, true, plan.global.is_some());
-        plan.kind = self.kind.name().to_string();
-        let c = &self.conditions;
-        plan.structure_native = crate::plan::StructureNative { device_mapping: c.device_mapping, matching: c.matching, neighbor_only: c.neighbor_only, global_model: c.global_model };
+        (self.conditions, self.kind) = conditions(plan, resource, device_of_part, covered, wired);
         Ok(())
     }
 
@@ -891,6 +929,13 @@ pub fn convert_file(path: &Path, positions: Option<&Places>, devices: &DeviceMap
     staged.write("device.yaml", devices.yaml.as_bytes())?;
     staged.write("graph.dcg", crate::dcg::to_text(&c.coupling).as_bytes())?;
     super::command::write_settings(&staged, &settings.matcher)?;
+    copy_model(path, &staged)?;
+    staged.commit_output()?;
+    Ok(Some(c))
+}
+
+/// Copies a model file, as `model.onnx`, and the files with its weights.
+pub(crate) fn copy_model(path: &Path, staged: &crate::error::StagedDir) -> SplitResult<()> {
     let copy = |from: &Path, name: &Path| -> SplitResult<()> {
         let to = staged.path().join(name);
         if let Some(dir) = to.parent() {
@@ -903,8 +948,7 @@ pub fn convert_file(path: &Path, positions: Option<&Places>, devices: &DeviceMap
     for name in crate::opgraph::OpGraph::external_files_of(path)? {
         copy(&beside.join(&name), Path::new(&name))?;
     }
-    staged.commit_output()?;
-    Ok(Some(c))
+    Ok(())
 }
 
 /// What `dyne partition` prints for this conversion.
@@ -1000,6 +1044,11 @@ pub fn read_dir(dir: &Path) -> SplitResult<(PartitionPlan, Program, Division)> {
 /// `dyne run out/` for this conversion. With `verify_single` the result is compared with the original model on one
 /// device (the same formulas, all rows in one worker) within [`TOLERANCE`].
 pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
+    match super::roles::form_of(dir).as_deref() {
+        Some("attention") => return super::tokens::run_dir(dir, settings),
+        Some("roles") => return super::roles::run_dir(dir, settings),
+        _ => {}
+    }
     let (plan, p, division) = read_dir(dir)?;
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "one inference is run"));

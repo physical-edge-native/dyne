@@ -566,7 +566,9 @@ fn rebuilt_claims(plan: &PartitionPlan) -> Result<(), SplitError> {
     let kind = if g.conversion.is_some() { "tolerance" } else { "task_metric" };
     differs("REQ-SN-1", "guarantees.equivalence.kind".to_string(), &g.equivalence, &kind.to_string())?;
     differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &g.task_metric.is_some(), &g.conversion.is_none())?;
-    differs("REQ-SN-5", "guarantees.equivalence.sums".to_string(), &g.sums.as_deref(), &g.conversion.as_ref().map(|_| "f64"))
+    // (sums in the model's own format: a Transformer; which of the two it is, the plan made again says)
+    let sums = g.sums.as_deref().filter(|&s| s == "f32").or(Some("f64"));
+    differs("REQ-SN-5", "guarantees.equivalence.sums".to_string(), &g.sums.as_deref(), &g.conversion.as_ref().and(sums))
 }
 
 /// What `plan` says against `expected`, the plan its own inputs give: the claims that belong to a rule, which the error

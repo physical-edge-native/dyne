@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! dyne partition <input> --devices device.yaml|N --ai-mode structure-native -o out/
-//!      [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R]
+//!      [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R]
 //!      [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]]
 //!      [--metric-threshold X] [--max-steps N] [--summary-dim D] [--seed S]
 //!      [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false]
@@ -56,12 +56,12 @@ use crate::rational::Rational;
 use crate::sn::{convert, inherit, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
-pub const OPTIONS: [&str; 20] =
-    ["--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file", "--elements-file", "--places", "--neighbors", "--halo", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const OPTIONS: [&str; 22] =
+    ["--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
 pub const FLAGS: [&str; 2] = ["--recurrent", "--uneven-places"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--rate-hz X] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--rate-hz X] [--roles-file FILE] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -287,7 +287,11 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
         Input::Problem { file, .. } => file.graph().map_err(SplitError::from)?.graph.units().iter().map(|u| u.rate_hz).max(),
         _ => None,
     };
-    let timed = Arguments { settings: Settings { rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
+    let outputs = match input {
+        Input::Operators { graph, .. } => graph.outputs.iter().map(|&v| (graph.values[v].name.clone(), graph.values[v].len())).collect(),
+        _ => Vec::new(),
+    };
+    let timed = Arguments { settings: Settings { outputs, rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
     let mut converted = convert_given(&model, &places, solver, devices, &timed, matcher)?;
     if arguments.rate_hz.is_none() {
         let rate = timed.settings.rate_hz.text();
@@ -373,6 +377,11 @@ pub fn partition_recorded(format: Format, devices: &DeviceMapInput, arguments: &
 /// converted. `E_DYNAMIC_SHAPE` for an open dimension, `E_UNSUPPORTED_DTYPE` when no output is floating point of
 /// 32 or 64 bits.
 pub fn declared_original(onnx: &[u8]) -> SplitResult<Original> {
+    declared(onnx).map(|d| d.0)
+}
+
+/// [`declared_original`], and the output tensors by name and how many numbers each has.
+fn declared(onnx: &[u8]) -> SplitResult<(Original, Vec<(String, usize)>)> {
     use crate::onnx_run::{Pb, Val};
     let mut graph: Option<&[u8]> = None;
     let mut p = Pb::new(onnx);
@@ -413,7 +422,8 @@ pub fn declared_original(onnx: &[u8]) -> SplitResult<Original> {
         (true, _) => Format::F32,
         _ => return Err(SplitError::unsupported_dtype("no floating-point output", "the model's outputs")),
     };
-    Ok(Original::Recorded { format, inputs: count(&inputs)?, outputs: count(&outputs)? })
+    let each = outputs.iter().map(|o| Ok((o.name.clone(), count(std::slice::from_ref(o))?))).collect::<SplitResult<_>>()?;
+    Ok((Original::Recorded { format, inputs: count(&inputs)?, outputs: count(&outputs)? }, each))
 }
 
 /// Whether an ONNX file has the operators of a message-passing model: values gathered and added up again, and no
@@ -428,6 +438,14 @@ fn may_pass_messages(path: &Path) -> SplitResult<bool> {
 /// What a conversion that keeps the weights reads, besides the files and the devices.
 const INHERIT: [&str; 13] =
     ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--representatives", "--representative-limit", "--rate-hz", "--places-file"];
+
+/// The same for a model divided by roles ([`crate::sn::roles`]).
+const INHERIT_ROLES: [&str; 11] = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--rate-hz", "--roles-file"];
+
+/// The same for a Transformer whose tokens have places ([`crate::sn::tokens`]).
+const INHERIT_TOKENS: [&str; 18] = [
+    "-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--rate-hz", "--places-file", "--places", "--elements-file", "--neighbors", "--halo", "--pool", "--data", "--global",
+];
 
 /// `E_BAD_INPUT` with the name of an option or flag that no conversion reads: the parts of a conversion have no
 /// fallback plans, and are not made of operators or for a problem's own solver.
@@ -507,6 +525,39 @@ fn inherit_settings(option: &dyn Fn(&str) -> Option<String>, settings: &crate::c
     Ok(s)
 }
 
+/// `--convert-mode inherit` of a model with Attention: `Ok(None)` for a model that has none.
+fn inherit_tokens(path: &Path, options: &[(&str, &str)], flags: &[&str], devices: &DeviceMapInput, settings: &crate::commands::PartitionSettings, out: &Path) -> SplitResult<Option<String>> {
+    let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+    let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+    if !crate::onnx_ops::scan_bytes(&bytes)?.ops.iter().any(|o| o.op == "Softmax") {
+        return Ok(None);
+    }
+    if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !INHERIT_TOKENS.contains(k)) {
+        return Err(bad(k, "it has no effect on a conversion that keeps the weights of a model with Attention (--convert-mode inherit)"));
+    }
+    if global_setting(&option)? == GlobalSetting::Forbid {
+        return Err(bad("--global", "forbid, and the global model holds the tokens without a place and computes the keys and values of the means"));
+    }
+    let places = match (option("--places-file"), option("--places")) {
+        (Some(_), Some(_)) => return Err(bad("--places-file", "--places and --places-file: give one of the two")),
+        (Some(f), _) => Places::from_text(&read_text(&f)?)?,
+        (_, Some(v)) => Places::grid(grid_shape(&v)?, 1.0)?,
+        _ => return Err(bad("--places", "where a model's tokens are is not in its file: give a grid (--places 16x16) or a declaration of places (--places-file FILE)")),
+    };
+    let elements = option("--elements-file").map(|p| crate::sn::Elements::from_text(&read_text(&p)?)).transpose()?;
+    let settings = crate::sn::tokens::Settings {
+        reach: crate::sn::attention::Reach { halo: option("--halo").map_or(Ok(1), |v| whole("--halo", &v))?, pool: option("--pool").map_or(Ok(1), |v| whole("--pool", &v))? },
+        neighbors: option("--neighbors").map_or(Ok(crate::sn::Neighbors::Coupling), |v| crate::sn::Neighbors::parse(&v))?,
+        rate_hz: option("--rate-hz").map_or(Ok(inherit::Settings::default().rate_hz), |v| Rational::parse(&v).ok_or_else(|| bad("--rate-hz", format!("a number, not {v:?}"))))?,
+        matcher: settings.matcher.clone(),
+    };
+    let (plan, text) = crate::sn::tokens::convert_file(path, places, elements, devices, &settings, option("--data").as_deref().map(Path::new), out)?;
+    for w in crate::commands::plan_warnings(&plan) {
+        std::eprintln!("{}", w.to_json());
+    }
+    Ok(Some(text))
+}
+
 /// `dyne partition model.onnx --ai-mode structure-native … --data PAIRS`, to be asked before the model is read as
 /// a graph of operators: the conversion of an ONNX model from its recorded pairs ([`declared_original`]), written
 /// to `out`, and the text to print. `None` when it is another input or another way to split, or when `--data` was
@@ -523,8 +574,24 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     if let Some(m) = mode.as_deref().filter(|m| !["inherit", "train"].contains(m)) {
         return Err(bad("--convert-mode", format!("inherit or train, not {m:?}")));
     }
-    if mode.as_deref() != Some("train") && (mode.is_some() || may_pass_messages(path)?) {
+    if mode.as_deref() != Some("train") && (mode.is_some() || option("--roles-file").is_some() || may_pass_messages(path)?) {
         exact_inference(settings)?;
+        if let Some(roles) = option("--roles-file") {
+            if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !INHERIT_ROLES.contains(k)) {
+                return Err(bad(k, "it has no effect on a conversion by roles (--roles-file)"));
+            }
+            let rate_hz = inherit_settings(&option, settings)?.rate_hz;
+            let (plan, text) = crate::sn::roles::convert_file(path, &read_text(&roles)?, devices, &crate::sn::roles::Settings { rate_hz, matcher: settings.matcher.clone() }, out)?;
+            for w in crate::commands::plan_warnings(&plan) {
+                std::eprintln!("{}", w.to_json());
+            }
+            return Ok(Some(text));
+        }
+        if mode.is_some() && !may_pass_messages(path)? {
+            if let Some(text) = inherit_tokens(path, options, flags, devices, settings, out)? {
+                return Ok(Some(text));
+            }
+        }
         let s = inherit_settings(&option, settings)?;
         let positions = option("--places-file").map(|p| Places::from_text(&read_text(&p)?)).transpose()?;
         if let Some(c) = inherit::convert_file(path, positions.as_ref(), devices, &s, mode.is_some(), &|| refuse_for(true, options, flags), out)? {
@@ -539,10 +606,11 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     }
     refuse_for(false, options, flags)?;
     exact_inference(settings)?;
-    let arguments = arguments(&option, &|name| flags.contains(&name))?;
+    let mut arguments = arguments(&option, &|name| flags.contains(&name))?;
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
-    let model = declared_original(&bytes)?;
+    let (model, tensors) = declared(&bytes)?;
     let (inputs, outputs) = model.elements()?;
+    arguments.settings.outputs = tensors;
     let mut converted = convert_given(&model, &given_places(&arguments)?, "neural", devices, &arguments, &settings.matcher)?;
     if arguments.rate_hz.is_none() {
         converted.plan.analysis.notes.push(neutral_rate(&arguments.settings.rate_hz.text()));
@@ -670,7 +738,7 @@ pub fn from_command_line(
     refuse_for_all(options, flags)?;
     refuse_for(false, options, flags)?;
     if let Some(m) = options.iter().find(|(k, v)| *k == "--convert-mode" && *v != "train") {
-        return Err(bad("--convert-mode", format!("train, not {:?}: only an ONNX model of message passing can keep its weights", m.1)));
+        return Err(bad("--convert-mode", format!("train, not {:?}: only an ONNX model of message passing, or one with Attention, can keep its weights", m.1)));
     }
     exact_inference(settings)?;
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
