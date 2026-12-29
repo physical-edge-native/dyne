@@ -43,10 +43,10 @@ pub const LAYOUT: &str = "layout.json";
 
 /// The content of [`LAYOUT`]. `inputs` and `outputs` ([`Arrangement`]) are `null` when the elements stand place by
 /// place in the model's own order; in them `null` is a value the place does not have and `true` the mark of its
-/// kind.
-pub(crate) fn layout_text(model: &Model, a: &Arrangement, halo: u32, sharing: &super::Sharing, direct: bool, first_places: Option<usize>) -> String {
+/// kind. `tensors`: the output tensors, by name and how many numbers each has; written only for two or more.
+pub(crate) fn layout_text(model: &Model, a: &Arrangement, halo: u32, sharing: &super::Sharing, direct: bool, first_places: Option<usize>, tensors: &[(String, usize)]) -> String {
     let order = |list: &[usize]| if a.is_plain() { J::Null } else { J::Arr(list.iter().map(|&e| match e { ABSENT => J::Null, MARK => J::Bool(true), e => J::Num(e as u128) }).collect()) };
-    let mut s = J::Obj(vec![
+    let mut members = vec![
         ("values_in", J::Num(a.values_in as u128)),
         ("values_out", J::Num(a.values_out as u128)),
         ("inputs_without_place", J::Num(a.free_in as u128)),
@@ -63,8 +63,11 @@ pub(crate) fn layout_text(model: &Model, a: &Arrangement, halo: u32, sharing: &s
         ("boundary", J::Arr(model.places.boundary.iter().map(|&b| J::Num(u128::from(b))).collect())),
         ("inputs", order(&a.inputs)),
         ("outputs", order(&a.outputs)),
-    ])
-    .text();
+    ];
+    if tensors.len() > 1 {
+        members.push(("output_tensors", J::Arr(tensors.iter().map(|(name, n)| J::Arr(vec![J::Str(name.clone()), J::Num(*n as u128)])).collect())));
+    }
+    let mut s = J::Obj(members).text();
     s.push('\n');
     s
 }
