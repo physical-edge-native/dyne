@@ -440,7 +440,7 @@ const TWO_LEVEL: &str = "two_level_single_device";
 /// number of the system is not known. Two runs that both end at a relative residual of at most `r`, for the same
 /// right-hand side, have residuals that differ by at most `2r`; how far the solutions then differ depends on the
 /// problem ([`difference_bound`]).
-const TOLERANCE_IS_A_CRITERION: &str = "tolerance_to_plain_single_device is a criterion, not a bound: the solver bounds each run's residual, not the difference of the two solutions; `dyne run` with --verify-single measures that difference and compares it with this tolerance";
+const TOLERANCE_IS_A_CRITERION: &str = "tolerance_to_plain_single_device is a criterion, not a bound: the solver bounds each run's residual, not the difference of the two solutions; a run with --verify-single measures that difference, where `dyne run` can run the problem";
 /// The same where it is known ([`PlanOptions::condition_bound`]).
 const TOLERANCE_IS_A_BOUND: &str = "tolerance_to_plain_single_device is a bound on the relative L2 difference of the two solutions: 2 x condition number x solve tolerance, with an allowance for rounding in it. The difference is usually far smaller: `dyne run` with --verify-single measures it, and fails above the bound";
 /// The same where the bound would not be below 1.

@@ -2659,6 +2659,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
 /// until the global component finds the residual within the plan's tolerance.
 fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, devices: &crate::device_graph::DeviceGraph, settings: &RunSettings) -> Result<RunReport, SplitError> {
     crate::solvers::check_poisson(&pf.instance)?;
+    crate::solvers::check_poisson_source(pf)?;
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a Poisson problem is solved once, by iteration: 1 step (--set solve_max_exchanges=N of `dyne partition` bounds the iterations)"));
     }
@@ -2780,11 +2781,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     let floating = crate::exec::run_table_single(&problem, &table, &model.floating(), steps).map_err(exec_error)?;
                     let again = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
                     let largest = floating.values.iter().zip(&ran).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-                    let (mut diff2, mut ref2) = (0.0, 0.0);
-                    for (a, b) in floating.values.iter().zip(&ran) {
-                        diff2 += (a - b) * (a - b);
-                        ref2 += a * a;
-                    }
+                    let (diff2, ref2) = crate::norm::difference_squares(ran.iter().copied().zip(floating.values.iter().copied()));
                     let relative = if ref2 > 0.0 { (diff2 / ref2).sqrt() } else { diff2.sqrt() };
                     text += &format!("largest difference from one device in 64-bit floating point: {largest:e}; relative L2 difference: {relative:e}\n");
                     text += &format!("equal to the same number formats on one device bit for bit: {}\n", yes(same_bits(&again.values, &ran)));
@@ -2833,6 +2830,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
             }
             "poisson" => {
                 crate::solvers::check_poisson(&pf.instance)?;
+                crate::solvers::check_poisson_source(pf)?;
                 if settings.steps.is_some_and(|s| s != 1) {
                     return Err(SplitError::bad_input("--steps", "a Poisson problem is solved once, by iteration: 1 step (--set solve_max_exchanges=N of `dyne partition` bounds the iterations)"));
                 }
