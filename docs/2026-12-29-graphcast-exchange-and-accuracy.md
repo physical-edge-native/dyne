@@ -23,6 +23,17 @@ between two devices by 14 % and 60 %.
   error (next to a cut).
 - With everything sent, the largest difference from the original over all 16 dates is 1.2e-5: the tolerance of 1e-4 holds on them too.
 
+### The 16 forecasts
+
+The starts, from the record of the runs; each forecast is for 6 hours later.
+
+| start | start | start | start |
+|---|---|---|---|
+| 2016-01-05 00:00 UTC | 2016-06-13 06:00 UTC | 2016-11-20 12:00 UTC | 2017-04-29 18:00 UTC |
+| 2017-10-07 00:00 UTC | 2018-03-16 06:00 UTC | 2018-08-23 12:00 UTC | 2019-01-30 18:00 UTC |
+| 2019-07-10 00:00 UTC | 2019-12-17 06:00 UTC | 2020-05-25 12:00 UTC | 2020-11-01 18:00 UTC |
+| 2021-04-11 00:00 UTC | 2021-09-18 06:00 UTC | 2022-02-25 12:00 UTC | 2022-08-04 18:00 UTC |
+
 ### Traffic
 
 MB (10^6 bytes) per inference between devices, counted in the split runs; every figure equals the plan's.
