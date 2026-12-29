@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import math
+import mmap
 import os
 import sys
 
@@ -56,10 +57,10 @@ def serve(inputs, outputs, run, keep=None):
 
 
 def adds_by_scatter(path):
-    import onnx
-
-    nodes = onnx.load(path, load_external_data=False).graph.node
-    return any(n.op_type == "ScatterND" and any(a.name == "reduction" and a.s != b"none" for a in n.attribute) for n in nodes)
+    """Whether the model may have a `ScatterND` with a reduction, anywhere in it (also in a branch, a loop or a function): looked up
+    in the bytes of the file, so it can say yes once too often and then costs time only."""
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as text:
+        return text.find(b"ScatterND") >= 0 and text.find(b"reduction") >= 0
 
 
 def main():

@@ -325,6 +325,30 @@ class Pairs(unittest.TestCase):
                 again = subprocess.run([sys.executable, '-c', c], input=samples.tobytes(), capture_output=True, check=True, env=env).stdout
                 self.assertEqual(again, out)
 
+    def test_a_scatter_with_a_reduction_is_found_in_a_branch_too(self):
+        try:
+            from onnx import TensorProto as T, helper as h
+        except ImportError:
+            self.skipTest('needs onnx')
+        from dyne_export.serve import adds_by_scatter
+        value = lambda name, kind, dims: h.make_tensor_value_info(name, kind, dims)
+
+        def model(inside, **reduction):
+            scatter = h.make_node('ScatterND', ['x', 'i', 'u'], ['r'], **reduction)
+            other = h.make_node('Identity', ['x'], ['r'])
+            branch = lambda n: h.make_graph([n], 'b', [], [value('r', T.FLOAT, [4])])
+            node = h.make_node('If', ['c'], ['y'], then_branch=branch(scatter), else_branch=branch(other)) if inside else h.make_node('ScatterND', ['x', 'i', 'u'], ['y'], **reduction)
+            inputs = [value('c', T.BOOL, []), value('x', T.FLOAT, [4]), value('i', T.INT64, [2, 1]), value('u', T.FLOAT, [2])]
+            return h.make_model(h.make_graph([node], 'g', inputs, [value('y', T.FLOAT, [4])])).SerializeToString()
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'm.onnx')
+            for inside in (False, True):
+                for reduction in ({}, {'reduction': 'add'}):
+                    with open(path, 'wb') as f:
+                        f.write(model(inside, **reduction))
+                    self.assertEqual(adds_by_scatter(path), bool(reduction))
+
 
 if __name__ == '__main__':
     unittest.main()
