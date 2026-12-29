@@ -85,4 +85,8 @@ in place of machines.
 
 ## Changes of the plan
 
-None yet.
+- 2026-12-29, 16:10 UTC, after the first five rows were measured: **the error near the interfaces is reported too.** With fewer exchanges the
+  averages over the globe change little, but single values differ from the original by far more. Only places near a cut between two devices
+  get older values, and an average over the globe dilutes them. So the same two measures are also given by the distance of a grid point from
+  the nearest cut, in steps on the finest mesh. This was decided before any such figure was seen. It can only make a row look worse: the
+  rule for "not usable" stays as it was, and it is applied to the grid points within one step of a cut as well.
