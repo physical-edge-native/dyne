@@ -1394,9 +1394,9 @@ fn a_solve_that_does_not_converge_is_an_error() {
     // in f64 only rounds were missing, in either mode, and the error says so
     let late = dir.join("late");
     ok(&["partition", s(&poisson), "--devices", "3", "--mode", "realtime", "--set", "solve_max_exchanges=5", "-o", s(&late)]);
-    for (out, mode) in [(&few, "exact"), (&late, "realtime")] {
+    for (out, mode, named) in [(&few, "exact", "the synchronous mode (`exact`) cannot"), (&late, "realtime", "mode realtime cannot")] {
         let e = fails(&["run", s(out)], "E_MODE_UNSUPPORTED");
-        assert!(e.contains(&format!("mode {mode} cannot")) && e.contains("split again with more than 5 rounds (--set solve_max_exchanges)") && !e.contains("f32"), "{e}");
+        assert!(e.contains(named) && e.contains(&format!("\"mode\":\"{mode}\"")) && e.contains("split again with more than 5 rounds (--set solve_max_exchanges)") && !e.contains("f32"), "{e}");
     }
     // the statistics of what was run are there all the same
     assert!(read(&stats).contains("\"converged\":false"));
