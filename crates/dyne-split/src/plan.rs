@@ -546,6 +546,9 @@ pub struct PlanSolver {
     pub tolerance: Ratio,
     /// The most rounds it may take.
     pub max_rounds: u64,
+    /// The rounds of one step the plan's load, deadline, power and traffic are counted for (the setting
+    /// `solve_rounds`). `None`: one round; written only when present.
+    pub counted_rounds: Option<u64>,
 }
 
 /// The partition plan.
@@ -718,6 +721,9 @@ pub struct PlanOptions {
     /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
     /// mode. The plan of a realtime split says so.
     pub weighted_mean: bool,
+    /// For a field solved by iteration: the rounds of one step that the load, the deadline, the power and the traffic are
+    /// counted for. `None`: one.
+    pub solve_rounds: Option<u64>,
     /// The parts on microcontrollers are modules that ask for this ([`crate::part_module`]); `None`: the model has
     /// no modules, and a part needs what its units need.
     pub modules: Option<crate::matching::ModuleSizes>,
@@ -765,6 +771,7 @@ impl Default for PlanOptions {
             fixed_point_bound_worked_out: None,
             values_in_realtime: false,
             weighted_mean: false,
+            solve_rounds: None,
             modules: None,
             fixed_point_modules: false,
             realtime_tolerance: None,
@@ -1182,7 +1189,7 @@ pub fn build_plan_with_means(
         part_order: parts_in_order,
         rounds: m.objective.rounds,
         substeps: options.substeps.max(1),
-        solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance: options.tolerance, max_rounds: options.max_exchanges }),
+        solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance: options.tolerance, max_rounds: options.max_exchanges, counted_rounds: options.solve_rounds }),
         global,
         guarantees,
         fallbacks: Vec::new(),
@@ -1241,33 +1248,37 @@ pub(crate) fn coarse_memory(parts: u64, summary: u64, value_bytes: u64) -> u64 {
     value_bytes * (parts * parts + parts + summary * parts)
 }
 
-/// The name of the basis of the figures of a plan whose field is solved by iteration (decision `REQ-TRAF-1`).
+/// The name of the basis of the figures of a plan whose field is solved by iteration (decision `REQ-TRAF-1`), and that
+/// of one that counts the rounds of the setting `solve_rounds`.
 pub const ONE_ITERATION: &str = "one_iteration_per_step";
+pub const COUNTED_ROUNDS: &str = "counted_rounds_per_step";
 
 /// For a plan with a field solved by iteration: states on what basis its figures per second are (one iteration per
-/// step), and what the traffic is at most, with the largest number of iterations its interfaces allow. A statement
+/// step, or as many as the setting `solve_rounds` says), and what the traffic is at most, with the largest number of rounds. A statement
 /// that is there already is replaced. Other plans stay as they are.
 pub(crate) fn state_iteration_basis(plan: &mut PartitionPlan) {
-    plan.decisions.retain(|d| !(d.rule == "REQ-TRAF-1" && d.evidence.first().is_some_and(|(k, v)| k == "basis" && v == ONE_ITERATION)));
-    let Some(most) = plan.interfaces.iter().find_map(|i| match i.exchange.per_step {
-        PerStep::UntilConverged { max_exchanges, .. } => Some(max_exchanges),
-        PerStep::Times(_) => None,
-    }) else {
-        return;
-    };
-    let at_most = |x: Ratio| x.checked_mul(Ratio::from_int(most)).map_or("too large to state".to_string(), |x| x.text());
+    plan.decisions.retain(|d| !(d.rule == "REQ-TRAF-1" && d.evidence.first().is_some_and(|(k, v)| k == "basis" && (v == ONE_ITERATION || v == COUNTED_ROUNDS))));
+    let Some(solver) = plan.solver.filter(|s| !plan.interfaces.is_empty() || s.counted_rounds.is_some()) else { return };
+    let (most, counted) = (solver.max_rounds, solver.counted_rounds);
+    let more = ratio(most as u128, counted.unwrap_or(1) as u128);
+    let at_most = |x: Ratio| x.checked_mul(more).map_or("too large to state".to_string(), |x| x.text());
+    let mut evidence = vec![("basis".to_string(), if counted.is_some() { COUNTED_ROUNDS } else { ONE_ITERATION }.to_string())];
+    evidence.extend(counted.map(|n| ("rounds_per_step".to_string(), n.to_string())));
+    evidence.extend([
+        ("max_iterations_per_step".to_string(), most.to_string()),
+        ("interface_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.interface)),
+        ("summary_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.summary)),
+    ]);
     plan.decisions.push(Decision {
         interface: None,
         rule: "REQ-TRAF-1".to_string(),
-        source: vec!["equation".to_string()],
-        evidence: vec![
-            ("basis".to_string(), ONE_ITERATION.to_string()),
-            ("max_iterations_per_step".to_string(), most.to_string()),
-            ("interface_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.interface)),
-            ("summary_bytes_per_second_at_most".to_string(), at_most(plan.traffic.total.summary)),
-        ],
+        source: vec![if counted.is_some() { "user" } else { "equation" }.to_string()],
+        evidence,
         alternatives: Vec::new(),
-        text: format!("A field is solved by iteration. The traffic, the networks' load, the power and the estimated step time in this plan are those of one iteration per step; a step takes as many as the tolerance needs, {most} at most, and each sends at most as much again."),
+        text: match counted {
+            Some(n) => format!("A field is solved by iteration. The traffic, the networks' load, the power and the deadline in this plan count {n} rounds per step, as the setting solve_rounds says; the bytes of an exchange, a part's work and the estimated step time are those of one round. The solve ends at its tolerance: it can take fewer rounds, or more, {most} at most."),
+            None => format!("A field is solved by iteration. The traffic, the networks' load, the power and the estimated step time in this plan are those of one iteration per step; a step takes as many as the tolerance needs, {most} at most, and each sends at most as much again."),
+        },
     });
 }
 
@@ -2011,7 +2022,8 @@ impl PartitionPlan {
         }
         if let Some(s) = &self.solver {
             let at = keys.iter().position(|k| k.0 == "global").expect("just written");
-            keys.insert(at, ("solver", J::Obj(vec![("tolerance", J::s(s.tolerance.text())), ("max_rounds", J::Num(s.max_rounds as u128))])));
+            let counted = s.counted_rounds.map(|n| ("counted_rounds", J::Num(n as u128)));
+            keys.insert(at, ("solver", J::Obj([("tolerance", J::s(s.tolerance.text())), ("max_rounds", J::Num(s.max_rounds as u128))].into_iter().chain(counted).collect())));
         }
         if !self.suspended.is_empty() {
             let at = keys.iter().position(|k| k.0 == "decisions").expect("just written");
@@ -2420,6 +2432,19 @@ fn partition_or_describe(
         // the graph's field says the form of its run; the option can only add to it (an older way to state it)
         f.flux_form = f.flux_form || options.flux_form;
     }
+    // a solve that takes `n` rounds in a step computes and exchanges at `n` times the step's rate, and has the `n`-th part
+    // of a deadline for each: so every figure per second counts them
+    let counted;
+    let settings_of_plan = settings;
+    let settings = match options.solve_rounds.filter(|&n| n > 1) {
+        Some(n) if demand.fields.iter().any(|f| f.iterative) => {
+            demand.count_rounds(n)?;
+            let share = |t: Ratio| t.checked_div(Ratio::from_int(n)).ok_or_else(|| SplitError::bad_input("--set solve_rounds", "the deadline of one round does not fit an exact 128-bit fraction"));
+            counted = Settings { deadline_s: settings.deadline_s.map(share).transpose()?, ..settings.clone() };
+            &counted
+        }
+        _ => settings,
+    };
     let direct = provenance.given_directly;
     if direct {
         demand.edges.edit(|e| e.span = 1);
@@ -2466,6 +2491,9 @@ fn partition_or_describe(
         .filter_map(|(d, m)| m.as_ref().filter(|m| d.alive && m.room(limit(d)) == 0).map(|m| format!("{} may use {} bytes and the smallest module needs {}", d.id, limit(d), least(m))))
         .collect();
     let explained = |mut e: SplitError| {
+        if let (crate::error::ErrorCode::InfeasibleCompute, Some(n)) = (e.code, options.solve_rounds.filter(|&n| n > 1)) {
+            e.message += &format!(" (each of the {n} rounds that are counted for a step, setting solve_rounds, has that part of its time)");
+        }
         if e.code == crate::error::ErrorCode::InfeasibleMemory && supply.modules.iter().any(Option::is_some) {
             let most = supply.modules.iter().flatten().flat_map(|m| m.builds.iter().map(|b| b.0)).max().unwrap_or(0);
             e.message = if too_small.is_empty() {
@@ -2495,7 +2523,7 @@ fn partition_or_describe(
         instance_sha256: provenance.instance_sha256.clone(),
         device_yaml_sha256: Some(devices.device_yaml_sha256.clone()),
         devices_sha256: resource.sha256(),
-        config_sha256: sha256_hex(settings.canonical().as_bytes()),
+        config_sha256: sha256_hex(settings_of_plan.canonical().as_bytes()),
         generated_device_yaml: devices.generated_from_nodes.map(|_| devices.yaml.clone()),
     };
     if !too_small.is_empty() {
@@ -3327,7 +3355,7 @@ impl PartitionPlan {
             },
             solver: match root.get("solver") {
                 None => None,
-                Some(s) => Some(PlanSolver { tolerance: rational(s, "solver", "tolerance")?, max_rounds: num(s, "solver", "max_rounds")? }),
+                Some(s) => Some(PlanSolver { tolerance: rational(s, "solver", "tolerance")?, max_rounds: num(s, "solver", "max_rounds")?, counted_rounds: s.get("counted_rounds").map(|_| num(s, "solver", "counted_rounds")).transpose()? }),
             },
             global,
             guarantees,
