@@ -2411,13 +2411,13 @@ fn fixed_devices(resource_yaml: &str) -> Result<Vec<(String, Q)>, SplitError> {
 
 /// The devices of a plan with the paths it was made for: the fastest ones, or, for a plan made with a power setting
 /// that took them, those of least power (its interfaces state the networks, and its global component the devices, that a message passes).
-struct Ways<'a> {
+pub(crate) struct Ways<'a> {
     devices: &'a crate::device_graph::DeviceGraph,
     least_power: bool,
 }
 
 impl<'a> Ways<'a> {
-    fn of(plan: &PartitionPlan, devices: &'a crate::device_graph::DeviceGraph) -> Ways<'a> {
+    pub(crate) fn of(plan: &PartitionPlan, devices: &'a crate::device_graph::DeviceGraph) -> Ways<'a> {
         let least = Ways { devices, least_power: true };
         let fast = Ways { devices, least_power: false };
         let fits = |ways: &Ways| {
@@ -2457,7 +2457,7 @@ impl<'a> Ways<'a> {
 
     /// For a message from device `from` to device `to` after `work` operations there, in steps of `dt` seconds:
     /// the delay of the path, and the time of the work (a slow device's values leave late).
-    fn message(&self, from: &str, to: &str, work: u64, dt: Rational) -> Result<(Rational, Rational), SplitError> {
+    pub(crate) fn message(&self, from: &str, to: &str, work: u64, dt: Rational) -> Result<(Rational, Rational), SplitError> {
         let inexact = |what: &str| SplitError::bad_input("the step's length", format!("{what} / step does not fit an exact 128-bit fraction"));
         let device = |id: &str| self.devices.device(id).ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", "parts[].device", format!("`{id}` is not a device of resource.yaml")));
         let (a, b) = (device(from)?, device(to)?);
@@ -2733,6 +2733,12 @@ fn runs_around_walls(kind: &str) -> bool {
     ["heat", "wave", "vibration", "lbm"].contains(&kind)
 }
 
+/// The time of one round of a solve by iteration in realtime mode: one is due once a step, or as often as the plan counts.
+pub(crate) fn round_seconds(plan: &PartitionPlan, dt: Rational) -> Result<Rational, SplitError> {
+    let counted = plan.solver.and_then(|s| s.counted_rounds).unwrap_or(1);
+    dt.checked_div(Rational::from_int(counted)).ok_or_else(|| SplitError::bad_input("--set solve_rounds", "the time of one round does not fit an exact 128-bit fraction"))
+}
+
 /// The realtime run of a Poisson problem ([`crate::global_realtime`]): one round of the solve per time step of the problem,
 /// until the global component finds the residual within the plan's tolerance.
 fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, devices: &crate::device_graph::DeviceGraph, settings: &RunSettings) -> Result<RunReport, SplitError> {
@@ -2741,9 +2747,7 @@ fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, de
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a Poisson problem is solved once, by iteration: 1 step (--set solve_max_exchanges=N of `dyne partition` bounds the iterations)"));
     }
-    // a round is due once a step, or as often as the plan counts
-    let counted = plan.solver.and_then(|s| s.counted_rounds).unwrap_or(1);
-    let dt = pf.instance.dt.checked_div(Rational::from_int(counted)).ok_or_else(|| SplitError::bad_input("--set solve_rounds", "the time of one round does not fit an exact 128-bit fraction"))?;
+    let dt = round_seconds(plan, pf.instance.dt)?;
     let ways = Ways::of(plan, devices);
     let table = plan.exchange_table(&out.demand)?;
     let (delay, compute) = lateness(plan, &table, &ways, dt)?;
@@ -3815,7 +3819,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             if text.contains("residual within the plan's tolerance: NO") {
                 return Err(not_converged(&text));
             }
-            if text.contains("bit for bit: NO") {
+            if crate::heal_cmd::differs_from_one_device(&text) {
                 let why = if text.contains(": the run did not stay finite") { "the run gave a value that is not finite" } else { "the run does not equal one device" };
                 let plan = dir.join("plan.json");
                 let mode = PartitionPlan::from_json(&std::fs::read_to_string(&plan).map_err(|e| SplitError::io(&plan, &e))?)?.mode;

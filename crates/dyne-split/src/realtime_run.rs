@@ -351,20 +351,56 @@ pub fn run_heat_realtime_fixed(
 /// `E_PLAN_INVALID` when a part needs a value the table does not deliver.
 #[cfg(feature = "std")]
 pub fn run_transport_realtime(arithmetic: &[Arithmetic], file: &crate::problem_file::ProblemFile, table: &ExchangeTable, steps: u64, options: &RealtimeOptions<'_>) -> Result<RealtimeRun, SplitError> {
-    if file.kind != "advection_upwind" {
-        return Err(unsupported(&format!("the equation \"{}\" in the realtime run of transport by a flow", file.kind)));
-    }
-    if !file.velocity_schedule.entries.is_empty() {
-        return Err(SplitError::mode_unsupported("realtime", "a flow that changes during the run has no realtime run yet: when it turns round, the parts must switch to another exchange together"));
-    }
+    let solver = transport_solver(file)?;
     let one = reference_format(arithmetic, table)?;
-    let solver = crate::solvers::GridSolver::new(file)?;
     let of_part: Vec<crate::solvers::GridSolver> = arithmetic.iter().map(|&a| solver.clone().in_arithmetic(a)).collect();
     let initial = file.initial_state()?;
     let reference = crate::flow_run::run_advection_single_in(one, &file.instance, &file.velocity_schedule, &initial, steps)?;
     // the checks of the table against the problem: one synchronous step
     crate::flow_run::run_advection(&file.instance, &file.velocity_schedule, &initial, table, steps.min(1))?;
     run_values_realtime(&|p| &of_part[p], &|p, x| arithmetic[p].round(x), initial.len(), reference, table, steps, options)
+}
+
+/// The step of [`run_transport_realtime`], for a problem it can run.
+#[cfg(feature = "std")]
+pub(crate) fn transport_solver(file: &crate::problem_file::ProblemFile) -> Result<crate::solvers::GridSolver, SplitError> {
+    if file.kind != "advection_upwind" {
+        return Err(unsupported(&format!("the equation \"{}\" in the realtime run of transport by a flow", file.kind)));
+    }
+    if !file.velocity_schedule.entries.is_empty() {
+        return Err(SplitError::mode_unsupported("realtime", "a flow that changes during the run has no realtime run yet: when it turns round, the parts must switch to another exchange together"));
+    }
+    crate::solvers::GridSolver::new(file)
+}
+
+/// One step of [`run_transport_realtime`] with the messages kept between calls, as [`run_builtin_realtime_step_in`].
+/// `solver` computes in the format `arithmetic`, and the caller has checked the table against the problem.
+#[cfg(feature = "std")]
+pub(crate) fn transport_realtime_step(
+    arithmetic: Arithmetic,
+    solver: &crate::solvers::GridSolver,
+    state: &RealtimeState,
+    table: &ExchangeTable,
+    options: &RealtimeOptions<'_>,
+) -> Result<RealtimeState, SplitError> {
+    if !state.channels.is_empty() && state.channels.len() != table.flows.len() {
+        return Err(SplitError::plan_invalid("REQ-EX-2", "state", "the state's messages belong to another exchange table"));
+    }
+    let start = Started { state: state.state.values.iter().map(|&x| (x, 0.0)).collect(), base: &state.base, channels: state.channels.clone(), step: state.state.step };
+    let (run, channels) = run_values_started(&|_| solver, &|_, x| arithmetic.round(x), start, Vec::new(), table, 1, options)?;
+    let values = run.states.into_iter().next_back().expect("one step was asked for");
+    Ok(RealtimeState { state: BuiltinState { step: state.state.step + 1, values, previous: Vec::new() }, base: state.base.clone(), channels })
+}
+
+/// Where [`run_values_started`] begins.
+#[cfg(feature = "std")]
+struct Started<'b, S> {
+    state: Vec<S>,
+    /// What a part takes for a value of another part until a message has arrived.
+    base: &'b [f64],
+    /// Empty: nothing was sent yet.
+    channels: Vec<Channel>,
+    step: u64,
 }
 
 /// A realtime run in which every message carries the values of its flow's units: every unit takes `model(part)`'s step
@@ -383,14 +419,33 @@ fn run_values_realtime<'m, M: crate::exec::VertexModel + 'm>(
     options: &RealtimeOptions<'_>,
 ) -> Result<RealtimeRun, SplitError> {
     let part = &table.part;
-    let mut state: Vec<M::State> = (0..n).map(|v| model(part[v]).init(v)).collect();
+    let state: Vec<M::State> = (0..n).map(|v| model(part[v]).init(v)).collect();
+    let base: Vec<f64> = (0..n).map(|v| model(part[v]).value(v, &state[v])).collect();
+    Ok(run_values_started(model, received, Started { state, base: &base, channels: Vec::new(), step: 0 }, reference, table, steps, options)?.0)
+}
+
+/// [`run_values_realtime`] from a given state and its messages; also returns the messages after it.
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+fn run_values_started<'m, M: crate::exec::VertexModel + 'm>(
+    model: &dyn Fn(usize) -> &'m M,
+    received: &dyn Fn(usize, f64) -> f64,
+    start: Started<'_, M::State>,
+    reference: Vec<Vec<f64>>,
+    table: &ExchangeTable,
+    steps: u64,
+    options: &RealtimeOptions<'_>,
+) -> Result<(RealtimeRun, Vec<Channel>), SplitError> {
+    let part = &table.part;
+    let Started { mut state, base, mut channels, step: first } = start;
+    let n = state.len();
     let values = |state: &[M::State]| -> Vec<f64> { (0..n).map(|v| model(part[v]).value(v, &state[v])).collect() };
     let mut cur = values(&state);
     let mut known: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
     for f in &table.flows {
-        known[f.to].extend(f.units.iter().map(|&u| (u, received(f.to, cur[u]))));
+        known[f.to].extend(f.units.iter().map(|&u| (u, received(f.to, base[u]))));
     }
-    let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
+    channels.resize(table.flows.len(), Channel { pending: Vec::new(), latest: None });
     let mut deliveries: Vec<Delivery> = table
         .flows
         .iter()
@@ -398,7 +453,7 @@ fn run_values_realtime<'m, M: crate::exec::VertexModel + 'm>(
         .collect();
     let mut stale_run = vec![0u64; table.flows.len()];
     let mut states = Vec::with_capacity(steps as usize);
-    for step in 0..steps {
+    for step in first..first + steps {
         for (i, f) in table.flows.iter().enumerate() {
             let (channel, d) = (&mut channels[i], &mut deliveries[i]);
             let payload: Vec<f64> = f.units.iter().map(|&u| cur[u]).collect();
@@ -433,7 +488,7 @@ fn run_values_realtime<'m, M: crate::exec::VertexModel + 'm>(
     let error: Vec<f64> = states.iter().zip(&reference).map(|(x, r)| relative_l2(x, r)).collect();
     let worst_error = error.iter().fold(0.0f64, |m, &e| if e > m || e.is_nan() { e } else { m });
     let final_error = error.last().copied().unwrap_or(0.0);
-    Ok(RealtimeRun { states, error, worst_error, final_error, tolerance: options.tolerance, within: final_error <= options.tolerance, deliveries })
+    Ok((RealtimeRun { states, error, worst_error, final_error, tolerance: options.tolerance, within: final_error <= options.tolerance, deliveries }, channels))
 }
 
 /// The format of the reference run on one device: the parts' when it is the same for all, else `f64`.
