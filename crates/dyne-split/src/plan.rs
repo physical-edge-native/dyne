@@ -1257,7 +1257,7 @@ pub fn build_plan_with_means(
         analysis.notes.push("a part that is a WebAssembly module sends and receives 64-bit numbers also where it computes in f32: 8 bytes per value are counted there".to_string());
     }
     if !single.is_empty() {
-        analysis.notes.push("memory_bytes counts a part's own values with 8 bytes each also where it computes in f32: the runs of this library keep them in 64-bit numbers, rounded to f32".to_string());
+        analysis.notes.push("memory_bytes counts a part's own values, saved states included, with 8 bytes each also where a part computes in f32: the runs of this library keep them in 64-bit numbers, rounded to f32".to_string());
     }
     if demand.sends.chunk_by(|x, y| x.src == y.src).any(|of| of.iter().map(|x| x.passing).sum::<u64>() > crate::matching::PASSING_PIECE) {
         analysis.notes.push(format!(
