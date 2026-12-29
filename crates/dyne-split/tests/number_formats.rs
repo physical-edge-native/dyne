@@ -795,3 +795,44 @@ fn a_solve_in_32_bits_ends_at_a_larger_default_tolerance() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A part that is a WebAssembly module sends 64-bit numbers also where it computes in `f32`: the plan counts 8 bytes per
+/// value there and says so, whatever the other side is, and 4 only between two parts that are none.
+#[test]
+fn modules_in_32_bits_are_counted_with_the_8_bytes_they_send() {
+    for kind in ["heat", "wave", "vibration", "lbm", "advection_upwind"] {
+        for mode in ["exact", "realtime"] {
+            let dir = scratch(&format!("module-32-{kind}-{mode}"));
+            let made = |format: &str| {
+                let device = |id: &str, class: &str| format!("  - {{id: {id}, class: {class}, flops: 1000000, memory_bytes: 1000000, numeric: {format}}}\n");
+                let map = format!("version: 1\nnetworks:\n  - {{id: lan, kind: wired, latency_s: 0.0001, devices: [a, b, m]}}\ndevices:\n{}{}{}", device("a", "cpu"), device("b", "cpu"), device("m", "mcu"));
+                let out = split(&dir, kind, &map, &["--mode", mode]);
+                runs(&["verify", s(&out)]);
+                // (the run compares what it sent with the plan, byte for byte)
+                runs(&["run", s(&out), "--verify-single"]);
+                let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+                let demand = dyne_split::matching::Demand::from_graph(&dyne_split::dcg::read_file(&out.join("graph.dcg")).unwrap());
+                let table = plan.exchange_table(&demand).unwrap();
+                std::fs::remove_dir_all(&out).unwrap();
+                (plan, table)
+            };
+            let (wide, single) = (made("f64"), made("f32"));
+            assert!(single.0.analysis.notes.iter().any(|n| n.contains("WebAssembly module sends")) && !wide.0.analysis.notes.iter().any(|n| n.contains("f32")), "{kind} {mode}");
+            let mut seen = [0, 0];
+            for (plan, table) in [&wide, &single] {
+                for f in &table.flows {
+                    let i = &plan.interfaces[f.interface];
+                    let module = [i.a, i.b].iter().any(|&p| plan.parts[p].module.is_some());
+                    let four = std::ptr::eq(plan, &single.0) && !module;
+                    // the owner sends one flux per face in flux form; else each unit's values, nineteen for a fluid's cell
+                    let numbers = if i.exchange.form == dyne_split::plan::Form::Flux && i.owner == Some(f.from) { i.variables } else { f.units.len() as u64 * if kind == "lbm" { 19 } else { 1 } };
+                    let bytes = if f.from == i.a { i.exchange.bytes_a_to_b } else { i.exchange.bytes_b_to_a };
+                    assert_eq!(bytes, numbers * if four { 4 } else { 8 }, "{kind} {mode}");
+                    seen[usize::from(module)] += 1;
+                }
+            }
+            assert!(seen[1] > 0, "{kind} {mode}: {seen:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}

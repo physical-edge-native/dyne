@@ -2574,7 +2574,9 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
         other => return Err(SplitError::mode_unsupported(other.to_string(), "this command runs plans of the modes exact and realtime")),
     }
     let table = out.plan.exchange_table(&out.demand)?;
-    let as_measured = |m: &[crate::exec::Measured]| m.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect::<Vec<_>>();
+    // (the run counts a value in f32 with 4 bytes; the messages of a part that is a module hold 64-bit numbers)
+    let wide = |a: usize, b: usize| [a, b].iter().all(|&p| plan.parts[p].target.1 == "f32") && [a, b].iter().any(|&p| plan.parts[p].module.is_some());
+    let as_measured = |m: &[crate::exec::Measured]| m.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange * if wide(m.from, m.to) { 2 } else { 1 }, m.exchanges)).collect::<Vec<_>>();
     let mut text = String::new();
     let (values, steps, measured, equal);
     let mut fixed_check: Option<bool> = None;

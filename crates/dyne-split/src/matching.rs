@@ -228,7 +228,9 @@ pub struct Demand {
     pub received_in_units: bool,
     /// The units' values are numbers in the format of the device that computes them (a problem's; a network has a
     /// format of its own). The graph counts them with 8 bytes each. Where both sides of an exchange compute in 32-bit
-    /// floating point they travel as 4 bytes ([`sent_bytes`]); every other exchange is counted as the graph says.
+    /// floating point they travel as 4 bytes ([`sent_bytes`]); every other exchange is counted as the graph says, and
+    /// so is one with a part that is a module, whose messages hold 64-bit numbers. What a unit holds itself is counted
+    /// as the graph says too: the runs keep a value of 32 bits in 64.
     pub values_in_device_format: bool,
 }
 
@@ -2972,7 +2974,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
                 })
         })
         .collect();
-    let mut single: Vec<bool> = supply.devices.iter().map(|d| demand.values_in_device_format && d.numeric == crate::device_map::Numeric::F32).collect();
+    // (a module's messages hold 64-bit numbers, whatever it computes in)
+    let module = |d: usize| supply.modules.get(d).is_some_and(Option::is_some);
+    let mut single: Vec<bool> = supply.devices.iter().enumerate().map(|(d, x)| demand.values_in_device_format && x.numeric == crate::device_map::Numeric::F32 && !module(d)).collect();
     if single.iter().filter(|&&x| x).count() < 2 {
         single.clear();
     }

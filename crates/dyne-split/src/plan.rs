@@ -1183,8 +1183,18 @@ pub fn build_plan_with_means(
     if let (true, Some(format)) = (options.values_in_device_format, options.model_dtype) {
         analysis.notes.push(format!("every device computes in {}, as the setting compute_format asks, whatever its own format", format.name()));
     }
-    if m.interfaces.iter().any(|i| [i.a, i.b].iter().all(|&p| options.computes_single(supply, m.parts[p].device))) {
+    // what the bytes of values in f32 are
+    let module = |p: usize| supply.modules.get(m.parts[p].device).is_some_and(Option::is_some);
+    let single: Vec<usize> = (0..m.parts.len()).filter(|&p| options.computes_single(supply, m.parts[p].device)).collect();
+    let between = |of: &dyn Fn(usize) -> bool| m.interfaces.iter().any(|i| [i.a, i.b].iter().all(|p| single.contains(p)) && of(i.a) | of(i.b));
+    if m.interfaces.iter().any(|i| [i.a, i.b].iter().all(|&p| single.contains(&p) && !module(p))) {
         analysis.notes.push("values between two parts that both compute in f32 are sent and counted with 4 bytes each, all others with 8".to_string());
+    }
+    if between(&module) {
+        analysis.notes.push("a part that is a WebAssembly module sends and receives 64-bit numbers also where it computes in f32: 8 bytes per value are counted there".to_string());
+    }
+    if !single.is_empty() {
+        analysis.notes.push("memory_bytes counts a part's own values with 8 bytes each also where it computes in f32: the runs of this library keep them in 64-bit numbers, rounded to f32".to_string());
     }
     if demand.sends.chunk_by(|x, y| x.src == y.src).any(|of| of.iter().map(|x| x.passing).sum::<u64>() > crate::matching::PASSING_PIECE) {
         analysis.notes.push(format!(
@@ -2321,6 +2331,7 @@ impl PartitionPlan {
         for e in &demand.edges {
             value_bytes[e.src] = value_bytes[e.src].max(e.bytes);
         }
+        let full = |f: &crate::exec::Flow| -> u64 { f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u])).sum() };
         table
             .flows
             .iter()
@@ -2328,8 +2339,9 @@ impl PartitionPlan {
                 let i = &self.interfaces[f.interface];
                 let alone = table.flows.iter().filter(|g| (g.interface, g.from) == (f.interface, f.from)).count() == 1;
                 let bytes = if !alone {
-                    let single = demand.values_in_device_format && [f.from, f.to].iter().all(|&p| self.parts[p].target.1 == "f32");
-                    f.units.iter().map(|&u| crate::matching::sent_bytes(demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u]), single)).sum()
+                    // (the interface states them together: with 4 bytes per value where both sides compute in f32)
+                    let single = demand.values_in_device_format && [f.from, f.to].iter().all(|&p| self.parts[p].target.1 == "f32" && self.parts[p].module.is_none());
+                    crate::matching::sent_bytes(full(f), single)
                 } else if f.from == i.a {
                     i.exchange.bytes_a_to_b
                 } else {
