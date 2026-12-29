@@ -9,7 +9,12 @@
 //! `s` a receiver uses, per exchange, the message with the highest send step among those that have arrived by
 //! `s`.
 //!
-//! - `heat`, `wave`, `vibration` (flux form): the higher-numbered part sends its border values; the owner computes
+//! - `heat`: every part sends the values of its border units, and works out the flux of a cut face for itself from its own
+//!   current value and the latest it has of the other side (the initial ones before anything has arrived). For a stable
+//!   step a new value is then a weighted mean of values that were there, whatever is late or lost, so the values stay
+//!   within the initial ones (and 0 at a fixed edge). The two sides of a face can use values of different ages: what
+//!   is conserved in the exact mode is not here.
+//! - `wave`, `vibration` (flux form): the higher-numbered part sends its border values; the owner computes
 //!   each cut face's flux from its own current value and the latest value it has of the other side, applies it,
 //!   and sends the fluxes; the other part applies the latest fluxes it has. Before anything has arrived the owner
 //!   uses the other side's initial values (exchanged at set-up) and the other part a flux of zero.
@@ -17,8 +22,7 @@
 //!   before anything arrives).
 //!
 //! - `advection_upwind` ([`run_transport_realtime`]) and heat with a part in fixed point
-//!   ([`run_heat_realtime_fixed`]): values are exchanged, and a unit takes the newest it has of its neighbours'. A new
-//!   value is then a weighted mean of values that were there, whatever is late or lost.
+//!   ([`run_heat_realtime_fixed`]): as heat, in the parts' formats.
 //! - `poisson` is solved by iteration, one round per step: [`crate::global_realtime`].
 //!
 //! When every message arrives in time this is the exact run, bit for bit. Otherwise the result differs from the
@@ -215,7 +219,7 @@ pub fn run_builtin_realtime_in(
 /// [`run_builtin_realtime`] continued: runs the steps `state.step .. state.step + steps` from `state` (a saved
 /// state of an exact or a real-time run), under `table`, and returns the run and the state after it. Nothing is
 /// in flight at the start: until a message of this run arrives, a part goes on with the other parts' values of
-/// `state` (the saved state is what all parts have in common), and with a flux of zero where it does not own the
+/// `state` (the saved state is what all parts have in common), and for a wave with a flux of zero where it does not own the
 /// face. The steps' numbers given to `arrival` go on from `state.step`. The error is measured against the exact
 /// single-device run continued from the same state.
 pub fn run_builtin_realtime_from(
@@ -546,9 +550,60 @@ fn realtime_started(
             f = next;
             states.push(f.iter().flatten().copied().collect());
         }
-    } else {
+    } else if kind == "heat" {
         let k = face_coefficients(kind, instance, &grid, n)?;
-        let leapfrog = kind != "heat";
+        let mut cur: Vec<f64> = initial.iter().zip(part).map(|(&x, &p)| arithmetic[p].round(x)).collect();
+        // what every part has of the others' border units: the latest arrived, else the initial ones
+        let mut known: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
+        for fl in &table.flows {
+            known[fl.to].extend(fl.units.iter().map(|&u| (u, base[u])));
+        }
+        for step in first..first + steps {
+            for (i, fl) in table.flows.iter().enumerate() {
+                send(i, step, fl.units.iter().map(|&u| cur[u]).collect(), &mut channels, &mut deliveries)?;
+                channels[i].deliver(step);
+                mark(i, channels[i].latest.as_ref().is_some_and(|(s, _)| *s == step), &mut deliveries);
+                if let Some((_, payload)) = &channels[i].latest {
+                    known[fl.to].extend(fl.units.iter().copied().zip(payload.iter().copied()));
+                }
+            }
+            let mut next = vec![0.0f64; n];
+            for v in 0..n {
+                let (p, u) = (part[v], cur[v]);
+                let r = arithmetic[p];
+                let value = |w: usize| -> Result<f64, SplitError> {
+                    if part[w] == p {
+                        return Ok(cur[w]);
+                    }
+                    known[p].get(&w).map(|&x| r.round(x)).ok_or_else(|| SplitError::plan_invalid("REQ-EXC-2", format!("unit {v}"), format!("it reads unit {w} of another part, which the table does not deliver")))
+                };
+                let mut acc = 0.0f64;
+                for a in 0..ndim {
+                    let mut off = [0i32; 3];
+                    off[a] = 1;
+                    let (above, below) = (grid.nb(v, off), grid.nb(v, off.map(|x: i32| -x)));
+                    let low = match below {
+                        Nb::Unit(w) if k.closed(w, a) => 0.0,
+                        Nb::Unit(w) => -r.flux(r.round(k.up[w][a]), value(w)?, u),
+                        Nb::None if instance.boundary == Boundary::Fixed => -r.flux(r.round(k.own[v]), 0.0, u),
+                        _ => 0.0,
+                    };
+                    let high = match above {
+                        Nb::Unit(_) if k.closed(v, a) => 0.0,
+                        Nb::Unit(w) => r.flux(r.round(k.up[v][a]), u, value(w)?),
+                        Nb::None if instance.boundary == Boundary::Fixed => r.flux(r.round(k.own[v]), u, 0.0),
+                        _ => 0.0,
+                    };
+                    acc = r.add(if a == 0 { low } else { r.add(acc, low) }, high);
+                }
+                next[v] = r.advance(u, None, acc);
+            }
+            cur = next;
+            states.push(cur.clone());
+        }
+    } else {
+        // (wave and vibration: two time levels)
+        let k = face_coefficients(kind, instance, &grid, n)?;
         let fixed = instance.boundary == Boundary::Fixed;
         let neighbour = |v: usize, a: usize, sign: i32| {
             let mut off = [0i32; 3];
@@ -573,9 +628,9 @@ fn realtime_started(
         // a unit's value in its own part's format
         let own = |x: &[f64]| -> Vec<f64> { x.iter().zip(part).map(|(&x, &p)| arithmetic[p].round(x)).collect() };
         let mut cur = own(initial);
-        let mut prev = if leapfrog { own(&state.previous) } else { cur.clone() };
+        let mut prev = own(&state.previous);
         for step in first..first + steps {
-            let ks = |r: Arithmetic, x: f64| if leapfrog && step == 0 { r.mul(0.5, r.round(x)) } else { r.round(x) };
+            let ks = |r: Arithmetic, x: f64| if step == 0 { r.mul(0.5, r.round(x)) } else { r.round(x) };
             // 1. the higher-numbered parts send their border values
             for (i, fl) in table.flows.iter().enumerate() {
                 if cuts.iter().any(|c| c.3 == i) {
@@ -655,7 +710,7 @@ fn realtime_started(
                     };
                     acc = r.add(if a == 0 { low } else { r.add(acc, low) }, high);
                 }
-                next[v] = r.advance(u, (leapfrog && step > 0).then(|| prev[v]), acc);
+                next[v] = r.advance(u, (step > 0).then(|| prev[v]), acc);
             }
             prev = cur;
             cur = next;

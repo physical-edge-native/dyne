@@ -716,7 +716,7 @@ impl PartitionSettings {
         // part's device has a fixed-point format): the file's steps, one product per face and one for the unit
         // itself, and the largest magnitude of an initial value
         let fixed_point_run = crate::fixed_run::assumed_magnitude(file)?.map(|magnitude| (file.steps, 2 * file.instance.grid.len() as u64 + 1, magnitude));
-        let mut plan_options = PlanOptions { fixed_point_run, values_in_fixed_point: self.mode == "realtime" || self.matcher.mode == crate::matching::Mode::Realtime, ..self.plan_options("classical") };
+        let mut plan_options = PlanOptions { fixed_point_run, ..self.plan_options("classical") };
         plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
         plan_options.fixed_point_modules = file.kind == "heat";
         plan_options.weighted_mean = file.kind == "heat" || file.kind == "advection_upwind";
@@ -2413,8 +2413,8 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
     let steps = settings.steps.unwrap_or(pf.steps);
     let formats = crate::formats::problem_run(plan, &pf.kind)?;
-    // (in fixed point, and for transport by a flow, the run sends values, whatever the form)
-    if formats != crate::formats::Formats::WithFixed && pf.kind != "advection_upwind" {
+    // (transport by a flow sends values, whatever the form)
+    if pf.kind != "advection_upwind" {
         crate::builtin_run::check_form(&pf.kind, plan)?;
     }
     let table = plan.exchange_table(&out.demand)?;

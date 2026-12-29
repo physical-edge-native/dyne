@@ -698,9 +698,10 @@ pub struct PlanOptions {
     /// What a run on fixed-point devices will do, for the bound recorded in `guarantees.fixed_point` when a part's
     /// target is a fixed-point format: `(steps, operations of one update, assumed magnitude of the values)`.
     pub fixed_point_run: Option<(u64, u64, Ratio)>,
-    /// The run of the split exchanges values instead of fluxes as soon as a part computes in fixed point (the
-    /// realtime run of a problem does): the plan of such a split then says so, and claims no conservation.
-    pub values_in_fixed_point: bool,
+    /// The realtime run exchanges values where the exact one exchanges fluxes (heat conduction, the exception to REQ-SP-3
+    /// decided on 2026-12-28): the plan of a realtime split counts values both ways and says that conservation is not
+    /// guaranteed.
+    pub values_in_realtime: bool,
     /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
     /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
     /// mode. The plan of a realtime split says so.
@@ -750,7 +751,7 @@ impl Default for PlanOptions {
             train_guarantee: None,
             fixed_point_run: None,
             fixed_point_bound_worked_out: None,
-            values_in_fixed_point: false,
+            values_in_realtime: false,
             weighted_mean: false,
             modules: None,
             fixed_point_modules: false,
@@ -878,7 +879,7 @@ pub fn build_plan_with_means(
     let step = m.step_rate_hz;
     // interfaces
     let mut interfaces: Vec<PlanInterface> = Vec::with_capacity(m.interfaces.len());
-    let both_compute = options.values_in_fixed_point && m.parts.iter().any(|p| in_fixed_point(supply, p.device, options));
+    let both_compute = options.values_in_realtime && settings.mode == crate::matching::Mode::Realtime;
     for i in &m.interfaces {
         let direction = match (i.a_to_b.bytes > 0, i.b_to_a.bytes > 0) {
             (true, false) => Flow::AToB,
@@ -912,7 +913,7 @@ pub fn build_plan_with_means(
             a: i.a,
             b: i.b,
             kind: i.kind,
-            // (each side computes the flux for itself where a part is in fixed point: no owner)
+            // (where values are exchanged each side computes the flux for itself: no owner)
             owner: if both_compute { None } else { i.owner },
             variables: i.variables,
             bytes: i.a_to_b.bytes.max(i.b_to_a.bytes),
@@ -1612,10 +1613,10 @@ fn decisions(
             out.push(Decision {
                 interface: Some(pi.id),
                 rule: "REQ-SP-3".to_string(),
-                source: vec!["equation".to_string(), "device".to_string()],
-                evidence: vec![("faces".to_string(), pi.variables.to_string()), ("owner".to_string(), "none".to_string())],
+                source: vec!["equation".to_string()],
+                evidence: vec![("faces".to_string(), pi.variables.to_string()), ("owner".to_string(), "none".to_string()), ("conservation".to_string(), "not_guaranteed".to_string())],
                 alternatives: Vec::new(),
-                text: format!("Flux edges are cut here ({} faces) and a part computes in fixed point: values go both ways and each side works out the flux for itself, so conservation is not claimed.", pi.variables),
+                text: format!("Flux edges are cut here ({} faces). In realtime mode values go both ways, and each side works out the flux from the newest values it has: a value that is late or lost then cannot make the result grow. The two sides can use values of different ages, so conservation is not guaranteed.", pi.variables),
             });
         } else if pi.kind == Kind::Flux {
             out.push(Decision {
@@ -2432,8 +2433,10 @@ fn partition_or_describe(
         }
         Ok((matching?, supply.clone()))
     };
-    if options.values_in_fixed_point && settings.given.as_ref().is_some_and(|g| g.iter().any(|&d| d < supply.devices.len() && in_fixed_point(&supply, d, options))) {
-        // (a split given with such a part: values from the start, for as fluxes it need not keep the limits)
+    // the built-in heat conduction, however it came here (`dyne verify` comes with its graph and its template's hash)
+    let mut options = options.clone();
+    options.values_in_realtime |= provenance.template_sha256.as_ref().is_some_and(|t| *t == crate::template::equations::heat().sha256_hex());
+    if options.values_in_realtime && settings.mode == crate::matching::Mode::Realtime {
         exchange_values(&mut demand);
     }
     // a device that no build of the module fits, or a problem too large for the modules: say so
@@ -2466,21 +2469,7 @@ fn partition_or_describe(
     } else {
         (matched(&demand), String::new())
     };
-    let (mut matching, mut supply_used) = found.map_err(explained)?;
-    let computes_in_fixed = |m: &Matching| m.parts.iter().any(|p| in_fixed_point(&supply, p.device, options));
-    if options.values_in_fixed_point && computes_in_fixed(&matching) && demand.fields.iter().any(|f| f.flux_form) {
-        // with a part in fixed point the run exchanges values, not fluxes: matched again as what it is
-        exchange_values(&mut demand);
-        match matched(&demand) {
-            Ok((again, over)) if computes_in_fixed(&again) => (matching, supply_used) = (again, over),
-            // only a split without such a part is better now, and that one would exchange fluxes (or none is found):
-            // keep the first, with what was recorded about it
-            _ => {
-                let counted = crate::matching::describe_assignment(&demand, &supply_used, settings, &matching.device)?;
-                matching = Matching { label: matching.label, unreachable_devices: matching.unreachable_devices, ruled_out_devices: matching.ruled_out_devices, other_format_devices: matching.other_format_devices, refused: matching.refused, ..counted };
-            }
-        }
-    }
+    let (matching, supply_used) = found.map_err(explained)?;
     let supply = supply_used;
     let mut options = options.clone();
     options.input = PlanInput {
@@ -2788,11 +2777,11 @@ pub(crate) fn in_fixed_point(supply: &Supply, d: usize, options: &PlanOptions) -
     matches!(crate::device_graph::target_numeric(supply.devices[d].numeric, options.model_dtype), crate::device_map::Numeric::Fixed { .. })
 }
 
-/// The demand of a problem in realtime mode with a part in fixed point. Its run
-/// ([`crate::realtime_run::run_heat_realtime_fixed`]) sends values both ways, and each side works out the flux of a
-/// cut face from the newest value it has: a new value is then a weighted mean of values that were there, however
-/// late the messages are, which bounds the error of the conversion. The two sides can use values of different ages,
-/// so nothing is claimed to be conserved. (In exact mode the owner computes one flux per face, REQ-SP-3.)
+/// The demand of heat conduction in realtime mode. Its run ([`crate::realtime_run`]) sends values both ways, and each
+/// side works out the flux of a cut face from the newest value it has: for a stable step a new value is then a weighted
+/// mean of values that were there, however late the messages are. With one flux per face from its owner, late
+/// messages can make the values grow without bound. The two sides can use values of different ages, so nothing is
+/// claimed to be conserved. (In exact mode the owner computes one flux per face, REQ-SP-3.)
 pub(crate) fn exchange_values(demand: &mut Demand) {
     for f in demand.fields.iter_mut().filter(|f| f.flux_form) {
         f.flux_form = false;
