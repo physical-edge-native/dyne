@@ -442,7 +442,7 @@ pub fn replace(dir: &Path, part: usize, solver: &Path, allow_unverified: bool) -
     let plan_path = dir.join("plan.json");
     let mut plan = PartitionPlan::from_json(&read_text(&plan_path)?)?;
     if plan.mode != "exact" {
-        return Err(SplitError::mode_unsupported("replace", "the run with a network in one part is an exact one; this plan is for the realtime mode"));
+        return Err(SplitError::mode_unsupported("replace", "the run with a network in one part is made in the synchronous mode (`exact`); this plan is for the realtime mode"));
     }
     if part >= plan.parts.len() {
         return Err(SplitError::bad_input("--part", format!("the plan has {} parts", plan.parts.len())));

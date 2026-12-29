@@ -112,7 +112,7 @@ class DyneFromPython(unittest.TestCase):
             dyne.partition(self.heat, None, missing)
         self.assertEqual((e.exception.code, e.exception.details), ("E_NO_DEVICE_MAP", {}))
         with self.assertRaises(dyne.DyneError) as e:
-            # a conversion is made in the exact mode only
+            # a conversion is made in the synchronous mode only
             dyne.partition(self.heat, self.map, missing, mode="realtime", ai_mode="structure-native")
         self.assertEqual((e.exception.code, e.exception.details["mode"]), ("E_MODE_UNSUPPORTED", "structure-native"))
         with self.assertRaises(dyne.DyneError) as e:

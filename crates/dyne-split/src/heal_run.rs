@@ -13,14 +13,14 @@
 //! change of `resource.yaml`, and then computes one step if it can (a round in which the plan was replaced
 //! computes nothing: [`Progress::Switched`]).
 //!
-//! **A device of the running plan is lost.** In the exact mode the others cannot finish the step that needs its
+//! **A device of the running plan is lost.** In the synchronous mode (`exact`) the others cannot finish the step that needs its
 //! values: `step` returns [`Progress::Waiting`] until the silence is noticed. Then, by the way of restoring state
 //! ([`Recovery`]):
 //!
 //! - `rollback`: every device goes back to the last step `c` for which all states were saved (every
 //!   `checkpoint_interval` steps; a save counts when the devices that keep it have confirmed it), switches to
 //!   the fallback plan at step `c`, and runs again from there. External inputs of the steps run again come from
-//!   the record, not from the source. In the exact mode the result equals the run without the loss bit for bit.
+//!   the record, not from the source. In the synchronous mode the result equals the run without the loss bit for bit.
 //! - `reconstruct`: nothing goes back. At the switch step the lost part's values are made up: the values its
 //!   neighbours last received from it are kept, the others are the solution of Laplace's equation between them
 //!   (on a chain: the straight line; towards an insulated end: the nearest known value; next to a fixed boundary
@@ -29,7 +29,7 @@
 //! - `none`: the run starts again from the initial state under the fallback plan.
 //!
 //! The switch step is one number for all devices: the saved step (`rollback`), the step nobody has finished yet
-//! (`reconstruct`, exact mode), or, in the realtime mode, the step at which the loss was noticed plus the margin
+//! (`reconstruct`, synchronous mode), or, in the realtime mode, the step at which the loss was noticed plus the margin
 //! (3 by default); until then the others go on with the last values they received from the lost part.
 //!
 //! **Messages in the realtime mode** (built-in solvers): a message arrives after the latency of its way, as in the
@@ -84,7 +84,7 @@ pub trait Stepper {
         Ok(())
     }
     /// The state after step `step` (from 0) from the state before it, computed split as `table` says. In the
-    /// exact mode the result must not depend on the table.
+    /// synchronous mode the result must not depend on the table.
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError>;
     /// `value` in the format the devices compute in. Everything that enters the state from outside a step goes
     /// through it: external inputs, values made up after a loss, injected faults.
@@ -114,7 +114,7 @@ pub trait Stepper {
     fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, _plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
         Ok((self.step(step, state, table)?, false))
     }
-    /// Whether the computation goes on while a device is missing, in the exact mode too: an iteration, which
+    /// Whether the computation goes on while a device is missing, in the synchronous mode too: an iteration, which
     /// reaches the same solution from any values. The missing units keep their last values, and the plan given to
     /// [`Stepper::step_plan`] then has no global component (a sum of all parts cannot be formed). `false`: the
     /// run waits until every device is there or the plan was switched.
@@ -539,7 +539,7 @@ pub enum Fault {
 }
 
 /// Interface messages that do not arrive, for trying out a run (the exchange itself is not disturbed in the
-/// exact mode: a message is sent again until it arrives, and only the counts change).
+/// synchronous mode: a message is sent again until it arrives, and only the counts change).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Drops {
     /// Each message is lost with this probability (0 to 1), decided by a generator started from `seed`.
@@ -1279,7 +1279,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// a caller that decides the interfaces itself (the neighbours of small models, decided again when the
     /// resource changes). The plan must be for the same graph. If its parts and interfaces equal the running
     /// plan's, nothing is switched, a [`Switch`] with `changed: false` is recorded and `false` is returned.
-    /// Otherwise every device switches at one step (the next step in the exact mode, the next step plus the
+    /// Otherwise every device switches at one step (the next step in the synchronous mode, the next step plus the
     /// margin in the realtime mode) and `true` is returned. The fallback plans of the plan that ran are dropped;
     /// they are made again at the next change of `resource.yaml`.
     pub fn install_plan(&mut self, plan: PartitionPlan, cause: Cause) -> Result<bool, SplitError> {
@@ -1359,7 +1359,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         if self.stats.switches.iter().filter(|s| s.changed).count() > switched_before {
             return Ok(Progress::Switched(self.step));
         }
-        // the exact mode waits for every device of the plan; the realtime mode goes on with the last values
+        // the synchronous mode waits for every device of the plan; the realtime mode goes on with the last values
         // (a suspended unit has no device to wait for)
         let missing = self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty());
         let goes_on = self.stepper.goes_on_without_all();
@@ -1515,7 +1515,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     }
 
     /// Counts the step's interface messages that did not arrive at the first try ([`Drops`]): sent again in the
-    /// exact mode, missed in the realtime mode; either way the keeper hears of it. Returns the table's flows
+    /// synchronous mode, missed in the realtime mode; either way the keeper hears of it. Returns the table's flows
     /// whose message of this step did not arrive at the first try.
     fn count_messages(&mut self, s: u64) -> Result<Vec<usize>, SplitError> {
         let mut missed = Vec::new();
@@ -1562,7 +1562,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                         self.queued.push(r);
                     }
                 }
-                // in the exact mode the message sent again arrives
+                // in the synchronous mode the message sent again arrives
                 if !lost || self.mode != "realtime" {
                     self.keeper.delivery(n, true)?;
                 }

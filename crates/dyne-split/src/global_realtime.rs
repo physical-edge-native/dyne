@@ -24,7 +24,7 @@
 //! reaches some parts and not others can disturb the field, so without this condition disturbance and correction could
 //! follow each other for ever. With it, only finitely many corrections are possible while the residual is above the
 //! tolerance, and after the last of them the sweeps alone converge. A solve that converges well never meets it: with
-//! every message in time the run is then the exact mode's, bit for bit.
+//! every message in time the run is then the synchronous mode's (`exact`), bit for bit.
 //!
 //! The result is compared with [`crate::global::solve_single_in`], the solve on one device, by the relative L2 difference.
 //! Both end at a residual, so on a large grid the difference can be larger than the tolerance of the residual: a smaller
@@ -209,7 +209,7 @@ pub fn solve_plan_realtime(
             step += 1;
             break;
         }
-        // (as in the exact mode there is none before the first sweep)
+        // (as in the synchronous mode there is none before the first sweep)
         if let Some((_, _, sums, _)) = now.into_iter().find(|k| k.1 == step && step > 0 && k.3 <= *limit.get_or_insert(100.0 * k.3)) {
             if plan.global.is_some() {
                 let e = solve_dense(ar, &coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?;

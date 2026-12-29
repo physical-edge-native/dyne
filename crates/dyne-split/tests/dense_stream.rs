@@ -367,7 +367,7 @@ fn the_command_handles_a_model_above_the_edge_limit() {
     assert!(text.contains("equal to one device bit for bit: yes"), "{text}");
     let verified = main(&args(&["verify", o]));
     assert!(verified.is_ok(), "{:?}", verified.map_err(|e| e.to_json()));
-    // a realtime split of such a model is refused, not made as an exact one
+    // a realtime split of such a model is refused, not made as one for the synchronous mode
     let e = main(&args(&["partition", model.to_str().unwrap(), "--devices", yaml.to_str().unwrap(), "--mode", "realtime", "-o", dir.join("out-rt").to_str().unwrap()])).unwrap_err();
     assert_eq!(e.code, ErrorCode::ModeUnsupported, "{}", e.to_json());
 }

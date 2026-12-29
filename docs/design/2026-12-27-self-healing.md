@@ -34,7 +34,7 @@ Choices marked *provisional* wait for the maintainer.
    holds for others are counted against its share of memory. *Provisional:* this is checked after the matcher
    has chosen; the matcher does not weigh it.
 5. **One switch step for all devices.** `rollback`: the last step for which every state was saved. `reconstruct`
-   in the exact mode: the step nobody has finished. Realtime mode: the step of the notice plus a margin. `none`:
+   in the synchronous mode (`exact`): the step nobody has finished. Realtime mode: the step of the notice plus a margin. `none`:
    step 0.
 6. **Made-up state** is Laplace's equation between the values the neighbours hold, solved by Gauss-Seidel sweeps
    in the order of the units, then shifted to the last sum the part reported. On a chain this is the straight

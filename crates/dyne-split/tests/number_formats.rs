@@ -63,7 +63,7 @@ fn split(dir: &Path, kind: &str, devices: &str, more: &[&str]) -> PathBuf {
     out
 }
 
-/// The output directory of an exact plan over devices of two formats, which `dyne partition` does not make: made for
+/// The output directory of a synchronous plan over devices of two formats, which `dyne partition` does not make: made for
 /// two devices of the format `first`, and the plan then names `second` for the device `right`.
 fn split_mixed(dir: &Path, kind: &str, first: Option<&str>, second: &str) -> PathBuf {
     let out = split(dir, kind, &devices("cpu", [first, first]), &[]);
@@ -391,7 +391,7 @@ fn an_exact_split_takes_devices_of_one_format() {
 }
 
 /// The realtime run of heat sends values both ways, with a part in fixed point or without: the plan counts those, claims
-/// no shared flux, and the run and `dyne verify` agree with it. The exact run has one flux per face.
+/// no shared flux, and the run and `dyne verify` agree with it. The synchronous run has one flux per face.
 #[test]
 fn a_plan_with_a_fixed_point_part_counts_the_values_it_sends() {
     for mode in ["exact", "realtime"] {
@@ -428,7 +428,7 @@ fn the_split_says_when_its_plan_has_no_run() {
     let half = devices("cpu", [Some("f16"), None]);
     let both_half = devices("cpu", [Some("f16"), Some("f16")]);
     let cases = [
-        // (in exact mode the device that computes in 64 bits is taken alone where there is one)
+        // (in synchronous mode the device that computes in 64 bits is taken alone where there is one)
         ("heat", both_half.as_str(), &[][..], false),
         ("heat", half.as_str(), &[], true),
         ("heat", half.as_str(), &["--mode", "realtime"][..], false),
@@ -467,7 +467,7 @@ fn the_conversions_bound_holds_with_late_and_lost_messages() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// In exact mode the owner of a cut face computes its flux and both sides apply it, in fixed point too. In realtime
+/// In synchronous mode the owner of a cut face computes its flux and both sides apply it, in fixed point too. In realtime
 /// mode a plan exchanges values and says so, and claims no conservation. The cut has
 /// corners, where values and fluxes are different numbers of bytes.
 #[test]

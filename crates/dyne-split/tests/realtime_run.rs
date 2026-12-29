@@ -1,5 +1,5 @@
 //! The built-in solvers with late and lost messages: the real-time mode goes on with the latest value that has
-//! arrived and stays within a tolerance of the single-device run; the exact mode sends again and keeps the bits
+//! arrived and stays within a tolerance of the single-device run; the synchronous mode sends again and keeps the bits
 //! (issue #561).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
@@ -69,7 +69,7 @@ fn late_and_lost_messages_stay_within_a_tolerance_and_are_counted() {
         // every third message of every exchange is one step late, every seventh is lost
         let arrival = |_: usize, s: u64| if s % 7 == 6 { None } else if s % 3 == 2 { Some(s + 1) } else { Some(s) };
         let run = run_builtin_realtime(kind, &inst, &initial, &t, 40, &RealtimeOptions { tolerance: TOLERANCE_FIXED_POINT, arrival: &arrival }).unwrap();
-        // no part waited: every step has a state; it is not the exact one, and it is close
+        // no part waited: every step has a state; it is not the synchronous one, and it is close
         assert_eq!(run.states.len(), 40);
         assert!(run.worst_error > 0.0, "{kind}: a late value changes the result");
         assert!(run.within, "{kind}: worst error {} against {}", run.worst_error, run.tolerance);
@@ -114,7 +114,7 @@ fn the_exact_mode_sends_again_and_keeps_the_bits() {
                 assert_eq!((s.delivered, s.resent, s.longest_miss_run), (20, 5 + 3, 3), "{kind}");
             }
         }
-        // a message that never arrives stops the exact mode
+        // a message that never arrives stops the synchronous mode
         let dead = |_: usize, step: u64, _: u64| step == 5;
         assert_eq!(run_builtin_resending(kind, &inst, &initial, &t, 20, &dead, 10).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED");
     }
@@ -179,7 +179,7 @@ fn drops_by_rate_and_seed_and_the_observed_strength() {
 }
 
 /// From a plan, the run reports against the tolerance the plan states; an option overrides it; a plan made for
-/// the exact mode states none and is refused.
+/// the synchronous mode states none and is refused.
 #[test]
 fn the_tolerance_is_the_plans() {
     use dyne_split::matching::Mode;
@@ -208,13 +208,13 @@ fn the_tolerance_is_the_plans() {
     // an override
     let strict = run_builtin_realtime_plan(kind, &inst, &initial, &loose.plan, &loose.demand, 40, &late, Some(1e-15)).unwrap();
     assert!(strict.tolerance == 1e-15 && !strict.within);
-    // a plan of the exact mode states no tolerance against one device
+    // a plan of the synchronous mode states no tolerance against one device
     let exact = split(&Settings::default(), &PlanOptions::default());
     let e = run_builtin_realtime_plan(kind, &inst, &initial, &exact.plan, &exact.demand, 40, &late, None).unwrap_err();
     assert_eq!(e.code, dyne_split::error::ErrorCode::PlanInvalid);
 }
 
-/// Heat with a coefficient per place in the real-time mode: in time it is the exact run, late it stays close.
+/// Heat with a coefficient per place in the real-time mode: in time it is the synchronous run, late it stays close.
 #[test]
 fn heat_with_a_coefficient_per_place_runs_in_real_time() {
     use dyne_split::template::Coefficient;
@@ -232,7 +232,7 @@ fn heat_with_a_coefficient_per_place_runs_in_real_time() {
     assert!(run.final_error > 0.0 && run.within, "error {}", run.final_error);
 }
 
-/// A real-time run continued from a saved state: with messages in time it is the exact run continued, and the
+/// A real-time run continued from a saved state: with messages in time it is the synchronous run continued, and the
 /// state it returns continues again.
 #[test]
 fn a_real_time_run_goes_on_from_a_saved_state() {
@@ -295,7 +295,7 @@ fn one_step_at_a_time_keeps_the_messages_in_flight() {
         assert_eq!(state.state.step, 25);
         assert!(flying > 0 && lost > 0);
         assert_eq!((lost, sent), (whole.deliveries.iter().map(|d| d.lost).sum(), whole.deliveries.iter().map(|d| d.sent).sum()));
-        // the late messages matter: the run is not the exact one
+        // the late messages matter: the run is not the synchronous one
         let exact = run_builtin(kind, &inst, &initial, Some(&t), 25).unwrap();
         assert_ne!(whole.states[24], exact.states[24], "{kind}");
         // in pieces of several steps too
@@ -316,7 +316,7 @@ fn one_step_at_a_time_keeps_the_messages_in_flight() {
     }
 }
 
-/// With messages in time the real-time run is the exact run whatever the problem sets: every boundary, solid cells,
+/// With messages in time the real-time run is the synchronous run whatever the problem sets: every boundary, solid cells,
 /// a coefficient per place. (So none of these is accepted and left unused.)
 #[test]
 fn in_time_it_is_the_exact_run_for_every_setting() {
@@ -362,7 +362,7 @@ fn in_time_it_is_the_exact_run_for_every_setting() {
     }
 }
 
-/// A solver given unit by unit in the realtime mode: a message in time gives the exact run's bits at every length, a
+/// A solver given unit by unit in the realtime mode: a message in time gives the synchronous run's bits at every length, a
 /// lost one leaves the receiver on the value before it, and a table that leaves out a value that is read is refused.
 #[test]
 fn a_model_given_unit_by_unit_runs_in_real_time() {

@@ -1,5 +1,5 @@
 //! The built-in solvers when messages are late or lost (issue #561): the real-time mode, where no part waits, and
-//! the exact mode, where a lost message is sent again.
+//! the synchronous mode (`exact`), where a lost message is sent again.
 //!
 //! # Real-time mode ([`run_builtin_realtime`])
 //!
@@ -13,7 +13,7 @@
 //!   current value and the latest it has of the other side (the initial ones before anything has arrived). For a stable
 //!   step a new value is then a weighted mean of values that were there, whatever is late or lost, so the values stay
 //!   within the initial ones (and 0 at a fixed edge). The two sides of a face can use values of different ages: what
-//!   is conserved in the exact mode is not here.
+//!   is conserved in the synchronous mode is not here.
 //! - `wave`, `vibration` (flux form): the higher-numbered part sends its border values; the owner computes
 //!   each cut face's flux from its own current value and the latest value it has of the other side, applies it,
 //!   and sends the fluxes; the other part applies the latest fluxes it has. Before anything has arrived the owner
@@ -25,7 +25,7 @@
 //!   ([`run_heat_realtime_fixed`]): as heat, in the parts' formats.
 //! - `poisson` is solved by iteration, one round per step: [`crate::global_realtime`].
 //!
-//! When every message arrives in time this is the exact run, bit for bit. Otherwise the result differs from the
+//! When every message arrives in time this is the synchronous run, bit for bit. Otherwise the result differs from the
 //! single-device run; [`RealtimeRun::error`] gives the relative L2 difference after every step
 //! (`|x - reference| / |reference|` over all values), and [`RealtimeRun::within`] whether the final state is within
 //! the tolerance, which is the criterion the run is judged by, not something the plan guarantees (1e-5 by default;
@@ -33,9 +33,9 @@
 //! [`RealtimeOptions`]). Per exchange the run counts the messages that were late and lost and the steps at which
 //! the receiver went on with an older value.
 //!
-//! # Exact mode with lost messages ([`run_builtin_resending`])
+//! # Synchronous mode with lost messages ([`run_builtin_resending`])
 //!
-//! A message that does not arrive is sent again until it does; nobody goes on without it. The result is the exact
+//! A message that does not arrive is sent again until it does; nobody goes on without it. The result is the synchronous
 //! run's, bit for bit; only the number of sends grows. The resends are counted per exchange, with the longest run
 //! of misses in a row (a network whose misses go on is one whose strength has dropped; acting on that is the
 //! running system's part).
@@ -207,7 +207,7 @@ pub fn run_builtin_realtime_in(
     let one = reference_format(arithmetic, table)?;
     // the reference, and all the checks of the problem (kind, stability, sizes)
     let reference = run_builtin_single_in(one, kind, instance, initial, steps)?;
-    // the checks of the table against the problem: one exact step
+    // the checks of the table against the problem: one synchronous step
     run_builtin(kind, instance, initial, Some(table), steps.min(1))?;
     // every part rounds the initial values to its own format when it starts
     let state = BuiltinState::initial_in(one, kind, initial);
@@ -218,7 +218,7 @@ pub fn run_builtin_realtime_in(
 /// state of an exact or a real-time run), under `table`, and returns the run and the state after it. Nothing is
 /// in flight at the start: until a message of this run arrives, a part goes on with the other parts' values of
 /// `state` (the saved state is what all parts have in common), and for a wave with a flux of zero where it does not own the
-/// face. The steps' numbers given to `arrival` go on from `state.step`. The error is measured against the exact
+/// face. The steps' numbers given to `arrival` go on from `state.step`. The error is measured against the synchronous
 /// single-device run continued from the same state.
 pub fn run_builtin_realtime_from(
     kind: &str,
@@ -228,7 +228,7 @@ pub fn run_builtin_realtime_from(
     steps: u64,
     options: &RealtimeOptions<'_>,
 ) -> Result<(RealtimeRun, BuiltinState), SplitError> {
-    // the reference and the checks, through the exact run continued from the state
+    // the reference and the checks, through the synchronous run continued from the state
     let f64s = vec![Arithmetic::F64; table.parts];
     let reference = run_builtin_from(kind, instance, state, None, steps)?.0.states;
     run_builtin_from(kind, instance, state, Some(table), steps.min(1))?;
@@ -285,7 +285,7 @@ impl RealtimeState {
 /// one step give the states of one call of `steps` steps. The table must be the one of the earlier pieces
 /// (`E_PLAN_INVALID` otherwise; after a change of plan start from [`RealtimeState::new`]). The counts in
 /// [`RealtimeRun::deliveries`] are those of this call; the longest run of stale steps does not continue across
-/// calls. The error of a call is measured against the exact run continued from the state the call started
+/// calls. The error of a call is measured against the synchronous run continued from the state the call started
 /// from, so for the error against one uninterrupted single-device run compare the states yourself.
 pub fn run_builtin_realtime_step(
     kind: &str,
@@ -363,7 +363,7 @@ pub fn run_transport_realtime(arithmetic: &[Arithmetic], file: &crate::problem_f
     let of_part: Vec<crate::solvers::GridSolver> = arithmetic.iter().map(|&a| solver.clone().in_arithmetic(a)).collect();
     let initial = file.initial_state()?;
     let reference = crate::flow_run::run_advection_single_in(one, &file.instance, &file.velocity_schedule, &initial, steps)?;
-    // the checks of the table against the problem: one exact step
+    // the checks of the table against the problem: one synchronous step
     crate::flow_run::run_advection(&file.instance, &file.velocity_schedule, &initial, table, steps.min(1))?;
     run_values_realtime(&|p| &of_part[p], &|p, x| arithmetic[p].round(x), initial.len(), reference, table, steps, options)
 }
@@ -619,8 +619,8 @@ fn realtime_started(
                     if part[lo] != part[hi] && !k.closed(lo, a) {
                         let (owner, other) = (part[lo].min(part[hi]), part[lo].max(part[hi]));
                         // run_builtin's one step above has checked that both flows exist
-                        let value_flow = flow_of(other, owner).expect("checked by the exact step");
-                        let flux_flow = flow_of(owner, other).expect("checked by the exact step");
+                        let value_flow = flow_of(other, owner).expect("checked by the synchronous step");
+                        let flux_flow = flow_of(owner, other).expect("checked by the synchronous step");
                         cuts.push((lo, hi, owner, value_flow, flux_flow, a));
                     }
                 }
@@ -649,7 +649,7 @@ fn realtime_started(
                     mark(value_flow, channels[value_flow].latest.as_ref().is_some_and(|(s, _)| *s == step), &mut deliveries);
                 }
                 let theirs = if part[lo] == owner { hi } else { lo };
-                let at = table.flows[value_flow].units.binary_search(&theirs).expect("checked by the exact step");
+                let at = table.flows[value_flow].units.binary_search(&theirs).expect("checked by the synchronous step");
                 let other_value = match &channels[value_flow].latest {
                     Some((_, payload)) => payload[at],
                     None => base[theirs],
@@ -679,7 +679,7 @@ fn realtime_started(
                 position[flux_flow] += 1;
                 other_flux.insert((lo, hi), channels[flux_flow].latest.as_ref().map_or(0.0, |(_, payload)| payload[at]));
             }
-            // 4. the update, as in the exact run
+            // 4. the update, as in the synchronous run
             let face = |lo: usize, hi: usize, a: usize, me: usize| -> f64 {
                 let r = arithmetic[part[me]];
                 if k.closed(lo, a) {
@@ -732,7 +732,7 @@ fn realtime_started(
 /// device's computation time for a step divided by the period), and they travel for the path's delay
 /// (`delay_steps`, the delay divided by the period). A message is used from the first step that starts after it
 /// has arrived. So while computation time plus delay is below one period the message is in time (the step
-/// itself, as in the exact mode); it is one step late from one period on, two from two.
+/// itself, as in the synchronous mode); it is one step late from one period on, two from two.
 pub fn arrival_time(delay_steps: crate::rational::Rational, compute_steps: crate::rational::Rational, s: u64) -> u64 {
     match compute_steps.checked_add(delay_steps) {
         Some(x) => s.saturating_add((x.num() / x.den()).min(u64::MAX as u128) as u64),
@@ -823,7 +823,7 @@ impl StrengthObserver {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterfaceStats {
     pub interface: usize,
-    /// Sends repeated in exact mode.
+    /// Sends repeated in synchronous mode.
     pub resent: u64,
     /// Messages that did not arrive in real-time mode.
     pub missed: u64,
@@ -838,7 +838,7 @@ pub fn missed_by_interface(deliveries: &[Delivery]) -> Vec<InterfaceStats> {
     out.into_values().collect()
 }
 
-/// `resent` per interface from an exact run's resends.
+/// `resent` per interface from a synchronous run's resends.
 pub fn resent_by_interface(resends: &[Resends]) -> Vec<InterfaceStats> {
     let mut out: BTreeMap<usize, InterfaceStats> = BTreeMap::new();
     for r in resends {
@@ -861,10 +861,10 @@ pub struct Resends {
     pub longest_miss_run: u64,
 }
 
-/// Runs the built-in solver `kind` in exact mode over exchanges that lose messages: `lost(exchange, step,
+/// Runs the built-in solver `kind` in synchronous mode over exchanges that lose messages: `lost(exchange, step,
 /// attempt)` says whether the `attempt`-th send (from 0) of the message of `step` over the flow `exchange` of the
 /// table is lost. A lost message is sent again until it arrives; the result is [`run_builtin`]'s, bit for bit.
-/// `max_attempts` bounds the sends of one message: when none of them arrives the run cannot go on in exact mode and
+/// `max_attempts` bounds the sends of one message: when none of them arrives the run cannot go on in synchronous mode and
 /// stops with `E_MODE_UNSUPPORTED`.
 pub fn run_builtin_resending(
     kind: &str,
@@ -890,7 +890,7 @@ pub fn run_builtin_resending(
                 r.longest_miss_run = r.longest_miss_run.max(miss_run);
                 if attempt >= max_attempts {
                     return Err(unsupported(&format!(
-                        "the message of step {step} from part {} to part {} did not arrive in {max_attempts} sends; the exact mode cannot go on without it",
+                        "the message of step {step} from part {} to part {} did not arrive in {max_attempts} sends; the synchronous mode (`exact`) cannot go on without it",
                         f.from, f.to
                     )));
                 }

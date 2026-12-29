@@ -1,4 +1,4 @@
-//! Transport by a flow in realtime mode (issue #561, REQ-EX-2): the exact run when every message is in time, values
+//! Transport by a flow in realtime mode (issue #561, REQ-EX-2): the synchronous run when every message is in time, values
 //! that stay within the first ones when they are not, and the command from the problem file to the report.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.

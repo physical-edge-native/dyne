@@ -224,7 +224,7 @@ fn failures_are_structured_and_leave_nothing() {
     fails(&["partition", s(&heat), "-o", s(&out)], "E_NO_DEVICE_MAP");
     fails(&["resource", "-o", s(&out)], "E_NO_DEVICE_MAP");
     // modes that are not implemented
-    // the conversion is made for the exact mode only
+    // the conversion is made for the synchronous mode only
     assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
     // a record that is not there
     fails(&["replay", "record.bin"], "E_BAD_INPUT");
@@ -691,14 +691,14 @@ fn the_realtime_mode_goes_to_the_matcher() {
     assert!(plan.contains("\"mode\":\"realtime\""), "{plan}");
     assert!(!plan.contains("\"mode\":\"exact\""));
     ok(&["verify", s(&out)]);
-    // the option and the setting are the same thing, and the exact plan of the same input is another plan
+    // the option and the setting are the same thing, and the synchronous plan of the same input is another plan
     let by_setting = dir.join("by-setting");
     ok(&["partition", s(&slow), "--devices", "3", "--set", "mode=realtime", "-o", s(&by_setting)]);
     assert_eq!(read(&by_setting.join("plan.json")), plan);
     let exact = dir.join("exact");
     ok(&["partition", s(&slow), "--devices", "3", "-o", s(&exact)]);
     assert!(read(&exact.join("plan.json")).contains("\"mode\":\"exact\""));
-    // a deadline is the realtime mode's setting: it changes the configuration there, and is refused in exact mode
+    // a deadline is the realtime mode's setting: it changes the configuration there, and is refused in synchronous mode
     let config = |plan: &str| plan.split("\"config_sha256\":\"").nth(1).unwrap()[..64].to_string();
     let with_deadline = dir.join("deadline");
     ok(&["partition", s(&slow), "--devices", "3", "--mode", "realtime", "--set", "deadline_s=0.5", "-o", s(&with_deadline)]);
@@ -729,7 +729,7 @@ fn the_realtime_mode_goes_to_the_matcher() {
     assert!(report.trim_end().ends_with(": yes"), "{report}");
     let difference: f64 = report.split("from one device: ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     assert!(difference > 0.0 && difference <= 1e-5, "{report}");
-    // late values make it another result than the exact plan's run, and the same one every time
+    // late values make it another result than the synchronous plan's run, and the same one every time
     let sha = |text: &str| text.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
     let exact_slower = dir.join("exact-slower");
     ok(&["partition", s(&slower), "--devices", "3", "-o", s(&exact_slower)]);
@@ -928,7 +928,7 @@ fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
         std::fs::remove_file(two.join(solver_path(1))).unwrap();
         ok(&["partition", s(&heat), "--devices", "4", "-o", s(&dir.join("whole"))]);
         assert_eq!(claims_from_files(&dir.join("whole"), &first).unwrap(), first);
-        // the run with a network is an exact one
+        // the run with a network is a synchronous one
         let late = dir.join("late");
         let slow = dir.join("slow.toml");
         std::fs::write(&slow, read(&heat).replace("spacing = 0.05", "spacing = 1.0").replace("alpha = 0.5", "alpha = 0.001")).unwrap();
@@ -1129,7 +1129,7 @@ fn an_iterative_solve_ends_at_the_tolerance_that_was_set_and_states_its_iteratio
     std::fs::write(&usual, read(&usual).replace(stated, &stated.replace("10000}", "9000}"))).unwrap();
     let e = fails(&["verify", s(&dir.join("usual"))], "E_PLAN_INVALID");
     assert!(e.contains("per_step") || e.contains("solver"), "{e}");
-    // a heat run in the exact mode sends what its plan states, class by class
+    // a heat run in the synchronous mode sends what its plan states, class by class
     let out = dir.join("heat");
     ok(&["partition", s(&heat), "--devices", "3", "-o", s(&out)]);
     assert!(!read(&out.join("plan.json")).contains("\"solver\":{"));
@@ -1301,7 +1301,7 @@ fn the_realtime_tolerance_is_a_setting_that_the_plan_records() {
     let outside = ok(&["run", s(&narrow)]);
     assert!(outside.trim_end().ends_with("within the tolerance 1e-12: NO"), "{outside}");
     fails(&["run", s(&narrow), "--verify-single"], "E_MODE_UNSUPPORTED");
-    // not a number between 0 and 1, and the exact mode has no such criterion
+    // not a number between 0 and 1, and the synchronous mode has no such criterion
     let none = dir.join("none");
     for value in ["tolerance=0", "tolerance=1", "tolerance=small"] {
         fails(&["partition", s(&heat), "--devices", s(&map), "--mode", "realtime", "--set", value, "-o", s(&none)], "E_BAD_INPUT");
@@ -1493,7 +1493,7 @@ fn a_network_runs_in_real_time() {
         out
     };
     let sha = |text: &str| text.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
-    // in time: the values of the exact run, after one step per layer
+    // in time: the values of the synchronous run, after one step per layer
     let exact = dir.join("exact");
     ok(&["partition", MODEL, "--devices", "3", "-o", s(&exact)]);
     let fast = ok(&["run", s(&split("fast", "0.001")), "--verify-single"]);

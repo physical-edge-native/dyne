@@ -17,7 +17,7 @@
 //! device and neighbours). It also prints whether its output equals mlp-core's unsplit inference bit for bit. The
 //! exit status is 1 if any split is not bit-exact.
 //!
-//! **`--mode exact`** (the default) is the only mode: all devices advance in step. `--mode realtime` stops with the
+//! **`--mode exact`** (the default), the synchronous mode, is the only mode: all devices advance in step. `--mode realtime` stops with the
 //! structured error `E_MODE_UNSUPPORTED`. Every failure of this tool, a wrong command line included, is one line of
 //! JSON `{"code":…,"message":…,"details":{…}}` on the standard error output with exit status 1, and leaves no
 //! output directory.
@@ -31,7 +31,7 @@
 //! `memory_bytes` in its device map.
 //!
 //! **`--split match`** lets the matcher of `dyne_split::matching` place the network's units on the devices of the
-//! map (exact mode; the network's graph is `dyne_split::entries::mlp`, an edge's strength the absolute value of its
+//! map (synchronous mode; the network's graph is `dyne_split::entries::mlp`, an edge's strength the absolute value of its
 //! weight), runs that split like the others and checks it bit for bit. It is the default. The other names are the
 //! fixed forms and general partitioners, kept as baselines to compare with; `all` runs those four.
 //!
@@ -178,11 +178,11 @@ fn main() {
     if [dynm.is_some(), from_graph.is_some(), problem.is_some()].iter().filter(|x| **x).count() > 1 {
         die("--dynm, --problem and --from-graph: give one of the three");
     }
-    // The mode (issue #561): `exact`, in which all devices advance in step and the result equals one device bit for
+    // The mode (issue #561): `exact`, the synchronous mode, in which all devices advance in step and the result equals one device bit for
     // bit, is what this tool does. `realtime` is not implemented and stops, as any other word does.
     match mode.as_str() {
         "exact" => {}
-        "realtime" => SplitError::mode_unsupported("realtime", "only the exact mode is implemented: every device advances in step, and the result equals one device bit for bit").exit(),
+        "realtime" => SplitError::mode_unsupported("realtime", "only the synchronous mode (`exact`) is implemented: every device advances in step, and the result equals one device bit for bit").exit(),
         other => die(&format!("--mode: exact or realtime (not {other})")),
     }
     // the device map: a file, or the one a bare number stands for; without either nothing is split

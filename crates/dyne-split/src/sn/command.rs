@@ -680,10 +680,10 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
 
 fn exact_inference(settings: &crate::commands::PartitionSettings) -> SplitResult<()> {
     if settings.mode != "exact" || settings.task != "infer" {
-        return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for --mode exact and --task infer"));
+        return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for the synchronous mode (--mode exact) and --task infer"));
     }
     if settings.matcher.deadline_s.is_some() {
-        return Err(SplitError::mode_unsupported("--set deadline_s", "a deadline is for the realtime mode, and a conversion is made for --mode exact"));
+        return Err(SplitError::mode_unsupported("--set deadline_s", "a deadline is for the realtime mode, and a conversion is made for the synchronous mode (--mode exact)"));
     }
     if settings.prune_zero_weights {
         return Err(SplitError::mode_unsupported("--set prune_zero_weights", "the conversion does not leave out single weights"));

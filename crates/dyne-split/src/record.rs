@@ -59,7 +59,7 @@ pub struct StepRecord {
     /// The largest first value of a unit after the step.
     pub largest: f64,
     /// Realtime mode: per message of [`StepRecord::messages`], the step at which it arrived (`None`: never). Empty
-    /// in the exact mode, where every message arrives in time.
+    /// in the synchronous mode, where every message arrives in time.
     pub arrivals: Vec<Option<u64>>,
 }
 

@@ -430,7 +430,7 @@ fn a_mode_that_is_not_implemented_and_a_wrong_command_line_stop_with_the_structu
     let o = run(&["--problem", heat.to_str().unwrap(), "--devices", "2", "--mode", "realtime", "--out", out.to_str().unwrap()]);
     assert!(json_line(&o, "E_MODE_UNSUPPORTED").contains("\"mode\":\"realtime\""));
     assert!(!out.exists());
-    // the exact mode is the default and can be named
+    // the synchronous mode is the default and can be named
     let o = run(&["--problem", heat.to_str().unwrap(), "--devices", "2", "--mode", "exact"]);
     assert!(o.status.success(), "{}", text(&o.stderr));
     // wrong command lines

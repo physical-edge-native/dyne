@@ -236,7 +236,7 @@ fn split_is_allowed(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, S
     }
     let unknown = if known.is_some() { "" } else { " (the settings of the split are not in the directory: the limits that depend on them were not checked)" };
     let Some(graph) = given.graph else {
-        // only a dense network in the exact mode comes here: its guarantees can be stated without the graph
+        // only a dense network in the synchronous mode comes here: its guarantees can be stated without the graph
         let g = &plan.guarantees;
         differs("REQ-PLAN-1", "mode".to_string(), &plan.mode.as_str(), &"exact")?;
         differs("REQ-EX-1", "guarantees.equivalence".to_string(), &(g.equivalence.as_str(), &g.equivalence_reference, &g.equivalence_tolerance), &("bit_exact", &None, &None))?;

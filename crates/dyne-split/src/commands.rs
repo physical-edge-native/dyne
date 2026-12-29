@@ -112,7 +112,7 @@
 //! | `parts` | `all` or `auto` | `all` | every device gets a part, or the objective also decides how many devices are used |
 //! | `balance_tolerance` | a number such as `0.2` or `1/5` | `0.1` | how far a device's compute may be from its share by speed |
 //! | `sharing` | `wired=pair\|shared,wireless=pair\|shared` | `wired=pair,wireless=shared` | whether everything that crosses a network adds up against its bandwidth |
-//! | `mode` | `exact` or `realtime` | `exact` | the same as `--mode` |
+//! | `mode` | `exact` (the synchronous mode) or `realtime` | `exact` | the same as `--mode` |
 //! | `deadline_s` | seconds, or `none` | each device's own (its fastest unit's period) | realtime mode: the time one step may take |
 //! | `latency_factor` | a whole number | `10` | realtime mode: how many times the network's latency a cut edge's timescale must be |
 //! | `power_budget_w` | watts | none | the most power the exchange may take |
@@ -188,7 +188,7 @@
 //! (`guarantees.equivalence.tolerance`); with `--verify-single` a run outside the tolerance fails.
 //!
 //! **Not implemented yet, and stopping with `E_MODE_UNSUPPORTED`** (never silently ignored): `dyne run` on a
-//! realtime plan of another input, `deadline_s` in the exact mode (it is the realtime mode's setting),
+//! realtime plan of another input, `deadline_s` in the synchronous mode (it is the realtime mode's setting),
 //! and `--mode realtime` together with `--ai-mode structure-native`. `--allow-suspended` is
 //! read and checked; a split that would need it stops with the error it stops with without it.
 //!
@@ -276,6 +276,10 @@ Without --ai-mode, or with --ai-mode exact, dyne partition is model parallelism:
 changing its content and run on several devices; Dyne guarantees that the result equals the run on one device.
 Training with --train-guarantee deterministic does not give that guarantee, nor does --mode realtime; operators
 run by ONNX Runtime agree within a tolerance. The plan states what holds.
+
+--mode says how the devices run, and not how the model is split. --mode exact, the default, is the
+synchronous mode: a device waits until its neighbours' values are there. --mode realtime is the realtime mode:
+no device waits, and each goes on with the last values that arrived.
 ";
 
 /// [`USAGE`] for reading: every command on lines of its own, no line wider than 110 characters where the options
@@ -899,9 +903,9 @@ impl PartitionSettings {
             }
             other => return Err(SplitError::bad_input("--task", format!("infer or train, not {other:?}"))),
         }
-        // the deadline is used in realtime mode only; given for an exact split it would be ignored, so it is refused
+        // the deadline is used in realtime mode only; given for the synchronous mode it would be ignored, so it is refused
         if self.matcher.deadline_s.is_some() && !realtime {
-            return Err(SplitError::mode_unsupported("setting deadline_s", "the deadline is the realtime mode's setting (--mode realtime); the exact mode has no use for it"));
+            return Err(SplitError::mode_unsupported("setting deadline_s", "the deadline is the realtime mode's setting (--mode realtime); the synchronous mode (`exact`) has no use for it"));
         }
         Ok(())
     }
@@ -1015,7 +1019,7 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
     let options = |solver: &str| settings.plan_options(solver);
     let with = |solver: &str| options(solver);
     if settings.task == "train" && realtime {
-        return Err(SplitError::mode_unsupported("realtime", "a split for training is made in the exact mode"));
+        return Err(SplitError::mode_unsupported("realtime", "a split for training is made in the synchronous mode (`exact`)"));
     }
     if let Input::Operators { graph, .. } = input {
         // an ONNX model as a graph of operators: its points, or groups of them, are the units; for training the
@@ -1132,7 +1136,7 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         Input::Onnx { net, .. } => {
             let mut notes = vec!["dense network from an ONNX file, its weights read in a stream: an edge's strength is the absolute value of its weight".to_string()];
             if realtime {
-                return Err(SplitError::mode_unsupported("realtime", "a dense network read in a stream is split in the exact mode"));
+                return Err(SplitError::mode_unsupported("realtime", "a dense network read in a stream is split in the synchronous mode (`exact`)"));
             }
             notes.extend(settings.prune_zero_weights.then(|| crate::entries::PRUNED_NOTE.to_string()));
             let net = &crate::dense_stream::DenseStream { prune_zero_weights: settings.prune_zero_weights, ..net.clone() };
@@ -1288,7 +1292,7 @@ fn run_onnx(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream, settin
     // the plan says whether the terms of weight zero are left out
     let net = &crate::dense_stream::DenseStream { prune_zero_weights: is_pruned(plan), ..net.clone() };
     if plan.mode != "exact" {
-        return Err(SplitError::mode_unsupported(plan.mode.clone(), "a dense network read in a stream runs plans of the mode exact"));
+        return Err(SplitError::mode_unsupported(plan.mode.clone(), "a dense network read in a stream runs plans of the synchronous mode (`exact`)"));
     }
     let limits = crate::dense_stream::Limits::default();
     let steps = net.layers.len() as u64;
@@ -2054,7 +2058,7 @@ pub fn run(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> 
             return run_onnx(&plan, &crate::dense_stream::DenseStream::from_onnx_file(&model)?, settings);
         }
         if plan.mode != "exact" {
-            return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
+            return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the synchronous mode (`exact`)"));
         }
         let graph = operators_of(&model, &read_text(&shapes_path)?, &plan)?;
         let units = units_of(dir, &plan, &graph)?;
@@ -2764,7 +2768,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     let fixed = &resource_yaml.map(fixed_devices).transpose()?.unwrap_or_default()[..];
     if let Model::Operators(g, units, path) = model {
         if plan.mode != "exact" {
-            return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the exact mode"));
+            return Err(SplitError::mode_unsupported(plan.mode.clone(), "a model read as a graph of operators runs in the synchronous mode (`exact`)"));
         }
         return run_operators(plan, g, units.as_ref(), path, settings);
     }
@@ -2774,7 +2778,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     match plan.mode.as_str() {
         "exact" => {}
         "realtime" => return run_realtime(plan, &out, model, resource_yaml, settings),
-        other => return Err(SplitError::mode_unsupported(other.to_string(), "this command runs plans of the modes exact and realtime")),
+        other => return Err(SplitError::mode_unsupported(other.to_string(), "this command runs plans of the synchronous mode (`exact`) and of the realtime mode (`realtime`)")),
     }
     let table = out.plan.exchange_table(&out.demand)?;
     // (the run counts a value in f32 with 4 bytes; the messages of a part that is a module hold 64-bit numbers)
@@ -2949,7 +2953,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
             _ => {
                 let model = GridSolver::new(pf)?.in_arithmetic(arithmetic);
                 let mut problem = out.demand.problem();
-                // (an exact run has one format on all parts)
+                // (a synchronous run has one format on all parts)
                 let single = arithmetic == crate::builtin_run::Arithmetic::F32;
                 problem.vertices.iter_mut().for_each(|v| v.out_bytes = crate::matching::sent_bytes(v.out_bytes, single));
                 let split = crate::threads::run_threads_table(&problem, &table, &model, steps).map_err(exec_error)?;

@@ -568,7 +568,7 @@ fn a_converted_heat_problem_computes_in_the_devices_format() {
         assert!(plan.parts.len() == 2 && plan.parts.iter().all(|p| p.target.1 == format));
         assert!(std::fs::read_to_string(out.join("parts/part-0001.json")).unwrap().contains(&format!("\"format\":\"{format}\"")));
         assert!(plan.interfaces.iter().all(|i| i.bytes == i.variables * bytes));
-        // against the exact run on one device of the same format: each step may round a few times
+        // against the synchronous run on one device of the same format: each step may round a few times
         let (_, single) = convert(&[format], &[]).unwrap();
         let (a, b) = (values(&out), values(&single));
         let largest = b.iter().fold(0.0f64, |m, x| m.max(x.abs()));

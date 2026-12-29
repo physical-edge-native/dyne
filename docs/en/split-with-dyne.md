@@ -222,7 +222,9 @@ The guarantee has limits, and `plan.json` always states the one that holds (`gua
 
 - training with `--train-guarantee deterministic` does **not** guarantee the result of one device, only the same result
   every time the same split is run. The default, `bit_exact`, does;
-- `--mode realtime`, in which no device waits for another, does not guarantee it either: a run reports how far it is off;
+- `--mode realtime`, in which no device waits for another, does not guarantee it either: a run reports how far it is off.
+  The default is the synchronous mode (`--mode exact`), in which every device waits for its neighbours' values. How the
+  devices run (`--mode`) and how the model is split (`--ai-mode`) are two settings;
 - operators that Dyne hands to ONNX Runtime agree within a stated tolerance, not bit for bit.
 
 `--verify-single` runs the whole model on your PC as well, so leave it out for a model that does not fit there.

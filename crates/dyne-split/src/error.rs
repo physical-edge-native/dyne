@@ -641,7 +641,9 @@ impl SplitError {
     /// `E_MODE_UNSUPPORTED`.
     pub fn mode_unsupported(mode: impl Into<String>, reason: impl Into<String>) -> SplitError {
         let (mode, reason) = (mode.into(), reason.into());
-        let message = alloc::format!("mode {mode} cannot be provided: {reason}");
+        // (the value `exact` means the run mode here, not the exact partition)
+        let named = if mode == "exact" { "the synchronous mode (`exact`)".to_string() } else { alloc::format!("mode {mode}") };
+        let message = alloc::format!("{named} cannot be provided: {reason}");
         SplitError::new(
             ErrorCode::ModeUnsupported,
             message,

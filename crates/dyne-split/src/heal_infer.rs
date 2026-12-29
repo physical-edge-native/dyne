@@ -136,7 +136,7 @@ impl Stepper for Rc<InferStepper> {
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
         if plan.mode != "exact" {
-            return Err(SplitError::mode_unsupported(plan.mode.clone(), "inferences under --runtime are for a plan of the exact mode"));
+            return Err(SplitError::mode_unsupported(plan.mode.clone(), "inferences under --runtime are for a plan of the synchronous mode (`exact`)"));
         }
         if plan.task == "train" {
             return Err(SplitError::mode_unsupported(plan.task.clone(), "this directory was split for training, not for inference"));
