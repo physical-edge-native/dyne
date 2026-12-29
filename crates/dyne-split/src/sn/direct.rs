@@ -61,6 +61,14 @@ impl LinearModel {
         }
     }
 
+    /// Takes the model to `format`: every coefficient is rounded to it once.
+    pub fn round_to(&mut self, format: Format) {
+        self.format = format;
+        for x in self.rows.iter_mut().flatten().map(|(_, a)| a).chain(self.constant.iter_mut()) {
+            *x = format.round(*x);
+        }
+    }
+
     /// The number of output elements.
     pub fn len(&self) -> usize {
         self.rows.len()

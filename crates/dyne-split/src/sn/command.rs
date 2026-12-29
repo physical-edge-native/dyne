@@ -14,7 +14,7 @@
 //! a mesh with their edges, the positions of an image's patches, or any other places); one of the two is
 //! required. A `heat` problem (`.toml`): the original model is one explicit step of the
 //! solver, read off by running the single-device solver on unit inputs; the places, their positions and their
-//! couplings are the problem's coupling graph. An ONNX model (`.onnx`) with places like a network's: it is known
+//! couplings are the problem's coupling graph; it computes in the number format of its devices, f32 or f64. An ONNX model (`.onnx`) with places like a network's: it is known
 //! through recorded pairs, so `--data` must name a file with its inputs and outputs (`python -m
 //! dyne_export.pairs` writes one by running the model in ONNX Runtime).
 //!
@@ -281,7 +281,7 @@ pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places
 /// relative to.
 pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<Converted> {
     let declared = arguments.places_file.as_ref().map(|path| Places::from_text(&read_text(path)?)).transpose()?;
-    let (model, places, solver) = original(input, arguments.places, declared)?;
+    let (mut model, places, solver) = original(input, arguments.places, declared)?;
     // one use of a problem's converted step is one time step of the problem
     let own_rate = match input {
         Input::Problem { file, .. } => file.graph().map_err(SplitError::from)?.graph.units().iter().map(|u| u.rate_hz).max(),
@@ -292,6 +292,10 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
         _ => Vec::new(),
     };
     let timed = Arguments { settings: Settings { outputs, problem: matches!(input, Input::Problem { .. }), rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
+    if let (Original::Linear(step), Input::Problem { .. }) = (&mut model, input) {
+        let settings = Settings { matcher: matcher.clone(), solver: solver.to_string(), ..timed.settings.clone() };
+        step.round_to(devices_format(&places, devices, &settings)?);
+    }
     let mut converted = convert_given(&model, &places, solver, devices, &timed, matcher)?;
     if arguments.rate_hz.is_none() {
         let rate = timed.settings.rate_hz.text();
@@ -305,6 +309,55 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
         converted.plan.guarantees.stability = own_step();
     }
     Ok(converted)
+}
+
+/// The number format a converted problem computes in: that of its devices, of which only those of one format take part
+/// (REQ-DET-2), as in the exact split ([`crate::matching::match_one_format`]): of several formats the one whose split
+/// has the shortest step.
+///
+/// `E_MODE_UNSUPPORTED` when no device computes in 32- or 64-bit floating point, the formats a small model runs in.
+fn devices_format(places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Format> {
+    use crate::device_graph::numeric_of;
+    let resource = devices.resource()?;
+    let alive = || resource.devices.iter().filter(|d| d.observed.alive);
+    let mut formats: Vec<Format> = Vec::new();
+    for d in alive() {
+        formats.extend([Format::F32, Format::F64].into_iter().find(|&f| numeric_of(f) == d.numeric && !formats.contains(&f)));
+    }
+    match (formats.as_slice(), alive().next()) {
+        // (without any device the split says so)
+        ([], None) => return Ok(Format::F64),
+        ([], Some(d)) => {
+            return Err(SplitError::mode_unsupported(
+                "structure-native",
+                format!("a converted problem computes in its devices' number format, and its small models run in f32 or f64; no device computes in one of them (`{}`: {}). Give devices with `numeric: f32` or `f64`, or split the problem as it is (--ai-mode exact)", d.id, d.numeric.name()),
+            ))
+        }
+        ([one], _) => return Ok(*one),
+        _ => {}
+    }
+    let mut best = None;
+    let mut failed = None;
+    for f in formats {
+        match super::layout(places, f, devices, settings, (1, 1)) {
+            Ok(l) => {
+                let o = l.part.matching.objective;
+                let key = (o.weighted, o.t_exact.clone(), o);
+                if best.as_ref().is_none_or(|(k, _)| key < *k) {
+                    best = Some((key, f));
+                }
+            }
+            Err(mut e) => {
+                e.message += &format!(" (with the devices that compute in {} alone: a converted problem computes in one format)", f.name());
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    match (best, failed) {
+        (Some((_, f)), _) => Ok(f),
+        (None, Some(e)) => Err(e),
+        (None, None) => unreachable!("there are two formats"),
+    }
 }
 
 pub(crate) const STEP_LIMIT: &str = "explicit_step_limit";
@@ -635,6 +688,9 @@ fn exact_inference(settings: &crate::commands::PartitionSettings) -> SplitResult
     if settings.prune_zero_weights {
         return Err(SplitError::mode_unsupported("--set prune_zero_weights", "the conversion does not leave out single weights"));
     }
+    if settings.compute_format.is_some() {
+        return Err(SplitError::mode_unsupported("--set compute_format", "a converted problem computes in the number format its devices have (`numeric` in the device map), and any other model in its own"));
+    }
     Ok(())
 }
 
@@ -694,7 +750,7 @@ pub(crate) fn write_settings(staged: &StagedDir, matcher: &crate::matching::Sett
 /// The line that says in which number format a converted model computes.
 pub(crate) fn computes_in(format: &str, problem: bool) -> String {
     if problem {
-        return format!("computes in {format}\n");
+        return format!("computes in {format}, the devices' number format\n");
     }
     format!("computes in {format}, the model's own format, whatever the devices' numeric\n")
 }
@@ -710,6 +766,9 @@ pub fn summary(dir: &Path, c: &Converted) -> String {
         c.plan.global.as_ref().map_or("none".to_string(), |g| format!("on {}", g.device))
     );
     text += &computes_in(c.model.format.name(), c.settings.problem);
+    for d in c.plan.decisions.iter().filter(|d| d.rule == "REQ-DET-2") {
+        text += &format!("note: {}\n", d.text);
+    }
     text += &format!(
         "{}: {} = {:?} on the data set aside (threshold {}), {} training steps\n",
         if c.direct { "weights cut out of the Jacobian" } else { "weights trained" },

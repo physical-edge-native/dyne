@@ -535,3 +535,76 @@ fn a_trained_conversion_computes_in_the_models_own_format_on_every_device() {
     common::computes_in_its_own_format(&dir, &base, 2, "f32");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A converted heat problem computes in its devices' format, as the exact split does: 32-bit devices give a model in f32
+/// with 4 bytes per value, devices of one format alone take part, and a format no small model runs in is refused.
+#[test]
+fn a_converted_heat_problem_computes_in_the_devices_format() {
+    let dir = scratch("numeric");
+    let heat = dir.join("heat.toml");
+    std::fs::write(&heat, HEAT).unwrap();
+    let convert = |formats: &[&str], more: &[&str]| {
+        let map = dir.join("map.yaml");
+        let ids: Vec<String> = (0..formats.len()).map(|k| format!("d{k}")).collect();
+        let devices: String = ids.iter().zip(formats).map(|(id, f)| format!("  - {{id: {id}, class: cpu, numeric: {f}}}\n")).collect();
+        std::fs::write(&map, format!("networks:\n  - {{id: net, kind: wired, devices: [{}]}}\ndevices:\n{devices}", ids.join(", "))).unwrap();
+        let out = dir.join(formats.join("-"));
+        let _ = std::fs::remove_dir_all(&out);
+        run(&[&["partition", s(&heat), "--devices", s(&map), "-o", s(&out)][..], more].concat()).map(|text| (text, out))
+    };
+    let converted = |formats: &[&str]| convert(formats, &["--ai-mode", "structure-native"]);
+    let plan_of = |d: &Path| dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(d.join("plan.json")).unwrap()).unwrap();
+    let values = |d: &Path| -> Vec<f64> {
+        let stats = d.join("stats.json");
+        run(&["run", s(d), "--stats", s(&stats)]).unwrap();
+        let text = std::fs::read_to_string(stats).unwrap();
+        text.split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|x| x.trim_matches('"').parse().unwrap()).collect()
+    };
+    for (format, bytes) in [("f32", 4), ("f64", 8)] {
+        let (text, out) = converted(&[format; 2]).unwrap();
+        assert!(text.contains(&format!("computes in {format}, the devices' number format")), "{text}");
+        run(&["verify", s(&out)]).unwrap();
+        let plan = plan_of(&out);
+        assert!(plan.parts.len() == 2 && plan.parts.iter().all(|p| p.target.1 == format));
+        assert!(std::fs::read_to_string(out.join("parts/part-0001.json")).unwrap().contains(&format!("\"format\":\"{format}\"")));
+        assert!(plan.interfaces.iter().all(|i| i.bytes == i.variables * bytes));
+        // against the exact run on one device of the same format: each step may round a few times
+        let (_, single) = convert(&[format], &[]).unwrap();
+        let (a, b) = (values(&out), values(&single));
+        let largest = b.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let steps = 100.0 * if format == "f32" { f64::from(f32::EPSILON) } else { f64::EPSILON };
+        assert!(largest > 0.0 && a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 8.0 * steps * largest), "{format}");
+        // the plan cannot say another format than the part computes in
+        let path = out.join("plan.json");
+        let said = std::fs::read_to_string(&path).unwrap();
+        let other = if format == "f32" { "f64" } else { "f32" };
+        std::fs::write(&path, said.replacen(&format!("\"numeric\":\"{format}\""), &format!("\"numeric\":\"{other}\""), 1)).unwrap();
+        let e = run(&["verify", s(&out)]).unwrap_err();
+        assert!(e.code.as_str() == "E_PLAN_INVALID" && e.message.contains("REQ-MAP-3") && e.message.contains("parts[0].target"), "{}", e.message);
+    }
+    // devices of one format only, the same ones as in the exact split, and never one that the model cannot run on
+    for formats in [&["f32", "f64", "f64"][..], &["q15.16", "f32", "f32"]] {
+        let (text, out) = converted(formats).unwrap();
+        run(&["verify", s(&out)]).unwrap();
+        let plan = plan_of(&out);
+        let left = plan.decisions.iter().find(|d| d.rule == "REQ-DET-2").expect("the reason");
+        assert!(text.contains(&left.text) && plan.parts.iter().all(|p| p.target.1 == "f32" && !left.evidence[0].1.contains(&p.device)), "{text}");
+        assert!(plan.global.iter().all(|g| !left.evidence[0].1.contains(&g.device)));
+        if !formats.contains(&"q15.16") {
+            let (_, exact) = convert(formats, &[]).unwrap();
+            assert_eq!(plan_of(&exact).parts.iter().map(|p| &p.device).collect::<Vec<_>>(), plan.parts.iter().map(|p| &p.device).collect::<Vec<_>>());
+        }
+    }
+    for formats in [["f16"; 2], ["q15.16"; 2]] {
+        let e = converted(&formats).unwrap_err();
+        assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains(formats[0]), "{}", e.message);
+        assert!(!dir.join(formats.join("-")).exists());
+    }
+    let e = convert(&["f64"; 2], &["--ai-mode", "structure-native", "--set", "compute_format=f32"]).unwrap_err();
+    assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("compute_format"), "{}", e.message);
+    // a solver put in a part's place computes in that format too
+    let (_, out) = converted(&["f32", "f32"]).unwrap();
+    run(&["replace", s(&out), "--part", "0", "--solver", s(&heat)]).unwrap();
+    run(&["verify", s(&out)]).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

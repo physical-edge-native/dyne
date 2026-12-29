@@ -468,8 +468,9 @@ pub struct Settings {
     /// differ: every error is divided by the standard deviation of its tensor over the training data, in the objective and
     /// in the measure, and the measure of every tensor is given too. Empty: one tensor.
     pub outputs: Vec<(String, usize)>,
-    /// The original is a physics problem, which has no number type of its own: the devices' format decides. Any other original
-    /// computes in its own type on every device, whatever the device's `numeric`, and the plan's targets name it.
+    /// The original is a physics problem, which has no number type of its own: the model computes in the devices' format, and
+    /// only devices whose `numeric` is the original's format take part ([`command::partition`] chooses it). Any other
+    /// original computes in its own type on every device, whatever the device's `numeric`, and the plan's targets name it.
     pub problem: bool,
     /// The part of every place, given by hand instead of by the partitioner (`devices[k]` of the device map, in
     /// the order of its identifiers, gets part `k`). The result then does not meet the matching condition and is
@@ -766,8 +767,8 @@ fn place_coupling_graph(places: &Places, graph: &PlaceGraph, format: Format, hid
 /// The device of the global model: the alive device from which the slowest way to a part's device is the
 /// fastest; then the fastest device; then the first. `None` if no alive device reaches every part, unless
 /// `keep` is given (the device the global model is on already): then that device stays while it is alive, and
-/// otherwise the device that reaches the most parts is taken.
-fn global_device(supply: &crate::matching::Supply, part_devices: &[usize], bytes: u64, keep: Option<usize>) -> Option<usize> {
+/// otherwise the device that reaches the most parts is taken. With `only`, the devices of that number format alone count.
+fn global_device(supply: &crate::matching::Supply, part_devices: &[usize], bytes: u64, keep: Option<usize>, only: Option<crate::device_map::Numeric>) -> Option<usize> {
     if let Some(d) = keep {
         if supply.devices[d].alive {
             return Some(d);
@@ -775,7 +776,7 @@ fn global_device(supply: &crate::matching::Supply, part_devices: &[usize], bytes
     }
     let mut best: Option<(usize, u128, core::cmp::Reverse<u64>, usize)> = None;
     for (d, dev) in supply.devices.iter().enumerate() {
-        if !dev.alive {
+        if !dev.alive || only.is_some_and(|n| n != dev.numeric) {
             continue;
         }
         let mut worst = 0u128;
@@ -943,7 +944,7 @@ fn layout(places: &Places, format: Format, devices: &DeviceMapInput, settings: &
     if !["neural", "classical", "hybrid"].contains(&settings.solver.as_str()) {
         return Err(SplitError::bad_input("solver", format!("neural, classical or hybrid, not {:?}", settings.solver)));
     }
-    let options = PlanOptions { solver: settings.solver.clone(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), model_dtype: (!settings.problem).then_some(crate::device_graph::numeric_of(format)), ..PlanOptions::default() };
+    let options = PlanOptions { solver: settings.solver.clone(), artifacts: false, stability: crate::plan::Stability::of_network("infer"), model_dtype: (!settings.problem).then_some(crate::device_graph::numeric_of(format)), only_format: settings.problem.then_some(crate::device_graph::numeric_of(format)), ..PlanOptions::default() };
     let mut matcher = settings.matcher.clone();
     if settings.assignment.is_some() {
         matcher.explain = false;
@@ -1402,8 +1403,9 @@ impl Converted {
         self.plan.global = None;
         self.global_form = None;
         if let Some(g) = &self.model.global {
+            let only = self.settings.problem.then_some(crate::device_graph::numeric_of(self.model.format));
             let alive_parts: Vec<usize> = part_devices.iter().copied().filter(|&d| supply.devices[d].alive).collect();
-            let Some(d) = global_device(supply, &alive_parts, g.dim as u64 * bytes, kept) else {
+            let Some(d) = global_device(supply, &alive_parts, g.dim as u64 * bytes, kept, only) else {
                 return Err(SplitError::global_without_coarse("places"));
             };
             let mut links = Vec::new();

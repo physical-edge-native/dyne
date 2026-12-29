@@ -46,6 +46,14 @@ pub fn expected_plan(dir: &Path, plan: &PartitionPlan) -> SplitResult<PartitionP
     } else {
         return Err(SplitError::bad_input("plan.json", "the directory is not the output of a conversion"));
     };
+    // the format a part is said to be made for is the one its file computes in
+    for p in &plan.parts {
+        let name = p.artifact.clone().unwrap_or_default();
+        let own = crate::json::parse(&read(dir, &name)?).ok().and_then(|v| v.get("format").and_then(|f| f.as_str()).map(str::to_string));
+        if own.as_deref() != Some(&*p.target.1) {
+            return Err(SplitError::plan_invalid("REQ-MAP-3", format!("parts[{}].target", p.id), format!("the plan says {}, and the part computes in {}", p.target.1, own.unwrap_or_else(|| "no format".to_string()))));
+        }
+    }
     // the warnings, and what is said of every interface, are figures; the rest of the reasons are the search's words
     crate::verify_rules::same_reasons(plan, &made)?;
     made.decisions.clone_from(&plan.decisions);

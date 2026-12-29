@@ -287,6 +287,35 @@ fn a_device_that_is_back_at_once_has_lost_its_state() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// On 32-bit devices the model and its saves are in 32 bits: a lost part goes on from the save on a free device of the same
+/// format, and waits when the free one has another.
+#[test]
+fn a_model_on_32_bit_devices_goes_back_to_its_save_and_stays_in_32_bits() {
+    let dir = scratch("single");
+    let (heat, map, out) = (dir.join("heat.toml"), dir.join("device.yaml"), dir.join("out"));
+    std::fs::write(&heat, HEAT).unwrap();
+    std::fs::write(&map, MAP.replace("class: cpu", "class: cpu, numeric: f32")).unwrap();
+    ok(&["partition", s(&heat), "--devices", s(&map), "--ai-mode", "structure-native", "--global", "forbid", "--recovery", "rollback", "--checkpoint-interval", "8", "-o", s(&out)]);
+    ok(&["verify", s(&out)]);
+    let plan = |path: &Path| dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    // 64 places of one number of 4 bytes
+    assert_eq!(plan(&out.join("plan.json")).checkpoint.unwrap().bytes_per_checkpoint, 256);
+    let (calm, stats, _) = run(&dir, &out, "");
+    assert!(stats.contains("\"checkpoint_bytes\":[256,256,256,256]"), "{stats}");
+    let joins = |numeric: &str| format!("\n  - {{step: 3, heartbeat: d, declares: {{class: cpu, numeric: {numeric}}}, networks: [cable]}}\n  - {{step: 20, stop_device: b}}");
+    let (moved, stats, _) = run(&dir, &out, &joins("f32"));
+    assert!(stats.contains("\"to_step\":16}") && stats.contains("\"degraded\":[]"), "{stats}");
+    assert_eq!(hash(&moved), hash(&calm));
+    let replan = std::fs::read_dir(out.join("replans")).unwrap().map(|f| f.unwrap().path()).max().unwrap();
+    assert!(plan(&replan).parts.iter().all(|p| p.target.1 == "f32"));
+    let (_, stats, warnings) = run(&dir, &out, &joins("f64"));
+    assert!(warnings.contains("W_DEGRADED") && !stats.contains("\"degraded\":[]"), "{warnings}");
+    // the device comes back, and the part with it
+    let (_, stats, _) = run(&dir, &out, "\n  - {step: 20, stop_device: b}\n  - {step: 30, start_device: b}");
+    assert!(stats.contains("\"to_step\":16}") && !stats.contains("\"until_step\":null"), "{stats}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// What cannot be saved is said, and nothing is written.
 #[test]
 fn a_conversion_without_a_state_has_nothing_to_save() {
