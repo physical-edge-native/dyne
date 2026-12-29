@@ -92,8 +92,8 @@ impl Data {
         if !answers.is_empty() && answers.len() != inputs.len() {
             return Err(SplitError::bad_input("data", "some lines hold the right outputs and some do not"));
         }
-        if inputs.len() < 2 {
-            return Err(SplitError::bad_input("data", "at least two samples are needed: one to train on and one to measure on"));
+        if inputs.is_empty() {
+            return Err(SplitError::bad_input("data", "there is no sample"));
         }
         let held_out = (inputs.len() / 8).max(1);
         Ok(Data::Given { inputs, answers: (!answers.is_empty()).then_some(answers), held_out, sha256: crate::sha256::sha256_hex(text.as_bytes()) })
@@ -144,8 +144,8 @@ impl Data {
         if cols != n && cols != n + outputs {
             return Err(bad(format!("{cols} numbers per sample; the model has {n} inputs (a sample holds {n} numbers, or {} with the right outputs)", n + outputs)));
         }
-        if rows < 2 {
-            return Err(bad("at least two samples are needed: one to train on and one to measure on".into()));
+        if rows == 0 {
+            return Err(bad("there is no sample".into()));
         }
         let body = &bytes[end..];
         if rows.checked_mul(cols).and_then(|v| v.checked_mul(width)) != Some(body.len()) {
@@ -443,13 +443,17 @@ mod tests {
             npy("<f4", "False", "(8,)", &body),
             npy("<f4", "False", "(2, 4)", &body[4..]),
             npy("<f4", "False", "(4, 2)", &body),
-            npy("<f4", "False", "(1, 4)", &body[..16]),
             npy("<f4", "False", "(2, 4)", &nan),
             NPY_MAGIC.to_vec(),
             npy("<f4", "False", "(2, 4)", &[])[..40].to_vec(),
         ] {
             assert_eq!(Data::from_bytes(&wrong, 3, 1).unwrap_err().code.as_str(), "E_BAD_INPUT");
         }
+        // one sample is enough to measure on, and not to train with
+        for one in [Data::from_bytes(&npy("<f4", "False", "(1, 4)", &body[..16]), 3, 1).unwrap(), Data::from_bytes(b"1.5 -2 3.25 4\n", 3, 1).unwrap()] {
+            assert!(samples(&one, 3, 1).unwrap_err().message.contains("to train on"));
+        }
+        assert!(Data::from_bytes(b"# nothing\n", 3, 1).unwrap_err().message.contains("no sample"));
     }
 
     #[test]

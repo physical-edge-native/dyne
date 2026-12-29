@@ -413,6 +413,7 @@ fn a_conversion_that_sends_less_records_its_measure() {
     let line = |v: &[f64]| v.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ");
     let with: String = xs.iter().map(|x| line(&x.data) + " " + &line(&original(&path, x)[0].data.iter().map(|&v| f64::from(v)).collect::<Vec<_>>()) + "\n").collect();
     let without: String = xs.iter().map(|x| line(&x.data) + "\n").collect();
+    std::fs::write(dir.join("one.txt"), with.lines().next().unwrap()).unwrap();
     std::fs::write(dir.join("with.txt"), with).unwrap();
     std::fs::write(dir.join("without.txt"), without).unwrap();
     let less = ["--exchange-every", "2", "--global-exchange-every", "2", "--exchange-format", "f16"];
@@ -426,6 +427,8 @@ fn a_conversion_that_sends_less_records_its_measure() {
         main(&["verify", &s(&out)]).unwrap();
         plan.guarantees.task_metric.unwrap().value.parse::<f64>().unwrap()
     };
+    // (a single sample is enough: nothing is trained)
+    assert!(value("one.txt") > 0.5);
     let (a, b) = (value("with.txt"), value("without.txt"));
     assert!(a < 0.99999 && a > 0.5 && (a - b).abs() < 1e-5, "{a} {b}");
     // the run sends what the plan says, tells the encoder, the mesh and the decoder apart, and does not claim to agree
