@@ -456,20 +456,21 @@ pub struct Guarantees {
     pub fixed_point: Option<FixedPoint>,
 }
 
-/// The recorded bound of a run in fixed point (REQ-MAP-3): `steps * operations * 2^-(fraction bits + 1)`, for
-/// the format with the fewest fraction bits among the parts, and the magnitude the values were assumed to have.
+/// What a run in fixed point can differ by from 64-bit floating point (REQ-MAP-3), for the format with the fewest
+/// fraction bits among the parts, and the magnitude the values were assumed to have.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FixedPoint {
     pub format: String,
     pub steps: u64,
     pub operations: u64,
-    pub bound: Ratio,
+    /// The bound worked out from the equation and the formats, for the run's own arithmetic: the difference is never
+    /// larger ([`crate::fixed_run::MixedDiffusion::error_bound`]). `None` (`null`) where there is none: it is not
+    /// finite, the fixed-point run refuses the problem, or the plan was built without the problem.
+    pub bound: Option<Ratio>,
+    /// A guide value and no bound: `steps * operations * 2^-(fraction bits + 1)`. It leaves out the conversion of the
+    /// coefficients, and a run can be further off than it.
+    pub bound_guide: Ratio,
     pub magnitude: Ratio,
-    /// A bound worked out for the run's own arithmetic: the difference from 64-bit floating point is never larger
-    /// ([`crate::fixed_run::MixedDiffusion::error_bound`]). `bound` is the short form of the instructions, `steps x
-    /// operations x half a unit`; it leaves out the conversion of the coefficients, and a run can be further off
-    /// than it. Written only when present: a split problem with a run in fixed point has it.
-    pub bound_worked_out: Option<Ratio>,
 }
 
 /// The measure of a rebuilt model against its original, on data set aside ([`crate::sn`]).
@@ -742,8 +743,8 @@ pub struct PlanOptions {
     pub modules: Option<crate::matching::ModuleSizes>,
     /// Parts in fixed point are modules too, on any kind of device, and can be on microcontrollers.
     pub fixed_point_modules: bool,
-    /// A bound worked out for that run's arithmetic, recorded beside the short form as `bound_worked_out`.
-    pub fixed_point_bound_worked_out: Option<Ratio>,
+    /// The bound of that run ([`FixedPoint::bound`]).
+    pub fixed_point_bound: Option<Ratio>,
     /// Realtime mode: the relative L2 error allowed against one device (REQ-EX-2). `None`: 1/100000, or 1/1000
     /// when a part's target is a fixed-point format.
     pub realtime_tolerance: Option<Ratio>,
@@ -781,7 +782,7 @@ impl Default for PlanOptions {
             model_dtype: None,
             train_guarantee: None,
             fixed_point_run: None,
-            fixed_point_bound_worked_out: None,
+            fixed_point_bound: None,
             values_in_realtime: false,
             weighted_mean: false,
             solve_rounds: None,
@@ -1190,9 +1191,9 @@ pub fn build_plan_with_means(
                 format,
                 steps,
                 operations,
-                bound: ratio(steps as u128 * operations as u128, 1u128 << (frac as u32 + 1).min(127)),
+                bound: options.fixed_point_bound,
+                bound_guide: ratio(steps as u128 * operations as u128, 1u128 << (frac as u32 + 1).min(127)),
                 magnitude,
-                bound_worked_out: options.fixed_point_bound_worked_out,
             })
         }),
     };
@@ -1999,12 +2000,10 @@ impl PartitionPlan {
                     ("format", J::s(f.format.clone())),
                     ("steps", J::Num(f.steps as u128)),
                     ("operations", J::Num(f.operations as u128)),
-                    ("bound", J::s(f.bound.text())),
+                    ("bound", f.bound.map_or(J::Null, |b| J::s(b.text()))),
+                    ("bound_guide", J::s(f.bound_guide.text())),
                     ("magnitude", J::s(f.magnitude.text())),
-                ]
-                .into_iter()
-                .chain(f.bound_worked_out.map(|b| ("bound_worked_out", J::s(b.text()))))
-                .collect()),
+                ]),
             ));
         }
         let guarantees = J::Obj(guarantees);
@@ -3299,17 +3298,23 @@ impl PartitionPlan {
             },
             fixed_point: match gu.get("fixed_point") {
                 None => None,
-                Some(f) => Some(FixedPoint {
-                    format: text_of(f, "guarantees.fixed_point", "format")?,
-                    steps: num(f, "guarantees.fixed_point", "steps")?,
-                    operations: num(f, "guarantees.fixed_point", "operations")?,
-                    bound: rational(f, "guarantees.fixed_point", "bound")?,
-                    magnitude: rational(f, "guarantees.fixed_point", "magnitude")?,
-                    bound_worked_out: match f.get("bound_worked_out") {
-                        None => None,
-                        Some(_) => Some(rational(f, "guarantees.fixed_point", "bound_worked_out")?),
-                    },
-                }),
+                Some(f) => {
+                    // a plan of before 2026-12-29 has the guide value as `bound`, and the bound, where it has one, as
+                    // `bound_worked_out`
+                    let (bound, guide) = if f.get("bound_guide").is_some() { ("bound", "bound_guide") } else { ("bound_worked_out", "bound") };
+                    Some(FixedPoint {
+                        format: text_of(f, "guarantees.fixed_point", "format")?,
+                        steps: num(f, "guarantees.fixed_point", "steps")?,
+                        operations: num(f, "guarantees.fixed_point", "operations")?,
+                        bound: match f.get(bound) {
+                            None if guide == "bound" => None,
+                            Some(b) if b.is_null() => None,
+                            _ => Some(rational(f, "guarantees.fixed_point", bound)?),
+                        },
+                        bound_guide: rational(f, "guarantees.fixed_point", guide)?,
+                        magnitude: rational(f, "guarantees.fixed_point", "magnitude")?,
+                    })
+                }
             },
         };
         let (mut fallbacks, mut single_points) = (Vec::new(), Vec::new());

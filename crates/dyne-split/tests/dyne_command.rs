@@ -480,8 +480,8 @@ fn boards_with_a_fixed_point_format_run_within_a_stated_bound() {
         assert_eq!(plan.matches(&format!("\"target\":{target}")).count(), 1, "{target}");
     }
     assert!(plan.contains("\"fixed_point\":{\"format\":\"q15.16\",\"steps\":300,\"operations\":3,\"bound\":\""), "{plan}");
-    // with the short form, the bound worked out for the run's arithmetic, which holds
-    assert!(plan.contains("\"magnitude\":\"1/1\",\"bound_worked_out\":\""), "{plan}");
+    // with it a guide value under a name of its own
+    assert!(plan.contains("\",\"bound_guide\":\"") && plan.contains("\",\"magnitude\":\"1/1\""), "{plan}");
     let report = ok(&["run", s(&out), "--verify-single"]);
     assert!(report.contains("number formats: part 0 on m0: q15.16; part 1 on m1: f64; part 2 on m2: q7.24\n"), "{report}");
     assert!(report.contains("equal to the same number formats on one device bit for bit: yes\n"), "{report}");

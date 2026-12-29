@@ -197,6 +197,30 @@ fn a_problem_prepared_for_the_loss_of_a_device() {
     check("healing", "p.toml", &problem("wave", "c = 1"), &["--recovery", "rollback", "--checkpoint-interval", "2"]);
 }
 
+/// The bound of a run in fixed point and its guide value are worked out again, and a plan with the names they had
+/// before 2026-12-29 is read as what it says.
+#[test]
+fn a_problem_in_fixed_point() {
+    let dir = scratch("fixed");
+    let (input, devices, out) = (dir.join("p.toml"), dir.join("device.yaml"), dir.join("out"));
+    std::fs::write(&input, problem("heat", "alpha = 0.2")).unwrap();
+    std::fs::write(&devices, DEVICES.replace("class: cpu", "class: cpu, numeric: q15.16")).unwrap();
+    dyne(&["partition", input.to_str().unwrap(), "--devices", devices.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    let bad = accepted(&out, "plan.json");
+    assert!(bad.is_empty(), "{} changes accepted:\n{}", bad.len(), bad.join("\n"));
+    let file = out.join("plan.json");
+    let now = std::fs::read_to_string(&file).unwrap();
+    let old = now.replace("\"bound\":", "\"bound_worked_out\":").replace("\"bound_guide\":", "\"bound\":");
+    assert_ne!(old, now);
+    std::fs::write(&file, &old).unwrap();
+    verify(&out).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    // the guide value taken for the bound
+    let guide = |text: &str, name: &str| text.split(&format!("\"{name}\":\"")).nth(1).unwrap().split('"').next().unwrap().to_string();
+    std::fs::write(&file, now.replace(&guide(&now, "bound"), &guide(&now, "bound_guide"))).unwrap();
+    assert!(verify(&out).unwrap_err().to_json().contains("guarantees.fixed_point"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A network file of the widths 6, 5, 4, with small weights.
 fn network() -> Vec<u8> {
     let widths = [6u32, 5, 4];

@@ -1033,9 +1033,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         Input::Problem { file, .. } => {
             let plan_options = settings.problem_options(file)?;
             let mut part = partition_instance(&file.template(), &file.instance, devices, &matcher, &plan_options)?;
-            let worked_out = crate::fixed_run::plan_bound(file, &part.plan)?;
+            let bound = crate::fixed_run::plan_bound(file, &part.plan)?;
             if let Some(f) = part.plan.guarantees.fixed_point.as_mut() {
-                f.bound_worked_out = worked_out;
+                f.bound = bound;
             }
             Ok(part)
         }
@@ -2374,10 +2374,10 @@ fn formats_text(plan: &PartitionPlan) -> String {
 /// The bound of the fixed-point conversion after `steps` steps, with what it assumes (24.1 item 13).
 fn bound_text(model: &crate::fixed_run::MixedDiffusion, steps: u64) -> Result<String, SplitError> {
     Ok(format!(
-        "fixed point rounds to the nearest; bound of the difference from 64-bit floating point after {steps} steps: {:e} (assumed magnitude of the values {:e}; short form steps x operations x half a unit: {:e})\n",
+        "fixed point rounds to the nearest; bound of the difference from 64-bit floating point after {steps} steps: {:e} (assumed magnitude of the values {:e}; guide value, no bound: steps x operations x half a unit = {:e})\n",
         model.error_bound(steps)?,
         model.magnitude(),
-        model.recorded_bound(steps)
+        model.bound_guide(steps)
     ))
 }
 
