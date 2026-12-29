@@ -61,8 +61,10 @@ Choices marked *provisional* wait for the maintainer.
     examined whether a loss could be survived. The price is one more split per device. The default is decided in the
     library's split (`commands::partition`, settings `heal` and `fallback_plans`); the command passes its options on and
     writes the same bytes. Every fallback plan is written as soon as it is made, the tables of
-    the first split are given back before, and they are made one after the other, so they take no more memory than the
-    split (measured by counting what is allocated: within 1 %). Making several at once was about twice as fast.
+    the first split are given back before, and a model read from a file is split for one loss after the other,
+    so they take no more memory than the split (measured by counting what is allocated: within 1 % for 3 devices; the plan
+    itself is held, 2 MB for 50 devices). For a problem file or a graph several are made side by side where they need no more
+    than 256 MB together, which halves the time; the amount is a constant, not what the machine has free.
 
 11. **Losing the global component's device is degraded operation** (*provisional*). If no other device can hold it,
     the fallback plan has no global component, lists its units as suspended (reason `global`) and says so in a

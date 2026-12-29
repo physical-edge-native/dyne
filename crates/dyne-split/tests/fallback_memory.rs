@@ -74,8 +74,8 @@ fn the_plans_for_a_loss_take_no_more_memory_than_the_split() {
     no_more_with_plans(&dir, &model, 16 << 20, &[], &[&[]]);
     // tables of the matcher that are most of the memory
     let heat = dir.join("heat.toml");
-    std::fs::write(&heat, "[problem]\nkind = \"heat\"\ngrid = [250, 240]\nspacing = 0.05\ndt = 0.0005\nsteps = 5\n\n[coefficients]\nalpha = 0.5\n").unwrap();
-    no_more_with_plans(&dir, &heat, 16 << 20, &[], &[&[], &["--recovery", "rollback"]]);
+    std::fs::write(&heat, "[problem]\nkind = \"heat\"\ngrid = [300, 250]\nspacing = 0.05\ndt = 0.0005\nsteps = 5\n\n[coefficients]\nalpha = 0.5\n").unwrap();
+    no_more_with_plans(&dir, &heat, 32 << 20, &[], &[&[], &["--recovery", "rollback"]]);
     // a graph with many couplings, also for training
     let small = write_model(&dir.join("small"), "net.onnx", &[layer(150, Some("Relu")), layer(150, Some("Relu")), layer(150, None)], false, 7, Place::Inside);
     no_more_with_plans(&dir, &small, 16 << 20, &["--task", "train"], &[&[], &["--recovery", "rollback"]]);

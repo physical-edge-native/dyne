@@ -301,6 +301,10 @@ fn fallback_plans_handed_over_are_the_ones_that_are_kept() {
                     assert!(b.demand.units.is_empty() && !a.partitioned.demand.units.is_empty());
                     let mut all: Vec<(String, Vec<u8>)> = a.fallback_files().into_iter().map(|(name, text)| (name, text.into_bytes())).chain(a.fallback_modules()).collect();
                     all.sort();
+                    // (the parts' descriptions of the plan itself come too, where they are not kept)
+                    let own = |f: &(String, Vec<u8>)| a.partitioned.artifacts.iter().any(|x| x.0 == f.0 && x.1.as_bytes() == f.1);
+                    assert_eq!(files.iter().filter(|f| own(f)).count() + b.artifacts.len(), a.partitioned.artifacts.len());
+                    files.retain(|f| !own(f));
                     files.sort();
                     assert_eq!(all, files);
                     assert!(a.fallbacks.len() + a.single_points.len() == 6);
