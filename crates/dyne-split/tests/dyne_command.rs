@@ -1716,6 +1716,16 @@ fn the_command_writes_the_plan_of_the_librarys_split() {
             std::fs::remove_dir_all(&again).unwrap();
         }
     }
+    // a copy of the global component, which the graph names, is placed with the split's own tables
+    let (chain, own) = (dir.join("chain.dcg"), dir.join("chain"));
+    let free = ["a", "b", "c"].iter().fold(chain_with_a_global_unit(), |g, d| g.replace(&format!("\"pin\":\"{d}\""), "\"pin\":null"));
+    std::fs::write(&chain, free).unwrap();
+    let o = as_typed(&["partition", s(&chain), "--devices", "4", "--global-replica", "--allow-no-fallback", "-o", s(&own)]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let settings = PartitionSettings { heal: dyne_split::heal_cmd::heal_of(None, None, None, true, true).unwrap(), ..PartitionSettings::default() };
+    let part = commands::partition(&Input::read(&chain).unwrap(), &DeviceMapInput::from_nodes(4).unwrap(), &settings).unwrap();
+    assert_eq!(part.plan.to_json(), read(&own.join("plan.json")));
+    assert!(part.plan.global.as_ref().unwrap().replica.is_some());
     // above 100 devices nothing is made without being asked, and the plan says so
     let part = commands::partition(&Input::read(&heat).unwrap(), &DeviceMapInput::from_nodes(101).unwrap(), &PartitionSettings::default()).unwrap();
     assert!(part.plan.fallbacks.is_empty() && part.fallback_files.is_empty());

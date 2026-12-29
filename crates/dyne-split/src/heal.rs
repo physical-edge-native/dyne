@@ -1054,7 +1054,8 @@ fn prepare(
     let pins: Vec<(usize, String)> = partitioned.demand.units.iter().enumerate().filter_map(|(u, x)| Some((u, x.pin.clone()?))).collect();
     let states = if saves { state_bytes(&partitioned, heal.saved_share) } else { Vec::new() };
     let threads = side_by_side.map_or(1, |_| splits_at_once(&partitioned.demand, base.devices.len()));
-    if let Some(files) = files.as_mut().filter(|f| f.without_demand) {
+    // (a copy of the global component is placed with them at the end)
+    if let Some(files) = files.as_mut().filter(|f| f.without_demand && !heal.global_replica) {
         // the parts' descriptions are written now, unless a fallback plan may be this plan with its parts: that of a device
         // that holds none, or of the global component's
         let held = |id: &String| partitioned.plan.parts.iter().any(|p| &p.device == id);
