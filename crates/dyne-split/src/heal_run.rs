@@ -1315,9 +1315,6 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let switched_before = self.stats.switches.iter().filter(|s| s.changed).count();
         let mut rewrites = std::mem::take(&mut self.queued);
         let ids: Vec<String> = self.up.iter().filter(|(_, &up)| up).map(|(id, _)| id.clone()).collect();
-        // once its loss was noticed a device is like any other that comes back
-        let there: std::collections::BTreeSet<&String> = self.keeper.resource().devices.iter().filter(|d| d.observed.alive).map(|d| &d.id).collect();
-        self.emptied.retain(|d| there.contains(d));
         for id in ids {
             if self.held.get(&id).is_some_and(|&until| now < until) || self.emptied.contains(&id) {
                 continue;
@@ -1329,6 +1326,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         }
         rewrites.extend(self.keeper.tick()?);
+        // once its loss was noticed a device is like any other that is gone or comes back
+        let there: std::collections::BTreeSet<&String> = self.keeper.resource().devices.iter().filter(|d| d.observed.alive).map(|d| &d.id).collect();
+        self.emptied.retain(|d| there.contains(d));
         // a device the map lists for the first time is there, like the devices listed at the start (`lose` takes
         // one away)
         for d in &self.keeper.resource().devices {
