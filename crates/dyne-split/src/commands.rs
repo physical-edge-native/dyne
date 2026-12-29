@@ -2691,6 +2691,7 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
 /// until the global component finds the residual within the plan's tolerance.
 fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, devices: &crate::device_graph::DeviceGraph, settings: &RunSettings) -> Result<RunReport, SplitError> {
     crate::solvers::check_poisson(&pf.instance)?;
+    crate::solvers::check_poisson_source(pf)?;
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a Poisson problem is solved once, by iteration: 1 step (--set solve_max_exchanges=N of `dyne partition` bounds the iterations)"));
     }
@@ -2723,7 +2724,10 @@ fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, de
         text += &format!("part {} and the global component on {}: {} summaries, {} answers, {} late, {} lost\n", s.part, plan.global.as_ref().map_or("", |g| &g.device), s.summaries, s.corrections, s.late, s.lost);
     }
     if run.converged && !run.within {
-        text += "the solves end at a residual, and on this grid that leaves a larger difference: split again with a smaller tolerance (--set solve_tolerance=1e-8)\n";
+        text += &format!("the solves end at a residual, and on this grid that leaves a larger difference: split again with a smaller tolerance than {tolerance:e} (--set solve_tolerance), in f64 if the devices compute in f32\n");
+    }
+    if !run.converged {
+        text += &format!("{}\n", crate::global::why_not_converged(&out.demand, plan, &crate::solvers::poisson_rhs(pf), &run.values, run.residual_max)?);
     }
     text += &format!(
         "relative L2 difference from the solve on one device ({} sweeps{}): {:e}; within the tolerance {:e}: {}\n",
@@ -2809,11 +2813,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     let floating = crate::exec::run_table_single(&problem, &table, &model.floating(), steps).map_err(exec_error)?;
                     let again = crate::exec::run_table_single(&problem, &table, &model, steps).map_err(exec_error)?;
                     let largest = floating.values.iter().zip(&ran).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-                    let (mut diff2, mut ref2) = (0.0, 0.0);
-                    for (a, b) in floating.values.iter().zip(&ran) {
-                        diff2 += (a - b) * (a - b);
-                        ref2 += a * a;
-                    }
+                    let (diff2, ref2) = crate::norm::difference_squares(ran.iter().copied().zip(floating.values.iter().copied()));
                     let relative = if ref2 > 0.0 { (diff2 / ref2).sqrt() } else { diff2.sqrt() };
                     text += &format!("largest difference from one device in 64-bit floating point: {largest:e}; relative L2 difference: {relative:e}\n");
                     text += &format!("equal to the same number formats on one device bit for bit: {}\n", yes(same_bits(&again.values, &ran)));
@@ -2862,6 +2862,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
             }
             "poisson" => {
                 crate::solvers::check_poisson(&pf.instance)?;
+                crate::solvers::check_poisson_source(pf)?;
                 if settings.steps.is_some_and(|s| s != 1) {
                     return Err(SplitError::bad_input("--steps", "a Poisson problem is solved once, by iteration: 1 step (--set solve_max_exchanges=N of `dyne partition` bounds the iterations)"));
                 }
@@ -2875,8 +2876,8 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     solved.sweeps,
                     yes(solved.converged)
                 );
-                if !solved.converged && arithmetic == crate::builtin_run::Arithmetic::F32 {
-                    text += "in f32, rounding can keep the residual above a small tolerance however long the solve runs: split again with a larger one (--set solve_tolerance=1e-4), or state `numeric: f64` for the devices\n";
+                if !solved.converged {
+                    text += &format!("{}\n", crate::global::why_not_converged(&out.demand, &out.plan, &rhs, &solved.values, solved.residual_max)?);
                 }
                 // the settings the solve ended by: the plan's
                 let (tolerance, max_exchanges) = crate::global::convergence_of(&out.plan);
@@ -3505,7 +3506,8 @@ fn beside(out: &Path) -> Result<PathBuf, SplitError> {
 
 /// The error of a solve that used up its iterations: what it has is not the solution the plan promises.
 fn not_converged(text: &str) -> SplitError {
-    SplitError::mode_unsupported("exact", format!("the solve did not reach the plan's tolerance within its largest number of exchanges ({})", text.trim_end().replace('\n', "; ")))
+    let mode = if text.contains("\nmode realtime: ") { "realtime" } else { "exact" };
+    SplitError::mode_unsupported(mode, format!("the solve did not reach the plan's tolerance within its largest number of exchanges ({})", text.trim_end().replace('\n', "; ")))
 }
 
 /// Runs one command line (without the program's name) and returns what it prints on the standard output.

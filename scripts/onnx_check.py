@@ -522,7 +522,11 @@ def run_case(name, model, x, dtype, actor, workdir, log, ort_missing=False):
     data, n_in, layers, n_params, f32w = onnx_import.convert(path, dtype)
     with open(os.path.join(workdir, f"{name}_{'f32' if f32w else 'f64'}.dynm"), "wb") as f:
         f.write(data)
-    sess = None if ort_missing else ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    sess = None
+    if not ort_missing:
+        options = ort.SessionOptions()  # one thread, as in the other checks
+        options.intra_op_num_threads = options.inter_op_num_threads = 1
+        sess = ort.InferenceSession(path, options, providers=["CPUExecutionProvider"])
     in_dt = np.float64 if model.graph.input[0].type.tensor_type.elem_type == TensorProto.DOUBLE else np.float32
     in_name = None if sess is None else sess.get_inputs()[0].name
     d0 = model.graph.input[0].type.tensor_type.shape.dim[0]

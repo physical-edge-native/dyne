@@ -62,11 +62,7 @@ impl Trained {
                 Trained::Operators(g, _) => crate::operator_train::parameters(g)?.into_iter().flat_map(|t| t.data).collect(),
             })
         };
-        let (mut num, mut den) = (0.0f64, 0.0f64);
-        for (x, y) in numbers(reference)?.iter().zip(&numbers(self)?) {
-            num += (y - x) * (y - x);
-            den += x * x;
-        }
+        let (num, den) = crate::norm::difference_squares(numbers(self)?.into_iter().zip(numbers(reference)?));
         let rel = |d: f64, r: f64| if d == 0.0 { 0.0 } else { d / r };
         Ok(Difference { loss_relative: rel((loss.0 - loss.1).abs(), loss.1.abs()), parameters_relative_l2: rel(num.sqrt(), den.sqrt()) })
     }

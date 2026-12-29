@@ -96,6 +96,7 @@ pub mod lbm_digest;
 #[cfg(feature = "std")]
 pub mod matching;
 pub mod measures;
+mod norm;
 pub mod num;
 #[cfg(feature = "std")]
 pub mod numbers;

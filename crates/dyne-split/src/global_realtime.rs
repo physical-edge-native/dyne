@@ -37,7 +37,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::SplitError;
-use crate::global::{arithmetic_of, convergence_of, converged, scale_of, solve_dense, solve_single_in, weights};
+use crate::global::{arithmetic_of, convergence_of, solve_dense, solve_single_in, weights};
 use crate::matching::Demand;
 use crate::plan::{PartitionPlan, PerStep};
 use crate::realtime_run::{relative_l2, Channel, Delivery, RealtimeOptions, SummaryTraffic, SummaryWay};
@@ -99,9 +99,10 @@ pub fn solve_plan_realtime(
         return Err(SplitError::plan_invalid("REQ-SP-4", "global", "the plan has no global component"));
     }
     let ar = arithmetic_of(plan)?;
+    let measure = crate::norm::Measure::of(ar, rhs)?;
     let rhs = &ar.all(rhs)[..];
     let (tolerance, most) = convergence_of(plan);
-    let (w, scale) = (weights(ar, demand), scale_of(ar, rhs));
+    let w = weights(ar, demand);
     let mut coarse = vec![vec![0.0f64; np]; np];
     for i in 0..n {
         coarse[part[i]][part[i]] = ar.add(coarse[part[i]][part[i]], 1.0);
@@ -176,11 +177,12 @@ pub fn solve_plan_realtime(
             }
         }
         // the residual of this step, and when the global component has all of its summaries
-        let (mut sums, mut squares) = (vec![0.0f64; np], vec![0.0f64; np]);
+        let (mut sums, mut squares, mut largest) = (vec![0.0f64; np], vec![0.0f64; np], vec![0.0f64; np]);
         for i in 0..n {
             let r = ar.sub(sweep(i, &|j| own[j]), own[i]);
             sums[part[i]] = ar.add(sums[part[i]], r);
-            squares[part[i]] = ar.add(squares[part[i]], ar.mul(r, r));
+            squares[part[i]] = ar.add(squares[part[i]], measure.square(r));
+            largest[part[i]] = largest[part[i]].max(r.abs());
         }
         let mut all = Some(step);
         for (p, ready) in complete.into_iter().enumerate() {
@@ -197,12 +199,12 @@ pub fn solve_plan_realtime(
             all = all.zip(at).map(|(a, b)| a.max(b));
         }
         if let Some(at) = all {
-            known.push((at, step, sums, squares.iter().fold(0.0, |a, &x| ar.add(a, x))));
+            known.push((at, step, sums, squares.iter().zip(&largest).fold(0.0, |a, (&x, &most)| ar.add(a, measure.of_part(x, most)))));
         }
         // 2. what the global component does with the residuals it knows from this step on
         let (now, later): (Vec<_>, Vec<_>) = known.into_iter().partition(|k| k.0 <= step);
         known = later;
-        if now.iter().any(|k| converged(k.3, tolerance, scale)) {
+        if now.iter().any(|k| measure.converged(k.3, tolerance)) {
             done = true;
             step += 1;
             break;
