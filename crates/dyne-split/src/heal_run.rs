@@ -64,7 +64,7 @@ use crate::clock::Clock;
 use crate::device_map::DeviceMapInput;
 use crate::error::SplitError;
 use crate::exec::ExchangeTable;
-use crate::heal::{prepare_with, Cause, Degraded, HealSettings, Prepared, Reconstructed, Recovery, Report, Rewrite, Rollback, RunStats, Switch, SwitchTo};
+use crate::heal::{Cause, Degraded, Exchanged, HealSettings, LateSteps, Prepared, Reconstructed, Recovery, Report, Rewrite, Rollback, RunStats, Switch, SwitchTo, prepare_with};
 use crate::keeper::{Heartbeat, ResourceKeeper};
 use crate::plan::{PartitionPlan, Partitioned};
 use crate::record::{Record, StepRecord};
@@ -456,6 +456,10 @@ struct SentUnder {
     /// The plan, its exchanges and its graph, once another one took its place.
     ended: Option<(PartitionPlan, ExchangeTable, std::sync::Arc<crate::matching::Demand>)>,
     steps: u64,
+    /// The first step under it.
+    from_step: u64,
+    /// Per part: the steps it was not computed, and those it was computed with older values ([`LateSteps`]).
+    late: Vec<(u64, u64)>,
     /// Exchanges per flow of the plan's table.
     exchanges: Vec<u64>,
     /// Rounds in which the parts exchanged with the global component: sums sent, corrections received.
@@ -944,7 +948,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.stats.switches.push(Switch { step: self.step, at_ns: decided_ns, cause, to, revision: self.keeper.resource().revision, changed: true, moved_units: moved, devices: plan.parts.iter().map(|p| p.device.clone()).collect() });
         let ended = (self.prepared.partitioned.plan.clone(), self.table.clone(), self.prepared.partitioned.demand.clone());
         self.sent_under.last_mut().expect("there is always one").ended = Some(ended);
-        self.sent_under.push(SentUnder::default());
+        self.sent_under.push(SentUnder { from_step: self.step, ..SentUnder::default() });
         self.table = table;
         self.owner = owner;
         self.prepared = next;
@@ -1415,6 +1419,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 arrivals.clear();
             }
         }
+        self.count_late(s, &arrivals);
         let (mut after, other_way) = match realtime {
             Some((after, flight)) => {
                 self.flight = Some(flight);
@@ -1452,6 +1457,50 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.stats.steps = self.step;
         self.stats.steps_computed += 1;
         Ok(Progress::Computed(s))
+    }
+
+    /// Counts which parts are behind at step `s`. `arrivals`: the step at which each flow's message of this step arrives;
+    /// empty where every message that is sent is there in time.
+    fn count_late(&mut self, s: u64, arrivals: &[Option<u64>]) {
+        let np = self.plan().parts.len();
+        let mut stands = vec![false; np];
+        for (&p, &f) in self.table.part.iter().zip(&self.frozen) {
+            if f && p < np {
+                stands[p] = true;
+            }
+        }
+        let mut older = vec![false; np];
+        for (i, f) in self.table.flows.iter().enumerate().filter(|(_, f)| s % f.period_steps.max(1) == f.phase_steps && f.to < np) {
+            older[f.to] |= match arrivals.get(i) {
+                Some(at) => at.is_none_or(|a| a > s),
+                None => stands.get(f.from).copied().unwrap_or(false),
+            };
+        }
+        let now = self.sent_under.last_mut().expect("there is always one");
+        now.late.resize(np, (0, 0));
+        for ((late, stands), older) in now.late.iter_mut().zip(stands).zip(older) {
+            late.0 += u64::from(stands);
+            late.1 += u64::from(older && !stands);
+        }
+    }
+
+    /// The statistics per plan that ran: who was behind, and what was exchanged.
+    fn per_plan(&self) -> (Vec<LateSteps>, Vec<Exchanged>) {
+        let (mut late, mut exchanged) = (Vec::new(), Vec::new());
+        for under in self.sent_under.iter().filter(|x| x.steps > 0 || !x.exchanges.is_empty()) {
+            let running = &self.prepared.partitioned;
+            let (plan, table, demand) = under.ended.as_ref().map_or((&running.plan, &self.table, &running.demand), |e| (&e.0, &e.1, &e.2));
+            for (p, &(not_computed, on_older_values)) in under.late.iter().enumerate() {
+                if self.mode == "realtime" || not_computed + on_older_values > 0 {
+                    late.push(LateSteps { plan_from_step: under.from_step, part: plan.parts[p].id, device: plan.parts[p].device.clone(), not_computed, on_older_values });
+                }
+            }
+            let sent = under.exchanges.iter().copied().chain(std::iter::repeat(0));
+            for ((interface, from, to, bytes, _), exchanges) in plan.expected_exchange(demand, table, 1).into_iter().zip(sent) {
+                exchanged.push(Exchanged { plan_from_step: under.from_step, interface, from, to, exchanges, bytes: bytes * exchanges });
+            }
+        }
+        (late, exchanged)
     }
 
     /// Counts the exchanges of step `s`: every flow that is due and whose sender is there.
@@ -1599,6 +1648,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 self.stats.degraded.push(Degraded { from_step: from, until_step: None, reason: "ended_before_switch".to_string(), units });
             }
         }
+        (self.stats.late_steps, self.stats.exchanged) = self.per_plan();
         self.stats.strangers = self.keeper.strangers().iter().map(|(id, n)| (id.clone(), *n)).collect();
         self.stats.traffic = self.traffic(self.stepper.goes_on_without_all().then_some(1));
         (self.stats, self.record, self.state)

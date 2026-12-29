@@ -381,6 +381,39 @@ pub struct RunStats {
     /// messages sent again (counted in `interfaces`) are not in it. `None` for a run of no steps.
     #[cfg(feature = "std")]
     pub traffic: Option<crate::plan::Traffic>,
+    /// Per plan that ran and per part of it, the steps the part was behind. A realtime run lists every part, any other
+    /// only those that were. What goes on after a loss without waiting ([`crate::heal_run`]) is late here, too.
+    pub late_steps: Vec<LateSteps>,
+    /// Per plan that ran and per interface and direction, what the parts exchanged.
+    pub exchanged: Vec<Exchanged>,
+    /// The number format in which the one device computes that the run is compared with; `None` where the model says it.
+    pub single_device_format: Option<String>,
+}
+
+/// How often a part was behind under one plan; a step computed again counts again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LateSteps {
+    /// The first step of the plan the part is of.
+    pub plan_from_step: u64,
+    pub part: usize,
+    pub device: String,
+    /// Steps at which it was not computed: its device was away, and its values stayed those of the step before.
+    pub not_computed: u64,
+    /// Steps computed with a neighbour's values that were older than they should be: the message was late, lost or not sent.
+    pub on_older_values: u64,
+}
+
+/// What went over an interface in one direction under one plan; a step computed again counts again, a lost message counts as
+/// sent, and one that was sent again counts once ([`RunStats::interfaces`] has those).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exchanged {
+    pub plan_from_step: u64,
+    pub interface: usize,
+    pub from: usize,
+    pub to: usize,
+    pub exchanges: u64,
+    /// Of all of them together.
+    pub bytes: u64,
 }
 
 /// Something the run tells the outside while it goes on.

@@ -878,6 +878,54 @@ fn losses_near_the_end_and_returns_before_the_switch() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The statistics of a realtime run say how many steps every part was behind and what the interfaces carried, for each plan
+/// that ran, and in which number format the one device computes that it is compared with.
+#[test]
+fn the_statistics_say_who_was_late_and_what_was_exchanged() {
+    let dir = scratch("late-steps");
+    let (out, stats, file) = (dir.join("out"), dir.join("stats.json"), dir.join("runtime.yaml"));
+    std::fs::write(dir.join("heat.toml"), HEAT.replace("[18, 12]", "[12, 8]").replace("steps = 40", "steps = 60")).unwrap();
+    let list = |t: &str, key: &str| -> Vec<String> { t.split(&format!("\"{key}\":[")).nth(1).unwrap().split(']').next().unwrap().split("},{").map(|x| x.trim_matches(['{', '}']).to_string()).collect() };
+    let number = |x: &str, key: &str| x.split(&format!("\"{key}\":")).nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap();
+    for format in ["f64", "f32"] {
+        let ids = ["a", "b", "c", "d"];
+        std::fs::write(dir.join("device.yaml"), format!("networks:\n  - {{id: lan, kind: wired, latency_s: 0.0001, devices: [a, b, c, d]}}\ndevices:\n{}", ids.map(|d| format!("  - {{id: {d}, class: cpu, numeric: {format}}}\n")).concat())).unwrap();
+        ok(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("device.yaml")), "--mode", "realtime", "--set", "latency_factor=1", "--recovery", "reconstruct", "--allow-no-fallback", "-o", s(&out)]);
+        let run = |yaml: &str| {
+            std::fs::write(&file, format!("step_s: 0.05\nheartbeat_interval_s: 0.1\nheartbeat_timeout_s: 0.35\n{yaml}\n")).unwrap();
+            let said = ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats)]);
+            (said, read(&stats))
+        };
+        // the plain run says the format in text and statistics
+        let plain = ok(&["run", s(&out), "--stats", s(&stats)]);
+        assert!(plain.contains(&format!("number format of the one device compared with: {format}\n")) && read(&stats).contains(&format!("\"single_device_format\":\"{format}\",")), "{plain}");
+        // b stops when step 20 has finished, the 21st: until the switch it is behind, and its neighbours have its old values
+        let (said, t) = run("events:\n  - {step: 20, stop_device: b}");
+        assert!(t.contains(&format!("\"single_device_format\":\"{format}\"")));
+        let switched = number(&t.split("\"switches\":[").nth(1).unwrap().replace("{\"step\"", "{\"x\":0,\"step\""), "step");
+        let late = list(&t, "late_steps");
+        let first: Vec<(u64, u64)> = late.iter().filter(|l| number(l, "plan_from_step") == 0).map(|l| (number(l, "not_computed"), number(&format!("{l},"), "on_older_values"))).collect();
+        let away = switched - 21;
+        assert_eq!(first, [(0, away), (away, 0), (0, 0), (0, away)], "{late:?}");
+        assert!(away > 5 && said.contains(&format!("part 1 on b, plan from step 0: {away} steps not computed, 0 steps on an older value")), "{said}");
+        assert!(late.iter().filter(|l| number(l, "plan_from_step") > 0).all(|l| l.ends_with("\"not_computed\":0,\"on_older_values\":0")), "{late:?}");
+        // what b sent ends with it; over both plans every part exchanged in all 60 steps
+        let sent = list(&t, "exchanged");
+        let of = |from: u64, plan: bool| sent.iter().filter(|e| number(e, "from") == from && (number(e, "plan_from_step") > 0) == plan).map(|e| (number(e, "exchanges"), number(&format!("{e},"), "bytes"))).collect::<Vec<_>>();
+        let value = if format == "f32" { 4 } else { 8 };
+        assert!(of(1, false).iter().all(|e| e.0 == 21) && of(0, false).iter().all(|e| e.0 == switched) && of(0, true).iter().all(|e| e.0 == 60 - switched), "{sent:?}");
+        assert_eq!(of(0, false).iter().map(|e| e.1).sum::<u64>(), switched * (4 + 6) * value);
+        // without a fault nobody is late; with messages lost the receivers are, and `interfaces` counts those
+        let (said, t) = run("events: []");
+        assert!(list(&t, "late_steps").iter().all(|l| l.ends_with("\"not_computed\":0,\"on_older_values\":0")) && !said.contains("older value"), "{said}");
+        let (_, t) = run("drop_rate: 0.1\nseed: 3");
+        let older: u64 = list(&t, "late_steps").iter().map(|l| number(&format!("{l},"), "on_older_values")).sum();
+        let missed: u64 = list(&t, "interfaces").iter().map(|l| number(&format!("{l},"), "missed")).sum();
+        assert!(older > 0 && older <= missed, "{older} {missed}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The same for a device that has no part, only copies of the others' saves: nobody misses it, but its copies are gone. A
 /// run that would need one of them is not told that it has it.
 #[test]
