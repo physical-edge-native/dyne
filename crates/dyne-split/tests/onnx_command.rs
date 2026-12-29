@@ -20,8 +20,12 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// Runs `dyne` with these arguments. The tests here are not about the plans for the loss of a device, which
+/// `dyne partition` makes without being asked and which take one more split per device, so they turn them off.
 fn dyne(args: &[&str]) -> (Option<i32>, String, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).output().unwrap();
+    let asked = ["--fallback-plans", "--recovery", "--replicas", "--checkpoint-interval", "--global-replica", "--allow-no-fallback"];
+    let never: &[&str] = if args.first() == Some(&"partition") && !args.iter().any(|a| asked.contains(a)) { &["--fallback-plans", "never"] } else { &[] };
+    let o = Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).args(never).output().unwrap();
     (o.status.code(), String::from_utf8_lossy(&o.stdout).replace('\r', ""), String::from_utf8_lossy(&o.stderr).replace('\r', ""))
 }
 
@@ -640,6 +644,7 @@ fn where_rows_do_not_fit_the_other_axes_are_tried_in_order() {
     // enough memory: rows, and nothing else was tried
     ok(&["partition", s(&model), "--devices", s(&roomy), "-o", s(&dir.join("rows"))]);
     assert!(plan("rows").contains("along axis 2 of the inputs") && !plan("rows").contains("were tried before"));
+    // (64 devices and no plans for their loss: this is about the units)
     // no device holds a row: units along the channels fit
     let rows = fails(&["partition", s(&model), "--devices", s(&tight), "--grain", "axis:2", "-o", s(&dir.join("none"))], "E_INFEASIBLE_MEMORY");
     assert!(!rows.contains("tried"), "{rows}");

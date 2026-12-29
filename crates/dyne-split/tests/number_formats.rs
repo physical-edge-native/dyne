@@ -13,8 +13,12 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// Runs `dyne` with these arguments. The tests here are not about the plans for the loss of a device, which
+/// `dyne partition` makes without being asked and which take one more split per device, so they turn them off.
 fn dyne(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).output().unwrap()
+    let asked = ["--fallback-plans", "--recovery", "--replicas", "--checkpoint-interval", "--global-replica", "--allow-no-fallback"];
+    let never: &[&str] = if args.first() == Some(&"partition") && !args.iter().any(|a| asked.contains(a)) { &["--fallback-plans", "never"] } else { &[] };
+    Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).args(never).output().unwrap()
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -140,6 +144,28 @@ fn a_self_healing_run_checks_the_formats_too() {
             stops_at_the_plan(&run);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// The split says at once when `dyne run --runtime` cannot go on after a loss, and says it only then.
+#[test]
+fn a_split_says_when_a_loss_cannot_be_run_through() {
+    for kind in KINDS {
+        for (name, formats, mode) in [("f64", [None, None], "exact"), ("f32", [Some("f32"), Some("f32")], "exact"), ("both", [None, Some("f32")], "realtime")] {
+            let dir = scratch(&format!("loss-{kind}-{name}"));
+            let (model, map, out, runtime) = (dir.join("problem.toml"), dir.join("device.yaml"), dir.join("out"), dir.join("runtime.yaml"));
+            std::fs::write(&model, problem(kind)).unwrap();
+            std::fs::write(&map, devices("cpu", formats)).unwrap();
+            let made = dyne(&["partition", s(&model), "--devices", s(&map), "--recovery", "rollback", "--mode", mode, "-o", s(&out)]);
+            assert!(made.status.success(), "{kind}, {name}: {}", text(&made.stderr));
+            let said = text(&made.stdout);
+            std::fs::write(&runtime, format!("version: 1\nclock: mock\nevents:\n  - {{step: 3, stop_device: right}}\n")).unwrap();
+            let run = dyne(&["run", s(&out), "--runtime", s(&runtime)]);
+            let error = text(&run.stderr);
+            assert!(run.status.success() || error.contains("E_MODE_UNSUPPORTED"), "{kind}, {name}: {error}");
+            assert_eq!(said.contains("note: `dyne run"), !run.status.success(), "{kind}, {name}: {said}\n{error}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
 

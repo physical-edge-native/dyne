@@ -1258,3 +1258,28 @@ fn a_lost_device_does_not_change_what_is_said_of_identical_devices() {
         }
     }
 }
+
+/// Devices that do not answer, wherever they are in the list, change nothing in what is known without matching a
+/// second time: `device_dependent` is what the matching over as many equal devices without them says.
+#[test]
+fn equal_devices_with_some_missing_are_still_equal() {
+    let q = Some((1, 4));
+    let demands = [grid(24, 16, q, q, false), grid(31, 1, q, None, false), grid(15, 9, q, Some((1, 9)), true)];
+    for (i, demand) in demands.iter().enumerate() {
+        for n in 3..8usize {
+            for missing in [vec![0], vec![n / 2], vec![n - 1], vec![0, n - 1]] {
+                if n - missing.len() < 2 {
+                    continue;
+                }
+                let mut supply = wired(n);
+                missing.iter().for_each(|&d| supply.devices[d].alive = false);
+                let there: Vec<usize> = (0..n).filter(|d| !missing.contains(d)).collect();
+                let m = match_split(demand, &supply, &Settings { explain: true, ..Settings::default() }).unwrap();
+                let flat = match_split(demand, &wired(there.len()), &Settings { explain: false, ..Settings::default() }).unwrap();
+                let flat: Vec<usize> = flat.device.iter().map(|&d| there[d]).collect();
+                assert_eq!(m.device_dependent, Some(flat != m.device), "model {i}, {n} devices without {missing:?}");
+                assert_eq!(m.device_dependent, Some(false));
+            }
+        }
+    }
+}

@@ -108,8 +108,8 @@ pub(crate) fn options_of(file: &str, text: &str) -> SplitResult<(Vec<(String, St
 }
 
 /// Whether an option is kept: not the output, and a device map only as a number of devices.
-fn keeps(k: &str, v: &str) -> bool {
-    k != "-o" && (!["--devices", "--nodes"].contains(&k) || (!v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())))
+pub(crate) fn keeps(k: &str, v: &str) -> bool {
+    !["-o", "--output"].contains(&k) && (!["--devices", "--nodes"].contains(&k) || (!v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())))
 }
 
 /// The files that keep a conversion made with these options; none for an input the directory does not hold.
