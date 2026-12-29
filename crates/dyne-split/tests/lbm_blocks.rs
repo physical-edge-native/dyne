@@ -97,9 +97,9 @@ fn a_room_that_divides_evenly_is_cut_into_equal_boxes() {
     let lines = 4 * (16 + 32 + 32);
     assert_eq!(bytes, 152 * (cells + lines));
     // what cannot be put in blocks
-    let mut flat = inst.clone();
-    flat.grid = vec![32, 32];
-    assert!(BlockGrid::new(&flat, 4).is_err() && BlockGrid::new(&inst, 0).is_err());
+    let mut line = inst.clone();
+    line.grid = vec![32];
+    assert!(BlockGrid::new(&line, 4).is_err() && BlockGrid::new(&inst, 0).is_err());
     let mut walled = inst.clone();
     walled.solid = Some(vec![false; 32 * 32 * 16]);
     assert!(plan_blocks(&walled, 4, &DeviceMapInput::from_nodes(2).unwrap(), &Settings::default(), &PlanOptions::default()).is_err());

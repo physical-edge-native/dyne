@@ -140,8 +140,8 @@ fn what_cannot_be_run_says_so() {
     let code = |e: dyne_split::error::SplitError| e.code.as_str().to_string();
     assert_eq!(code(run_builtin("poisson", &inst, &[0.0; 64], None, 1).unwrap_err()), "E_MODE_UNSUPPORTED");
     assert_eq!(code(run_builtin("heat", &inst, &[0.0; 63], None, 1).unwrap_err()), "E_BAD_INPUT");
-    let flat = ProblemInstance::new(&[8, 8], r(1, 1), r(1, 1)).with("tau", r(3, 5));
-    assert_eq!(code(run_builtin("lbm", &flat, &[1.0; 64], None, 1).unwrap_err()), "E_MODE_UNSUPPORTED");
+    let line = ProblemInstance::new(&[64], r(1, 1), r(1, 1)).with("tau", r(3, 5));
+    assert_eq!(code(run_builtin("lbm", &line, &[1.0; 64], None, 1).unwrap_err()), "E_MODE_UNSUPPORTED");
     // an unstable problem is not run: r = 2/5 in 2D
     let hot = ProblemInstance::new(&[8, 8], r(1, 20), r(1, 1000)).with("alpha", r(1, 1));
     assert_eq!(code(run_builtin("heat", &hot, &[0.0; 64], None, 1).unwrap_err()), "E_UNSTABLE");
@@ -183,7 +183,7 @@ fn a_run_continued_from_a_state_gives_the_uninterrupted_runs_bits() {
         let t2 = two.plan.exchange_table(&two.demand).unwrap();
         let whole = run_builtin(kind, &inst, &initial, Some(&t4), 30).unwrap();
         // 1 step, 10 steps, 0 steps, then the rest under another split, then on one device
-        let mut state = BuiltinState::initial(kind, &initial);
+        let mut state = BuiltinState::initial(kind, &inst, &initial);
         let mut states = Vec::new();
         let mut flux_steps = Vec::new();
         for (table, steps) in [(Some(&t4), 1u64), (Some(&t4), 10), (Some(&t4), 0), (Some(&t2), 12), (None, 7)] {

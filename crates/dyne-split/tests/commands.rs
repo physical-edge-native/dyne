@@ -319,9 +319,14 @@ fn a_problem_file_is_matched_planned_run_and_checked_against_one_device() {
         go(&wave, "3", name);
     }
 
+    // the airflow in two dimensions
+    let flat = dir.join("lbm2.toml");
+    std::fs::write(&flat, HEAT.replace("\"heat\"", "\"lbm\"").replace("alpha = 0.5", "tau = 0.8")).unwrap();
+    go(&flat, "3", "lbm2");
+
     // a solver this tool has no arithmetic for: a structured error and no output, unless only the plan is asked for
     let lbm = dir.join("lbm.toml");
-    std::fs::write(&lbm, HEAT.replace("\"heat\"", "\"lbm\"").replace("alpha = 0.5", "tau = 0.8")).unwrap();
+    std::fs::write(&lbm, HEAT.replace("\"heat\"", "\"lbm\"").replace("alpha = 0.5", "tau = 0.8").replace("[24, 24]", "[576]")).unwrap();
     let out = dir.join("lbm");
     let o = run(&["--problem", lbm.to_str().unwrap(), "--devices", "3", "--out", out.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1));

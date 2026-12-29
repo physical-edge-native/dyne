@@ -37,12 +37,13 @@
 //!
 //! # The lattice Boltzmann method
 //!
-//! `lbm` is the D3Q19 scheme of `flow3d-core` (BGK, no force) on a 3D grid: a unit holds 19 populations, starting
-//! at the equilibrium of the given density at rest. One step: population `i` of a unit becomes the collided
+//! `lbm` is the D3Q19 scheme of `flow3d-core` (BGK, no force) on a 3D grid, and its D2Q9 scheme on a 2D one: a unit
+//! holds 19 populations, or 9, starting at the equilibrium of the given density at rest. One step: population `i` of a unit becomes the collided
 //! population `i` of its neighbour at `-c_i`; where there is no unit there (the grid's edge with `insulated`, or a
 //! solid cell) it becomes the unit's own collided opposite population (bounce-back). Collision is
-//! `flow3d_core::post_collision` with `omega = 1 / tau`. A part receives its neighbours' populations of the
-//! previous step (152 bytes per unit) and collides them itself. A state is the 19 populations of every unit.
+//! `flow3d_core::post_collision` (2D: `flow3d_core::d2q9`) with `omega = 1 / tau`. A part receives its neighbours'
+//! populations of the previous step (152 bytes per unit in 3D and 72 in 2D, half of that in `f32`) and collides them
+//! itself. A state is the 19 (9) populations of every unit.
 //!
 //! # The number format
 //!
@@ -59,10 +60,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use flow3d_core::{equilibrium, opp, post_collision, Cell, C, Q};
-
 use crate::error::SplitError;
 use crate::exec::{ExchangeTable, Measured};
+use crate::lattice::{Lattice, Populations, MOST};
 use crate::rational::Rational;
 use crate::template::{Boundary, ProblemInstance};
 
@@ -86,7 +86,7 @@ pub struct FluxRecord {
 /// The result of [`run_builtin`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuiltinRun {
-    /// `states[s]`: the state after step `s + 1`: one value per unit, in unit order (for `lbm`, 19 per unit).
+    /// `states[s]`: the state after step `s + 1`: one value per unit, in unit order (for `lbm`, 19 per unit, on a 2D grid 9).
     pub states: Vec<Vec<f64>>,
     /// Every shared flux of every step (empty for `lbm` and for a run on one device).
     pub flux: Vec<FluxRecord>,
@@ -167,30 +167,6 @@ impl Arithmetic {
     /// `1 / tau`.
     pub(crate) fn omega(self, tau: f64) -> f64 {
         self.round(1.0 / self.round(tau))
-    }
-    /// The populations at rest of the density `rho`.
-    pub(crate) fn at_rest(self, rho: f64) -> [f64; Q] {
-        let mut e = [0.0; Q];
-        match self {
-            Arithmetic::F64 => equilibrium(rho, [0.0; 3], &mut e),
-            Arithmetic::F32 => e = flow3d_core::single::equilibrium(rho as f32, [0.0; 3]).map(f64::from),
-        }
-        e
-    }
-    /// The collision of a fluid cell without a force.
-    pub(crate) fn collide(self, pop: &[f64], omega: f64) -> [f64; Q] {
-        let mut out = [0.0; Q];
-        match self {
-            Arithmetic::F64 => post_collision(Cell::Fluid, pop, omega, [0.0; 3], &mut out),
-            Arithmetic::F32 => {
-                let mut f = [0.0f32; Q];
-                for (a, &b) in f.iter_mut().zip(pop) {
-                    *a = b as f32;
-                }
-                out = flow3d_core::single::post_collision(&f, omega as f32).map(f64::from);
-            }
-        }
-        out
     }
 }
 
@@ -372,7 +348,7 @@ pub(crate) fn face_coefficients(kind: &str, inst: &ProblemInstance, grid: &Grid<
 ///
 /// Errors: `E_UNSTABLE` when the problem's stability condition does not hold; `E_BAD_INPUT` for a wrong number of
 /// initial values or a missing coefficient; `E_MODE_UNSUPPORTED` for
-/// another solver, a coefficient per place (except `heat`'s `alpha`), `lbm` on a grid that is not 3D or with a `fixed` boundary, and a table
+/// another solver, a coefficient per place (except `heat`'s `alpha`), `lbm` on a grid of one axis or with a `fixed` boundary, and a table
 /// with a period other than 1; `E_PLAN_INVALID` when a part needs a value the table does not deliver.
 ///
 /// Heat on an instance with local time steps goes to [`crate::multirate_run`] when places need small steps (then
@@ -397,7 +373,7 @@ pub fn run_builtin_in(arithmetic: Arithmetic, kind: &str, instance: &ProblemInst
 pub struct BuiltinState {
     /// The number of the next step.
     pub step: u64,
-    /// One value per unit (`lbm`: the 19 populations of every unit).
+    /// One value per unit (`lbm`: the 19 populations of every unit, on a 2D grid 9).
     pub values: Vec<f64>,
     /// `wave` and `vibration`: the values one step earlier (at step 0: the initial values, at rest). Empty for
     /// `heat` and `lbm`.
@@ -406,19 +382,17 @@ pub struct BuiltinState {
 
 impl BuiltinState {
     /// The state before the first step, from the initial values (`lbm`: the density per unit, at rest).
-    pub fn initial(kind: &str, initial: &[f64]) -> BuiltinState {
-        BuiltinState::initial_in(Arithmetic::F64, kind, initial)
+    pub fn initial(kind: &str, instance: &ProblemInstance, initial: &[f64]) -> BuiltinState {
+        BuiltinState::initial_in(Arithmetic::F64, kind, instance, initial)
     }
 
     /// [`BuiltinState::initial`] in the given floating-point format.
-    pub fn initial_in(arithmetic: Arithmetic, kind: &str, initial: &[f64]) -> BuiltinState {
+    pub fn initial_in(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, initial: &[f64]) -> BuiltinState {
         let initial = &arithmetic.all(initial)[..];
         match kind {
             "lbm" => {
-                let mut values = Vec::with_capacity(initial.len() * Q);
-                for &rho in initial {
-                    values.extend_from_slice(&arithmetic.at_rest(rho));
-                }
+                // (on a grid of one axis, which no run takes, nothing)
+                let values = Lattice::for_axes(instance.grid.len()).map_or(Vec::new(), |lat| lat.state(&initial.iter().map(|&rho| lat.at_rest(arithmetic, rho)).collect::<Vec<_>>()));
                 BuiltinState { step: 0, values, previous: Vec::new() }
             }
             "heat" => BuiltinState { step: 0, values: initial.to_vec(), previous: Vec::new() },
@@ -489,7 +463,7 @@ struct Start<'a> {
     values: &'a [f64],
     previous: Option<&'a [f64]>,
     first_step: u64,
-    /// `lbm`: `values` are populations (19 per unit), not densities.
+    /// `lbm`: `values` are populations, not densities.
     populations: bool,
 }
 
@@ -503,7 +477,8 @@ fn run_started(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, s
     crate::template::check_stability(&crate::entries::builtin_template(kind).expect("one of the four"), instance, false)?;
     crate::template::whole_steps_only(&crate::entries::builtin_template(kind).expect("one of the four"), instance)?;
     let n = made.graph.len();
-    if initial.len() != if start.populations { n * Q } else { n } {
+    let per_unit = if start.populations { Lattice::of(instance, &unsupported)?.0.q } else { 1 };
+    if initial.len() != n * per_unit {
         return Err(SplitError::bad_input("initial", format!("{} values for {n} units", initial.len())));
     }
     let single;
@@ -631,37 +606,25 @@ pub fn run_builtin_single_in(arithmetic: Arithmetic, kind: &str, instance: &Prob
     let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of };
     let mut states = Vec::with_capacity(steps as usize);
     if kind == "lbm" {
-        if instance.grid.len() != 3 {
-            return Err(unsupported("the lattice Boltzmann arithmetic is the 3D one (nineteen directions)"));
-        }
-        if instance.boundary == Boundary::Fixed {
-            return Err(unsupported("a fixed boundary for the lattice Boltzmann method"));
-        }
-        let tau = instance.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("[coefficients] tau", "this coefficient is required"))?;
-        if tau.values.is_some() {
-            return Err(unsupported("a coefficient given per place"));
-        }
-        let omega = arithmetic.omega(tau.reference.to_f64());
-        let mut f: Vec<[f64; Q]> = initial
-            .iter()
-            .map(|&rho| arithmetic.at_rest(rho))
-            .collect();
+        let (lat, tau) = Lattice::of(instance, &unsupported)?;
+        let omega = arithmetic.omega(tau);
+        let mut f: Vec<Populations> = initial.iter().map(|&rho| lat.at_rest(arithmetic, rho)).collect();
         for _ in 0..steps {
-            let mut post = vec![[0.0f64; Q]; n];
+            let mut post = vec![[0.0f64; MOST]; n];
             for v in 0..n {
-                post[v] = arithmetic.collide(&f[v], omega);
+                post[v] = lat.collide(arithmetic, &f[v], omega);
             }
             for v in 0..n {
                 f[v][0] = post[v][0];
-                for i in 1..Q {
-                    f[v][i] = match grid.nb(v, [-C[i][0], -C[i][1], -C[i][2]]) {
+                for i in 1..lat.q {
+                    f[v][i] = match grid.nb(v, lat.from(i)) {
                         Nb::Unit(w) => post[w][i],
                         Nb::Itself => post[v][i],
-                        Nb::None => post[v][opp(i)],
+                        Nb::None => post[v][lat.opp(i)],
                     };
                 }
             }
-            states.push(f.iter().flatten().copied().collect());
+            states.push(lat.state(&f));
         }
         return Ok(states);
     }
@@ -881,51 +844,27 @@ fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInst
 
 fn run_lbm(arithmetic: Arithmetic, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
     let initial = start.values;
-    if inst.grid.len() != 3 {
-        return Err(unsupported("the lattice Boltzmann arithmetic is the 3D one (nineteen directions)"));
-    }
-    if inst.boundary == Boundary::Fixed {
-        return Err(unsupported("a fixed boundary for the lattice Boltzmann method"));
-    }
-    let tau = inst.coefficients.get("tau").ok_or_else(|| SplitError::bad_input("[coefficients] tau", "this coefficient is required"))?;
-    if tau.values.is_some() {
-        return Err(unsupported("a coefficient given per place"));
-    }
-    let omega = arithmetic.omega(tau.reference.to_f64());
-    let n = if start.populations { initial.len() / Q } else { initial.len() };
+    let (lat, tau) = Lattice::of(inst, &unsupported)?;
+    let omega = arithmetic.omega(tau);
+    let n = if start.populations { initial.len() / lat.q } else { initial.len() };
     let part = &table.part;
     // the source of every population: the unit at -c_i
-    let mut source = vec![[Nb::None; Q]; n];
-    for (v, row) in source.iter_mut().enumerate() {
-        for (i, s) in row.iter_mut().enumerate() {
-            *s = if i == 0 { Nb::Itself } else { grid.nb(v, [-C[i][0], -C[i][1], -C[i][2]]) };
-        }
-    }
-    let mut f: Vec<[f64; Q]> = if start.populations {
-        initial
-            .chunks_exact(Q)
-            .map(|c| {
-                let mut e = [0.0; Q];
-                e.copy_from_slice(c);
-                e.map(|x| arithmetic.round(x))
-            })
-            .collect()
+    let source: Vec<Vec<Nb>> = (0..n).map(|v| (0..lat.q).map(|i| if i == 0 { Nb::Itself } else { grid.nb(v, lat.from(i)) }).collect()).collect();
+    let mut f: Vec<Populations> = if start.populations {
+        (0..n).map(|v| lat.of_cell(initial, v).map(|x| arithmetic.round(x))).collect()
     } else {
-        initial
-            .iter()
-            .map(|&rho| arithmetic.at_rest(rho))
-            .collect()
+        initial.iter().map(|&rho| lat.at_rest(arithmetic, rho)).collect()
     };
     let mut measured = empty_measured(table);
     for (i, fl) in table.flows.iter().enumerate() {
-        measured[i].values_per_exchange = (fl.units.len() * Q) as u64;
-        measured[i].bytes_per_exchange = (fl.units.len() * Q) as u64 * arithmetic.value_bytes();
+        measured[i].values_per_exchange = (fl.units.len() * lat.q) as u64;
+        measured[i].bytes_per_exchange = (fl.units.len() * lat.q) as u64 * arithmetic.value_bytes();
     }
-    let collide = |pop: &[f64; Q]| arithmetic.collide(pop, omega);
+    let collide = |pop: &Populations| lat.collide(arithmetic, pop, omega);
     let mut states = Vec::with_capacity(steps as usize);
     for _ in 0..steps {
         // 1. every part receives its neighbours' populations and collides them itself
-        let mut halo: Vec<BTreeMap<usize, [f64; Q]>> = vec![BTreeMap::new(); table.parts];
+        let mut halo: Vec<BTreeMap<usize, Populations>> = vec![BTreeMap::new(); table.parts];
         for (i, fl) in table.flows.iter().enumerate() {
             for &u in &fl.units {
                 halo[fl.to].insert(u, collide(&f[u]));
@@ -933,14 +872,14 @@ fn run_lbm(arithmetic: Arithmetic, inst: &ProblemInstance, grid: &Grid<'_>, star
             measured[i].exchanges += 1;
             measured[i].bytes += measured[i].bytes_per_exchange;
         }
-        let own: Vec<[f64; Q]> = f.iter().map(collide).collect();
+        let own: Vec<Populations> = f.iter().map(collide).collect();
         // 2. streaming
-        let mut next = vec![[0.0f64; Q]; n];
+        let mut next = vec![[0.0f64; MOST]; n];
         for v in 0..n {
-            for i in 0..Q {
+            for i in 0..lat.q {
                 next[v][i] = match source[v][i] {
                     Nb::Itself => own[v][i],
-                    Nb::None => own[v][opp(i)],
+                    Nb::None => own[v][lat.opp(i)],
                     Nb::Unit(w) if part[w] == part[v] => own[w][i],
                     Nb::Unit(w) => match halo[part[v]].get(&w) {
                         Some(pop) => pop[i],
@@ -950,7 +889,7 @@ fn run_lbm(arithmetic: Arithmetic, inst: &ProblemInstance, grid: &Grid<'_>, star
             }
         }
         f = next;
-        states.push(f.iter().flatten().copied().collect());
+        states.push(lat.state(&f));
     }
     Ok(BuiltinRun { states, flux: Vec::new(), measured })
 }

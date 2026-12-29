@@ -47,11 +47,10 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use flow3d_core::{opp, C, Q};
-
 use crate::builtin_run::{face_coefficients, run_builtin, run_builtin_from, run_builtin_from_in, run_builtin_single_in, unsupported, Arithmetic, BuiltinRun, BuiltinState, Grid, Nb};
 use crate::error::SplitError;
 use crate::exec::ExchangeTable;
+use crate::lattice::{Lattice, Populations, MOST};
 use crate::template::{Boundary, ProblemInstance};
 
 /// The default tolerance of the real-time mode: relative L2 error against the single-device run.
@@ -110,7 +109,7 @@ pub struct Delivery {
     pub from: usize,
     pub to: usize,
     /// The values in one message, counted where it is made up (0 before the first): border values, fluxes, or the 19
-    /// populations of every border cell.
+    /// populations (9 on a 2D grid) of every border cell.
     pub values: u64,
     pub sent: u64,
     /// Arrived at a later step than they were sent for.
@@ -210,7 +209,7 @@ pub fn run_builtin_realtime_in(
     // the checks of the table against the problem: one exact step
     run_builtin(kind, instance, initial, Some(table), steps.min(1))?;
     // every part rounds the initial values to its own format when it starts
-    let state = BuiltinState::initial_in(one, kind, initial);
+    let state = BuiltinState::initial_in(one, kind, instance, initial);
     Ok(realtime_started(arithmetic, kind, instance, &state, &state.values, Vec::new(), reference, table, steps, options)?.0)
 }
 
@@ -513,43 +512,43 @@ fn realtime_started(
     let mut states: Vec<Vec<f64>> = Vec::with_capacity(steps as usize);
 
     if lbm {
-        let tau = instance.coefficients["tau"].reference.to_f64();
-        let collide = |p: usize, pop: &[f64]| arithmetic[p].collide(pop, arithmetic[p].omega(tau));
-        let start: Vec<[f64; Q]> = base.chunks_exact(Q).map(|c| c.try_into().expect("Q values")).collect();
-        let mut f: Vec<[f64; Q]> = initial.chunks_exact(Q).enumerate().map(|(v, c)| <[f64; Q]>::try_from(c).expect("Q values").map(|x| arithmetic[part[v]].round(x))).collect();
+        let (lat, tau) = Lattice::of(instance, &|why| SplitError::mode_unsupported("realtime", why))?;
+        let collide = |p: usize, pop: &[f64]| lat.collide(arithmetic[p], pop, arithmetic[p].omega(tau));
+        let start: Vec<Populations> = (0..n).map(|u| lat.of_cell(base, u)).collect();
+        let mut f: Vec<Populations> = (0..n).map(|v| lat.of_cell(initial, v).map(|x| arithmetic[part[v]].round(x))).collect();
         for step in first..first + steps {
             for (i, fl) in table.flows.iter().enumerate() {
-                let payload: Vec<f64> = fl.units.iter().flat_map(|&u| f[u]).collect();
+                let payload: Vec<f64> = fl.units.iter().flat_map(|&u| f[u][..lat.q].iter().copied()).collect();
                 send(i, step, payload, &mut channels, &mut deliveries)?;
             }
             // what every part has of the others' border cells: the latest arrived, else the initial ones
-            let mut halo: Vec<BTreeMap<usize, [f64; Q]>> = vec![BTreeMap::new(); table.parts];
+            let mut halo: Vec<BTreeMap<usize, Populations>> = vec![BTreeMap::new(); table.parts];
             for (i, fl) in table.flows.iter().enumerate() {
                 channels[i].deliver(step);
                 mark(i, channels[i].latest.as_ref().is_some_and(|(s, _)| *s == step), &mut deliveries);
                 for (k, &u) in fl.units.iter().enumerate() {
                     let pop = match &channels[i].latest {
-                        Some((_, payload)) => collide(fl.to, &payload[k * Q..(k + 1) * Q]),
+                        Some((_, payload)) => collide(fl.to, &payload[k * lat.q..(k + 1) * lat.q]),
                         None => collide(fl.to, &start[u]),
                     };
                     halo[fl.to].insert(u, pop);
                 }
             }
-            let own: Vec<[f64; Q]> = f.iter().enumerate().map(|(v, p)| collide(part[v], p)).collect();
-            let mut next = vec![[0.0f64; Q]; n];
+            let own: Vec<Populations> = f.iter().enumerate().map(|(v, p)| collide(part[v], p)).collect();
+            let mut next = vec![[0.0f64; MOST]; n];
             for v in 0..n {
                 next[v][0] = own[v][0];
-                for i in 1..Q {
-                    next[v][i] = match grid.nb(v, [-C[i][0], -C[i][1], -C[i][2]]) {
+                for i in 1..lat.q {
+                    next[v][i] = match grid.nb(v, lat.from(i)) {
                         Nb::Itself => own[v][i],
-                        Nb::None => own[v][opp(i)],
+                        Nb::None => own[v][lat.opp(i)],
                         Nb::Unit(w) if part[w] == part[v] => own[w][i],
                         Nb::Unit(w) => halo[part[v]][&w][i],
                     };
                 }
             }
             f = next;
-            states.push(f.iter().flatten().copied().collect());
+            states.push(lat.state(&f));
         }
     } else if kind == "heat" {
         let k = face_coefficients(kind, instance, &grid, n)?;

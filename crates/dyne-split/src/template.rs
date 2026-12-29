@@ -1561,6 +1561,8 @@ pub mod equations {
         let f = &mut t.fields[0];
         f.name = "lattice Boltzmann (2D)".to_string();
         f.memory = 9 * 8;
+        // (the collision's work is per population: 60 for nineteen)
+        f.compute_base = 28;
         for e in f.stencil.iter_mut() {
             e.bytes = 72;
         }
