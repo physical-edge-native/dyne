@@ -2835,27 +2835,26 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                     // with a global component: the same two-level iteration on one device; without: the plain one
                     let (single, sweeps_or_rounds, single_ok) = if global { crate::global::solve_two_level_single(&out.demand, &out.plan, &rhs)? } else { crate::global::solve_single_in(arithmetic, &out.demand, &rhs, tolerance, max_exchanges) };
                     let same = single_ok == solved.converged && same_bits(&single, &solved.values);
+                    let mut within = true;
                     if global {
                         let plain = crate::global::solve_plan(&out.demand, &out.plan, &rhs, false)?;
                         stats.without_global = Some((plain.iterations, plain.converged));
                         text += &format!("equal to the same iteration on one device ({sweeps_or_rounds} iterations) bit for bit: {}\n", yes(same));
                         text += &format!("iterations with the global component: {}; without its correction: {}{}\n", solved.iterations, plain.iterations, if plain.converged { "" } else { " (not converged)" });
                         // without the correction it is the plain iteration, bit for bit the one of one device
-                        if let Some(criterion) = out.plan.guarantees.equivalence_tolerance {
-                            let error = crate::realtime_run::relative_l2(&solved.values, &plain.values);
-                            let within = error <= criterion.to_f64();
-                            text += &format!(
-                                "relative L2 difference from the plain solve on one device{}: {error:e}; within the plan's tolerance {:e}: {}\n",
-                                if plain.converged { "" } else { " (not converged)" },
-                                criterion.to_f64(),
-                                yes(within)
-                            );
-                            if !within && solved.converged && plain.converged {
-                                text += "the solver bounds each solve's residual, not this difference: a smaller one (--set solve_tolerance) brings the two closer\n";
+                        let error = crate::realtime_run::relative_l2(&solved.values, &plain.values);
+                        text += &format!("relative L2 difference from the plain solve on one device: {error:e}; ");
+                        match out.plan.guarantees.equivalence_tolerance {
+                            // (a solve cut short has no residual to rest a bound on)
+                            _ if !(solved.converged && plain.converged) => text += "not compared with the plan's bound: a solve did not converge\n",
+                            None => text += "the plan has no bound for it (analysis.notes says why)\n",
+                            Some(bound) => {
+                                within = error <= bound.to_f64();
+                                text += &format!("within the plan's bound {:e}: {}\n", bound.to_f64(), yes(within));
                             }
                         }
                     }
-                    Some(solved.converged && same)
+                    Some(solved.converged && same && within)
                 } else {
                     None
                 };

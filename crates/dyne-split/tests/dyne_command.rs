@@ -1023,11 +1023,11 @@ fn an_exact_solve_measures_its_difference_from_the_plain_solve_within_the_plans_
         let out = dir.join(name);
         ok(&["partition", s(file), "--devices", "4", "-o", s(&out)]);
         ok(&["verify", s(&out)]);
-        assert!(read(&out.join("plan.json")).contains("tolerance_to_plain_single_device is a bound on the relative L2 difference"));
+        assert!(read(&out.join("plan.json")).contains("a bound on the relative L2 difference of the two solutions: 2 x condition number x solve tolerance"));
         let printed = ok(&["run", s(&out), "--verify-single"]);
         let line = printed.lines().find(|l| l.starts_with("relative L2 difference from the plain solve on one device: ")).unwrap_or_else(|| panic!("{printed}"));
         assert!(line.ends_with(": yes"), "{line}");
-        (between(line, "one device: ", ";").parse().unwrap(), between(line, "tolerance ", ":").parse().unwrap())
+        (between(line, "one device: ", ";").parse().unwrap(), between(line, "bound ", ":").parse().unwrap())
     };
     let (error, bound) = measured(&model(20, ""), "block");
     assert!(error > 1e-6 && error <= bound && bound < 1e-3, "{error} {bound}");
@@ -1038,6 +1038,21 @@ fn an_exact_solve_measures_its_difference_from_the_plain_solve_within_the_plans_
     let hash = dyne_split::sha256::sha256_hex(&source);
     let (error, bound) = measured(&model(n, &format!("\n[initial]\nfile = \"point.f64\"\nsha256 = \"{hash}\"\n")), "point");
     assert!(error > 1e-5 && error <= bound && bound < 1e-2, "{error} {bound}");
+    // above the bound the run fails, although its bits are those of the same iteration: the plan's bound is made
+    // smaller than the difference, and nothing else is changed
+    let plan = dir.join("point").join("plan.json");
+    let stated = between(&read(&plan), "\"tolerance_to_plain_single_device\":", "}").to_string();
+    std::fs::write(&plan, read(&plan).replace(&format!("\"tolerance_to_plain_single_device\":{stated}"), "\"tolerance_to_plain_single_device\":\"1/100000\"")).unwrap();
+    let failed = fails(&["run", s(&dir.join("point")), "--verify-single", "--skip-verify"], "E_MODE_UNSUPPORTED");
+    assert!(failed.contains("bit for bit: yes") && failed.contains("within the plan's bound 1e-5: NO"), "{failed}");
+    // where the bound would not be below 1 the plan states none, and the run says so and does not judge
+    let wide = dir.join("wide");
+    ok(&["partition", s(&model(12, "")), "--devices", "4", "--set", "solve_tolerance=1/10", "-o", s(&wide)]);
+    ok(&["verify", s(&wide)]);
+    let text = read(&wide.join("plan.json"));
+    assert!(text.contains("\"tolerance_to_plain_single_device\":null") && text.contains("is not below 1 here"), "{text}");
+    let printed = ok(&["run", s(&wide), "--verify-single"]);
+    assert!(printed.contains("the plan has no bound for it"), "{printed}");
     // one device has no global component, and its plan says nothing of such a tolerance
     let out = dir.join("one");
     ok(&["partition", s(&model(12, "")), "--devices", "1", "-o", s(&out)]);

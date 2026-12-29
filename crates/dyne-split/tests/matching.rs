@@ -1258,3 +1258,38 @@ fn a_lost_device_does_not_change_what_is_said_of_identical_devices() {
         }
     }
 }
+
+/// Devices alike in all but their number format are not alike: in realtime mode a value between two devices that
+/// compute in 32-bit floating point takes 4 bytes, and others 8. What is said of them is what the second matching
+/// says, which is made for the same map with one more network that joins nothing.
+#[test]
+fn devices_of_two_number_formats_are_not_taken_for_identical_ones() {
+    use dyne_split::device_map::Numeric;
+    // a chain whose ends differ, so that it matters which device takes which end
+    let mut chain = units_of(&[16; 13]);
+    for (u, x) in chain.units.iter_mut().enumerate() {
+        x.compute = 10 + (u as u64 * 7) % 5;
+    }
+    for u in 0..12 {
+        chain.edges.push(edge(u, u + 1, Kind::Info, (1, 2 + (u as u128 * 5) % 7)));
+        chain.edges.push(edge(u + 1, u, Kind::Info, (1, 2 + (u as u128 * 5) % 7)));
+    }
+    chain.edges.sort();
+    for (k, mut d) in [chain, grid(6, 5, Some((1, 4)), Some((1, 4)), false), grid(9, 4, Some((1, 8)), Some((1, 2)), false), grid(8, 8, Some((1, 4)), Some((1, 4)), false)].into_iter().enumerate() {
+        d.values_in_device_format = true;
+        for formats in [&[Numeric::F64, Numeric::F32, Numeric::F64, Numeric::F32][..], &[Numeric::F32, Numeric::F64, Numeric::F64, Numeric::F32], &[Numeric::F32, Numeric::F32, Numeric::F64], &[Numeric::F32, Numeric::F64, Numeric::F32], &[Numeric::F64, Numeric::F64, Numeric::F64]] {
+            let n = formats.len();
+            let map = |networks: usize| {
+                let base = Supply::uniform(n, 20_000_000, 1 << 20, 100_000_000, 1_000);
+                let list: Vec<SupplyNetwork> = (0..networks).map(|i| SupplyNetwork { id: format!("n{i}"), ..base.networks[0].clone() }).collect();
+                let members: Vec<Vec<usize>> = (0..networks).map(|i| if i == 0 { (0..n).collect() } else { Vec::new() }).collect();
+                let mut devices = base.devices.clone();
+                devices.iter_mut().zip(formats).for_each(|(x, f)| x.numeric = *f);
+                Supply::from_networks(devices, list, &members)
+            };
+            let settings = Settings { mode: Mode::Realtime, ..Settings::default() };
+            let (one, two) = (match_split(&d, &map(1), &settings).unwrap(), match_split(&d, &map(2), &settings).unwrap());
+            assert_eq!((&one.device, one.device_dependent), (&two.device, two.device_dependent), "model {k}, {formats:?}");
+        }
+    }
+}
