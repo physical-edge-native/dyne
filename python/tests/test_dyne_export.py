@@ -10,6 +10,7 @@ Written by an AI assistant (Claude Code), 2026-12-28.
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -251,6 +252,17 @@ class Pairs(unittest.TestCase):
             rows = list(pairs.image_samples([1, 1, 3, 14, 28], os.path.join(tmp, 'a'), os.path.join(tmp, 'b'), 16, 1))
         self.assertEqual({r.shape for r in rows}, {(1, 1, 3, 14, 28)})
         self.assertTrue(all(r.max() < 0 for r in rows[:14]) and all(r.min() > 0 for r in rows[14:]))
+
+    def test_a_served_function_describes_itself_and_answers_every_sample(self):
+        code = ("import numpy as np; from dyne_export.serve import serve; "
+                "serve([('x', [2, 2], np.float32), ('w', [1], np.int64)], [('y', [3], np.float32)], lambda v: [np.append(v[0].sum(0), v[1])])")
+        samples = np.array([[1, 2, 3, 4, 7], [0.5, 0, 0, 0, 1]], '<f8')
+        env = dict(os.environ, PYTHONPATH=os.path.join(os.path.dirname(__file__), '..'))
+        out = subprocess.run([sys.executable, '-c', code], input=samples.tobytes(), capture_output=True, check=True, env=env).stdout
+        line, answers = out.split(b'\n', 1)
+        self.assertEqual(json.loads(line), {'inputs': [{'name': 'x', 'elements': 4, 'whole': False}, {'name': 'w', 'elements': 1, 'whole': True}],
+                                            'outputs': [{'name': 'y', 'elements': 3, 'whole': False}]})
+        np.testing.assert_array_equal(np.frombuffer(answers, '<f8'), [4, 6, 7, 0.5, 0, 1])
 
 
 if __name__ == '__main__':
