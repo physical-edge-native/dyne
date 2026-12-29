@@ -498,6 +498,9 @@ pub struct TaskMetric {
     pub batch: Option<u64>,
     /// Training steps (0 for a conversion without training).
     pub steps: u64,
+    /// For a model with several outputs, whose units differ: the measure of each, by its name. `value` is then the measure
+    /// of all with every output divided by its standard deviation over the data. Written only when there are any.
+    pub groups: Vec<(String, String)>,
 }
 
 /// The reasons of one decision (REQ-SP-8).
@@ -2020,6 +2023,9 @@ impl PartitionPlan {
                             ("steps", J::Num(u128::from(m.steps))),
                         ];
                         members.extend(m.batch.map(|b| ("batch", J::Num(u128::from(b)))));
+                        if !m.groups.is_empty() {
+                            members.push(("groups", J::Arr(m.groups.iter().map(|(output, value)| J::Obj(vec![("output", J::s(output.clone())), ("value", J::s(value.clone()))])).collect())));
+                        }
                         J::Obj(members)
                     }
                     (Some(r), Some(t)) => J::Obj(vec![
@@ -3353,6 +3359,10 @@ impl PartitionPlan {
                         Some(_) => Some(num(eq, "guarantees.equivalence", "batch")?),
                     },
                     steps: num(eq, "guarantees.equivalence", "steps")?,
+                    groups: match eq.get("groups") {
+                        None => Vec::new(),
+                        Some(_) => list(eq, "guarantees.equivalence", "groups")?.iter().map(|g| Ok((text_of(g, "guarantees.equivalence.groups[]", "output")?, text_of(g, "guarantees.equivalence.groups[]", "value")?))).collect::<Result<_, SplitError>>()?,
+                    },
                 }),
             },
             conservation,

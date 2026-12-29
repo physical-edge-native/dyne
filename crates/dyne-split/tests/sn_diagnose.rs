@@ -56,17 +56,18 @@ fn matrix(rank: usize) -> Vec<f64> {
     a
 }
 
-/// `y = A x`, or `y = A x + B w` with 4 more inputs `w`, in 32 bits.
-fn model(a: &[f64], b: Option<&[f64]>) -> Vec<u8> {
+/// `y = A x`, plus `B w` for each of these matrices, `w` an input of 4 numbers of its own; in 32 bits.
+fn model(a: &[f64], free: &[&[f64]]) -> Vec<u8> {
     let turned = |m: &[f64], rows: usize, cols: usize| -> Vec<f64> { (0..cols).flat_map(|j| (0..rows).map(move |i| m[i * cols + j])).collect() };
     let mut constants = vec![common::tensor("a", &[N, N], &turned(a, N, N), false)];
-    let mut nodes = vec![common::node("MatMul", &["x", "a"], if b.is_some() { "ax" } else { "y" }, &[])];
+    let mut nodes = vec![common::node("MatMul", &["x", "a"], if free.is_empty() { "y" } else { "sum0" }, &[])];
     let mut inputs = vec![common::Input { name: "x", int: false, dims: &[Some(1), Some(N)] }];
-    if let Some(b) = b {
-        constants.push(common::tensor("b", &[4, N], &turned(b, N, 4), false));
-        nodes.push(common::node("MatMul", &["w", "b"], "bw", &[]));
-        nodes.push(common::node("Add", &["ax", "bw"], "y", &[]));
-        inputs.push(common::Input { name: "w", int: false, dims: &[Some(1), Some(4)] });
+    for (k, b) in free.iter().enumerate() {
+        let (matrix, input) = (["b0", "b1"][k], ["w0", "w1"][k]);
+        constants.push(common::tensor(matrix, &[4, N], &turned(b, N, 4), false));
+        nodes.push(common::node("MatMul", &[input, matrix], ["p0", "p1"][k], &[]));
+        nodes.push(common::node("Add", &[["sum0", "sum1"][k], ["p0", "p1"][k]], if k + 1 == free.len() { "y" } else { "sum1" }, &[]));
+        inputs.push(common::Input { name: input, int: false, dims: &[Some(1), Some(4)] });
     }
     common::model_with(&nodes, &constants, &inputs, &["y"], false, 17)
 }
@@ -106,7 +107,7 @@ fn parts(v: &Value) -> Vec<Value> {
 fn a_model_that_reads_its_neighbours_has_nothing_far_away() {
     let dir = scratch("local");
     for more in [&[][..], &["--directions", "20"]] {
-        let (v, text) = measured(&dir, &model(&matrix(0), None), N, more);
+        let (v, text) = measured(&dir, &model(&matrix(0), &[]), N, more);
         let within = numbers(v.get("influence_by_distance").unwrap().get("all_outputs").unwrap().get("share_within").unwrap());
         // exactly: what an output does not read does not change it by one bit
         assert!(within[0] > 0.7 && within[0] < 0.95 && within[1] == 1.0, "{within:?}");
@@ -126,7 +127,7 @@ fn the_rank_of_what_joins_everything_comes_out() {
     let dir = scratch("rank");
     let a = matrix(4);
     for (more, kind) in [(&[][..], "every_input"), (&["--directions", "20"], "random_directions")] {
-        let (v, _) = measured(&dir, &model(&a, None), N, more);
+        let (v, _) = measured(&dir, &model(&a, &[]), N, more);
         assert_eq!(v.get("far_response").unwrap().get("columns").unwrap().as_str(), Some(kind));
         for p in parts(&v) {
             let singular = numbers(p.get("singular_values").unwrap());
@@ -137,7 +138,7 @@ fn the_rank_of_what_joins_everything_comes_out() {
         }
     }
     // random directions give about the share of the responses that every input as a column gives
-    let share = |more: &[&str]| parts(&measured(&dir, &model(&a, None), N, more).0).iter().map(|p| number(p.get("far_share").unwrap())).collect::<Vec<_>>();
+    let share = |more: &[&str]| parts(&measured(&dir, &model(&a, &[]), N, more).0).iter().map(|p| number(p.get("far_share").unwrap())).collect::<Vec<_>>();
     for (exact, drawn) in share(&[]).iter().zip(share(&["--directions", "22"])) {
         assert!(*exact > 0.0 && (exact - drawn).abs() < 0.5 * exact, "{exact} {drawn}");
     }
@@ -148,17 +149,27 @@ fn the_rank_of_what_joins_everything_comes_out() {
 fn inputs_without_a_place_have_their_share() {
     let dir = scratch("free");
     let (a, mut rng) = (matrix(0), Rng(3));
-    let b: Vec<f64> = (0..4 * N).map(|_| 0.2 * rng.normal()).collect();
-    let onnx = model(&a, Some(&b));
-    // where the numbers belong: two per place, then the four without one
+    let b: Vec<Vec<f64>> = [0.2, 0.05].iter().map(|size| (0..4 * N).map(|_| size * rng.normal()).collect()).collect();
+    let onnx = model(&a, &[&b[0], &b[1]]);
+    // where the numbers belong: two per place, then twice four without one
     let elements = dir.join("elements.txt");
-    std::fs::write(&elements, format!("input places 0 {0} 2\ninput none 4\noutput places 0 {0} 2\n", NX * NY)).unwrap();
-    let (v, text) = measured(&dir, &onnx, N + 4, &["--elements-file", s(&elements)]);
-    let sizes = v.get("inputs").unwrap().as_arr().unwrap().iter().map(|i| number(i.get("standard_deviation").unwrap())).collect::<Vec<_>>();
+    std::fs::write(&elements, format!("input places 0 {0} 2\ninput none 4\ninput none 4\noutput places 0 {0} 2\n", NX * NY)).unwrap();
+    let (v, text) = measured(&dir, &onnx, N + 8, &["--elements-file", s(&elements)]);
+    let inputs = v.get("inputs").unwrap().as_arr().unwrap();
+    let sizes = inputs.iter().map(|i| number(i.get("standard_deviation").unwrap())).collect::<Vec<_>>();
     let square = |m: &[f64]| m.iter().map(|x| x * x).sum::<f64>();
-    let (of_places, of_free) = (square(&a) * sizes[0] * sizes[0], square(&b) * sizes[1] * sizes[1]);
-    let (is, should) = (number(v.get("share_of_inputs_without_place").unwrap()), of_free / (of_places + of_free));
-    assert!((is - should).abs() < 0.15 * should, "{is} {should}");
+    let of_places = square(&a) * sizes[0] * sizes[0];
+    let of_free = [square(&b[0]) * sizes[1] * sizes[1], square(&b[1]) * sizes[2] * sizes[2]];
+    let near = |is: f64, of_free: f64| {
+        let should = of_free / (of_places + of_free);
+        assert!((is - should).abs() < 0.15 * should + 0.02, "{is} {should}");
+    };
+    near(number(v.get("share_of_inputs_without_place").unwrap()), of_free[0] + of_free[1]);
+    // each of the two alone
+    assert_eq!(inputs[0].get("share_without_place_alone"), Some(&Value::Null));
+    for k in 0..2 {
+        near(number(inputs[k + 1].get("share_without_place_alone").unwrap()), of_free[k]);
+    }
     assert!(text.contains("inputs without a place"), "{text}");
     // the influence of the places is what it was without them
     let within = numbers(v.get("influence_by_distance").unwrap().get("all_outputs").unwrap().get("share_within").unwrap());
@@ -170,7 +181,7 @@ fn inputs_without_a_place_have_their_share() {
 fn wrong_uses_are_named() {
     let dir = scratch("wrong");
     let (onnx, samples) = (dir.join("m.onnx"), dir.join("data.txt"));
-    std::fs::write(&onnx, model(&matrix(0), None)).unwrap();
+    std::fs::write(&onnx, model(&matrix(0), &[])).unwrap();
     std::fs::write(&samples, data(N)).unwrap();
     let base = ["sn-diagnose", s(&onnx), "--devices", "3"];
     for (more, named) in [

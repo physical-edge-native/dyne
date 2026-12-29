@@ -14,7 +14,8 @@
 //!    ("every input"); otherwise a random combination of all of them, `--directions` columns. With random columns the
 //!    count cannot exceed their number, so a count close to it says "at least".
 //! 3. **The share of the inputs without a place**, such as the words of an instruction, in the change of all outputs: all
-//!    of them changed at once, against the sum over the places changed one by one.
+//!    of them changed at once, against the sum over the places changed one by one. The same for each such input tensor
+//!    changed alone.
 //!
 //! The standard deviation is that of the numbers of one input tensor over all samples of the data; a tensor that never
 //! changes and one of whole numbers are left as they are, and the output says so. All differences are taken at one
@@ -241,11 +242,23 @@ pub struct FarResponse {
     pub singular_values: Vec<f64>,
 }
 
+/// An input tensor and what its numbers without a place do alone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Described {
+    pub port: Port,
+    /// Numbers without a place.
+    pub without_place: usize,
+    pub deviation: f64,
+    /// Not of whole numbers, and not always the same.
+    pub changed: bool,
+    /// The share of [`Diagnosis::without_place`] when only this tensor's numbers without a place are changed.
+    pub share_alone: Option<f64>,
+}
+
 /// The result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Diagnosis {
-    /// Per input tensor: the name, the numbers, the numbers without a place, the standard deviation, and whether it was changed.
-    pub inputs: Vec<(Port, usize, f64, bool)>,
+    pub inputs: Vec<Described>,
     pub places: usize,
     pub places_changed: usize,
     /// Over all outputs with a place, and per output tensor that has any.
@@ -545,20 +558,33 @@ pub fn diagnose(model: &mut dyn Evaluate, domain: &Domain, samples: &[Vec<f64>],
         })
         .collect();
 
-    // 3. everything without a place at once
-    let mut from_free = 0.0;
-    if !free.is_empty() {
-        let times = settings.directions.min(16);
-        diff.each(times, &|k| at_random(&free, &mut stream(settings.seed, 1 << 40, k as u64)), &mut |_, dy| from_free += dy.iter().map(|d| d * d).sum::<f64>() / times as f64)?;
+    // 3. everything without a place at once, and then every such input tensor alone
+    let mut at = 0;
+    let starts: Vec<usize> = inputs.iter().map(|p| { at += p.elements; at - p.elements }).collect();
+    let mut from = |list: &[usize], stream_of: u64| -> SplitResult<f64> {
+        let (times, mut sum) = (settings.directions.min(16), 0.0);
+        diff.each(times, &|k| at_random(list, &mut stream(settings.seed, stream_of, k as u64)), &mut |_, dy| sum += dy.iter().map(|d| d * d).sum::<f64>() / times as f64)?;
+        Ok(if sum + from_places > 0.0 { sum / (sum + from_places) } else { 0.0 })
+    };
+    let without_place = if free.is_empty() { 0.0 } else { from(&free, 1 << 40)? };
+    let mut alone = Vec::with_capacity(inputs.len());
+    for (k, p) in inputs.iter().enumerate() {
+        let own: Vec<usize> = free.iter().copied().filter(|&e| (starts[k]..starts[k] + p.elements).contains(&e)).collect();
+        alone.push(match own.len() {
+            0 => None,
+            n if n == free.len() => Some(without_place),
+            _ => Some(from(&own, (1 << 40) + 1 + k as u64)?),
+        });
     }
     let mut at = 0;
     let described = inputs
         .iter()
         .zip(&deviation)
-        .map(|(p, &d)| {
+        .zip(alone)
+        .map(|((p, &d), alone)| {
             let without = domain.place_of_input[at..at + p.elements].iter().filter(|x| x.is_none()).count();
             at += p.elements;
-            (p.clone(), without, d, !p.whole && d > 0.0)
+            Described { port: p.clone(), without_place: without, deviation: d, changed: !p.whole && d > 0.0, share_alone: alone }
         })
         .collect();
     Ok(Diagnosis {
@@ -570,7 +596,7 @@ pub fn diagnose(model: &mut dyn Evaluate, domain: &Domain, samples: &[Vec<f64>],
         per_output,
         directions: (!every_input).then_some(settings.directions),
         parts: responses,
-        without_place: if from_free + from_places > 0.0 { from_free / (from_free + from_places) } else { 0.0 },
+        without_place,
         runs: diff.runs,
     })
 }
@@ -583,7 +609,14 @@ impl Diagnosis {
         let by = |b: &ByDistance| J::Obj(vec![("share_within", J::Arr(b.within.iter().map(|&v| f(v)).collect())), ("share_unconnected", f(b.unconnected)), ("sum_of_squares", f(b.total))]);
         let mut members = about;
         members.extend([
-            ("inputs", J::Arr(self.inputs.iter().map(|(p, without, d, changed)| J::Obj(vec![("name", J::Str(p.name.clone())), ("elements", n(p.elements)), ("without_place", n(*without)), ("standard_deviation", f(*d)), ("changed", J::Bool(*changed))])).collect())),
+            ("inputs", J::Arr(self.inputs.iter().map(|i| J::Obj(vec![
+                ("name", J::Str(i.port.name.clone())),
+                ("elements", n(i.port.elements)),
+                ("without_place", n(i.without_place)),
+                ("standard_deviation", f(i.deviation)),
+                ("changed", J::Bool(i.changed)),
+                ("share_without_place_alone", i.share_alone.map_or(J::Null, f)),
+            ])).collect())),
             ("influence_by_distance", J::Obj(vec![
                 ("places", n(self.places)),
                 ("places_changed", n(self.places_changed)),
@@ -633,9 +666,12 @@ impl Diagnosis {
             s += &format!("part {}: {} places, {} far inputs, {} of its response; singular values for 90/95/99 %: {}/{}/{}\n", r.part, r.places, r.far_inputs, percent(r.far_share), r.counts[0], r.counts[1], r.counts[2]);
         }
         s += &format!("inputs without a place: {} of the change\n", percent(self.without_place));
-        for (p, _, d, changed) in &self.inputs {
-            if !changed {
-                s += &format!("not changed: input {} ({})\n", p.name, if p.whole { "whole numbers".to_string() } else { format!("its standard deviation is {d}") });
+        for i in &self.inputs {
+            if let Some(v) = i.share_alone {
+                s += &format!("  of input {} alone: {}\n", i.port.name, percent(v));
+            }
+            if !i.changed {
+                s += &format!("not changed: input {} ({})\n", i.port.name, if i.port.whole { "whole numbers".to_string() } else { format!("its standard deviation is {}", i.deviation) });
             }
         }
         s + &format!("{} runs of the original\n", self.runs)
@@ -671,8 +707,7 @@ pub fn command(model: &Path, option: &dyn Fn(&str) -> Option<String>, devices: &
     let n = places.len();
     let elements = match option("--elements-file") {
         Some(f) => crate::sn::Elements::from_text(&text(&f)?)?,
-        None if n_in % n == 0 && n_out % n == 0 => crate::sn::Elements { inputs: (0..n_in).map(|e| Some(e / (n_in / n))).collect(), outputs: (0..n_out).map(|e| Some(e / (n_out / n))).collect() },
-        None => return Err(bad("--elements-file", format!("{n_in} inputs and {n_out} outputs do not stand evenly at {n} places: say where each belongs"))),
+        None => crate::sn::Elements::even(n, n_in, n_out).ok_or_else(|| bad("--elements-file", format!("{n_in} inputs and {n_out} outputs do not stand evenly at {n} places: say where each belongs")))?,
     };
     if elements.inputs.iter().chain(&elements.outputs).flatten().any(|&p| p >= n) {
         return Err(bad("--elements-file", format!("it names a place that is not among the {n}")));
