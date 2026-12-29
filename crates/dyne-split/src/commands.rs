@@ -1220,6 +1220,13 @@ fn write_output_into(staged: StagedDir, input: &Input, devices: &DeviceMapInput,
                 below(&named.file)?;
                 staged.write(&named.file, &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
             }
+            // and so does the shape (one named by a whole path is found there)
+            if let (Some(named), Some(cells)) = (&file.voxel, &file.voxel_bytes) {
+                if !Path::new(&named.file).is_absolute() {
+                    below(&named.file).map_err(|_| SplitError::bad_input("[geometry] file", format!("{:?}: a voxel file is named by a whole path, or by one below the problem file's directory", named.file)))?;
+                    staged.write(&named.file, cells)?;
+                }
+            }
         }
         Input::Network { bytes } => staged.write("model.dynm", bytes)?,
         Input::Body { xml } => staged.write("body.xml", xml.as_bytes())?,
@@ -2667,14 +2674,13 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let resource_yaml = resource_yaml.ok_or_else(|| unsupported("the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
     let devices = crate::resource::Resource::parse(resource_yaml)?.graph();
     let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
-    if out.graph.len() != n {
+    if out.graph.len() != n && !runs_around_walls(&pf.kind) {
         return Err(unsupported("solid cells have no arithmetic in this command"));
     }
     if pf.kind == "poisson" {
         return run_poisson_realtime(plan, out, pf, &devices, settings);
     }
-    let pattern: Vec<f64> = pf.initial_state()?;
-    let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
+    let initial: Vec<f64> = pf.start()?;
     let steps = settings.steps.unwrap_or(pf.steps);
     let formats = crate::formats::problem_run(plan, &pf.kind)?;
     let reference = single_device_format(&formats).name();
@@ -2719,6 +2725,12 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     );
     let measured = messages_sent(plan, &run.deliveries);
     Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), single_device_format: Some(reference.to_string()), text, ..RunReport::default() }))
+}
+
+/// Whether the run of the equation `kind` takes a shape with solid cells: the built-in solvers of
+/// [`crate::builtin_run`] do, in floating point.
+fn runs_around_walls(kind: &str) -> bool {
+    ["heat", "wave", "vibration", "lbm"].contains(&kind)
 }
 
 /// The realtime run of a Poisson problem ([`crate::global_realtime`]): one round of the solve per time step of the problem,
@@ -2883,10 +2895,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 values = split.states.last().cloned().unwrap_or(pattern);
             }
             "heat" | "wave" | "vibration" | "lbm" => {
-                if out.graph.len() != n {
-                    return Err(SplitError::mode_unsupported("exact", "solid cells have no arithmetic in this command"));
-                }
-                let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
+                let initial: Vec<f64> = pf.start()?;
                 // a plan counted in another form than this run exchanges in stops here with E_PLAN_INVALID
                 let split = crate::builtin_run::run_builtin_plan(&pf.kind, &pf.instance, &initial, &out.plan, &out.demand, steps)?;
                 values = split.states.last().cloned().unwrap_or(initial.clone());

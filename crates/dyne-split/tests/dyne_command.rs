@@ -966,6 +966,73 @@ fn a_parts_solver_is_replaced_by_a_network_and_the_mixed_plan_runs() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A room with walls: the shape goes with the problem, and the split runs around the walls in both modes, for every
+/// built-in solver that steps in time, on a 2D and a 3D grid. What has no such run says so.
+#[test]
+fn a_shape_with_walls_goes_with_the_problem_and_runs() {
+    let dir = scratch("walls");
+    let problem = |kind: &str, grid: &str, coefficients: &str, cells: &[u8], file: &str| {
+        let spacing = if kind == "lbm" { "1" } else { "0.05" };
+        let text = format!("[problem]\nkind = \"{kind}\"\ngrid = {grid}\nspacing = {spacing}\ndt = 0.001\nsteps = 12\n[coefficients]\n{coefficients}\n[geometry]\nkind = \"voxel_file\"\nfile = \"{file}\"\nsha256 = \"{}\"\n", dyne_split::sha256::sha256_hex(cells));
+        std::fs::write(dir.join("p.toml"), text).unwrap();
+    };
+    // a wall across the middle with a door (2: an opening is open space) in it
+    let flat: Vec<u8> = (0..12 * 9).map(|p| if p % 12 != 6 { 0 } else if p / 12 == 4 { 2 } else { 1 }).collect();
+    let deep: Vec<u8> = (0..8 * 5 * 3).map(|p| u8::from(p % 8 == 4 && p / 8 % 5 != 2)).collect();
+    let map = |format: &str| {
+        let devices: String = ["a", "b", "c"].iter().map(|d| format!("  - {{id: {d}, class: cpu, flops: 1000000000, numeric: {format}}}\n")).collect();
+        std::fs::write(dir.join("device.yaml"), format!("networks:\n  - {{id: lan, kind: wired, latency_s: 0.0000001, devices: [a, b, c]}}\ndevices:\n{devices}")).unwrap();
+    };
+    let (toml, devices, out) = (dir.join("p.toml"), dir.join("device.yaml"), dir.join("out"));
+    for (kind, coefficients) in [("heat", "alpha = 0.3"), ("wave", "c = 1"), ("vibration", "k = 1\nm = 1"), ("lbm", "tau = 0.8")] {
+        for (grid, cells) in [("[12, 9]", &flat), ("[8, 5, 3]", &deep)] {
+            for format in ["f64", "f32"] {
+                for mode in ["exact", "realtime"] {
+                    // (half of the combinations: every pair of two of them occurs)
+                    if (grid.len() < 8) != ((format == "f64") == (mode == "exact")) {
+                        continue;
+                    }
+                    std::fs::write(dir.join("room.vox"), cells).unwrap();
+                    problem(kind, grid, coefficients, cells, "room.vox");
+                    map(format);
+                    let _ = std::fs::remove_dir_all(&out);
+                    ok(&["partition", s(&toml), "--devices", s(&devices), "--mode", mode, "-o", s(&out)]);
+                    // nothing outside the directory is needed, and the opening is still one
+                    std::fs::remove_file(dir.join("room.vox")).unwrap();
+                    assert_eq!(&std::fs::read(out.join("room.vox")).unwrap(), cells);
+                    ok(&["verify", s(&out)]);
+                    let ran = dyne_split::commands::run(&out, &dyne_split::commands::RunSettings { verify_single: true, ..Default::default() }).unwrap();
+                    let per_cell = if kind != "lbm" { 1 } else if grid.len() < 8 { 9 } else { 19 };
+                    let open = cells.iter().filter(|&&c| c != 1).count();
+                    assert_eq!((ran.equal_to_single, ran.values.len()), (Some(true), per_cell * open), "{kind} {grid} {format} {mode}: {}", ran.text);
+                    assert!(ran.values.iter().any(|&x| x != ran.values[0]));
+                }
+            }
+        }
+    }
+    // a solver without a run around walls, and self-healing, say it
+    std::fs::write(dir.join("room.vox"), &flat).unwrap();
+    problem("advection_upwind", "[12, 9]", "u_x = 1\nu_y = 0.5", &flat, "room.vox");
+    ok(&["partition", s(&toml), "--devices", s(&devices), "-o", s(&out)]);
+    assert!(fails(&["run", s(&out)], "E_MODE_UNSUPPORTED").contains("solid cells"));
+    problem("heat", "[12, 9]", "alpha = 0.3", &flat, "room.vox");
+    std::fs::write(dir.join("runtime.yaml"), "events:\n  - {step: 3, stop_device: b}\n").unwrap();
+    let said = ok(&["partition", s(&toml), "--devices", s(&devices), "--fallback-plans", "always", "-o", s(&out)]);
+    assert!(said.contains("note: `dyne run --runtime` cannot go on"), "{said}");
+    assert!(fails(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml"))], "E_MODE_UNSUPPORTED").contains("voxel file"));
+    // named by its whole path the file stays where it is; a path upwards is refused
+    problem("heat", "[12, 9]", "alpha = 0.3", &flat, &s(&dir.join("room.vox")).replace('\\', "/"));
+    let _ = std::fs::remove_dir_all(&out);
+    ok(&["partition", s(&toml), "--devices", s(&devices), "-o", s(&out)]);
+    assert!(ok(&["run", s(&out), "--verify-single"]).contains("bit for bit: yes") && !out.join("room.vox").exists());
+    let below = dir.join("below");
+    std::fs::create_dir_all(&below).unwrap();
+    problem("heat", "[12, 9]", "alpha = 0.3", &flat, "../room.vox");
+    std::fs::rename(&toml, below.join("p.toml")).unwrap();
+    assert!(fails(&["partition", s(&below.join("p.toml")), "--devices", s(&devices), "-o", s(&dir.join("no"))], "E_BAD_INPUT").contains("voxel file"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn initial_values_from_a_file_go_with_the_problem() {
     let dir = scratch("initial-file");
