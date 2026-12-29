@@ -135,6 +135,26 @@ pub trait Stepper {
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
         None
     }
+    /// Whether the plan's global component took part in step `step`, asked after it.
+    fn corrected(&self, step: u64) -> bool {
+        self.corrects(step)
+    }
+    /// [`Stepper::step_realtime`] with the running plan at hand, for a computation with a global component: `summary` gives
+    /// the step at which what a part and that component send each other arrives, by part, way and the step it is sent at.
+    #[allow(clippy::too_many_arguments)]
+    fn step_realtime_plan(
+        &self,
+        step: u64,
+        state: &[f64],
+        flight: Option<Flight>,
+        table: &ExchangeTable,
+        arrivals: &[Option<u64>],
+        _plan: &PartitionPlan,
+        _demand: &crate::matching::Demand,
+        _summary: &SummaryArrival<'_>,
+    ) -> Option<Result<(Vec<f64>, Flight), SplitError>> {
+        self.step_realtime(step, state, flight, table, arrivals)
+    }
     /// One step of the realtime mode: every part uses the last value that has arrived. `flight` holds the
     /// messages of the earlier steps under the same table (`None`: every part knows `state`); `arrivals[i]` is
     /// the step at which the message sent now over the table's flow `i` arrives, `None` if it never does.
@@ -145,8 +165,29 @@ pub trait Stepper {
     }
 }
 
+/// The delay of a way and the computation time of the sender, in steps.
+type Way = (crate::rational::Rational, crate::rational::Rational);
+
+fn arrives((delay, compute): Way, sent: u64) -> u64 {
+    crate::realtime_run::arrival_time(delay, compute, sent)
+}
+
+/// When a message between a part and the global component arrives: by the part, the way and the step it is sent at.
+pub type SummaryArrival<'a> = dyn Fn(usize, crate::realtime_run::SummaryWay, u64) -> Option<u64> + 'a;
+
 /// What every exchange last delivered and what is still on its way, between two steps of the realtime mode.
 pub type Flight = crate::realtime_run::RealtimeState;
+
+/// The messages are the earlier steps'; the state is the caller's (an input can have changed it).
+fn with_state(flight: Option<Flight>, now: crate::builtin_run::BuiltinState) -> Flight {
+    match flight {
+        Some(mut f) => {
+            f.state = now;
+            f
+        }
+        None => Flight::new(now),
+    }
+}
 
 fn bits_of(arithmetic: Arithmetic) -> u32 {
     match arithmetic {
@@ -168,20 +209,12 @@ fn in_the_format(plan: &PartitionPlan, what: &str, arithmetic: Arithmetic) -> Re
     crate::formats::check(plan, what, arithmetic.name(), &|n| n.name() == arithmetic.name())
 }
 
-/// A shape from a voxel file leaves grid points without a unit, which the steppers do not handle.
-fn no_voxels(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
-    if file.voxel.is_some() {
-        return Err(SplitError::mode_unsupported("self-healing run", "a problem with a voxel file cannot yet be run under self-healing"));
-    }
-    Ok(())
-}
-
 /// Whether the problem's built-in solver has a run that goes on from a saved step.
 pub(crate) fn builtin_goes_on(file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
     if !["heat", "wave", "vibration", "lbm"].contains(&file.kind.as_str()) {
         return Err(SplitError::mode_unsupported("self-healing run", std::format!("the solver \"{}\" has no run that goes on from a saved step; heat, wave, vibration and lbm have", file.kind)));
     }
-    no_voxels(file)
+    Ok(())
 }
 
 /// A problem solved by iteration (`poisson`) as a [`Stepper`]: a step is one round, the correction of the global
@@ -193,6 +226,25 @@ pub struct IterationStepper {
     pub axes: usize,
     /// The global component's actor is gone: no corrections, though its device is up.
     pub actor_stopped: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Realtime mode: the time of one round, in seconds.
+    pub round_s: Option<crate::rational::Rational>,
+    /// Realtime mode: the messages, and whether the last round ended with the global component finding a residual within the tolerance.
+    pub late: std::rc::Rc<LateSolve>,
+}
+
+/// The realtime side of an [`IterationStepper`].
+#[derive(Default)]
+pub struct LateSolve {
+    run: std::cell::RefCell<Option<crate::global_realtime::RealtimeIteration>>,
+    found: std::cell::Cell<bool>,
+    corrected: std::cell::Cell<bool>,
+}
+
+impl LateSolve {
+    /// Whether the last round found a residual within the tolerance: no sweep followed, and the solve is done.
+    pub fn found(&self) -> bool {
+        self.found.get()
+    }
 }
 
 impl Stepper for IterationStepper {
@@ -229,6 +281,42 @@ impl Stepper for IterationStepper {
     fn corrects(&self, step: u64) -> bool {
         step > 0 && !self.actor_stopped.get()
     }
+    fn corrected(&self, step: u64) -> bool {
+        if self.late.run.borrow().is_some() { self.late.corrected.get() } else { self.corrects(step) }
+    }
+    fn step_seconds(&self) -> Option<crate::rational::Rational> {
+        self.round_s
+    }
+    fn step_realtime_plan(
+        &self,
+        step: u64,
+        state: &[f64],
+        flight: Option<Flight>,
+        _table: &ExchangeTable,
+        arrivals: &[Option<u64>],
+        plan: &PartitionPlan,
+        demand: &crate::matching::Demand,
+        summary: &SummaryArrival<'_>,
+    ) -> Option<Result<(Vec<f64>, Flight), SplitError>> {
+        let mut late = self.late.run.borrow_mut();
+        // (no flight: another plan, or a return to a save; every part knows `state`)
+        if flight.is_none() || late.is_none() {
+            match crate::global_realtime::RealtimeIteration::new(self.iteration.clone(), demand, plan, state, step) {
+                Ok(run) => *late = Some(run),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        let run = late.as_mut().expect("just made");
+        let (mut own, before) = (state.to_vec(), run.corrected);
+        let sums = |part: usize, way: crate::realtime_run::SummaryWay, s: u64| if self.actor_stopped.get() { None } else { summary(part, way, s) };
+        let found = run.round(&mut own, &|flow, _| arrivals.get(flow).copied().flatten(), &sums);
+        self.late.corrected.set(run.corrected > before);
+        Some(found.map(|found| {
+            self.late.found.set(found);
+            let now = with_state(flight, crate::builtin_run::BuiltinState { step, values: own.clone(), previous: Vec::new() });
+            (own, now)
+        }))
+    }
 }
 
 /// The transport of a quantity by a flow (`advection_upwind`) as a [`Stepper`]. The velocity follows the
@@ -242,14 +330,23 @@ pub struct AdvectionStepper {
     pub initial: Vec<f64>,
     /// The floating-point format every device computes in; a plan with another one is not accepted.
     pub arithmetic: Arithmetic,
+    /// The step of the realtime mode, or why this problem has none (a flow that changes).
+    late: Result<crate::solvers::GridSolver, SplitError>,
 }
 
 impl AdvectionStepper {
     /// From a problem file, with its initial values (the file's, which must have been loaded, or the pattern's).
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<AdvectionStepper, SplitError> {
-        no_voxels(file)?;
+        if file.voxel.is_some() {
+            return Err(SplitError::mode_unsupported("self-healing run", "the transport by a flow has no run around the solid cells of a voxel file"));
+        }
         let initial = file.initial_state().map_err(SplitError::from)?;
-        Ok(AdvectionStepper { instance: file.instance.clone(), schedule: file.velocity_schedule.clone(), initial, arithmetic: Arithmetic::F64 })
+        Ok(AdvectionStepper { instance: file.instance.clone(), schedule: file.velocity_schedule.clone(), initial, arithmetic: Arithmetic::F64, late: crate::realtime_run::transport_solver(file) })
+    }
+
+    /// The same with devices that compute in `arithmetic`.
+    pub fn in_arithmetic(self, arithmetic: Arithmetic) -> AdvectionStepper {
+        AdvectionStepper { arithmetic, ..self }
     }
 
     /// The velocity at `step`.
@@ -272,7 +369,29 @@ impl Stepper for AdvectionStepper {
         self.arithmetic.all(&self.initial)
     }
     fn accepts(&self, plan: &PartitionPlan) -> Result<(), SplitError> {
+        if let (Err(e), "realtime") = (&self.late, plan.mode.as_str()) {
+            return Err(e.clone());
+        }
         in_the_format(plan, "the self-healing run of \"advection_upwind\"", self.arithmetic)
+    }
+    fn step_seconds(&self) -> Option<crate::rational::Rational> {
+        Some(self.instance.dt)
+    }
+    fn step_realtime(&self, step: u64, state: &[f64], flight: Option<Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, Flight), SplitError>> {
+        let solver = match &self.late {
+            Ok(s) => s.clone().in_arithmetic(self.arithmetic),
+            Err(e) => return Some(Err(e.clone())),
+        };
+        // (a table that leaves out a value a part reads is refused, as by the plain run)
+        if flight.is_none() {
+            if let Err(e) = self.one(step, state, table) {
+                return Some(Err(e));
+            }
+        }
+        let flight = with_state(flight, crate::builtin_run::BuiltinState { step, values: state.to_vec(), previous: Vec::new() });
+        let arrival = |flow: usize, _send: u64| arrivals.get(flow).copied().flatten();
+        let options = crate::realtime_run::RealtimeOptions { tolerance: f64::INFINITY, arrival: &arrival };
+        Some(crate::realtime_run::transport_realtime_step(self.arithmetic, &solver, &flight, table, &options).map(|after| (after.state.values.clone(), after)))
     }
     fn round(&self, value: f64) -> f64 {
         self.arithmetic.round(value)
@@ -310,13 +429,11 @@ pub struct BuiltinStepper {
 }
 
 impl BuiltinStepper {
-
     /// From a problem file: its solver, its values and its initial pattern.
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
         builtin_goes_on(file)?;
-        let given = file.initial_state().map_err(SplitError::from)?;
-        // the same initial values as `dyne run`: for lbm the values given are a small change of the density 1
-        let initial = if file.kind == "lbm" { given.iter().map(|x| 1.0 + 0.01 * x).collect() } else { given };
+        // the same initial values as `dyne run`, one per unit: a solid cell of a voxel file is none
+        let initial = file.start().map_err(SplitError::from)?;
         Ok(BuiltinStepper { kind: file.kind.clone(), instance: file.instance.clone(), initial, arithmetic: Arithmetic::F64 })
     }
 
@@ -377,15 +494,7 @@ impl Stepper for BuiltinStepper {
         Some(self.instance.dt)
     }
     fn step_realtime(&self, step: u64, state: &[f64], flight: Option<Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, Flight), SplitError>> {
-        let now = self.unpack(step, state);
-        let flight = match flight {
-            // the messages are the earlier steps'; the state is the caller's (an input can have changed it)
-            Some(mut f) => {
-                f.state = now;
-                f
-            }
-            None => Flight::new(now),
-        };
+        let flight = with_state(flight, self.unpack(step, state));
         let arrival = |flow: usize, _send: u64| arrivals.get(flow).copied().flatten();
         let options = crate::realtime_run::RealtimeOptions { tolerance: f64::INFINITY, arrival: &arrival };
         Some(crate::realtime_run::run_builtin_realtime_step_in(&std::vec![self.arithmetic; table.parts], &self.kind, &self.instance, &flight, table, 1, &options).map(|(_, after)| (self.pack(&after.state), after)))
@@ -530,7 +639,9 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     /// Realtime mode: the messages between two steps (`None` right after a start or a change of plan).
     flight: Option<Flight>,
     /// Realtime mode: per flow of the table, the delay of the way between the two devices, in steps.
-    delay: Vec<crate::rational::Rational>,
+    delay: Vec<Way>,
+    /// The same per part to the global component, and back.
+    summary_delay: Vec<[Way; 2]>,
 }
 
 /// A wrong computation, for trying out the record.
@@ -650,10 +761,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             matcher,
             flight: None,
             delay: Vec::new(),
+            summary_delay: Vec::new(),
             prepared,
         };
         run.sums = run.part_sums();
-        run.delay = run.delays();
+        (run.delay, run.summary_delay) = run.delays();
         run.note_suspended();
         Ok(run)
     }
@@ -972,7 +1084,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.record.plan_changed(self.step, &self.table.part);
         // the states were handed over: every device knows them, and nothing of the old plan is on its way
         self.flight = None;
-        self.delay = self.delays();
+        (self.delay, self.summary_delay) = self.delays();
         self.other_way = false;
         self.sums = self.part_sums();
         self.note_suspended();
@@ -1407,19 +1519,26 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let mut realtime = None;
         if self.mode == "realtime" {
             // a lost message, and one from a device that is down or out of reach, never arrives; the others after their way's delay
+            let sends = self.sends();
             arrivals = (0..self.table.flows.len())
                 .map(|i| {
-                    let sender = self.prepared.partitioned.plan.parts.get(self.table.flows[i].from);
-                    let up = sender.is_some_and(|p| self.up.get(&p.device).copied().unwrap_or(false) && !self.cut_off.contains(&p.device));
-                    (up && !missed.contains(&i)).then(|| crate::realtime_run::arrival_after(self.delay[i], s))
+                    let up = sends.get(self.table.flows[i].from).copied().unwrap_or(false);
+                    (up && !missed.contains(&i)).then(|| arrives(self.delay[i], s))
                 })
                 .collect();
-            realtime = self.stepper.step_realtime(s, &before, self.flight.take(), &self.table, &arrivals).transpose()?;
-            if realtime.is_none() {
-                arrivals.clear();
-            }
+            let answers = self.plan().global.is_some() && !self.global_down();
+            let summary = |part: usize, way: crate::realtime_run::SummaryWay, sent: u64| {
+                let ways = self.summary_delay.get(part).filter(|_| answers && sends.get(part).copied().unwrap_or(false))?;
+                Some(arrives(ways[usize::from(way == crate::realtime_run::SummaryWay::Down)], sent))
+            };
+            let now = &self.prepared.partitioned;
+            realtime = self.stepper.step_realtime_plan(s, &before, self.flight.take(), &self.table, &arrivals, &now.plan, &now.demand, &summary).transpose()?;
         }
         self.count_late(s, &arrivals);
+        if realtime.is_none() {
+            // (what is computed does not depend on them)
+            arrivals.clear();
+        }
         let (mut after, other_way) = match realtime {
             Some((after, flight)) => {
                 self.flight = Some(flight);
@@ -1445,7 +1564,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
         self.record.push(StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()) });
         self.state = after;
-        let corrected = self.plan().global.is_some() && without_global.is_none() && self.stepper.corrects(s);
+        let corrected = self.plan().global.is_some() && without_global.is_none() && self.stepper.corrected(s);
         if goes_on {
             // an iteration: what its check exchanged is counted by `count_check`
             self.sent_under.last_mut().expect("there is always one").corrections += u64::from(corrected);
@@ -1459,16 +1578,28 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         Ok(Progress::Computed(s))
     }
 
+    /// Per part: its device is away, or back without the values to go on with, and it is not computed.
+    fn stands(&self) -> Vec<bool> {
+        let mut stands = vec![false; self.plan().parts.len()];
+        for (&p, _) in self.table.part.iter().zip(&self.frozen).filter(|x| *x.1) {
+            if let Some(s) = stands.get_mut(p) {
+                *s = true;
+            }
+        }
+        stands
+    }
+
+    /// Per part: what it sends goes out. A device that is back but has nothing to go on with has nothing to send.
+    fn sends(&self) -> Vec<bool> {
+        let there = |d: &String| self.up.get(d).copied().unwrap_or(false) && !self.cut_off.contains(d);
+        self.plan().parts.iter().zip(self.stands()).map(|(p, stands)| !stands && there(&p.device)).collect()
+    }
+
     /// Counts which parts are behind at step `s`. `arrivals`: the step at which each flow's message of this step arrives;
     /// empty where every message that is sent is there in time.
     fn count_late(&mut self, s: u64, arrivals: &[Option<u64>]) {
         let np = self.plan().parts.len();
-        let mut stands = vec![false; np];
-        for (&p, &f) in self.table.part.iter().zip(&self.frozen) {
-            if f && p < np {
-                stands[p] = true;
-            }
-        }
+        let stands = self.stands();
         let mut older = vec![false; np];
         for (i, f) in self.table.flows.iter().enumerate().filter(|(_, f)| s % f.period_steps.max(1) == f.phase_steps && f.to < np) {
             older[f.to] |= match arrivals.get(i) {
@@ -1487,17 +1618,17 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// The statistics per plan that ran: who was behind, and what was exchanged.
     fn per_plan(&self) -> (Vec<LateSteps>, Vec<Exchanged>) {
         let (mut late, mut exchanged) = (Vec::new(), Vec::new());
-        for under in self.sent_under.iter().filter(|x| x.steps > 0 || !x.exchanges.is_empty()) {
+        for (number, under) in self.sent_under.iter().enumerate().filter(|(_, x)| x.steps > 0 || !x.exchanges.is_empty()) {
             let running = &self.prepared.partitioned;
             let (plan, table, demand) = under.ended.as_ref().map_or((&running.plan, &self.table, &running.demand), |e| (&e.0, &e.1, &e.2));
             for (p, &(not_computed, on_older_values)) in under.late.iter().enumerate() {
                 if self.mode == "realtime" || not_computed + on_older_values > 0 {
-                    late.push(LateSteps { plan_from_step: under.from_step, part: plan.parts[p].id, device: plan.parts[p].device.clone(), not_computed, on_older_values });
+                    late.push(LateSteps { plan: number, plan_from_step: under.from_step, part: plan.parts[p].id, device: plan.parts[p].device.clone(), not_computed, on_older_values });
                 }
             }
             let sent = under.exchanges.iter().copied().chain(std::iter::repeat(0));
             for ((interface, from, to, bytes, _), exchanges) in plan.expected_exchange(demand, table, 1).into_iter().zip(sent) {
-                exchanged.push(Exchanged { plan_from_step: under.from_step, interface, from, to, exchanges, bytes: bytes * exchanges });
+                exchanged.push(Exchanged { plan: number, plan_from_step: under.from_step, interface, from, to, exchanges, bytes: bytes * exchanges });
             }
         }
         (late, exchanged)
@@ -1506,11 +1637,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// Counts the exchanges of step `s`: every flow that is due and whose sender is there.
     fn count_exchanges(&mut self, s: u64, with_global: bool) {
         let plan = &self.prepared.partitioned.plan;
-        let there = |part: usize| plan.parts.get(part).is_some_and(|p| self.up.get(&p.device).copied().unwrap_or(false) && !self.cut_off.contains(&p.device));
+        let sends = self.sends();
         let now = self.sent_under.last_mut().expect("there is always one");
         now.exchanges.resize(self.table.flows.len(), 0);
         for (n, f) in now.exchanges.iter_mut().zip(&self.table.flows) {
-            if s % f.period_steps.max(1) == f.phase_steps && there(f.from) {
+            if s % f.period_steps.max(1) == f.phase_steps && sends.get(f.from).copied().unwrap_or(false) {
                 *n += match plan.interfaces.get(f.interface).map(|i| i.exchange.per_step) {
                     Some(crate::plan::PerStep::Times(k)) => u64::from(k),
                     _ => 1,
@@ -1620,20 +1751,23 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         Ok(missed)
     }
 
-    /// Per flow of the table: the latency of the way between the two parts' devices, in steps (0 where the
-    /// step's length is not known or there is no way).
-    fn delays(&self) -> Vec<crate::rational::Rational> {
+    /// Per flow of the table, and per part to and from the global component: the delay of the way and the sender's computation
+    /// time, in steps, as in the run without self-healing (0 where the step's length is not known or there is no way).
+    fn delays(&self) -> (Vec<Way>, Vec<[Way; 2]>) {
         use crate::rational::Rational;
-        let Some(dt) = self.stepper.step_seconds().filter(|_| self.mode == "realtime") else {
-            return vec![Rational::ZERO; self.table.flows.len()];
+        let none = (Rational::ZERO, Rational::ZERO);
+        let (plan, demand) = (self.plan(), &self.prepared.partitioned.demand);
+        // (units that only count their steps: the step is the one of the plan's figures)
+        let dt = self.stepper.step_seconds().or_else(|| Rational::ONE.checked_div(crate::traffic::step_rate(demand)));
+        let Some(dt) = dt.filter(|_| self.mode == "realtime") else {
+            return (vec![none; self.table.flows.len()], vec![[none; 2]; plan.parts.len()]);
         };
-        // the networks of the path the plan uses (the fastest one, or the one of least power)
-        let latency = |id: &String| self.keeper.resource().networks.iter().find(|n| &n.id == id).map(|n| n.latency_s);
-        let of = |interface: usize| {
-            let path = &self.plan().interfaces.get(interface)?.networks;
-            path.iter().try_fold(Rational::ZERO, |sum, id| sum.checked_add(latency(id)?))?.checked_div(dt)
-        };
-        self.table.flows.iter().map(|f| of(f.interface).unwrap_or(Rational::ZERO)).collect()
+        let graph = self.keeper.resource().graph();
+        let ways = crate::commands::Ways::of(plan, &graph);
+        let way = |from: &str, to: &str, work: u64| ways.message(from, to, work, dt).unwrap_or(none);
+        let flows = self.table.flows.iter().map(|f| (&plan.parts[f.from], &plan.parts[f.to])).map(|(a, b)| way(&a.device, &b.device, a.compute)).collect();
+        let sums = plan.global.iter().flat_map(|g| plan.parts.iter().map(|p| [way(&p.device, &g.device, p.compute), way(&g.device, &p.device, 0)])).collect();
+        (flows, sums)
     }
 
     /// Ends the run and returns what it reports, with the record.

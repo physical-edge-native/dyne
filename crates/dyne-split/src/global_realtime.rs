@@ -37,7 +37,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::SplitError;
-use crate::global::{arithmetic_of, convergence_of, solve_dense, solve_single_in, weights};
+use crate::global::{arithmetic_of, convergence_of, solve_dense, solve_single_in, Iteration};
 use crate::matching::Demand;
 use crate::plan::{PartitionPlan, PerStep};
 use crate::realtime_run::{relative_l2, Channel, Delivery, RealtimeOptions, SummaryTraffic, SummaryWay};
@@ -93,62 +93,130 @@ pub fn solve_plan_realtime(
     if let Some(i) = plan.interfaces.iter().find(|i| matches!(i.exchange.per_step, PerStep::Times(_))) {
         return Err(SplitError::plan_invalid("REQ-EXC-1", format!("interfaces[{}].exchange.per_step", i.id), "a field solved by iteration exchanges until converged"));
     }
-    let table = plan.exchange_table(demand)?;
-    let (part, np) = (&table.part, table.parts);
-    if plan.global.is_none() && np > 1 {
+    if plan.global.is_none() && plan.parts.len() > 1 {
         return Err(SplitError::plan_invalid("REQ-SP-4", "global", "the plan has no global component"));
     }
     let ar = arithmetic_of(plan)?;
-    let measure = crate::norm::Measure::of(ar, rhs)?;
-    let rhs = &ar.all(rhs)[..];
+    let it = Iteration::new_in(ar, demand, rhs.to_vec())?;
     let (tolerance, most) = convergence_of(plan);
-    let w = weights(ar, demand);
-    let mut coarse = vec![vec![0.0f64; np]; np];
-    for i in 0..n {
-        coarse[part[i]][part[i]] = ar.add(coarse[part[i]][part[i]], 1.0);
-        for &(j, wij) in &w[i] {
-            coarse[part[i]][part[j]] = ar.sub(coarse[part[i]][part[j]], wij);
-        }
-    }
-    // every part's copies of the others' border values: `copy[p][j]`, `None` where the plan delivers none
-    let mut copy: Vec<Vec<Option<f64>>> = vec![vec![None; if np > 1 { n } else { 0 }]; np];
-    for f in &table.flows {
-        for &u in &f.units {
-            copy[f.to][u] = Some(0.0);
-        }
-    }
-    for (i, inputs) in w.iter().enumerate() {
-        if let Some(&(j, _)) = inputs.iter().find(|&&(j, _)| part[j] != part[i] && copy[part[i]][j].is_none()) {
-            return Err(SplitError::plan_invalid("REQ-EXC-2", "interfaces", format!("unit {i} reads unit {j} of another part, which the plan's exchange does not deliver")));
-        }
-    }
-    let after = |at: Option<u64>, sent: u64| match at {
-        Some(at) if at < sent => Err(SplitError::bad_input("arrival", format!("a message sent for step {sent} cannot arrive at step {at}"))),
-        at => Ok(at),
-    };
-    let mut channels: Vec<Channel> = table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
-    let mut deliveries: Vec<Delivery> =
-        table.flows.iter().map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, values: 0, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 }).collect();
-    let mut stale_run = vec![0u64; table.flows.len()];
-    let mut summaries: Vec<SummaryTraffic> = if let Some(g) = &plan.global {
-        let number = g.bytes_per_number();
-        (0..np).map(|part| SummaryTraffic { part, summary_bytes: 2 * number, correction_bytes: number * np as u64, summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 }).collect()
-    } else {
-        Vec::new()
-    };
-    let sweep = |i: usize, value: &dyn Fn(usize) -> f64| w[i].iter().fold(rhs[i], |x, &(j, wij)| ar.add(x, ar.mul(wij, value(j))));
     let mut own = vec![0.0f64; n];
-    // residuals the global component will know: the step it knows it at, the step it is of, the parts' sums, the sum of squares
-    let mut known: Vec<(u64, u64, Vec<f64>, f64)> = Vec::new();
-    // what the sum of squares must not exceed for a correction (see the module's description)
-    let mut limit: Option<f64> = None;
-    let (mut done, mut corrected, mut step) = (false, 0, 0u64);
-    while step < most {
+    let mut run = RealtimeIteration::new(it, demand, plan, &own, 0)?;
+    let mut done = false;
+    while run.step < most && !done {
+        done = run.round(&mut own, options.arrival, summary_arrival)?;
+    }
+    let RealtimeIteration { it, corrected, step, deliveries, summaries, .. } = run;
+    let residual_max = (0..n).map(|i| ar.sub(it.sweep_unit(i, |j| own[j]), own[i]).abs()).fold(0.0, f64::max);
+    let (single, single_sweeps, single_converged) = solve_single_in(ar, demand, &it.rhs, tolerance, most);
+    let error = relative_l2(&own, &single);
+    Ok(RealtimeSolve {
+        converged: done,
+        iterations: step,
+        sweeps: step - u64::from(done),
+        corrected,
+        residual_max,
+        within: error <= options.tolerance,
+        error,
+        single_sweeps,
+        single_converged,
+        deliveries,
+        summaries,
+        values: own,
+    })
+}
+
+/// The solve in the realtime mode one round at a time, from the values of all units: of [`solve_plan_realtime`], and of
+/// a run whose plan can change between two rounds. It holds what is on its way, and what the global component knows.
+#[derive(Clone, Debug)]
+pub(crate) struct RealtimeIteration {
+    it: Iteration,
+    /// The part of every unit, and how many there are.
+    part: Vec<usize>,
+    parts: usize,
+    flows: Vec<crate::exec::Flow>,
+    has_global: bool,
+    tolerance: f64,
+    coarse: Vec<Vec<f64>>,
+    /// Every part's copies of the others' border values: `copy[p][j]`, `None` where the plan delivers none.
+    copy: Vec<Vec<Option<f64>>>,
+    channels: Vec<Channel>,
+    stale_run: Vec<u64>,
+    /// Residuals the global component will know: the step it knows it at, the step it is of, the parts' sums, the sum of squares.
+    known: Vec<(u64, u64, Vec<f64>, f64)>,
+    /// What the sum of squares must not exceed for a correction (see the module's description).
+    limit: Option<f64>,
+    /// The corrections so far, and the step that comes next.
+    pub(crate) corrected: u64,
+    step: u64,
+    deliveries: Vec<Delivery>,
+    summaries: Vec<SummaryTraffic>,
+}
+
+impl RealtimeIteration {
+    /// Before step `first`; every part knows `start`, the values of all units, and nothing is on its way.
+    pub(crate) fn new(it: Iteration, demand: &Demand, plan: &PartitionPlan, start: &[f64], first: u64) -> Result<RealtimeIteration, SplitError> {
+        let table = plan.exchange_table(demand)?;
+        let (part, np, n, ar) = (&table.part, table.parts, start.len(), it.arithmetic());
+        let mut coarse = vec![vec![0.0f64; np]; np];
+        for i in 0..n {
+            coarse[part[i]][part[i]] = ar.add(coarse[part[i]][part[i]], 1.0);
+            for &(j, wij) in &it.weights[i] {
+                coarse[part[i]][part[j]] = ar.sub(coarse[part[i]][part[j]], wij);
+            }
+        }
+        let mut copy: Vec<Vec<Option<f64>>> = vec![vec![None; if np > 1 { n } else { 0 }]; np];
+        for f in &table.flows {
+            for &u in &f.units {
+                copy[f.to][u] = Some(start[u]);
+            }
+        }
+        for (i, inputs) in it.weights.iter().enumerate() {
+            if let Some(&(j, _)) = inputs.iter().find(|&&(j, _)| part[j] != part[i] && copy[part[i]][j].is_none()) {
+                return Err(SplitError::plan_invalid("REQ-EXC-2", "interfaces", format!("unit {i} reads unit {j} of another part, which the plan's exchange does not deliver")));
+            }
+        }
+        let deliveries =
+            table.flows.iter().map(|f| Delivery { interface: f.interface, from: f.from, to: f.to, values: 0, sent: 0, late: 0, lost: 0, stale_steps: 0, longest_stale_run: 0 }).collect();
+        let summaries = if let Some(g) = &plan.global {
+            let number = g.bytes_per_number();
+            (0..np).map(|part| SummaryTraffic { part, summary_bytes: 2 * number, correction_bytes: number * np as u64, summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 }).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(RealtimeIteration {
+            channels: table.flows.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect(),
+            stale_run: vec![0u64; table.flows.len()],
+            has_global: plan.global.is_some(),
+            tolerance: convergence_of(plan).0,
+            parts: np,
+            part: table.part,
+            flows: table.flows,
+            it,
+            coarse,
+            copy,
+            known: Vec::new(),
+            limit: None,
+            corrected: 0,
+            step: first,
+            deliveries,
+            summaries,
+        })
+    }
+
+    /// One step from the values `own`, which it changes. `true`: the global component knows a residual within the tolerance, and
+    /// the step ended there, without a sweep. The arrivals are those of [`solve_plan_realtime`].
+    pub(crate) fn round(&mut self, own: &mut Vec<f64>, arrival: &dyn Fn(usize, u64) -> Option<u64>, summary_arrival: &dyn Fn(usize, SummaryWay, u64) -> Option<u64>) -> Result<bool, SplitError> {
+        let after = |at: Option<u64>, sent: u64| match at {
+            Some(at) if at < sent => Err(SplitError::bad_input("arrival", format!("a message sent for step {sent} cannot arrive at step {at}"))),
+            at => Ok(at),
+        };
+        let (it, part, flows) = (&self.it, &self.part, &self.flows);
+        let (n, np, step, ar, measure) = (own.len(), self.parts, self.step, it.arithmetic(), it.measure);
         // 1. the border values, and when every part has all of this step's
         let mut complete = vec![Some(step); np];
-        for (i, f) in table.flows.iter().enumerate() {
-            let (channel, d) = (&mut channels[i], &mut deliveries[i]);
-            let at = after((options.arrival)(i, step), step)?;
+        for (i, f) in flows.iter().enumerate() {
+            let (channel, d) = (&mut self.channels[i], &mut self.deliveries[i]);
+            let at = after(arrival(i, step), step)?;
             let payload: Vec<f64> = f.units.iter().map(|&u| own[u]).collect();
             d.sent += 1;
             d.values = payload.len() as u64;
@@ -165,28 +233,28 @@ pub fn solve_plan_realtime(
             // (only a new message replaces the copies: an older one would undo a correction)
             if let Some((_, payload)) = channel.latest.as_ref().filter(|(sent, _)| Some(*sent) != before) {
                 for (&u, &x) in f.units.iter().zip(payload) {
-                    copy[f.to][u] = Some(x);
+                    self.copy[f.to][u] = Some(x);
                 }
             }
             if at == Some(step) {
-                stale_run[i] = 0;
+                self.stale_run[i] = 0;
             } else {
-                stale_run[i] += 1;
+                self.stale_run[i] += 1;
                 d.stale_steps += 1;
-                d.longest_stale_run = d.longest_stale_run.max(stale_run[i]);
+                d.longest_stale_run = d.longest_stale_run.max(self.stale_run[i]);
             }
         }
         // the residual of this step, and when the global component has all of its summaries
         let (mut sums, mut squares, mut largest) = (vec![0.0f64; np], vec![0.0f64; np], vec![0.0f64; np]);
         for i in 0..n {
-            let r = ar.sub(sweep(i, &|j| own[j]), own[i]);
+            let r = ar.sub(it.sweep_unit(i, |j| own[j]), own[i]);
             sums[part[i]] = ar.add(sums[part[i]], r);
             squares[part[i]] = ar.add(squares[part[i]], measure.square(r));
             largest[part[i]] = largest[part[i]].max(r.abs());
         }
         let mut all = Some(step);
         for (p, ready) in complete.into_iter().enumerate() {
-            let at = match (ready, summaries.get_mut(p)) {
+            let at = match (ready, self.summaries.get_mut(p)) {
                 (Some(sent), Some(t)) => {
                     let at = after(summary_arrival(p, SummaryWay::Up, sent), sent)?;
                     t.summaries += 1;
@@ -199,30 +267,29 @@ pub fn solve_plan_realtime(
             all = all.zip(at).map(|(a, b)| a.max(b));
         }
         if let Some(at) = all {
-            known.push((at, step, sums, squares.iter().zip(&largest).fold(0.0, |a, (&x, &most)| ar.add(a, measure.of_part(x, most)))));
+            self.known.push((at, step, sums, squares.iter().zip(&largest).fold(0.0, |a, (&x, &most)| ar.add(a, measure.of_part(x, most)))));
         }
         // 2. what the global component does with the residuals it knows from this step on
-        let (now, later): (Vec<_>, Vec<_>) = known.into_iter().partition(|k| k.0 <= step);
-        known = later;
-        if now.iter().any(|k| measure.converged(k.3, tolerance)) {
-            done = true;
-            step += 1;
-            break;
+        let (now, later): (Vec<_>, Vec<_>) = core::mem::take(&mut self.known).into_iter().partition(|k| k.0 <= step);
+        self.known = later;
+        if now.iter().any(|k| measure.converged(k.3, self.tolerance)) {
+            self.step += 1;
+            return Ok(true);
         }
         // (as in the synchronous mode there is none before the first sweep)
-        if let Some((_, _, sums, _)) = now.into_iter().find(|k| k.1 == step && step > 0 && k.3 <= *limit.get_or_insert(100.0 * k.3)) {
-            if plan.global.is_some() {
-                let e = solve_dense(ar, &coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?;
-                (limit, corrected) = (limit.map(|l| 0.999 * l), corrected + 1);
+        if let Some((_, _, sums, _)) = now.into_iter().find(|k| k.1 == step && step > 0 && k.3 <= *self.limit.get_or_insert(100.0 * k.3)) {
+            if self.has_global {
+                let e = solve_dense(ar, &self.coarse, &sums).ok_or_else(|| SplitError::global_without_coarse("0"))?;
+                (self.limit, self.corrected) = (self.limit.map(|l| 0.999 * l), self.corrected + 1);
                 let mut reached = vec![false; np];
-                for (p, t) in summaries.iter_mut().enumerate() {
+                for (p, t) in self.summaries.iter_mut().enumerate() {
                     let at = after(summary_arrival(p, SummaryWay::Down, step), step)?;
                     t.corrections += 1;
                     t.late += u64::from(at.is_some_and(|at| at > step));
                     t.lost += u64::from(at.is_none());
                     reached[p] = at == Some(step);
                     if reached[p] {
-                        t.newest_answer = corrected;
+                        t.newest_answer = self.corrected;
                     }
                 }
                 for i in 0..n {
@@ -230,7 +297,7 @@ pub fn solve_plan_realtime(
                         own[i] = ar.add(own[i], e[part[i]]);
                     }
                 }
-                for (copies, _) in copy.iter_mut().zip(&reached).filter(|(_, &r)| r) {
+                for (copies, _) in self.copy.iter_mut().zip(&reached).filter(|(_, &r)| r) {
                     for (j, x) in copies.iter_mut().enumerate() {
                         *x = x.map(|x| ar.add(x, e[part[j]]));
                     }
@@ -238,24 +305,8 @@ pub fn solve_plan_realtime(
             }
         }
         // 3. the sweep
-        own = (0..n).map(|i| sweep(i, &|j| if part[j] == part[i] { own[j] } else { copy[part[i]][j].unwrap_or(0.0) })).collect();
-        step += 1;
+        *own = (0..n).map(|i| it.sweep_unit(i, |j| if part[j] == part[i] { own[j] } else { self.copy[part[i]][j].unwrap_or(0.0) })).collect();
+        self.step += 1;
+        Ok(false)
     }
-    let residual_max = (0..n).map(|i| ar.sub(sweep(i, &|j| own[j]), own[i]).abs()).fold(0.0, f64::max);
-    let (single, single_sweeps, single_converged) = solve_single_in(ar, demand, rhs, tolerance, most);
-    let error = relative_l2(&own, &single);
-    Ok(RealtimeSolve {
-        converged: done,
-        iterations: step,
-        sweeps: step - u64::from(done),
-        corrected,
-        residual_max,
-        within: error <= options.tolerance,
-        error,
-        single_sweeps,
-        single_converged,
-        deliveries,
-        summaries,
-        values: own,
-    })
 }

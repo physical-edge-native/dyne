@@ -393,7 +393,9 @@ pub struct RunStats {
 /// How often a part was behind under one plan; a step computed again counts again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LateSteps {
-    /// The first step of the plan the part is of.
+    /// Which plan the part is of: 0 the one the run began with, `k` the `k`-th written to `replans/`.
+    pub plan: usize,
+    /// The first step under that plan. After a return to an earlier step two plans can have the same.
     pub plan_from_step: u64,
     pub part: usize,
     pub device: String,
@@ -407,6 +409,8 @@ pub struct LateSteps {
 /// sent, and one that was sent again counts once ([`RunStats::interfaces`] has those).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exchanged {
+    /// As [`LateSteps::plan`].
+    pub plan: usize,
     pub plan_from_step: u64,
     pub interface: usize,
     pub from: usize,

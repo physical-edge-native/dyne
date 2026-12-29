@@ -121,6 +121,22 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn step_realtime(&self, step: u64, state: &[f64], flight: Option<crate::heal_run::Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, crate::heal_run::Flight), SplitError>> {
         (**self).step_realtime(step, state, flight, table, arrivals)
     }
+    fn corrected(&self, step: u64) -> bool {
+        (**self).corrected(step)
+    }
+    fn step_realtime_plan(
+        &self,
+        step: u64,
+        state: &[f64],
+        flight: Option<crate::heal_run::Flight>,
+        table: &ExchangeTable,
+        arrivals: &[Option<u64>],
+        plan: &PartitionPlan,
+        demand: &Demand,
+        summary: &crate::heal_run::SummaryArrival<'_>,
+    ) -> Option<Result<(Vec<f64>, crate::heal_run::Flight), SplitError>> {
+        (**self).step_realtime_plan(step, state, flight, table, arrivals, plan, demand, summary)
+    }
 }
 
 /// The clock of a command: the mock one or the machine's.
@@ -307,6 +323,8 @@ fn problem_goes_on(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile
     let what = std::format!("the self-healing run of \"{}\"", file.kind);
     if file.kind != "advection_upwind" {
         crate::heal_run::builtin_goes_on(file)?;
+    } else if plan.mode == "realtime" {
+        crate::realtime_run::transport_solver(file)?;
     }
     crate::formats::one_float(plan, &what).map(|_| ())
 }
@@ -825,8 +843,8 @@ fn number_json(x: f64) -> String {
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
 /// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
 /// per network and in total, in the plan's four classes: [`RunStats::traffic`]), `without_effect` (events the run ended before), `strangers` (heartbeats of devices the device map does not list,
-/// by their name), `status[] = {code, step, at_s, message}`, `late_steps[] = {plan_from_step, part, device, not_computed,
-/// on_older_values}` ([`crate::heal::LateSteps`]), `exchanged[] = {plan_from_step, interface, from, to, exchanges, bytes}`
+/// by their name), `status[] = {code, step, at_s, message}`, `late_steps[] = {plan, plan_from_step, part, device, not_computed,
+/// on_older_values}` ([`crate::heal::LateSteps`]), `exchanged[] = {plan, plan_from_step, interface, from, to, exchanges, bytes}`
 /// ([`crate::heal::Exchanged`]), `single_device_format` (the number format of the one device the run is compared with; null
 /// for a model with a format of its own).
 pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(usize, String)]) -> String {
@@ -874,12 +892,34 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out += &std::format!("\"without_effect\":{},", list(stats.without_effect.iter().map(|e| s(e)).collect()));
     let status = stats.warnings.iter().map(|w| std::format!("{{\"code\":{},\"step\":{},\"at_s\":{},\"message\":{}}}", s(&w.code), w.step, secs(w.at_ns), s(&w.message)));
     out += &std::format!("\"status\":{},", list(status.collect()));
-    let late = stats.late_steps.iter().map(|l| std::format!("{{\"plan_from_step\":{},\"part\":{},\"device\":{},\"not_computed\":{},\"on_older_values\":{}}}", l.plan_from_step, l.part, s(&l.device), l.not_computed, l.on_older_values));
+    let late = stats.late_steps.iter().map(|l| std::format!("{{\"plan\":{},\"plan_from_step\":{},\"part\":{},\"device\":{},\"not_computed\":{},\"on_older_values\":{}}}", l.plan, l.plan_from_step, l.part, s(&l.device), l.not_computed, l.on_older_values));
     out += &std::format!("\"late_steps\":{},", list(late.collect()));
-    let exchanged = stats.exchanged.iter().map(|e| std::format!("{{\"plan_from_step\":{},\"interface\":{},\"from\":{},\"to\":{},\"exchanges\":{},\"bytes\":{}}}", e.plan_from_step, e.interface, e.from, e.to, e.exchanges, e.bytes));
+    let exchanged = stats.exchanged.iter().map(|e| std::format!("{{\"plan\":{},\"plan_from_step\":{},\"interface\":{},\"from\":{},\"to\":{},\"exchanges\":{},\"bytes\":{}}}", e.plan, e.plan_from_step, e.interface, e.from, e.to, e.exchanges, e.bytes));
     out += &std::format!("\"exchanged\":{},", list(exchanged.collect()));
     out += &std::format!("\"single_device_format\":{}}}\n", stats.single_device_format.as_deref().map_or("null".to_string(), s));
     out
+}
+
+/// The lines about the parts that were behind.
+fn late_text(stats: &RunStats) -> String {
+    let late = stats.late_steps.iter().filter(|l| l.not_computed + l.on_older_values > 0);
+    late.map(|l| std::format!("part {} on {}, plan from step {}: {} steps not computed, {} steps on an older value\n", l.part, l.device, l.plan_from_step, l.not_computed, l.on_older_values)).collect()
+}
+
+/// How the line about the comparison of a realtime run with one device begins.
+const NEAR_LINE: &str = "relative L2 difference ";
+
+/// Whether the text of a run under self-healing says that it is not the run on one device.
+pub(crate) fn differs_from_one_device(text: &str) -> bool {
+    // (what one device is said to have computed differs: the same problem, inferences, or converted model)
+    text.contains("bit for bit: NO") || text.lines().any(|l| l.starts_with(NEAR_LINE) && l.ends_with(": NO"))
+}
+
+/// The comparison of a realtime run with one device, as `dyne run` makes it: by the relative L2 difference and the
+/// tolerance. `sound`: nothing else speaks against the result.
+fn near_text(what: &str, values: &[f64], one: &[f64], tolerance: f64, sound: bool) -> String {
+    let error = crate::realtime_run::relative_l2(values, one);
+    std::format!("{NEAR_LINE}{what}: {error:e}; within the tolerance {tolerance:e}: {}\n", if error <= tolerance && sound { "yes" } else { "NO" })
 }
 
 /// How the report of a part that is behind at the end of a run begins ([`HealRun::finish`]).
@@ -888,11 +928,59 @@ const ENDED_BEFORE: &str = "the run ended before the loss of device ";
 /// The first line of a record's model when its devices computed the problem in `f32`.
 const PROBLEM_F32: &str = "problem f32";
 
+/// The word before a voxel file's cells in the first line of a record's model.
+const WALLS: &str = " walls ";
+
+/// The model of a problem as a record holds it: a line that names the format and, with a voxel file, its cells
+/// ([`cells_text`]), so that a replay needs no other file; then the problem file's text.
+fn problem_model(file: &crate::problem_file::ProblemFile, text: &str, arithmetic: Arithmetic) -> String {
+    let tag = if arithmetic == Arithmetic::F32 { PROBLEM_F32 } else { "problem" };
+    let walls = file.voxel_bytes.as_ref().map_or(String::new(), |b| std::format!("{WALLS}{}", cells_text(b)));
+    std::format!("{tag}{walls}\n{text}")
+}
+
+/// The problem and the format of a record's model; `None` when it is no problem.
+fn problem_of(model: &str) -> Result<Option<(crate::problem_file::ProblemFile, Arithmetic)>, SplitError> {
+    let Some((first, text)) = model.split_once('\n') else { return Ok(None) };
+    let (tag, walls) = first.split_once(WALLS).map_or((first, None), |(tag, cells)| (tag, Some(cells)));
+    let arithmetic = match tag {
+        "problem" => Arithmetic::F64,
+        PROBLEM_F32 => Arithmetic::F32,
+        _ => return Ok(None),
+    };
+    let mut file = crate::problem_file::parse(text).map_err(SplitError::from)?;
+    if let Some(cells) = walls {
+        let points = file.instance.grid.iter().map(|&n| n as usize).product();
+        let bytes = cells_from(cells, points).ok_or_else(|| bad("record", "the cells of the voxel file are not one byte per grid point, as runs COUNTxBYTE"))?;
+        file.apply_voxels(&bytes).map_err(SplitError::from)?;
+    }
+    Ok(Some((file, arithmetic)))
+}
+
+/// The bytes of a voxel file as runs of equal ones: `COUNTxBYTE`, separated by commas.
+fn cells_text(bytes: &[u8]) -> String {
+    bytes.chunk_by(|a, b| a == b).map(|run| std::format!("{}x{}", run.len(), run[0])).collect::<Vec<_>>().join(",")
+}
+
+/// The bytes [`cells_text`] wrote, if there are `points` of them.
+fn cells_from(text: &str, points: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for run in text.split(',') {
+        let (count, byte) = run.split_once('x')?;
+        let (count, byte) = (count.parse::<usize>().ok()?, byte.parse::<u8>().ok()?);
+        if count > points - out.len() {
+            return None;
+        }
+        out.resize(out.len() + count, byte);
+    }
+    (out.len() == points).then_some(out)
+}
+
 /// The stepper of a problem file: a built-in solver, or the transport by a flow.
 /// `arithmetic` is the format of the devices.
 fn problem_stepper(file: &crate::problem_file::ProblemFile, arithmetic: Arithmetic) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
     if file.kind == "advection_upwind" {
-        return Ok(std::boxed::Box::new(crate::heal_run::AdvectionStepper { arithmetic, ..crate::heal_run::AdvectionStepper::from_problem(file)? }));
+        return Ok(std::boxed::Box::new(crate::heal_run::AdvectionStepper::from_problem(file)?.in_arithmetic(arithmetic)));
     }
     Ok(std::boxed::Box::new(BuiltinStepper { arithmetic, ..BuiltinStepper::from_problem(file)? }))
 }
@@ -906,7 +994,7 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
     let problem = dir.join("problem.toml");
     if problem.exists() {
         let text = read(&problem)?;
-        // read_file also loads the file of initial values the problem names
+        // read_file also loads the files of initial values and of the shape that the problem names
         let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
         let plan = PartitionPlan::from_json(&read(&dir.join("plan.json"))?)?;
         let arithmetic = match file.kind.as_str() {
@@ -915,7 +1003,8 @@ fn model_of(dir: &Path) -> Result<(Input, std::boxed::Box<dyn Stepper>, String, 
         };
         let stepper = problem_stepper(&file, arithmetic)?;
         let steps = file.steps;
-        return Ok((Input::Problem { file, text: text.clone() }, stepper, std::format!("{}\n{text}", if arithmetic == Arithmetic::F32 { PROBLEM_F32 } else { "problem" }), Some(steps)));
+        let model = problem_model(&file, &text, arithmetic);
+        return Ok((Input::Problem { file, text }, stepper, model, Some(steps)));
     }
     // what has a computation of its own is not a graph given directly, whose units only count their steps
     let other = [
@@ -1180,9 +1269,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     if missed > 0 {
         text += &std::format!("{missed} messages were lost and not sent again: their receivers went on with older values, so the result can differ from that of a run without losses\n");
     }
-    for l in stats.late_steps.iter().filter(|l| l.not_computed + l.on_older_values > 0) {
-        text += &std::format!("part {} on {}, plan from step {}: {} steps not computed, {} steps on an older value\n", l.part, l.device, l.plan_from_step, l.not_computed, l.on_older_values);
-    }
+    text += &late_text(&stats);
     for (id, n) in &stats.strangers {
         text += &std::format!("{n} heartbeats of {id}, which the device map does not list: ignored\n");
     }
@@ -1214,8 +1301,14 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         // two runs that blew up in the same way are equal and wrong: that is never a yes
         let (line, finite) = crate::commands::largest_line(&state);
         text += &line;
-        let equal = equal && finite && behind.is_empty();
-        text += &std::format!("equal to one device bit for bit: {}\n", if equal { "yes" } else { "NO" });
+        if last_mode == "realtime" && matches!(&input, Input::Problem { .. }) {
+            // (of wave and vibration the values, not those one step earlier)
+            let one: Vec<f64> = if leapfrog { reference.iter().step_by(2).copied().collect() } else { reference };
+            let tolerance = plan.guarantees.equivalence_tolerance.map_or(crate::realtime_run::TOLERANCE, |t| t.to_f64());
+            text += &near_text("of the final state from one device", &values, &one, tolerance, finite && behind.is_empty());
+        } else {
+            text += &std::format!("equal to one device bit for bit: {}\n", if equal && finite && behind.is_empty() { "yes" } else { "NO" });
+        }
     }
     Ok(text)
 }
@@ -1560,19 +1653,21 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     if args.verify_single && rt.global_until.is_some() {
         return refuse("--verify-single together with stop_global_actor");
     }
-    if rt.given.iter().any(|k| !["version", "events"].contains(&k.as_str())) || !rt.events.is_empty() || !rt.faults.is_empty() {
-        if args.verify_single {
+    if rt.global_until.is_some() && plan.global.is_none() {
+        return Err(bad("runtime: stop_global_actor", "the plan has no global component"));
+    }
+    let changing = rt.given.iter().any(|k| !["version", "events"].contains(&k.as_str())) || !rt.events.is_empty() || !rt.faults.is_empty();
+    // (in the realtime mode the messages have their times, whatever happens to the devices)
+    if changing || plan.mode == "realtime" {
+        if args.verify_single && changing {
             return refuse("--verify-single together with events of devices (the plan changes, and with it the iteration's bits; the residual says how good the solution is)");
         }
-        return iterate_under_healing(dir, plan, file, args, rt, heal);
+        return iterate_under_healing(dir, plan, file, args, rt, heal, changing);
     }
     let graph = crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?;
     let demand = Demand::from_graph(&graph);
     let rhs = crate::solvers::poisson_rhs(file);
     let has_global = plan.global.is_some();
-    if rt.global_until.is_some() && !has_global {
-        return Err(bad("runtime: stop_global_actor", "the plan has no global component"));
-    }
     let options = crate::global::GlobalOptions { use_global: has_global, global_until: rt.global_until };
     let solved = crate::global::solve_plan_with(&demand, plan, &rhs, &options)?;
     let sha = crate::sha256::sha256_hex(&solved.values.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
@@ -1634,8 +1729,8 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
 /// ([`crate::heal_run::IterationStepper`]). A step is one iteration, and `step` in an event counts iterations.
 /// While a device is missing, the parts that are there go on without the correction (`W_DEGRADED`); the solve is
 /// not taken as finished then. The fallback plan ends that. If the state goes back to a save, those iterations are
-/// done again and count again.
-fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::ProblemFile, args: &RunArgs, rt: Runtime, mut heal: HealSettings) -> Result<String, SplitError> {
+/// done again and count again. `changing`: the runtime file asks for more than the run as it is.
+fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::ProblemFile, args: &RunArgs, rt: Runtime, mut heal: HealSettings, changing: bool) -> Result<String, SplitError> {
     let (made_with, settings, prepared_with_healing) = healing_of(dir, plan)?;
     // how the directory was made says what was prepared, the runtime file the times
     heal.recovery = made_with.recovery;
@@ -1658,7 +1753,9 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     check_names(&rt, &devices, units, false)?;
     let actor_stopped = Rc::new(std::cell::Cell::new(false));
     let axes = file.instance.grid.iter().filter(|&&n| n > 1).count();
-    let stepper = crate::heal_run::IterationStepper { iteration: iteration.clone(), axes, actor_stopped: actor_stopped.clone() };
+    let late = Rc::new(crate::heal_run::LateSolve::default());
+    let stepper = crate::heal_run::IterationStepper { iteration: iteration.clone(), axes, actor_stopped: actor_stopped.clone(), round_s: Some(crate::commands::round_seconds(plan, file.instance.dt)?), late: late.clone() };
+    let realtime = plan.mode == "realtime";
     let (tolerance, max_exchanges) = crate::global::convergence_of(plan);
     let mock = MockClock::new();
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
@@ -1690,13 +1787,18 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
             let table = run.table();
             let (_, within, largest) = iteration.residual(run.state(), &table.part, table.parts, tolerance);
             residuals.push(largest);
-            // a part that is missing cannot say that its residual is small
-            let finished = within && run.complete();
-            if finished || iterations >= max_exchanges {
+            // a part that is missing cannot say that its residual is small. In the realtime mode the sums that arrive
+            // say it, in the round itself; without a global component to hear them it is taken from the values here
+            let heard = realtime && !actor_stopped.get() && (run.plan().global.is_some() || run.plan().parts.len() == 1);
+            let finished = within && run.complete() && !heard;
+            if finished || (iterations >= max_exchanges && !realtime) {
                 break finished;
             }
         }
         check = matches!(round(&mut run, &mut events, clock.now_ns(), &source)?, Progress::Computed(_));
+        if check && realtime && (late.found() || iterations >= max_exchanges) {
+            break late.found();
+        }
         idle = if check { 0 } else { idle + 1 };
         if idle > 1_000_000 {
             return Err(SplitError::mode_unsupported("self-healing run", "the run waited a million rounds for a device and nothing changed"));
@@ -1713,8 +1815,16 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     }
     let last = run.plan().clone();
     let plans = write_replans(dir, &run, "iteration")?;
-    let (mut stats, record, state) = run.finish();
+    let (mut stats, mut record, state) = run.finish();
     stats.without_effect = unreached.clone();
+    let format = crate::formats::one_float(plan, "the self-healing solve of \"poisson\"")?;
+    stats.single_device_format = Some(format.name().to_string());
+    if late.found() {
+        // the round in which the residual was found small has no sweep: it is no step
+        stats.steps -= 1;
+        stats.steps_computed -= 1;
+        record.steps.pop();
+    }
     if let Some(k) = lost {
         stats.degraded.push(crate::heal::Degraded { from_step: k, until_step: None, reason: "no_global".to_string(), units: Vec::new() });
         stats.warnings.push(crate::heal::Report { step: k, at_ns: 0, code: "W_DEGRADED".to_string(), message: std::format!("running with reduced accuracy from iteration {k}: the global component's actor is lost; the parts go on without its correction") });
@@ -1722,6 +1832,10 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     if let Some(path) = &args.stats {
         // the statistics of any run under self-healing, with those of a solve in front
         let mut out = std::format!("{{\"iterations\":{iterations},\"sweeps\":{},\"converged\":{converged},", stats.steps_computed);
+        if realtime && !changing {
+            let away = |p: usize| stats.late_steps.iter().filter(|l| l.part == p).map(|l| l.not_computed).sum::<u64>();
+            out += &std::format!("\"parts\":[{}],", (0..last.parts.len()).map(|p| std::format!("{{\"id\":{p},\"sweeps\":{}}}", stats.steps_computed - away(p))).collect::<Vec<_>>().join(","));
+        }
         out += &std::format!("\"residual_norm\":[{}],", residuals.iter().map(|x| number_json(*x)).collect::<Vec<_>>().join(","));
         out += &std::format!("\"global_lost_after\":{},", lost.map_or("null".to_string(), |k| k.to_string()));
         out += stats_json(&stats, &record, &state, &plans).strip_prefix('{').expect("an object");
@@ -1741,12 +1855,22 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
         let demand = Demand::from_graph(&crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?);
         text += &std::format!("{}\n", crate::global::why_not_converged(&demand, &last, &crate::solvers::poisson_rhs(file), &state, residual)?);
     }
+    text += &late_text(&stats);
     text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len());
     for e in &unreached {
         text += &std::format!("did not happen, the solve ended before it: {e}\n");
         std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"iteration\":{iterations}}}}}", Json::Str(std::format!("the solve ended before the event {e}")).to_json());
     }
     text += &std::format!("{} parts ran {} steps; sha256 of the final values {sha}\n", last.parts.len(), args.steps.unwrap_or(file.steps));
+    if args.verify_single {
+        // (the synchronous mode does not come here without events)
+        let demand = Demand::from_graph(&crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?);
+        let (single, single_sweeps, _) = crate::global::solve_single_in(format, &demand, &crate::solvers::poisson_rhs(file), tolerance, max_exchanges);
+        let (line, finite) = crate::commands::largest_line(&state);
+        text += &crate::commands::single_device_text(format.name());
+        text += &line;
+        text += &near_text(&std::format!("from the solve on one device ({single_sweeps} sweeps)"), &state, &single, crate::realtime_run::plan_tolerance(plan)?, finite && converged);
+    }
     Ok(text)
 }
 
@@ -1758,14 +1882,13 @@ fn record_of(path: &Path) -> Result<Record, SplitError> {
 }
 
 fn stepper_of(record: &Record) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
+    if let Some((mut file, arithmetic)) = problem_of(&record.model)? {
+        // the record holds the state the run started from, so the replay does not need the file of initial
+        // values, only the model
+        file.initial_file = None;
+        return problem_stepper(&file, arithmetic);
+    }
     match record.model.split_once('\n') {
-        Some((tag @ ("problem" | PROBLEM_F32), text)) => {
-            let mut file = crate::problem_file::parse(text).map_err(SplitError::from)?;
-            // the record holds the state the run started from, so the replay does not need the file of initial
-            // values, only the model
-            file.initial_file = None;
-            problem_stepper(&file, if tag == PROBLEM_F32 { Arithmetic::F32 } else { Arithmetic::F64 })
-        }
         Some(("counting", list)) => {
             let interval: Option<Vec<u64>> = list.trim().split(',').map(|x| x.parse().ok()).collect();
             Ok(std::boxed::Box::new(CountingStepper { interval: interval.ok_or_else(|| bad("record", "the model's intervals are whole numbers"))? }))

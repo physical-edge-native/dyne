@@ -367,7 +367,7 @@ impl<C: Clock> LiveRun<C> {
             })
             .collect();
         for &(id, from, to, bytes, rounds) in measured.iter().filter(|m| m.0 != usize::MAX) {
-            self.stats.exchanged.push(crate::heal::Exchanged { plan_from_step: sent.from_step, interface: id, from, to, exchanges: sent.steps * rounds, bytes: bytes * rounds });
+            self.stats.exchanged.push(crate::heal::Exchanged { plan: self.installed.len(), plan_from_step: sent.from_step, interface: id, from, to, exchanges: sent.steps * rounds, bytes: bytes * rounds });
         }
         let with_global: Vec<(usize, u128)> = sent.with_global.iter().map(|(&p, &v)| (p, u128::from(v * bytes))).collect();
         // (counted as one step, so that the figures are sums, and shared out at the end)

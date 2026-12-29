@@ -1205,10 +1205,25 @@ pub fn write_output_files(dir: &Path, input: &Input, devices: &DeviceMapInput, p
 
 /// [`write_output_files`] into a directory that was begun before, with what was written there already.
 fn write_output_into(staged: StagedDir, input: &Input, devices: &DeviceMapInput, part: &Partitioned, more: &[(String, Vec<u8>)], graph: &CouplingGraph) -> Result<(), SplitError> {
-    for (name, bytes) in part.fallback_files.iter().chain(more) {
+    write_split_into(&staged, input, devices, part, graph)?;
+    finish_output(staged, &part.plan, more)
+}
+
+/// The last files of an output directory, the plan among them, and the directory gets its name.
+fn finish_output(staged: StagedDir, plan: &PartitionPlan, more: &[(String, Vec<u8>)]) -> Result<(), SplitError> {
+    for (name, bytes) in more {
         staged.write(name, bytes)?;
     }
-    part.write_into(&staged)?;
+    staged.write("plan.json", plan.to_json().as_bytes())?;
+    staged.commit_output()
+}
+
+/// All files of a split but its plan: what a training step does not change.
+fn write_split_into(staged: &StagedDir, input: &Input, devices: &DeviceMapInput, part: &Partitioned, graph: &CouplingGraph) -> Result<(), SplitError> {
+    for (name, bytes) in &part.fallback_files {
+        staged.write(name, bytes)?;
+    }
+    part.write_parts_into(staged)?;
     staged.write("device.yaml", devices.yaml.as_bytes())?;
     staged.write_pieces("graph.dcg", |out| crate::dcg::text_in_pieces(graph, out))?;
     match input {
@@ -1219,6 +1234,13 @@ fn write_output_into(staged: StagedDir, input: &Input, devices: &DeviceMapInput,
             if let (Some(named), Some(values)) = (&file.initial_file, &file.initial_values) {
                 below(&named.file)?;
                 staged.write(&named.file, &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            }
+            // and so does the shape (one named by a whole path is found there)
+            if let (Some(named), Some(cells)) = (&file.voxel, &file.voxel_bytes) {
+                if !Path::new(&named.file).is_absolute() {
+                    below(&named.file).map_err(|_| SplitError::bad_input("[geometry] file", format!("{:?}: a voxel file is named by a whole path, or by one below the problem file's directory", named.file)))?;
+                    staged.write(&named.file, cells)?;
+                }
             }
         }
         Input::Network { bytes } => staged.write("model.dynm", bytes)?,
@@ -1254,7 +1276,7 @@ fn write_output_into(staged: StagedDir, input: &Input, devices: &DeviceMapInput,
             }
         }
     }
-    staged.commit_output()
+    Ok(())
 }
 
 /// `E_BAD_INPUT` unless a file of initial values is named by a path that stays below the problem's directory.
@@ -2152,7 +2174,7 @@ fn run_training(dir: &Path, settings: &RunSettings) -> Result<RunReport, SplitEr
     let steps = TrainSettings { steps: settings.steps.unwrap_or(1), rate: settings.rate, input_seed: settings.input_seed, target_seed: settings.target_seed, verify_single: settings.verify_single, inputs: settings.inputs.clone(), input_ranges: settings.input_ranges.clone(), weights_on_disk: settings.weights_on_disk.clone() };
     let (report, made, step_rate) = if let Input::Operators { .. } = input {
         // (the split is compared before the steps, and of it only what they need stays in memory)
-        crate::operator_train::train_as_planned(input, &devices, &split, &steps, is_the_plan)?
+        crate::operator_train::train_as_planned(input, &devices, &split, &steps, |_, made| is_the_plan(&made.plan))?
     } else {
         let report = train(&input, &devices, &split, &steps)?;
         is_the_plan(&report.partitioned.plan)?;
@@ -2404,13 +2426,13 @@ fn fixed_devices(resource_yaml: &str) -> Result<Vec<(String, Q)>, SplitError> {
 
 /// The devices of a plan with the paths it was made for: the fastest ones, or, for a plan made with a power setting
 /// that took them, those of least power (its interfaces state the networks, and its global component the devices, that a message passes).
-struct Ways<'a> {
+pub(crate) struct Ways<'a> {
     devices: &'a crate::device_graph::DeviceGraph,
     least_power: bool,
 }
 
 impl<'a> Ways<'a> {
-    fn of(plan: &PartitionPlan, devices: &'a crate::device_graph::DeviceGraph) -> Ways<'a> {
+    pub(crate) fn of(plan: &PartitionPlan, devices: &'a crate::device_graph::DeviceGraph) -> Ways<'a> {
         let least = Ways { devices, least_power: true };
         let fast = Ways { devices, least_power: false };
         let fits = |ways: &Ways| {
@@ -2450,7 +2472,7 @@ impl<'a> Ways<'a> {
 
     /// For a message from device `from` to device `to` after `work` operations there, in steps of `dt` seconds:
     /// the delay of the path, and the time of the work (a slow device's values leave late).
-    fn message(&self, from: &str, to: &str, work: u64, dt: Rational) -> Result<(Rational, Rational), SplitError> {
+    pub(crate) fn message(&self, from: &str, to: &str, work: u64, dt: Rational) -> Result<(Rational, Rational), SplitError> {
         let inexact = |what: &str| SplitError::bad_input("the step's length", format!("{what} / step does not fit an exact 128-bit fraction"));
         let device = |id: &str| self.devices.device(id).ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", "parts[].device", format!("`{id}` is not a device of resource.yaml")));
         let (a, b) = (device(from)?, device(to)?);
@@ -2667,14 +2689,13 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let resource_yaml = resource_yaml.ok_or_else(|| unsupported("the realtime run needs the output directory's resource.yaml for the networks' latencies"))?;
     let devices = crate::resource::Resource::parse(resource_yaml)?.graph();
     let n = pf.instance.grid.iter().map(|&g| g as usize).product::<usize>();
-    if out.graph.len() != n {
+    if out.graph.len() != n && !runs_around_walls(&pf.kind) {
         return Err(unsupported("solid cells have no arithmetic in this command"));
     }
     if pf.kind == "poisson" {
         return run_poisson_realtime(plan, out, pf, &devices, settings);
     }
-    let pattern: Vec<f64> = pf.initial_state()?;
-    let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
+    let initial: Vec<f64> = pf.start()?;
     let steps = settings.steps.unwrap_or(pf.steps);
     let formats = crate::formats::problem_run(plan, &pf.kind)?;
     let reference = single_device_format(&formats).name();
@@ -2721,6 +2742,18 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), single_device_format: Some(reference.to_string()), text, ..RunReport::default() }))
 }
 
+/// Whether the run of the equation `kind` takes a shape with solid cells: the built-in solvers of
+/// [`crate::builtin_run`] do, in floating point.
+fn runs_around_walls(kind: &str) -> bool {
+    ["heat", "wave", "vibration", "lbm"].contains(&kind)
+}
+
+/// The time of one round of a solve by iteration in realtime mode: one is due once a step, or as often as the plan counts.
+pub(crate) fn round_seconds(plan: &PartitionPlan, dt: Rational) -> Result<Rational, SplitError> {
+    let counted = plan.solver.and_then(|s| s.counted_rounds).unwrap_or(1);
+    dt.checked_div(Rational::from_int(counted)).ok_or_else(|| SplitError::bad_input("--set solve_rounds", "the time of one round does not fit an exact 128-bit fraction"))
+}
+
 /// The realtime run of a Poisson problem ([`crate::global_realtime`]): one round of the solve per time step of the problem,
 /// until the global component finds the residual within the plan's tolerance.
 fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, devices: &crate::device_graph::DeviceGraph, settings: &RunSettings) -> Result<RunReport, SplitError> {
@@ -2729,9 +2762,7 @@ fn run_poisson_realtime(plan: &PartitionPlan, out: &Output, pf: &ProblemFile, de
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a Poisson problem is solved once, by iteration: 1 step (--set solve_max_exchanges=N of `dyne partition` bounds the iterations)"));
     }
-    // a round is due once a step, or as often as the plan counts
-    let counted = plan.solver.and_then(|s| s.counted_rounds).unwrap_or(1);
-    let dt = pf.instance.dt.checked_div(Rational::from_int(counted)).ok_or_else(|| SplitError::bad_input("--set solve_rounds", "the time of one round does not fit an exact 128-bit fraction"))?;
+    let dt = round_seconds(plan, pf.instance.dt)?;
     let ways = Ways::of(plan, devices);
     let table = plan.exchange_table(&out.demand)?;
     let (delay, compute) = lateness(plan, &table, &ways, dt)?;
@@ -2883,10 +2914,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 values = split.states.last().cloned().unwrap_or(pattern);
             }
             "heat" | "wave" | "vibration" | "lbm" => {
-                if out.graph.len() != n {
-                    return Err(SplitError::mode_unsupported("exact", "solid cells have no arithmetic in this command"));
-                }
-                let initial: Vec<f64> = if pf.kind == "lbm" { pattern.iter().map(|x| 1.0 + 0.01 * x).collect() } else { pattern };
+                let initial: Vec<f64> = pf.start()?;
                 // a plan counted in another form than this run exchanges in stops here with E_PLAN_INVALID
                 let split = crate::builtin_run::run_builtin_plan(&pf.kind, &pf.instance, &initial, &out.plan, &out.demand, steps)?;
                 values = split.states.last().cloned().unwrap_or(initial.clone());
@@ -3737,17 +3765,32 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             run.input_ranges = ranges()?;
             run.weights_on_disk = set.contains(&"--weights-on-disk").then(|| beside(&out)).transpose()?;
             let input = settings.read_input(&path)?;
-            let report = train(&input, &devices, &settings, &run)?;
+            // (a model of operators: the split is written before the first step, and its graph is not kept during the steps)
+            let (report, plan, staged) = if let Input::Operators { .. } = input {
+                let mut staged = None;
+                let (report, plan, _) = crate::operator_train::train_as_planned(input, &devices, &settings, &run, |input, part| {
+                    let dir = StagedDir::begin(&out)?;
+                    write_split_into(&dir, input, &devices, part, graph_of(input, &settings, part)?.as_ref())?;
+                    staged = Some(dir);
+                    Ok(())
+                })?;
+                (report, plan, staged.expect("written before the first step"))
+            } else {
+                let report = train(&input, &devices, &settings, &run)?;
+                let dir = StagedDir::begin(&out)?;
+                write_split_into(&dir, &input, &devices, &report.partitioned, graph_of(&input, &settings, &report.partitioned)?.as_ref())?;
+                (report.steps(), report.partitioned.plan, dir)
+            };
             let split_only: Vec<(&str, &str)> = options.iter().copied().filter(|(k, _)| !["--steps", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"].contains(k)).collect();
             let flags: Vec<&str> = set.iter().copied().filter(|f| !["--verify-single", "--weights-on-disk"].contains(f)).collect();
             let mut more = vec![("training.json".to_string(), report.to_json(&settings)), (TASK_FILE.to_string(), crate::sn::kept::options_text(&kept_options(&split_only), &flags))];
             more.extend(crate::verify_rules::settings_file(&settings));
-            write_output_of(&out, &input, &devices, &report.partitioned, &more, graph_of(&input, &settings, &report.partitioned)?.as_ref())?;
-            report_warnings(&report.partitioned.plan);
+            finish_output(staged, &plan, &more.into_iter().map(|(name, text)| (name, text.into_bytes())).collect::<Vec<_>>())?;
+            report_warnings(&plan);
             if report.verified == Some(false) {
                 return Err(SplitError::mode_unsupported("task train", format!("the split training does not keep its guarantee ({})", report.text.trim_end().replace('\n', "; "))));
             }
-            Ok(format!("{}: {} parts, {} interfaces\nnote: no plans for the loss of a device are made here; `dyne partition --task train` makes them\n{}", out.display(), report.partitioned.plan.parts.len(), report.partitioned.plan.interfaces.len(), report.text))
+            Ok(format!("{}: {} parts, {} interfaces\nnote: no plans for the loss of a device are made here; `dyne partition --task train` makes them\n{}", out.display(), plan.parts.len(), plan.interfaces.len(), report.text))
         }
         "resource" => {
             allowed(&["-o"])?;
@@ -3806,7 +3849,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             if text.contains("residual within the plan's tolerance: NO") {
                 return Err(not_converged(&text));
             }
-            if text.contains("bit for bit: NO") {
+            if crate::heal_cmd::differs_from_one_device(&text) {
                 let why = if text.contains(": the run did not stay finite") { "the run gave a value that is not finite" } else { "the run does not equal one device" };
                 let plan = dir.join("plan.json");
                 let mode = PartitionPlan::from_json(&std::fs::read_to_string(&plan).map_err(|e| SplitError::io(&plan, &e))?)?.mode;

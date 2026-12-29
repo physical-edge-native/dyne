@@ -438,9 +438,9 @@ pub fn solve_plan_with(demand: &Demand, plan: &PartitionPlan, rhs: &[f64], optio
 /// order as there, so rounds under one plan give the bits of [`solve_plan`].
 #[derive(Clone, Debug)]
 pub struct Iteration {
-    weights: Vec<Vec<(usize, f64)>>,
-    rhs: Vec<f64>,
-    measure: Measure,
+    pub(crate) weights: Vec<Vec<(usize, f64)>>,
+    pub(crate) rhs: Vec<f64>,
+    pub(crate) measure: Measure,
     arithmetic: Arithmetic,
 }
 
@@ -492,7 +492,7 @@ impl Iteration {
         (sums, self.measure.converged(total, tolerance), largest.into_iter().fold(0.0, f64::max))
     }
 
-    fn sweep_unit(&self, i: usize, value: impl Fn(usize) -> f64) -> f64 {
+    pub(crate) fn sweep_unit(&self, i: usize, value: impl Fn(usize) -> f64) -> f64 {
         self.weights[i].iter().fold(self.rhs[i], |x, &(j, w)| self.arithmetic.add(x, self.arithmetic.mul(w, value(j))))
     }
 

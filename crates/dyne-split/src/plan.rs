@@ -3245,7 +3245,13 @@ impl Partitioned {
     /// ([`crate::commands::write_output_files`]): the one place that knows which files a plan names.
     #[cfg(feature = "std")]
     pub fn write_into(&self, staged: &crate::error::StagedDir) -> Result<(), SplitError> {
-        staged.write("plan.json", self.plan.to_json().as_bytes())?;
+        self.write_parts_into(staged)?;
+        staged.write("plan.json", self.plan.to_json().as_bytes())
+    }
+
+    /// [`Partitioned::write_into`] without `plan.json`: a directory is none of a split until it has its plan.
+    #[cfg(feature = "std")]
+    pub(crate) fn write_parts_into(&self, staged: &crate::error::StagedDir) -> Result<(), SplitError> {
         for (path, text) in &self.artifacts {
             staged.write(path, text.as_bytes())?;
         }
