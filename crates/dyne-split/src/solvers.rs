@@ -343,6 +343,26 @@ pub fn poisson_rhs(file: &ProblemFile) -> Vec<f64> {
     poisson_constants(inst, &f)
 }
 
+/// An upper estimate of the condition number of the system the Poisson iteration solves, `u_i - sum w_ij u_j = c_i`
+/// with weights `1 / (2 d)` on a grid of `grid` points per axis and the value 0 outside. The eigenvalues are
+/// `1 - (1/d) sum_a cos(k_a pi / (n_a + 1))`: the smallest, `l`, has every `k_a = 1`, the largest is `2 - l`. `l` is
+/// estimated from below by `1 - cos x >= x²/2 - x⁴/24` and `pi² > 9.8696`. Without some of the points (solid cells)
+/// the eigenvalues stay between these two. `None` for a grid too large for the 128-bit numbers used.
+pub fn poisson_condition(grid: &[u32]) -> Option<crate::rational::Rational> {
+    const ONE: u128 = 1_000_000_000_000_000_000;
+    const PI_SQUARED: u128 = 98_696; // in units of 1/10000
+    let mut sum = 0u128; // the sum of the axes' terms, in units of 1/ONE, rounded down
+    for &n in grid {
+        let m2 = (u128::from(n) + 1).pow(2);
+        let num = PI_SQUARED.checked_mul(m2.checked_mul(120_000)?.checked_sub(PI_SQUARED)?)?;
+        sum += num.checked_mul(ONE)? / m2.checked_pow(2)?.checked_mul(2_400_000_000)?;
+    }
+    if sum == 0 {
+        return None;
+    }
+    crate::rational::Rational::new((2 * ONE * grid.len() as u128).checked_sub(sum)?, sum)
+}
+
 /// The constants `c_i = dx² f_i / (2 d)` of the iteration `u_i = c_i + sum w_ij u_j` for `-laplace(u) = f` on
 /// `instance`'s grid (`d` dimensions, spacing `dx`), from the source term `f` at every grid point: what
 /// [`crate::global::solve_plan`] takes as `rhs`. (Passing `f` itself solves for a source `2 d / dx²` times as

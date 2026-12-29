@@ -37,9 +37,9 @@
 //! not to the bits of the plain Jacobi iteration. What the split run then equals bit for bit is the same two-level
 //! iteration run on one device ([`solve_two_level_single`]: the same parts, summaries, coarse solve and order of
 //! sums, with every value in one array and nothing exchanged). The plan records both: the reference of the
-//! bit-exact equivalence and the tolerance by which the difference from the plain single-device solve is judged. That
-//! tolerance is a criterion, not a bound: the solver bounds the residual of each run, not the difference of two
-//! solutions.
+//! bit-exact equivalence and the tolerance by which the difference from the plain single-device solve is judged. The
+//! solver bounds the residual of each run, not the difference of two solutions; a bound on that follows with the
+//! condition number of the system ([`crate::plan::difference_bound`]), and without it the tolerance is a criterion.
 //!
 //! One field only: a graph with more than one field is refused rather than solved as one system. The boundary is
 //! the graph's: a unit without a neighbour on some side simply has no term there, which for the Poisson template is

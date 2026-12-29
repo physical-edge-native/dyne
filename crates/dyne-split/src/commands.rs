@@ -799,6 +799,7 @@ impl PartitionSettings {
         plan_options.model_dtype = self.compute_format;
         plan_options.modules = crate::part_module::sizes_for(file, self.actor.as_deref())?;
         plan_options.fixed_point_modules = file.kind == "heat";
+        plan_options.condition_bound = (file.kind == "poisson" && file.instance.boundary == crate::template::Boundary::Fixed).then(|| crate::solvers::poisson_condition(&file.instance.grid)).flatten();
         plan_options.weighted_mean = file.kind == "heat" || file.kind == "advection_upwind";
         if let Some(t) = self.solve_tolerance {
             plan_options.tolerance = crate::matching::ratio(t.num(), t.den());
@@ -2844,13 +2845,13 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                             let error = crate::realtime_run::relative_l2(&solved.values, &plain.values);
                             let within = error <= criterion.to_f64();
                             text += &format!(
-                                "relative L2 difference from the plain solve on one device{}: {error:e}; within the plan's criterion {:e}: {}\n",
+                                "relative L2 difference from the plain solve on one device{}: {error:e}; within the plan's tolerance {:e}: {}\n",
                                 if plain.converged { "" } else { " (not converged)" },
                                 criterion.to_f64(),
                                 yes(within)
                             );
                             if !within && solved.converged && plain.converged {
-                                text += "the solver bounds each solve's residual, not this difference: a smaller tolerance (--set solve_tolerance) brings the two closer, and makes this criterion smaller with it\n";
+                                text += "the solver bounds each solve's residual, not this difference: a smaller one (--set solve_tolerance) brings the two closer\n";
                             }
                         }
                     }

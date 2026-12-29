@@ -433,10 +433,40 @@ impl Stability {
 }
 
 /// The plan's guarantees.
-/// What a plan with a global component says of its tolerance to the plain single-device solution. Two runs that both
-/// end at a relative residual of at most `r`, for the same right-hand side, have residuals that differ by at most
-/// `2r`; how far the solutions then differ depends on the problem.
+/// What a plan with a global component says of its tolerance to the plain single-device solution where the condition
+/// number of the system is not known. Two runs that both end at a relative residual of at most `r`, for the same
+/// right-hand side, have residuals that differ by at most `2r`; how far the solutions then differ depends on the
+/// problem ([`difference_bound`]).
 const TOLERANCE_IS_A_CRITERION: &str = "tolerance_to_plain_single_device is a criterion, not a bound: the solver bounds each run's residual, not the difference of the two solutions; `dyne run` with --verify-single measures that difference and compares it with this tolerance";
+/// The same where it is known ([`PlanOptions::condition_bound`]).
+const TOLERANCE_IS_A_BOUND: &str = "tolerance_to_plain_single_device is a bound on the relative L2 difference of the two solutions, 2 k r / (1 - r), from the relative residual r at which both solves end and an upper estimate k of the system's condition number, which grows with the square of the grid's side; rounding of the residual itself is not in it. The difference is usually far smaller: `dyne run` with --verify-single measures it";
+
+/// An upper bound on the relative L2 difference of two approximate solutions of one symmetric positive definite
+/// system whose condition number is at most `condition`, both with a residual of at most `residual` times the
+/// right-hand side: `2 k r / (1 - r)`, rounded up to three digits. With residuals `r1`, `r2` and right-hand side `f`,
+/// `|u1 - u2| <= |r1 - r2| / l <= 2 r |f| / l` and `|f| <= L |u2| + r |f|`, where `l` and `L` are the smallest and
+/// the largest eigenvalue. `None` when `residual` is not below 1 or a number does not fit.
+pub fn difference_bound(condition: Ratio, residual: Ratio) -> Option<Ratio> {
+    let of_residual = Ratio::new(residual.num(), residual.den().checked_sub(residual.num())?)?;
+    up_to_three_digits(up_to_three_digits(condition)?.checked_mul(Ratio::from_int(2))?.checked_mul(of_residual)?)
+}
+
+/// The smallest number of at most three decimal digits that is not below `x` (above 0).
+pub(crate) fn up_to_three_digits(x: Ratio) -> Option<Ratio> {
+    let (mut num, mut den, mut up, mut down) = (x.num(), x.den(), 1u128, 1u128);
+    if num == 0 {
+        return Some(Ratio::ZERO);
+    }
+    while num / den < 100 {
+        num = num.checked_mul(10)?;
+        down = down.checked_mul(10)?;
+    }
+    while num / den >= 1000 {
+        den = den.checked_mul(10)?;
+        up = up.checked_mul(10)?;
+    }
+    Ratio::new(num.div_ceil(den).checked_mul(up)?, down)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guarantees {
@@ -445,8 +475,9 @@ pub struct Guarantees {
     pub equivalence: String,
     /// With a global component: what the split run equals bit for bit (`two_level_single_device`: the same
     /// iteration with the same parts, summaries and coarse solve, run on one device), and the tolerance by which
-    /// its difference from the solution of the plain single-device iteration is judged: a criterion, not a bound,
-    /// because the solver bounds the residual of each run and not the difference of two solutions. With a part whose solver was replaced by
+    /// its difference from the solution of the plain single-device iteration is judged: a bound on it where the
+    /// condition number of the system is known ([`difference_bound`]), a criterion otherwise, because the solver
+    /// bounds the residual of each run and not the difference of two solutions. With a part whose solver was replaced by
     /// a network: [`SAME_SOLVERS`], and no tolerance to the solver it had. `None` otherwise.
     pub equivalence_reference: Option<String>,
     pub equivalence_tolerance: Option<Ratio>,
@@ -752,6 +783,10 @@ pub struct PlanOptions {
     /// [`PlanOptions::tolerance`] for a plan whose parts all compute in 32-bit floating point, where rounding can keep
     /// a residual above a smaller one however long the solve runs.
     pub single_tolerance: Ratio,
+    /// For a field solved by iteration: an upper estimate of the condition number of its system
+    /// ([`crate::solvers::poisson_condition`]), from which the plan bounds the difference between the split solve and
+    /// the plain one. `None`: not known.
+    pub condition_bound: Option<Ratio>,
     /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
     /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
     /// mode. The plan of a realtime split says so.
@@ -810,6 +845,7 @@ impl Default for PlanOptions {
             values_in_realtime: false,
             values_in_device_format: false,
             single_tolerance: ratio(1, 10_000),
+            condition_bound: None,
             weighted_mean: false,
             solve_rounds: None,
             next_to: Vec::new(),
@@ -985,6 +1021,7 @@ pub fn build_plan_with_means(
     let dev_id = |d: usize| supply.devices[d].id.clone();
     let step = m.step_rate_hz;
     let tolerance = options.tolerance_of(supply, m);
+    let to_plain = options.condition_bound.and_then(|k| difference_bound(k, tolerance));
     // interfaces
     let mut interfaces: Vec<PlanInterface> = Vec::with_capacity(m.interfaces.len());
     let both_compute = options.values_in_realtime && settings.mode == crate::matching::Mode::Realtime;
@@ -1216,7 +1253,7 @@ pub fn build_plan_with_means(
             let coarse = global.is_some() && m.parts.iter().all(|p| options.computes_single(supply, p.device));
             Some(options.realtime_tolerance.unwrap_or(if fixed || coarse { ratio(1, 1000) } else { ratio(1, 100_000) }))
         } else {
-            global.as_ref().map(|_| tolerance)
+            global.as_ref().map(|_| to_plain.unwrap_or(tolerance))
         },
         task_metric: None,
         conversion: None,
@@ -1253,7 +1290,10 @@ pub fn build_plan_with_means(
         analysis.notes.push(format!("every device computes in {}, as the setting compute_format asks, whatever its own format", format.name()));
     }
     if !realtime && global.is_some() {
-        analysis.notes.push(TOLERANCE_IS_A_CRITERION.to_string());
+        analysis.notes.push(if to_plain.is_some() { TOLERANCE_IS_A_BOUND } else { TOLERANCE_IS_A_CRITERION }.to_string());
+        if to_plain.is_some_and(|t| t.to_f64() >= 1.0) {
+            analysis.notes.push("this bound is not below 1, so it says nothing of the accuracy here: a smaller solve_tolerance makes it smaller".to_string());
+        }
     }
     // what the bytes of values in f32 are
     let module = |p: usize| supply.modules.get(m.parts[p].device).is_some_and(Option::is_some);
