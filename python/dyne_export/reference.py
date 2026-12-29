@@ -126,6 +126,8 @@ def reference(model_path, out_dir, input_files=(), seed=1, shapes=None, int_rang
     int_ranges = int_ranges or {}
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    # one thread: the bits do not depend on the computer, and with more, ONNX Runtime 1.29.0 loses terms of a ScatterND
+    # with a reduction when the rows come in no order
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
     session = ort.InferenceSession(model_path, sess_options=options, providers=['CPUExecutionProvider'])

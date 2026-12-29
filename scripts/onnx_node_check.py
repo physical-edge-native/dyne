@@ -59,6 +59,13 @@ WITNESS = {
 }
 
 
+def one_thread(ort):
+    """With several threads ONNX Runtime 1.29.0 loses terms of a ScatterND with a reduction."""
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = options.inter_op_num_threads = 1
+    return options
+
+
 def onnxruntime_outputs(model_path, model, inputs):
     """ONNX Runtime's outputs for a case, or None if onnxruntime is not installed."""
     try:
@@ -66,7 +73,7 @@ def onnxruntime_outputs(model_path, model, inputs):
     except ImportError:
         return None
     names = [i.name for i in model.graph.input]
-    session = ort.InferenceSession(model_path, providers=['CPUExecutionProvider'])
+    session = ort.InferenceSession(model_path, one_thread(ort), providers=['CPUExecutionProvider'])
     return session.run(None, dict(zip(names, inputs)))
 
 
@@ -195,7 +202,7 @@ def compare_with_onnxruntime(a, np, onnx, numpy_helper):
         os.makedirs(d, exist_ok=True)
         model_path = os.path.join(d, 'model.onnx')
         onnx.save(model, model_path)
-        y = ort.InferenceSession(model_path, providers=['CPUExecutionProvider']).run(None, {'x': x})[0]
+        y = ort.InferenceSession(model_path, one_thread(ort), providers=['CPUExecutionProvider']).run(None, {'x': x})[0]
         for name, arr in (('input', x), ('expect', y)):
             with open(os.path.join(d, name + '.pb'), 'wb') as f:
                 f.write(numpy_helper.from_array(arr).SerializeToString())

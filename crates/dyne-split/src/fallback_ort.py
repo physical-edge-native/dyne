@@ -23,6 +23,7 @@ def main():
     onnx.utils.extract_model(model, part, inputs, outputs, check_model=False)
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    # one thread: with more, ONNX Runtime 1.29.0 loses terms of a ScatterND with a reduction
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
     session = ort.InferenceSession(part, options, providers=['CPUExecutionProvider'])
