@@ -1355,6 +1355,30 @@ fn settings_without_effect_are_refused() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A larger grid gets the rounds it needs without a setting, and says so; a number that is set stays.
+#[test]
+fn a_solve_on_a_larger_grid_converges_with_the_default_settings() {
+    let dir = scratch("larger-grid");
+    let (poisson, out) = (dir.join("poisson.toml"), dir.join("out"));
+    std::fs::write(&poisson, "[problem]\nkind = \"poisson\"\ngrid = [160]\nspacing = 1\ndt = 1\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    for (devices, says) in [("1", "a plan over several devices has a coarse component"), ("3", "the coarse component of this plan can save")] {
+        let printed = ok(&["partition", s(&poisson), "--devices", devices, "-o", s(&out)]);
+        assert!(printed.contains("note: the largest number of rounds of the solve, 150000, is derived") && printed.contains(says), "{printed}");
+        let plan = read(&out.join("plan.json"));
+        assert!(plan.contains("\"max_rounds\":150000") && plan.contains("is derived from the grid and the tolerance"), "{plan}");
+        ok(&["verify", s(&out)]);
+        let ran = ok(&["run", s(&out)]);
+        let rounds: u64 = ran.split(" iterations (").next().unwrap().rsplit(' ').next().unwrap().parse().unwrap();
+        assert!(ran.contains("within the plan's tolerance: yes") && (devices != "1" || rounds > 10_000), "{ran}");
+    }
+    // rounds that are counted for a step may be as many as the solve can take
+    ok(&["partition", s(&poisson), "--devices", "3", "--set", "solve_rounds=20000", "--fallback-plans", "never", "-o", s(&out)]);
+    let printed = ok(&["partition", s(&poisson), "--devices", "3", "--set", "solve_max_exchanges=50", "-o", s(&out)]);
+    assert!(!printed.contains("is derived") && read(&out.join("plan.json")).contains("\"max_rounds\":50"), "{printed}");
+    fails(&["run", s(&out)], "E_MODE_UNSUPPORTED");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A solve that used up its iterations is not a success, whether or not it is compared with one device.
 #[test]
 fn a_solve_that_does_not_converge_is_an_error() {

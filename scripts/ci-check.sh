@@ -406,6 +406,8 @@
 #  98. a split lattice Boltzmann problem on microcontrollers (crates/lbm-actor, issue #561): its modules on simulated
 #      boards over a lossy, reordering network against the run on one device, in f64 and f32, bit for bit; its three
 #      builds hold the cells they say in 1, 2 and 4 pages; and `dyne partition`, `verify`, `run --verify-single`
+#  99. the unit tests of the actors outside the workspace that no other step runs: heat1d-pinn-actor,
+#      heat2d-mlp-actor, imu-fusion-actor and swarm-agent-actor (issue #561)
 set -euo pipefail
 
 EXE=""
@@ -2044,6 +2046,16 @@ if (cd crates/lbm-actor && cargo test --release --quiet > ../../target/ci-lbm-ac
 else
   cat target/ci-lbm-actor.log; echo "lbm-actor        FAIL (issue #561)"; fail=1
 fi
+
+echo "== [99] unit tests of the actors outside the workspace (issue #561) =="
+for c in heat1d-pinn-actor heat2d-mlp-actor imu-fusion-actor swarm-agent-actor; do
+  if (cd "crates/$c" && cargo test --release --quiet > "../../target/ci-$c.log" 2>&1) \
+     && N=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "target/ci-$c.log" | awk '{n+=$1}END{print n+0}') && [ "$N" -gt 0 ]; then
+    printf '%-16s PASS (%s unit tests)\n' "$c" "$N"
+  else
+    cat "target/ci-$c.log"; echo "$c FAIL (unit tests; issue #561)"; fail=1
+  fi
+done
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"
