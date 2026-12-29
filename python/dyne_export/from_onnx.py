@@ -37,6 +37,9 @@ def export(source, out_dir, name, version, shapes, int_ranges=None, seed=1, fold
             options = ort.SessionOptions()
             options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
             options.optimized_model_filepath = folded
+            # with more threads a ScatterND with a reduction that is computed ahead would lose terms
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
             ort.InferenceSession(fixed, sess_options=options, providers=['CPUExecutionProvider'])
             model = onnx.load(folded)
         notes.append(f'constants folded by onnxruntime {ort.__version__} (ORT_ENABLE_BASIC) after the shapes were fixed')

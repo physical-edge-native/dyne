@@ -5,7 +5,7 @@
 //! block's inputs as tensor files into a working directory and calls a Python interpreter with a short program
 //! (the file `fallback_ort.py` next to this one, compiled into the crate as text). That program cuts the block's
 //! nodes out of the model file with the `onnx` package and runs them with the `onnxruntime` package: on the CPU,
-//! with one thread, with graph optimisations off. The versions of both packages are in
+//! with one thread (with more, ONNX Runtime 1.29.0 loses terms of a `ScatterND` that adds), with graph optimisations off. The versions of both packages are in
 //! [`OrtRunner::versions`] after a run. ONNX Runtime must be [`ORT_VERSION`], the one the operators were compared with:
 //! another version can give other numbers. [`OrtRunner::require_version`] asks for another one, and the environment
 //! variable `DYNE_ANY_ORT=1` takes any.
