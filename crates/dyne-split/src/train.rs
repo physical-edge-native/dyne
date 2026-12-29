@@ -538,15 +538,23 @@ pub fn training_unit_compute(net: &Network) -> Vec<u64> {
 /// - for every coupling from a row its reverse added, with the same strength and bytes: the gradient that goes back
 ///   along it (none goes to the network's inputs),
 /// - for every row that has both, the list of what it sends ([`crate::coupling::Sends`]): its value, once to every
-///   device that reads it, and one gradient term per weight, as [`TrainGuarantee::BitExact`] needs
-///   ([`TrainGuarantee::Deterministic`] sends one sum per device and receiving unit, which is less: how much less
-///   depends on the split, and the graph does not say it).
+///   device that reads it, and one gradient term per weight, as [`TrainGuarantee::BitExact`] needs.
+///   [`training_graph_under`] makes the graph for [`TrainGuarantee::Deterministic`], where fewer are sent.
 ///
 /// A plan made from this graph therefore counts the bytes a step sends ([`sgd_step_split`]), forward and backward
 /// together, and splitting it over a device map keeps each device within its memory for training, or stops with
 /// `E_INFEASIBLE_MEMORY`. The units' memory holds the gradient terms they receive, so split it with
 /// [`crate::plan::PlanOptions::received_in_units`], as [`partition_for_training`] does.
 pub fn training_graph(net: &Network, rate_hz: crate::rational::Rational, batch: u64, optimizer: Optimizer) -> SplitResult<crate::coupling::CouplingGraph> {
+    training_graph_under(net, rate_hz, batch, optimizer, TrainGuarantee::BitExact)
+}
+
+/// [`training_graph`] for a guarantee. Under [`TrainGuarantee::Deterministic`] a device sends one sum of gradient terms
+/// to a row, whichever of its units give them. As in the graph of a model of operators ([`crate::train_traffic`]), the
+/// row's entry then has the bytes of its value and of the sum that comes back ([`crate::coupling::Sends::returned`]), and
+/// the coupling back has none of its own.
+pub fn training_graph_under(net: &Network, rate_hz: crate::rational::Rational, batch: u64, optimizer: Optimizer, guarantee: TrainGuarantee) -> SplitResult<crate::coupling::CouplingGraph> {
+    let sums = guarantee == TrainGuarantee::Deterministic;
     net.check()?;
     if batch == 0 {
         return Err(SplitError::bad_input("batch", "a batch has at least one sample"));
@@ -562,15 +570,21 @@ pub fn training_graph(net: &Network, rate_hz: crate::rational::Rational, batch: 
     let value = net.arithmetic.format.bytes();
     let first_row = net.layers[0].n_in as u64; // units before it are the inputs
     let bytes = value.checked_mul(batch).ok_or_else(|| SplitError::bad_input("batch", "too many bytes in a step"))?;
+    let both = bytes.checked_mul(2).ok_or_else(|| SplitError::bad_input("batch", "too many bytes in a step"))?;
     let mut couplings = Vec::with_capacity(2 * inference.couplings().len());
     // what every row sends back, one term per unit it reads, and who reads its value
     let mut readers: Vec<Vec<u64>> = vec![Vec::new(); inference.len()];
     let mut terms: Vec<(u64, u64)> = Vec::new();
     for c in inference.couplings() {
-        let forward = crate::coupling::Coupling { bytes, ..c.clone() };
+        let mut forward = crate::coupling::Coupling { bytes, ..c.clone() };
         if c.src >= first_row {
-            couplings.push(crate::coupling::Coupling { src: c.dst, dst: c.src, ..forward.clone() });
-            terms.push((c.dst, c.src));
+            let back = if sums { 0 } else { bytes };
+            couplings.push(crate::coupling::Coupling { src: c.dst, dst: c.src, bytes: back, ..forward.clone() });
+            if sums {
+                forward.bytes = both;
+            } else {
+                terms.push((c.dst, c.src));
+            }
             readers[c.src as usize].push(c.dst);
         }
         couplings.push(forward);
@@ -582,7 +596,10 @@ pub fn training_graph(net: &Network, rate_hz: crate::rational::Rational, batch: 
         sends.push(crate::coupling::Sends::of_units(row, bytes, [to]));
     }
     for (u, mut to) in readers.into_iter().enumerate() {
-        if sends_terms[u] && !to.is_empty() {
+        if sums && !to.is_empty() {
+            to.sort_unstable();
+            sends.push(crate::coupling::Sends::of_units(u as u64, both, to).with_returned(bytes));
+        } else if sends_terms[u] && !to.is_empty() {
             to.sort_unstable();
             sends.push(crate::coupling::Sends::of_units(u as u64, bytes, to));
         }
@@ -661,8 +678,21 @@ pub fn partition_for_training(
     batch: u64,
     optimizer: Optimizer,
 ) -> SplitResult<crate::plan::Partitioned> {
+    partition_for_training_under(net, devices, settings, rate_hz, batch, optimizer, TrainGuarantee::BitExact)
+}
+
+/// [`partition_for_training`] for a guarantee ([`training_graph_under`]).
+pub fn partition_for_training_under(
+    net: &Network,
+    devices: &crate::device_map::DeviceMapInput,
+    settings: &crate::matching::Settings,
+    rate_hz: crate::rational::Rational,
+    batch: u64,
+    optimizer: Optimizer,
+    guarantee: TrainGuarantee,
+) -> SplitResult<crate::plan::Partitioned> {
     use crate::error::ErrorCode;
-    let graph = training_graph(net, rate_hz, batch, optimizer)?;
+    let graph = training_graph_under(net, rate_hz, batch, optimizer, guarantee)?;
     match crate::plan::partition_graph(&graph, devices, settings, &crate::plan::Provenance::default(), &crate::plan::PlanOptions { solver: "neural".to_string(), task: "train".to_string(), received_in_units: true, stability: crate::plan::Stability::of_network("train"), ..Default::default() }) {
         Err(mut e) if e.code == ErrorCode::InfeasibleMemory => {
             training_memory(net, batch, optimizer).add_to(&mut e, batch);

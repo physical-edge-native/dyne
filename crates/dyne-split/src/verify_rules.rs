@@ -332,10 +332,9 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
             Some(t) => want.set_training(&t)?,
             None => {
                 not_compared.push("the bytes of a training step, which `dyne train` measured");
-                for (w, i) in want.interfaces.iter_mut().zip(&plan.interfaces) {
-                    (w.training, w.bytes, w.if_reversed) = (i.training, i.bytes, i.if_reversed.clone());
-                    w.exchange.direction = i.exchange.direction;
-                }
+                // the bytes are taken from the plan's interfaces; its traffic, load, times and power have to follow from them
+                let sent: Vec<_> = plan.interfaces.iter().filter_map(|i| i.training.map(|(forward, backward)| (i.a, i.b, forward, backward))).collect();
+                want.set_training(&sent)?;
             }
         }
     }

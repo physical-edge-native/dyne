@@ -1421,8 +1421,17 @@ pub fn build_plan_with_means(
     // traffic (REQ-TRAF-1)
     let plus = |x: &mut Ratio, y: Ratio| *x = x.checked_add(y).unwrap_or(*x);
     let table = plan.exchange_table(demand)?;
-    for (f, (interface, _, _, bytes, _)) in table.flows.iter().zip(plan.expected_exchange(demand, &table, 1)) {
-        let per_second = ratio(bytes as u128 * step.num(), step.den() * f.period_steps.max(1) as u128);
+    let mut sent: Vec<(usize, Ratio)> = Vec::new(); // (interface, bytes per second)
+    if demand.sends.iter().any(|x| x.returned > 0) {
+        // A training step whose parts send sums: one can go between two parts against the direction of every value
+        // between them, and the table lists values. The matcher's count, which the load and the step time are from, has it
+        sent.extend(m.interfaces.iter().map(|i| (i.id, i.bytes_per_second)));
+    } else {
+        for (f, (interface, _, _, bytes, _)) in table.flows.iter().zip(plan.expected_exchange(demand, &table, 1)) {
+            sent.push((interface, ratio(bytes as u128 * step.num(), step.den() * f.period_steps.max(1) as u128)));
+        }
+    }
+    for (interface, per_second) in sent {
         plus(&mut plan.traffic.total.interface, per_second);
         for &n in &m.interfaces[interface].networks {
             plus(&mut plan.traffic.networks[n].1.interface, per_second);
@@ -1456,8 +1465,26 @@ pub fn build_plan_with_means(
             }
         }
     }
+    // (without the couplings one by one the caller counts the traffic, and holds it against the interfaces)
+    debug_assert!(edge_means.is_some() || traffic_disagrees(&plan, m).is_none(), "{:?}", traffic_disagrees(&plan, m));
     state_iteration_basis(&mut plan);
     Ok(PlanFiles { plan, artifacts })
+}
+
+/// Whether the traffic of a plan is not what the matcher counted for its interfaces, or the load of a network not its
+/// traffic: then the two figures in words. Every plan is held against it in a debug build.
+pub(crate) fn traffic_disagrees(plan: &PartitionPlan, m: &Matching) -> Option<String> {
+    let mut total = Ratio::ZERO;
+    for i in &m.interfaces {
+        total = total.checked_add(i.bytes_per_second)?;
+    }
+    if total != plan.traffic.total.interface {
+        return Some(format!("the interfaces carry {} bytes per second and the traffic says {}", total.text(), plan.traffic.total.interface.text()));
+    }
+    plan.networks.iter().zip(&plan.traffic.networks).find_map(|(net, (_, row))| {
+        let bits = row.interface.checked_add(row.summary)?.checked_mul(Ratio::from_int(8))?;
+        (bits.num().div_ceil(bits.den()) != net.load_bps as u128).then(|| format!("network {} has a load of {} bits per second and a traffic of {}", net.id, net.load_bps, bits.text()))
+    })
 }
 
 /// The bytes a coarse component of `parts` parts holds: the coarse problem's matrix and right-hand side, and the
@@ -3669,18 +3696,56 @@ impl PartitionPlan {
 impl PartitionPlan {
     /// Records one training step's traffic on the plan's interfaces (REQ-AI-2): for each pair of parts, the bytes
     /// of unit values and of gradient terms, each both ways together. An interface's `bytes` then holds their sum,
-    /// and its direction is both (the gradient goes back). A pair of parts that has no interface in the plan is
+    /// and its direction is both (the gradient goes back). A pair that is not listed sends nothing. All that follows from
+    /// the bytes follows with them: the interface's power and transfer time, the plan's traffic and the networks' load.
+    /// (Where the plan counted the same bytes nothing else changes.) A pair of parts that has no interface in the plan is
     /// `E_PLAN_INVALID`.
     pub fn set_training(&mut self, traffic: &[(usize, usize, u64, u64)]) -> Result<(), SplitError> {
+        let wide = || SplitError::plan_invalid("REQ-TRAF-1", "traffic", "a figure leaves exact 128-bit fractions");
+        let mut given: alloc::collections::BTreeMap<(usize, usize), (u64, u64)> = Default::default();
         for &(a, b, forward, backward) in traffic {
-            let (a, b) = (a.min(b), a.max(b));
-            let Some(i) = self.interfaces.iter_mut().find(|i| (i.a, i.b) == (a, b)) else {
-                return Err(SplitError::plan_invalid("REQ-AI-2", "interfaces", format!("parts {a} and {b} exchange in training and have no interface")));
+            let pair = (a.min(b), a.max(b));
+            if !self.interfaces.iter().any(|i| (i.a, i.b) == pair) {
+                return Err(SplitError::plan_invalid("REQ-AI-2", "interfaces", format!("parts {} and {} exchange in training and have no interface", pair.0, pair.1)));
+            }
+            given.insert(pair, (forward, backward));
+        }
+        for i in &mut self.interfaces {
+            let before = i.training.map_or(i.exchange.bytes_a_to_b + i.exchange.bytes_b_to_a, |(f, b)| f + b);
+            let (forward, backward) = match given.get(&(i.a, i.b)) {
+                Some(&x) => x,
+                // nothing was to be sent, and nothing is
+                None if before == 0 => continue,
+                None => (0, 0),
             };
             i.training = Some((forward, backward));
             i.bytes = forward + backward;
             i.exchange.direction = Flow::Both;
             i.if_reversed = None;
+            if i.bytes != before {
+                // the power is in proportion to the bytes, and so is the time on every network
+                i.power_w = if before == 0 { Ratio::ZERO } else { i.power_w.checked_mul(ratio(i.bytes as u128, before as u128)).ok_or_else(wide)? };
+                i.transfer_s = Ratio::ZERO;
+                for id in &i.networks {
+                    let capacity = self.networks.iter().find(|n| n.id == *id).map_or(1, |n| n.capacity_bps.max(1));
+                    i.transfer_s = i.transfer_s.checked_add(ratio(i.bytes as u128 * 8, capacity as u128)).ok_or_else(wide)?;
+                }
+            }
+        }
+        // the traffic and the networks' load: the sums over the interfaces. Every unit is updated once a step
+        self.traffic.total.interface = Ratio::ZERO;
+        self.traffic.networks.iter_mut().for_each(|(_, row)| row.interface = Ratio::ZERO);
+        for i in &self.interfaces {
+            let per_second = Ratio::from_int(i.training.map_or(0, |(f, b)| f + b)).checked_mul(i.rate_hz).ok_or_else(wide)?;
+            self.traffic.total.interface = self.traffic.total.interface.checked_add(per_second).ok_or_else(wide)?;
+            for (_, row) in self.traffic.networks.iter_mut().filter(|(id, _)| i.networks.contains(id)) {
+                row.interface = row.interface.checked_add(per_second).ok_or_else(wide)?;
+            }
+        }
+        for net in &mut self.networks {
+            let Some((_, row)) = self.traffic.networks.iter().find(|(id, _)| *id == net.id) else { continue };
+            let bits = row.interface.checked_add(row.summary).and_then(|x| x.checked_mul(Ratio::from_int(8))).ok_or_else(wide)?;
+            net.load_bps = bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64;
         }
         Ok(())
     }

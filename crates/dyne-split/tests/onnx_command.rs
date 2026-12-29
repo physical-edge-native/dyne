@@ -419,8 +419,8 @@ fn a_model_of_operators_is_trained_by_the_command_by_points_and_by_rows() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The traffic in the statistics of a dense network's training: the plan's for the bit-exact step; the deterministic
-/// one sends sums, which is less.
+/// The traffic in the statistics of a dense network's training is the plan's, for the bit-exact step and for the
+/// deterministic one, which sends sums.
 #[test]
 fn the_statistics_of_a_dense_networks_training_have_its_traffic() {
     let dir = scratch("training-traffic");
@@ -433,7 +433,7 @@ fn the_statistics_of_a_dense_networks_training_have_its_traffic() {
         ok(&["run", s(&out), "--stats", s(&stats)]);
         let sent = read(&stats).split("\"traffic\":").nth(1).unwrap().to_string();
         let planned = dyne_split::plan::PartitionPlan::from_json(&read(&out.join("plan.json"))).unwrap().traffic.to_json();
-        assert_eq!(sent.starts_with(&planned), guarantee == "bit_exact", "{guarantee}: planned {}, sent {}", total(&planned), total(&sent));
+        assert!(sent.starts_with(&planned), "{guarantee}: planned {}, sent {}", total(&planned), total(&sent));
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
