@@ -821,13 +821,13 @@ fn state_what_modules_send(made: &mut crate::plan::Partitioned, chosen: &[usize]
             ],
             alternatives: Vec::new(),
             text: format!(
-                "Part(s) {} have a WebAssembly module, and modules send values both ways: {} from part {} and {} from part {} per exchange, as 64-bit numbers{}. {what}",
+                "Part(s) {} have a WebAssembly module, and modules send values both ways: {} from part {} and {} from part {} per exchange{}. {what}",
                 ends.join(", "),
                 info.a_to_b.units.len(),
                 i.a,
                 info.b_to_a.units.len(),
                 i.b,
-                if single { " also between two parts in f32, for which the plan counts 4 bytes" } else { "" }
+                if single { ", as 64-bit numbers also here, between two parts in f32, for which the plan counts 4 bytes" } else { "" }
             ),
         });
     }

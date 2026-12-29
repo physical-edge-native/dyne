@@ -3391,6 +3391,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             // devices the split leaves out, with the plan's reason
             for d in part.plan.decisions.iter().filter(|d| d.interface.is_none() && d.text.contains(" get no part: ")) {
                 text += &format!("note: {}\n", d.text);
+                if d.rule == "REQ-DET-2" && matches!(input, Input::Problem { .. }) {
+                    text += "note: to use them all, let every device compute in f32: --set compute_format=f32\n";
+                }
             }
             if let Input::Problem { file, .. } = &input {
                 text += &crate::formats::note(&part.plan, &file.kind);

@@ -1528,7 +1528,7 @@ fn decisions(
             source: vec!["device".to_string()],
             evidence: vec![("other_format_devices".to_string(), ids.join(","))],
             alternatives: Vec::new(),
-            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and an exact run over both would not give the bits of one device. To use them all, let every device compute in f32 (--set compute_format=f32).", ids.join(", ")),
+            text: format!("Devices {} get no part: they compute in another number format than the devices used (such as {used}), and an exact run over both would not give the bits of one device.", ids.join(", ")),
         });
     }
     for (code, message, evidence) in &m.refused {

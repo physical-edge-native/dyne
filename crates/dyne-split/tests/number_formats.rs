@@ -738,8 +738,10 @@ fn every_device_can_compute_in_32_bits_whatever_its_own_format() {
         }
         // without the setting one group of formats is used, and the reason says how to use them all
         let out = split(&scratch(&format!("all-32-{kind}-own")), kind, &map(&own[..2]), &[]);
-        let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
-        assert!(plan.matches("\"numeric\":").count() == 1 && plan.contains("compute_format=f32"), "{kind}: {plan}");
+        assert_eq!(std::fs::read_to_string(out.join("plan.json")).unwrap().matches("\"numeric\":").count(), 1, "{kind}");
+        let folder = out.parent().unwrap();
+        let printed = runs(&["partition", s(&folder.join("problem.toml")), "--devices", s(&folder.join("device.yaml")), "-o", s(&folder.join("again"))]);
+        assert!(printed.contains("--set compute_format=f32"), "{kind}: {printed}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
     // for problems only, and f32 only
