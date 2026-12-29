@@ -803,6 +803,80 @@ fn a_device_that_is_back_before_its_loss_was_noticed() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Four devices, and losses that a realtime run answers late or not at all: what it did is said, and a return in between
+/// does not call the answer off.
+#[test]
+fn losses_near_the_end_and_returns_before_the_switch() {
+    let dir = scratch("late");
+    let ids = ["a", "b", "c", "d"];
+    std::fs::write(dir.join("device.yaml"), format!("networks:\n  - {{id: lan, kind: wired, latency_s: 0.0001, devices: [a, b, c, d]}}\ndevices:\n{}", ids.map(|d| format!("  - {{id: {d}, class: cpu}}\n")).concat())).unwrap();
+    let (out, stats, file) = (dir.join("out"), dir.join("stats.json"), dir.join("runtime.yaml"));
+    let split = |problem: &str, more: &[&str]| {
+        std::fs::write(dir.join("problem.toml"), problem).unwrap();
+        ok(&[&["partition", s(&dir.join("problem.toml")), "--devices", s(&dir.join("device.yaml")), "--allow-no-fallback", "-o", s(&out)][..], more].concat());
+    };
+    let run = |settings: &str, events: &[(&str, &str, &str)], more: &[&str]| {
+        let events: String = events.iter().map(|(at, what, d)| format!("  - {{{at}, {what}_device: {d}}}\n")).collect();
+        std::fs::write(&file, format!("{settings}\nheartbeat_interval_s: 0.1\nevents:\n{events}")).unwrap();
+        let o = dyne(&[&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats)][..], more].concat());
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        (read(&stats), text(&o.stderr), text(&o.stdout))
+    };
+    let heat = HEAT.replace("[18, 12]", "[12, 8]").replace("steps = 40", "steps = 60");
+    let realtime = ["--mode", "realtime", "--set", "latency_factor=1"];
+    for recovery in ["reconstruct", "rollback", "none"] {
+        split(&heat, &[&realtime[..], &["--recovery", recovery]].concat());
+        // the run ends before the loss is noticed
+        let (t, e, _) = run("step_s: 0.05\nheartbeat_timeout_s: 0.35", &[("at_s: 2.81", "stop", "b")], &[]);
+        assert!(t.contains("\"reason\":\"ended_before_switch\"") && t.contains("\"from_step\":57") && e.contains("W_DEGRADED") && e.contains("device b"), "{recovery}: {t} {e}");
+        // nothing stands still any more in a run that ends in good time
+        let (t, _, _) = run("step_s: 0.05\nheartbeat_timeout_s: 0.35", &[("at_s: 1", "stop", "b")], &[]);
+        assert!(!t.contains("ended_before_switch") && t.contains("\"changed\":true"), "{recovery}: {t}");
+    }
+    split(&heat, &[&realtime[..], &["--recovery", "reconstruct"]].concat());
+    // two are lost and one is back before the switch: the plan is one for the three that are there, both parts are made up
+    let two = [("at_s: 0.8023", "stop", "a"), ("at_s: 0.8023", "stop", "b"), ("at_s: 0.8798", "start", "a")];
+    let (t, _, _) = run("step_s: 0.1\nheartbeat_timeout_s: 0.25", &two, &[]);
+    assert!(t.contains("\"devices\":[\"a\",\"c\",\"d\"]") && t.matches("{\"part\":").count() == 2 && !t.contains("\"degraded\":[{"), "{t}");
+    // one that takes no part any more is back and stops again before the switch to it: there is no switch to it
+    split(&heat, &[&realtime[..], &["--recovery", "none"]].concat());
+    let quiet = run("step_s: 0.13\nheartbeat_timeout_s: 0.35", &[("at_s: 1", "start", "a")], &[]).0;
+    let again = [("at_s: 1.652", "stop", "d"), ("at_s: 2.1759", "stop", "a"), ("at_s: 7.3231", "stop", "b"), ("at_s: 7.7347", "start", "b"), ("at_s: 7.8524", "stop", "b")];
+    let (t, _, _) = run("step_s: 0.13\nheartbeat_timeout_s: 0.35", &again, &[]);
+    let hash = |t: &str| t.split("\"values_sha256\":\"").nth(1).unwrap()[..64].to_string();
+    assert!(hash(&t) == hash(&quiet) && !t.contains("\"devices\":[\"b\",\"c\"],\"plan\":\"replans/0004"), "{t}");
+    // a device is lost while the fallback plans of a plan put in place a moment ago are not made yet: one is made then
+    let soon = [("at_s: 1", "stop", "b"), ("at_s: 1.4", "start", "b"), ("at_s: 1.5", "stop", "d")];
+    let (t, _, _) = run("step_s: 0.05\nheartbeat_timeout_s: 0.25", &soon, &[]);
+    assert!(t.contains("\"devices\":[\"a\",\"b\",\"c\"]") && hash(&t) == hash(&quiet), "{t}");
+    // a device of the running plan stops just before a switch and is up again: it has no state to hand over
+    let before = [("at_s: 3.7068", "stop", "b"), ("at_s: 4.5328", "start", "b"), ("at_s: 5.1735", "stop", "d"), ("at_s: 5.5646", "start", "d"), ("at_s: 5.7686", "stop", "b"), ("at_s: 5.8651", "start", "b")];
+    let (t, _, _) = run("step_s: 0.1\nheartbeat_timeout_s: 0.35", &before, &[]);
+    assert!(hash(&t) == hash(&quiet) && t.matches("\"to_step\":0}").count() == 3, "{t}");
+    // a device is back, gets a part again, and is away at the very moment of the switch
+    let moment = [("at_s: 0.8435", "stop", "a"), ("at_s: 0.9425", "start", "a"), ("at_s: 1.4222", "stop", "a"), ("at_s: 1.763", "start", "a")];
+    let (t, _, _) = run("step_s: 0.1\nheartbeat_timeout_s: 0.35", &moment, &[]);
+    assert!(hash(&t) == hash(&quiet) && t.matches("\"to_step\":0}").count() == 2, "{t}");
+    split(&heat, &[&realtime[..], &["--recovery", "reconstruct"]].concat());
+    // one is lost and back: its part is made up once, and in the end all four compute
+    let one = [("at_s: 0.8023", "stop", "a"), ("at_s: 0.8798", "start", "a")];
+    let (t, _, _) = run("step_s: 0.13\nheartbeat_timeout_s: 0.25", &one, &[]);
+    // (the return is in the list of rewrites and in that of switches, once each)
+    assert_eq!((t.matches("{\"part\":").count(), t.matches("\"cause\":\"device_returned\"").count(), t.matches("\"changed\":true").count()), (1, 2, 2), "{t}");
+    // a realtime run is not the run of one device, and the error names its mode
+    let e = fails(&["run", s(&out), "--runtime", s(&file), "--verify-single"], "E_MODE_UNSUPPORTED");
+    assert!(e.contains("mode realtime cannot be provided"), "{e}");
+    // a solve ends
+    split("[problem]\nkind = \"poisson\"\ngrid = [12, 8]\nspacing = 0.05\ndt = 0.001\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n", &[&realtime[..], &["--recovery", "reconstruct"]].concat());
+    let (t, _, said) = run("step_s: 0.13\nheartbeat_timeout_s: 0.25", &[("at_s: 0.9403", "stop", "d"), ("at_s: 1.0881", "start", "d")], &[]);
+    assert!(said.contains("within the plan's tolerance: yes") && t.matches("{\"part\":").count() == 1, "{said} {t}");
+    // before the first save the run goes back to the start, which every device has, however many are lost
+    split(&heat, &["--recovery", "rollback"]);
+    let (t, _, said) = run("step_s: 0.05", &[("step: 10", "stop", "a"), ("step: 10", "stop", "b")], &["--verify-single"]);
+    assert!(said.contains("bit for bit: yes") && t.contains("\"to_step\":0}"), "{said} {t}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The same for a device that has no part, only copies of the others' saves: nobody misses it, but its copies are gone. A
 /// run that would need one of them is not told that it has it.
 #[test]

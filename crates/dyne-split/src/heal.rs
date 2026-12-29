@@ -322,7 +322,8 @@ pub struct Degraded {
     /// The first step after it; `None` while it lasts.
     pub until_step: Option<u64>,
     /// `no_global` (the global component's device is lost and the iteration goes on without its correction),
-    /// `suspended` (some units are not computed) or `reconstructed` (lost state was made up).
+    /// `suspended` (some units are not computed), `reconstructed` (lost state was made up) or `ended_before_switch` (the
+    /// run ended before the loss of a device was answered: its units have the values they had at `from_step`).
     pub reason: String,
     /// The suspended units, for `suspended`.
     pub units: Vec<u64>,
@@ -557,8 +558,9 @@ pub struct Suspend<'a> {
 ///
 /// A device takes a part if it is alive, has no part and not the global component, computes in the part's number
 /// format, has the memory (within `memory_share`) and reaches the devices of all the part's neighbours that have
-/// one. Among such devices the one with the shortest exchanges is taken, then the first by id. As many parts as
-/// possible get a device; if not all can, those with the smaller number go first.
+/// one. A waiting part whose own device (that of `plan`) can take it again gets that one, unless another part has no other
+/// and this one has. Then, among such devices, the one with the shortest exchanges is taken, then the first by id. As many
+/// parts as possible get a device; if not all can, those with the smaller number go first.
 pub fn moves_of_parts(plan: &crate::plan::PartitionPlan, placed: &[Option<String>], resource: &Resource, memory_share: (u64, u64)) -> Vec<(usize, Option<String>)> {
     let graph = resource.graph();
     let at: Vec<Option<usize>> = (0..plan.parts.len())
@@ -621,7 +623,13 @@ pub fn moves_of_parts(plan: &crate::plan::PartitionPlan, placed: &[Option<String
         false
     }
     let mut taken = alloc::collections::BTreeMap::new();
-    for k in 0..homeless.len() {
+    // a waiting part whose own device is there again stays where it is; it makes room only if it has another device
+    for (k, &p) in homeless.iter().enumerate() {
+        if let Some(d) = graph.device(&plan.parts[p].device).filter(|d| candidates[k].contains(d)) {
+            taken.entry(d).or_insert(k);
+        }
+    }
+    for k in (0..homeless.len()).filter(|k| !taken.values().any(|x| x == k)).collect::<Vec<_>>() {
         take(k, &candidates, &mut taken, &mut Vec::new());
     }
     let device_of = |k: usize| taken.iter().find(|x| *x.1 == k).map(|x| graph.devices[*x.0].id.clone());

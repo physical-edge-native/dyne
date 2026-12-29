@@ -280,6 +280,25 @@ fn a_device_that_is_back_at_once_has_lost_its_state() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Two parts wait and one device is back: its own part goes on there. With every device gone the run waits, and goes on
+/// from what is left to the same values when they are back.
+#[test]
+fn a_device_that_is_back_takes_its_own_part_and_a_run_without_any_waits() {
+    let dir = scratch("own");
+    for global in [&["--global", "forbid"][..], &[]] {
+        let out = converted(&dir, global);
+        let calm = hash(&run(&dir, &out, "").0);
+        let (_, stats, _) = run(&dir, &out, "\n  - {at_s: 0.51, stop_device: a}\n  - {at_s: 0.51, stop_device: b}\n  - {at_s: 1.2, start_device: b}");
+        // (a's part still waits)
+        assert!(stats.contains("\"devices\":[\"b\",\"c\"]") && stats.contains("\"until_step\":null"), "{stats}");
+        let all: String = ["a", "b", "c"].iter().map(|d| format!("\n  - {{at_s: 0.51, stop_device: {d}}}\n  - {{at_s: 1.5, start_device: {d}}}")).collect();
+        let (t, stats, _) = run(&dir, &out, &all);
+        assert_eq!(hash(&t), calm, "{stats}");
+        assert!(stats.contains("\"to_step\":0}"), "{stats}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// What cannot be saved is said, and nothing is written.
 #[test]
 fn a_conversion_without_a_state_has_nothing_to_save() {

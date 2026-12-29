@@ -3772,7 +3772,9 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             if text.contains("bit for bit: NO") {
                 let why = if text.contains(": the run did not stay finite") { "the run gave a value that is not finite" } else { "the run does not equal one device" };
-                return Err(SplitError::mode_unsupported("exact", format!("{why} ({})", text.replace('\n', "; "))));
+                let plan = dir.join("plan.json");
+                let mode = PartitionPlan::from_json(&std::fs::read_to_string(&plan).map_err(|e| SplitError::io(&plan, &e))?)?.mode;
+                return Err(SplitError::mode_unsupported(mode, format!("{why} ({})", text.replace('\n', "; "))));
             }
             Ok(text)
         }

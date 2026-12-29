@@ -446,6 +446,8 @@ struct Pending {
     /// The parts of the running plan that were lost and are made up at the switch, with the units they held.
     lost: Vec<(Vec<usize>, usize)>,
     decided_ns: u64,
+    /// The revision of `resource.yaml` it was announced under (set by [`HealRun::announce`]).
+    revision: u64,
 }
 
 /// The exchanges under one plan.
@@ -503,6 +505,11 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     /// Cloud devices of the running plan that nothing on site can reach: nothing comes from them.
     cut_off: Vec<String>,
     held: BTreeMap<String, u64>,
+    /// Devices that stopped while they had a part. Up again, such a device sends no heartbeat until the others have noticed
+    /// that it was gone: they would take it for one that still holds its part.
+    emptied: std::collections::BTreeSet<String>,
+    /// From which step on the units of a device that stopped have stood still.
+    standing: BTreeMap<String, u64>,
     drops: Drops,
     /// Messages sent per interface so far, for the every-n-th pattern.
     sent: BTreeMap<usize, u64>,
@@ -628,6 +635,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             sent_under: vec![SentUnder::default()],
             cut_off: Vec::new(),
             held: BTreeMap::new(),
+            emptied: Default::default(),
+            standing: BTreeMap::new(),
             drops: Drops::default(),
             sent: BTreeMap::new(),
             queued: Vec::new(),
@@ -754,6 +763,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.up.insert(device.to_string(), false);
         // (also what it held of the others' last save, whether or not anybody notices that it was gone)
         self.saved_on.iter_mut().for_each(|on| on.retain(|d| d != device));
+        if self.owner.iter().any(|o| o == device) {
+            self.emptied.insert(device.to_string());
+            self.standing.entry(device.to_string()).or_insert(self.step);
+        }
         for (u, o) in self.owner.iter().enumerate() {
             if o == device {
                 self.frozen[u] = true;
@@ -777,13 +790,6 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// they would take it for a device that still holds its part, and wait for the part for ever.
     pub fn bring_back(&mut self, device: &str) {
         self.up.insert(device.to_string(), true);
-    }
-
-    /// Whether `device` came back without the state of the part it has in the running plan, and nobody noticed that it was
-    /// gone.
-    fn without_its_state(&self, device: &str) -> bool {
-        let taken_as_there = || self.keeper.resource().devices.iter().any(|d| d.id == device && d.observed.alive);
-        self.owner.iter().zip(&self.frozen).any(|(o, &f)| f && o == device) && taken_as_there()
     }
 
     /// The state before the next step: `units * width` values.
@@ -946,6 +952,18 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         for u in 0..n {
             self.frozen[u] = !self.up.get(&self.owner[u]).copied().unwrap_or(false);
         }
+        // (every device that is up has the values it needs now)
+        let up = &self.up;
+        self.emptied.retain(|d| !up.get(d).copied().unwrap_or(false) && self.owner.contains(d));
+        self.standing.retain(|d, _| !up.get(d).copied().unwrap_or(false));
+        // (one that stopped between the announcement and now has none, and gets a part all the same)
+        for d in self.owner.iter().filter(|d| !d.is_empty() && !up.get(*d).copied().unwrap_or(false)) {
+            if !self.emptied.contains(d) {
+                self.emptied.insert(d.clone());
+            }
+            self.standing.insert(d.clone(), self.step);
+        }
+        self.standing.retain(|d, _| self.owner.contains(d));
         self.copy_goes_on();
         self.record.plan_changed(self.step, &self.table.part);
         // the states were handed over: every device knows them, and nothing of the old plan is on its way
@@ -1051,7 +1069,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             if let Some(f) = self.prepared.fallbacks.iter().find(|f| f.failed_device == device && f.partitioned.plan.global_lost()).cloned() {
                 let next = Prepared { partitioned: f.partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: f.checkpoint_on, suspended: Vec::new(), matcher: None };
                 if self.mode == "realtime" {
-                    self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Fallback, next, lost: Vec::new(), decided_ns: at_ns });
+                    self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Fallback, next, lost: Vec::new(), decided_ns: at_ns, revision: 0 });
                     return Ok(());
                 }
                 return self.install(next, cause, SwitchTo::Fallback, at_ns);
@@ -1061,9 +1079,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         };
         let fallback = match self.prepared.fallbacks.iter().find(|f| f.failed_device == device).cloned() {
             Some(f) => f,
-            // no plan was prepared for this loss: if units may be suspended, the plan is made now, with the units
-            // only this device could take left out
-            None if self.suspend.is_some() => {
+            // no plan was prepared for this loss: units may be suspended (those that only this device could take), or the
+            // running plan was put in place a moment ago and its fallback plans are not made yet. So it is made now
+            None if self.suspend.is_some() || !self.prepared.single_points.iter().any(|p| p.device == device) => {
                 let p = self.prepare_now().map_err(|e| SplitError::no_fallback(device, alloc_format(&e)))?;
                 crate::heal::Fallback { failed_device: device.to_string(), path: crate::heal::fallback_path(device), checkpoint_on: p.checkpoint_on.clone(), partitioned: p.partitioned, unreachable: Vec::new() }
             }
@@ -1085,7 +1103,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
             Recovery::Reconstruct => {
                 if self.mode == "realtime" {
-                    self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause: cause.clone(), to: SwitchTo::Fallback, next, lost: vec![(units, part)], decided_ns: at_ns });
+                    self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause: cause.clone(), to: SwitchTo::Fallback, next, lost: vec![(units, part)], decided_ns: at_ns, revision: 0 });
                     return Ok(());
                 }
                 self.reconstruct(&units, part);
@@ -1098,17 +1116,24 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
 
     /// Makes the plan again for the observed resource and switches to it if it differs.
     fn rebuild(&mut self, cause: Cause, at_ns: u64) -> Result<(), SplitError> {
+        // a device of the running plan has lost its state, which nobody noticed yet: it cannot hand it over. The plan is made
+        // again when its loss is answered, for the devices as they are then
+        if !self.emptied.is_empty() {
+            return Ok(());
+        }
         let next = match self.prepare_now() {
             Ok(p) => p,
             Err(e) => {
                 // no plan for the devices as they are: the running plan stays, and the reason is reported
                 self.report(e.code.as_str(), std::format!("no new plan after {}: {}", cause.name(), e.message));
+                self.call_off();
                 return Ok(());
             }
         };
         // a plan the computation cannot run (a device of another number format joined) is no plan for this run
         if let Err(e) = self.stepper.accepts(&next.partitioned.plan) {
             self.report(e.code.as_str(), std::format!("the new plan after {} is not taken: {}", cause.name(), e.message));
+            self.call_off();
             return Ok(());
         }
         let (new, old) = (&next.partitioned.plan, self.plan());
@@ -1117,13 +1142,26 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             // the fallback plans are kept up to date all the same
             self.prepared.fallbacks = next.fallbacks;
             self.prepared.single_points = next.single_points;
+            self.call_off();
             return Ok(());
         }
         if self.mode == "realtime" {
-            self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: Vec::new(), decided_ns: at_ns });
+            self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: Vec::new(), decided_ns: at_ns, revision: 0 });
             return Ok(());
         }
         self.install(next, cause, SwitchTo::Rebuilt, at_ns)
+    }
+
+    /// The running plan is the one for the devices as they are: a switch announced for other devices (one that was back and
+    /// is gone again) does not take place. One that makes up the parts of a lost device does.
+    fn call_off(&mut self) {
+        if self.pending.as_ref().is_some_and(|p| p.lost.is_empty()) {
+            self.pending = None;
+            if self.plan().global.is_some() && !self.global_down() {
+                let at = self.step;
+                self.close_degraded("no_global", at);
+            }
+        }
     }
 
     /// Announces a switch. It replaces one announced before; the parts lost since the running plan was put in
@@ -1137,6 +1175,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
             next.lost.sort_by_key(|x| x.1);
         }
+        next.revision = self.keeper.resource().revision;
         self.pending = Some(next);
     }
 
@@ -1169,7 +1208,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         match self.prepared.recovery {
             Recovery::Reconstruct => {
                 if self.mode == "realtime" {
-                    self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: gone, decided_ns: at_ns });
+                    self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: gone, decided_ns: at_ns, revision: 0 });
                     return Ok(());
                 }
                 for (units, part) in &gone {
@@ -1208,6 +1247,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         for (u, o) in self.owner.iter().enumerate() {
             if self.cut_off.contains(o) {
                 self.frozen[u] = true;
+                self.standing.entry(o.clone()).or_insert(self.step);
             }
         }
         self.copy_goes_on();
@@ -1225,7 +1265,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let (cause, at_ns) = (of.cause.clone(), of.at_ns);
         let waiting = self.pending.as_ref().is_some_and(|p| !p.lost.is_empty());
         let goes_back = self.prepared.recovery == Recovery::Rollback && !self.stepper.stateless() && plan.parts.iter().any(|p| lost.contains(&p.device));
-        if goes_back && self.saved_on.iter().any(Vec::is_empty) {
+        // (before the first save it is the start that the run goes back to, whose values every device has)
+        if goes_back && self.saved.0 > 0 && self.saved_on.iter().any(Vec::is_empty) {
             return Err(SplitError::no_fallback(lost.join(", "), std::format!("no device that is left holds a part of the save of step {}, the last one", self.saved.0)));
         }
         if lost.len() == 1 && !waiting {
@@ -1253,7 +1294,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let checkpoint_on = partitioned.plan.parts.iter().map(|p| p.checkpoint_on.clone()).collect();
         let next = Prepared { partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on, suspended: Vec::new(), matcher: None };
         if self.mode == "realtime" {
-            self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: Vec::new(), decided_ns: now });
+            self.announce(Pending { step: self.step + self.heal.switch_margin_steps, cause, to: SwitchTo::Rebuilt, next, lost: Vec::new(), decided_ns: now, revision: 0 });
         } else {
             self.install(next, cause, SwitchTo::Rebuilt, now)?;
         }
@@ -1274,8 +1315,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let switched_before = self.stats.switches.iter().filter(|s| s.changed).count();
         let mut rewrites = std::mem::take(&mut self.queued);
         let ids: Vec<String> = self.up.iter().filter(|(_, &up)| up).map(|(id, _)| id.clone()).collect();
+        // once its loss was noticed a device is like any other that comes back
+        let there: std::collections::BTreeSet<&String> = self.keeper.resource().devices.iter().filter(|d| d.observed.alive).map(|d| &d.id).collect();
+        self.emptied.retain(|d| there.contains(d));
         for id in ids {
-            if self.held.get(&id).is_some_and(|&until| now < until) || self.without_its_state(&id) {
+            if self.held.get(&id).is_some_and(|&until| now < until) || self.emptied.contains(&id) {
                 continue;
             }
             let due = self.beat_ns.get(&id).is_none_or(|&t| now >= t + interval);
@@ -1298,15 +1342,17 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             self.stats.warnings.push(r);
             self.handled += 1;
         }
-        // an announced switch whose step has come
-        if self.pending.as_ref().is_some_and(|p| p.step <= self.step) {
+        // an announced switch whose step has come. At a switch every device hands over the state of its part; one that has
+        // none any more cannot, so the switch waits until its loss is noticed and answered
+        if self.emptied.is_empty() && self.pending.as_ref().is_some_and(|p| p.step <= self.step) {
             let p = self.pending.take().expect("checked");
             for (units, part) in &p.lost {
                 self.reconstruct(units, *part);
             }
-            let fallback = p.to == SwitchTo::Fallback;
+            // the plan is made again after a fallback plan, and if the devices changed since (one is back)
+            let again = p.to == SwitchTo::Fallback || p.revision != self.keeper.resource().revision;
             self.install(p.next, p.cause.clone(), p.to, p.decided_ns)?;
-            if fallback {
+            if again {
                 self.rebuild(p.cause, p.decided_ns)?;
             }
         }
@@ -1542,7 +1588,16 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     }
 
     /// Ends the run and returns what it reports, with the record.
+    /// A realtime run that ends between the loss of a device and the switch to another plan says so: the units of that
+    /// device have old values.
     pub fn finish(mut self) -> (RunStats, Record, Vec<f64>) {
+        for (device, from) in std::mem::take(&mut self.standing) {
+            let units: Vec<u64> = (0..self.owner.len()).filter(|&u| self.frozen[u] && self.owner[u] == device).map(|u| u as u64).collect();
+            if from < self.step && !units.is_empty() {
+                self.report("W_DEGRADED", std::format!("the run ended before the loss of device {device} was answered: its {} units have the values they had at step {from}", units.len()));
+                self.stats.degraded.push(Degraded { from_step: from, until_step: None, reason: "ended_before_switch".to_string(), units });
+            }
+        }
         self.stats.strangers = self.keeper.strangers().iter().map(|(id, n)| (id.clone(), *n)).collect();
         self.stats.traffic = self.traffic(self.stepper.goes_on_without_all().then_some(1));
         (self.stats, self.record, self.state)

@@ -64,6 +64,8 @@ pub struct LiveRun<C: Clock> {
     /// Devices that stopped while they had a part whose values the next step needs. Up again, such a device has nothing to
     /// go on with: it sends no heartbeat, and computes nothing, until the others have noticed that it was gone.
     emptied: BTreeSet<String>,
+    /// No device is left: the run waits, and goes back for what they all had once one is there.
+    all_gone: bool,
     beat_ns: BTreeMap<String, u64>,
     queued: Vec<Rewrite>,
     /// The device of every part; `None` while it waits.
@@ -115,6 +117,7 @@ impl<C: Clock> LiveRun<C> {
             up,
             held: BTreeMap::new(),
             emptied: BTreeSet::new(),
+            all_gone: false,
             beat_ns: BTreeMap::new(),
             queued: Vec::new(),
             placed,
@@ -282,9 +285,13 @@ impl<C: Clock> LiveRun<C> {
         let Some(of) = rewrites.iter().find(uses).or(rewrites.first()).cloned() else { return Ok(()) };
         self.stats.rewrites.extend(rewrites.iter().cloned());
         let resource = self.keeper.resource().clone();
+        if !resource.devices.iter().any(|d| d.observed.alive) {
+            self.all_gone = true;
+            return Ok(());
+        }
         let moves = crate::heal::moves_of_parts(self.live.plan(), &self.placed, &resource, self.memory_share);
         // a part that had a device until now: its values since the first step are gone
-        let lost = moves.iter().any(|(p, _)| self.placed[*p].is_some());
+        let lost = std::mem::take(&mut self.all_gone) || moves.iter().any(|(p, _)| self.placed[*p].is_some());
         let before = self.live.plan().clone();
         let Some(revised) = self.live.revise(&resource, &moves)? else { return Ok(()) };
         self.close_traffic(&before)?;
@@ -403,7 +410,7 @@ impl<C: Clock> LiveRun<C> {
         }
         // every device in use must be there; that one is gone is known only when its heartbeats stay out
         let global = self.live.plan().global.as_ref().filter(|g| g.links.iter().any(|l| !l.is_empty())).map(|g| &g.device);
-        if self.placed.iter().flatten().chain(global).any(|d| !self.is_up(d) || self.emptied.contains(d)) {
+        if self.all_gone || self.placed.iter().flatten().chain(global).any(|d| !self.is_up(d) || self.emptied.contains(d)) {
             return Ok(Progress::Waiting);
         }
         let s = self.step;

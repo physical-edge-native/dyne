@@ -258,7 +258,12 @@ impl Live {
                 continue;
             }
             if moves.iter().any(|(p, to)| *p == part && to.is_none()) {
-                return Err(bad("which is there: it is not stopped".to_string()));
+                // (one that waits may go on waiting: its device can be there and out of reach, or taken by another part)
+                if !self.loaded.stopped[part] {
+                    return Err(bad("which is there: it is not stopped".to_string()));
+                }
+                stopped[part] = true;
+                continue;
             }
             if let Some(other) = taken[d].replace(part) {
                 return Err(bad(format!("which has part {other} already: a device has one part")));
