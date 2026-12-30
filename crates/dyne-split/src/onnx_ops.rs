@@ -38,9 +38,9 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Add", "And", "AveragePool", "BatchNormalization", "Cast", "Clip", "Concat", "Constant", "ConstantOfShape",
     "Conv", "ConvTranspose", "Cos", "CumSum", "Div", "Einsum", "Elu", "Equal", "Erf", "Exp", "Expand", "Flatten",
     "Gather", "Gelu", "Gemm", "GlobalAveragePool", "Greater", "GreaterOrEqual", "Identity", "IsNaN",
-    "LayerNormalization", "LeakyRelu", "LessOrEqual", "MatMul", "Max", "MaxPool", "Min", "Mul", "Neg", "Pow",
+    "LayerNormalization", "LeakyRelu", "LessOrEqual", "MatMul", "Max", "MaxPool", "Min", "Mish", "Mul", "Neg", "Pow",
     "Range", "Reciprocal", "ReduceMean", "ReduceMin", "ReduceSum", "ReduceSumSquare", "Relu", "Reshape", "Resize",
-    "ScatterND", "Shape", "Sigmoid", "Sin", "Slice", "Softmax", "Split", "Sqrt", "Squeeze", "Sub", "Tan", "Tanh",
+    "ScatterND", "Shape", "Sigmoid", "Sin", "Slice", "Softmax", "Softplus", "Split", "Sqrt", "Squeeze", "Sub", "Tan", "Tanh",
     "Transpose", "Unsqueeze", "Where",
 ];
 
@@ -111,6 +111,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Max", true, true),
     ("MaxPool", true, true),
     ("Min", true, true),
+    ("Mish", true, true),
     ("Mul", true, true),
     ("Neg", true, true),
     ("Pow", true, true),
@@ -129,6 +130,7 @@ pub const OPERATORS: &[(&str, bool, bool)] = &[
     ("Sin", true, true),
     ("Slice", true, true),
     ("Softmax", true, true),
+    ("Softplus", true, true),
     ("Split", true, true),
     ("Sqrt", true, true),
     ("Squeeze", true, true),
@@ -161,7 +163,7 @@ pub fn is_supported(domain: &str, op: &str) -> bool {
 /// The operators that are taken apart into operators of [`OPERATORS`] when a model is read, sorted. The
 /// single-device reference of a model that uses one is the graph after that. They are also in [`OPERATORS`]:
 /// a model that uses one runs and trains ([`crate::opgraph`] takes them apart as ONNX defines them).
-pub const DECOMPOSED: &[&str] = &["Gelu", "LayerNormalization", "ReduceSumSquare"];
+pub const DECOMPOSED: &[&str] = &["Gelu", "LayerNormalization", "Mish", "ReduceSumSquare"];
 
 /// Operators of the default domain that cannot be handed to ONNX Runtime as a unit of a split: they hold
 /// sub-graphs or values that are not tensors.

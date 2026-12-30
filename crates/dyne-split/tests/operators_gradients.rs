@@ -110,7 +110,7 @@ fn operands_that_are_stretched_and_functions() {
     for (op, dims, other) in [("Add", [2usize, 3], &[3usize][..]), ("Sub", [2, 1], &[2, 4]), ("Mul", [1, 3], &[4, 2, 1]), ("Div", [2, 3], &[2, 1]), ("Pow", [2, 3], &[1]), ("Max", [2, 3], &[3]), ("Min", [2, 1], &[1, 4])] {
         check(op, &dims, &[("k", other)], &[], 17);
     }
-    for op in ["Relu", "Neg", "Reciprocal", "Exp", "Sin", "Cos", "Tan", "Tanh", "Sigmoid", "Erf", "Elu", "LeakyRelu", "Identity"] {
+    for op in ["Relu", "Neg", "Reciprocal", "Exp", "Sin", "Cos", "Tan", "Tanh", "Sigmoid", "Softplus", "Mish", "Erf", "Elu", "LeakyRelu", "Identity"] {
         let attrs = if matches!(op, "Elu" | "LeakyRelu") { vec![float_attr("alpha", 0.3)] } else { Vec::new() };
         check(op, &[2, 3], &[], &attrs, 17);
     }
