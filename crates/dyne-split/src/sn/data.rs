@@ -116,37 +116,7 @@ impl Data {
     /// samples set aside are chosen likewise. `E_BAD_INPUT` for any other array or a value that is not finite.
     pub fn from_npy(bytes: &[u8], n: usize, outputs: usize) -> SplitResult<Data> {
         let bad = |reason: String| SplitError::bad_input("data", reason);
-        let short = || SplitError::bad_input("data", "the array file ends inside its header");
-        let major = *bytes.get(6).ok_or_else(short)?;
-        let (len, at) = match major {
-            1 => (bytes.get(8..10).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize), 10),
-            _ => (bytes.get(8..12).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize), 12),
-        };
-        let end = len.and_then(|l| l.checked_add(at)).ok_or_else(short)?;
-        let header = bytes.get(at..end).and_then(|h| core::str::from_utf8(h).ok()).ok_or_else(short)?;
-        // the header is a Python dictionary with the keys descr, fortran_order and shape
-        let after = |key: &str| header.split_once(key).map(|(_, rest)| rest.trim_start_matches([' ', ':']));
-        let width = match after("'descr'") {
-            Some(d) if d.starts_with("'<f4'") => 4,
-            Some(d) if d.starts_with("'<f8'") => 8,
-            _ => return Err(bad("the array must hold little-endian floating-point numbers of 32 or 64 bits ('<f4' or '<f8')".into())),
-        };
-        if !after("'fortran_order'").is_some_and(|d| d.starts_with("False")) {
-            return Err(bad("the array must be in row-major order (fortran_order False)".into()));
-        }
-        let shape: Option<Vec<usize>> = after("'shape'")
-            .and_then(|d| d.strip_prefix('('))
-            .and_then(|d| d.split_once(')'))
-            .and_then(|(d, _)| d.split(',').map(str::trim).filter(|w| !w.is_empty()).map(|w| w.parse().ok()).collect());
-        let Some([rows, cols]) = shape.as_deref().and_then(|s| <[usize; 2]>::try_from(s).ok()) else {
-            return Err(bad("the array must have two dimensions: samples, numbers per sample".into()));
-        };
-        if cols != n && cols != n + outputs {
-            return Err(bad(format!("{cols} numbers per sample; the model has {n} inputs (a sample holds {n} numbers, or {} with the right outputs)", n + outputs)));
-        }
-        if rows == 0 {
-            return Err(bad("there is no sample".into()));
-        }
+        let (rows, cols, width, end) = npy_shape(bytes, n, outputs)?;
         let body = &bytes[end..];
         if rows.checked_mul(cols).and_then(|v| v.checked_mul(width)) != Some(body.len()) {
             return Err(bad(format!("{} bytes of values for an array of {rows} by {cols} numbers of {width} bytes", body.len())));
@@ -167,6 +137,66 @@ impl Data {
             inputs.push(v);
         }
         Ok(Data::Given { inputs, answers: (!answers.is_empty()).then_some(answers), held_out: (rows / 8).max(1), sha256: crate::sha256::sha256_hex(bytes) })
+    }
+}
+
+/// The rows, the columns and the bytes per number of a NumPy array file, and where its numbers begin.
+fn npy_shape(bytes: &[u8], n: usize, outputs: usize) -> SplitResult<(usize, usize, usize, usize)> {
+    let bad = |reason: String| SplitError::bad_input("data", reason);
+    let short = || SplitError::bad_input("data", "the array file ends inside its header");
+    let major = *bytes.get(6).ok_or_else(short)?;
+    let (len, at) = match major {
+        1 => (bytes.get(8..10).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize), 10),
+        _ => (bytes.get(8..12).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize), 12),
+    };
+    let end = len.and_then(|l| l.checked_add(at)).ok_or_else(short)?;
+    let header = bytes.get(at..end).and_then(|h| core::str::from_utf8(h).ok()).ok_or_else(short)?;
+    // the header is a Python dictionary with the keys descr, fortran_order and shape
+    let after = |key: &str| header.split_once(key).map(|(_, rest)| rest.trim_start_matches([' ', ':']));
+    let width = match after("'descr'") {
+        Some(d) if d.starts_with("'<f4'") => 4,
+        Some(d) if d.starts_with("'<f8'") => 8,
+        _ => return Err(bad("the array must hold little-endian floating-point numbers of 32 or 64 bits ('<f4' or '<f8')".into())),
+    };
+    if !after("'fortran_order'").is_some_and(|d| d.starts_with("False")) {
+        return Err(bad("the array must be in row-major order (fortran_order False)".into()));
+    }
+    let shape: Option<Vec<usize>> = after("'shape'")
+        .and_then(|d| d.strip_prefix('('))
+        .and_then(|d| d.split_once(')'))
+        .and_then(|(d, _)| d.split(',').map(str::trim).filter(|w| !w.is_empty()).map(|w| w.parse().ok()).collect());
+    let Some([rows, cols]) = shape.as_deref().and_then(|s| <[usize; 2]>::try_from(s).ok()) else {
+        return Err(bad("the array must have two dimensions: samples, numbers per sample".into()));
+    };
+    if cols != n && cols != n + outputs {
+        return Err(bad(format!("{cols} numbers per sample; the model has {n} inputs (a sample holds {n} numbers, or {} with the right outputs)", n + outputs)));
+    }
+    if rows == 0 {
+        return Err(bad("there is no sample".into()));
+    }
+    Ok((rows, cols, width, end))
+}
+
+/// The samples of a data file as numbers of 32 bits, one after the other, and how many each has: for data too many to hold as [`Data`].
+pub(crate) fn rows_f32(bytes: &[u8], n: usize, outputs: usize) -> SplitResult<(Vec<f32>, usize)> {
+    if !bytes.starts_with(NPY_MAGIC) {
+        let Data::Given { inputs, answers, .. } = Data::from_bytes(bytes, n, outputs)? else { unreachable!("read from a file") };
+        let width = n + if answers.is_some() { outputs } else { 0 };
+        let mut answers = answers.into_iter().flatten();
+        return Ok((inputs.into_iter().flat_map(|x| x.into_iter().chain(answers.next().unwrap_or_default())).map(|v| v as f32).collect(), width));
+    }
+    let (rows, cols, width, end) = npy_shape(bytes, n, outputs)?;
+    let body = &bytes[end..];
+    if rows.checked_mul(cols).and_then(|v| v.checked_mul(width)) != Some(body.len()) {
+        return Err(SplitError::bad_input("data", format!("{} bytes of values for an array of {rows} by {cols} numbers of {width} bytes", body.len())));
+    }
+    let all: Vec<f32> = match width {
+        4 => body.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes"))).collect(),
+        _ => body.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("8 bytes")) as f32).collect(),
+    };
+    match all.iter().position(|v| !v.is_finite()) {
+        Some(k) => Err(SplitError::bad_input("data", format!("sample {}: number {} is not finite", k / cols, k % cols))),
+        None => Ok((all, cols)),
     }
 }
 
