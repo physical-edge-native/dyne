@@ -13,6 +13,7 @@
 //! dyne resource device.yaml -o resource.yaml
 //! dyne run out/ [--steps N] [--verify-single] [--stats stats.json] [--skip-verify]                (a problem)
 //! dyne run out/ [--input-seed S] [--verify-single] [--stats stats.json] [--skip-verify]           (a network)
+//! dyne run out/ --serve [--parts-alone] [--verify-single] [--skip-verify]                         (a converted body's controller: numbers in, numbers out)
 //! dyne run out/ --inputs FOLDER [--outputs FOLDER] [--verify-single] [--stats stats.json]     (an ONNX model)
 //! dyne run out/ [--steps N] [--rate R] [--input-seed S] [--target-seed T] [--verify-single]     (a plan for training)
 //! dyne run <lbm problem.toml> --parts NxMxK|NxM [--steps N] [--verify-single]
@@ -3585,7 +3586,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
     let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--set", "--stats", "--recovery", "--fallback-plans", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range", "--sample", "--probes", "--directions", "--division", "--run-with"];
-    let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--global-replica", "--skip-verify", "--weights-on-disk"];
+    let flags = ["--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--global-replica", "--skip-verify", "--weights-on-disk", "--serve", "--parts-alone"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
     let flags: Vec<&str> = flags.iter().copied().chain(crate::sn::command::FLAGS).collect();
@@ -3854,6 +3855,16 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 return Err(SplitError::mode_unsupported(mode_of_plan()?, format!("{why} ({})", text.replace('\n', "; "))));
             }
             Ok(text)
+        }
+        // a converted controller, used again and again by a program that moves the body (sn::limbs)
+        "run" if set.contains(&"--serve") => {
+            allowed(&["--serve", "--parts-alone", "--verify-single", "--skip-verify"])?;
+            let dir = one("output directory")?;
+            if !set.contains(&"--skip-verify") {
+                verify_to_run(&dir)?;
+            }
+            crate::sn::limbs::serve(&dir, set.contains(&"--parts-alone"), set.contains(&"--verify-single"), &mut std::io::stdin().lock(), &mut std::io::stdout().lock())?;
+            Ok(String::new())
         }
         "run" => {
             allowed(&["--steps", "--verify-single", "--skip-verify", "--weights-on-disk", "--input-seed", "--target-seed", "--rate", "--stats", "--inputs", "--outputs", "--input-range"])?;

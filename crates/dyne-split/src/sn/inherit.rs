@@ -458,6 +458,7 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
     match super::roles::form_of(dir).as_deref() {
         Some("attention") => return super::tokens::expected(dir, plan, matcher),
         Some("roles") => return super::roles::expected(dir, plan, matcher),
+        Some("limbs") => return super::limbs::expected(dir, plan, matcher),
         _ => {}
     }
     let program = Program::from_onnx(&dir.join("model.onnx"))?;
@@ -1154,6 +1155,7 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     match super::roles::form_of(dir).as_deref() {
         Some("attention") => return super::tokens::run_dir(dir, settings),
         Some("roles") => return super::roles::run_dir(dir, settings),
+        Some("limbs") => return super::limbs::run_dir(dir, settings),
         _ => {}
     }
     let (plan, p, division) = read_dir(dir)?;

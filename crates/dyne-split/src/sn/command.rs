@@ -28,6 +28,10 @@
 //! `--places-file` gives the position of every vertex, set after set, when there are several sets. `--rate-hz`: how
 //! often the model runs, for the plan's traffic (default: 1/3600 with the weights kept; a problem's own step rate; otherwise a neutral 1. The plan's notes say which).
 //!
+//! **`--limbs-file FILE`** converts the controller of a whole body: a small model per part of the body, trained on the original's
+//! outputs ([`crate::sn::limbs`]). Its small models are 256 wide with summaries of 32 numbers and 2 exchanges unless `--width`,
+//! `--summary-dim`, `--message-dim` and `--rounds` say otherwise; `--resume DIR` goes on with an earlier training and `--max-cpu-hours` limits all of them.
+//!
 //! **Which place an element belongs to.** Without `--elements-file` the elements stand place by place. The file
 //! says otherwise for a model that stores an image colour by colour, or that has inputs or outputs without a place
 //! ([`Elements::from_text`]). With `--uneven-places` the places may hold different numbers of elements: a robot's joint
@@ -59,12 +63,12 @@ use crate::rational::Rational;
 use crate::sn::{convert, inherit, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
-pub const OPTIONS: [&str; 25] =
-    ["--convert-mode", "--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const OPTIONS: [&str; 31] =
+    ["--convert-mode", "--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format", "--limbs-file", "--width", "--message-dim", "--learning-rate", "--resume", "--max-cpu-hours", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
 pub const FLAGS: [&str; 2] = ["--recurrent", "--uneven-places"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--exchange-every N] [--global-exchange-every N] [--exchange-format f32|f16] [--rate-hz X] [--roles-file FILE] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--exchange-every N] [--global-exchange-every N] [--exchange-format f32|f16] [--rate-hz X] [--roles-file FILE] [--limbs-file FILE [--width N] [--message-dim N] [--learning-rate X] [--resume DIR] [--max-cpu-hours X]] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -436,8 +440,9 @@ pub fn declared_original(onnx: &[u8]) -> SplitResult<Original> {
     declared(onnx).map(|d| d.0)
 }
 
-/// [`declared_original`], and the output tensors by name and how many numbers each has.
-fn declared(onnx: &[u8]) -> SplitResult<(Original, Vec<(String, usize)>)> {
+/// [`declared_original`], and the output and the input tensors by name and how many numbers each has.
+#[allow(clippy::type_complexity)]
+fn declared(onnx: &[u8]) -> SplitResult<(Original, Vec<(String, usize)>, Vec<(String, usize)>)> {
     use crate::onnx_run::{Pb, Val};
     let mut graph: Option<&[u8]> = None;
     let mut p = Pb::new(onnx);
@@ -478,8 +483,8 @@ fn declared(onnx: &[u8]) -> SplitResult<(Original, Vec<(String, usize)>)> {
         (true, _) => Format::F32,
         _ => return Err(SplitError::unsupported_dtype("no floating-point output", "the model's outputs")),
     };
-    let each = outputs.iter().map(|o| Ok((o.name.clone(), count(std::slice::from_ref(o))?))).collect::<SplitResult<_>>()?;
-    Ok((Original::Recorded { format, inputs: count(&inputs)?, outputs: count(&outputs)? }, each))
+    let each = |list: &[crate::onnx_ops::ValueInfo]| list.iter().map(|o| Ok((o.name.clone(), count(std::slice::from_ref(o))?))).collect::<SplitResult<_>>();
+    Ok((Original::Recorded { format, inputs: count(&inputs)?, outputs: count(&outputs)? }, each(&outputs)?, each(&inputs)?))
 }
 
 /// Whether an ONNX file has the operators of a message-passing model: values gathered and added up again, and no
@@ -526,7 +531,10 @@ fn refuse_for(keeps: bool, options: &[(&str, &str)], flags: &[&str]) -> SplitRes
     }
     match given.find(|k| ["--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format"].contains(k)) {
         Some(k) => Err(bad(k, "it is for a conversion that keeps the weights of a model of message passing (--convert-mode inherit)")),
-        None => Ok(()),
+        None => match options.iter().map(|(k, _)| k).find(|k| ["--width", "--message-dim", "--learning-rate", "--resume", "--max-cpu-hours"].contains(k)) {
+            Some(k) => Err(bad(k, "it is for a conversion by parts of the body (--limbs-file)")),
+            None => Ok(()),
+        },
     }
 }
 
@@ -640,6 +648,9 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     if let Some(m) = mode.as_deref().filter(|m| !["inherit", "train"].contains(m)) {
         return Err(bad("--convert-mode", format!("inherit or train, not {m:?}")));
     }
+    if let Some(limbs) = option("--limbs-file") {
+        return by_limbs(path, &limbs, options, flags, devices, settings, out).map(Some);
+    }
     if mode.as_deref() != Some("train") && (mode.is_some() || option("--roles-file").is_some() || may_pass_messages(path)?) {
         exact_inference(settings)?;
         if let Some(roles) = option("--roles-file") {
@@ -674,7 +685,7 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     exact_inference(settings)?;
     let mut arguments = arguments(&option, &|name| flags.contains(&name))?;
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
-    let (model, tensors) = declared(&bytes)?;
+    let (model, tensors, _) = declared(&bytes)?;
     let (inputs, outputs) = model.elements()?;
     arguments.settings.outputs = tensors;
     let mut converted = convert_given(&model, &given_places(&arguments)?, "neural", devices, &arguments, &settings.matcher)?;
@@ -689,6 +700,56 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     more.extend(healing.iter().map(|(name, text)| (name.as_str(), text.as_slice())));
     write_files(out, devices, &converted, &more)?;
     Ok(Some(finished(out, &converted)))
+}
+
+/// What a conversion by parts of the body reads ([`crate::sn::limbs`]).
+const LIMBS: [&str; 24] = [
+    "-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--limbs-file", "--data", "--width", "--summary-dim", "--message-dim", "--rounds", "--global", "--batch", "--learning-rate",
+    "--max-steps", "--max-cpu-hours", "--seed", "--resume", "--rate-hz", "--metric-threshold",
+];
+
+/// `--limbs-file`: the conversion of a body's controller by training.
+fn by_limbs(path: &Path, limbs: &str, options: &[(&str, &str)], flags: &[&str], devices: &DeviceMapInput, settings: &crate::commands::PartitionSettings, out: &Path) -> SplitResult<String> {
+    use crate::sn::limbs;
+    let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+    if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !LIMBS.contains(k)) {
+        return Err(bad(k, "it has no effect on a conversion by parts of the body (--limbs-file)"));
+    }
+    exact_inference(settings)?;
+    if option("--convert-mode").is_some_and(|m| m != "train") {
+        return Err(bad("--convert-mode", "train: the units of a fully connected model have no place in the body, so its weights cannot be kept"));
+    }
+    if option("--metric-threshold").is_some_and(|v| v != "none") {
+        return Err(bad("--metric-threshold", "none: the measure is recorded, and what counts for a controller is how the body moves with it"));
+    }
+    let data = option("--data").ok_or_else(|| bad("--data", "required: inputs of the original, with its outputs or without"))?;
+    let real = |name: &str| option(name).map(|v| v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| bad(name, format!("a number above 0, not {v:?}")))).transpose();
+    let mut s = limbs::Settings { matcher: settings.matcher.clone(), global: global_setting(&option)? == GlobalSetting::Required, ..Default::default() };
+    for (name, to) in [("--width", &mut s.width), ("--summary-dim", &mut s.summary), ("--message-dim", &mut s.message), ("--rounds", &mut s.rounds), ("--batch", &mut s.training.batch)] {
+        *to = option(name).map_or(Ok(*to), |v| whole(name, &v))?;
+    }
+    s.training.steps = option("--max-steps").map_or(Ok(s.training.steps), |v| whole("--max-steps", &v))?;
+    s.training.seed = option("--seed").map_or(Ok(0), |v| whole("--seed", &v))?;
+    s.training.rate = real("--learning-rate")?.unwrap_or(s.training.rate);
+    s.training.cpu_seconds = real("--max-cpu-hours")?.map(|h| h * 3600.0);
+    s.rate_hz = option("--rate-hz").map_or(Ok(s.rate_hz), |v| Rational::parse(&v).ok_or_else(|| bad("--rate-hz", format!("a number, not {v:?}"))))?;
+    let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+    let (inputs, outputs) = match declared(&bytes) {
+        Ok((_, outputs, inputs)) => (inputs, outputs),
+        // (a file that does not say its outputs' shapes: the graph gives them)
+        Err(e) if e.code == crate::error::ErrorCode::DynamicShape => {
+            let g = crate::opgraph::OpGraph::from_onnx_file(path, &[])?;
+            let of = |list: &[usize]| list.iter().map(|&v| (g.values[v].name.clone(), g.values[v].len())).collect::<Vec<_>>();
+            (of(&g.inputs), of(&g.outputs))
+        }
+        Err(e) => return Err(e),
+    };
+    let original = limbs::Original { path, inputs, outputs, sha256: crate::sha256::sha256_hex(&bytes) };
+    let (plan, text) = limbs::convert_file(&original, Path::new(limbs), devices, &s, Path::new(&data), option("--resume").as_deref().map(Path::new), out)?;
+    for w in crate::commands::plan_warnings(&plan) {
+        std::eprintln!("{}", w.to_json());
+    }
+    Ok(text)
 }
 
 fn exact_inference(settings: &crate::commands::PartitionSettings) -> SplitResult<()> {
