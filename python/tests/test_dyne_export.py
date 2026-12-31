@@ -370,6 +370,47 @@ class Pairs(unittest.TestCase):
         kinds = dict(zip(g.KINDS, g.kinds_of(squares)))
         self.assertEqual((kinds['geopotential'], kinds['2m_temperature'], kinds['temperature']), (1.0, 2.0, 0.0))
 
+    def test_every_number_of_a_humanoid_s_controller_has_a_place(self):
+        from dyne_export import humanoid as hu
+
+        side = lambda s: [f'{s}_{j}_joint' for j in ('hip_pitch', 'hip_roll', 'hip_yaw', 'knee', 'ankle_pitch', 'ankle_roll')]
+        arm = lambda s: [f'{s}_{j}_joint' for j in ('shoulder_pitch', 'shoulder_roll', 'shoulder_yaw', 'elbow', 'wrist_roll', 'wrist_pitch', 'wrist_yaw')]
+        waist = [f'waist_{j}_joint' for j in ('yaw', 'roll', 'pitch')]
+        chain = lambda js, inside='': ''.join(f'<body name="{j[:-6]}_link" pos="0 0 -0.1"><joint name="{j}"/>' for j in js) + inside + '</body>' * len(js)
+        body = '<mujoco><worldbody><body name="pelvis"><freejoint/>' + chain(side('left')) + chain(side('right')) + chain(waist, chain(arm('left')) + chain(arm('right'))) + '</body></worldbody></mujoco>'
+        # left and right in turn, not limb by limb
+        names = [j for pair in zip(side('left') + arm('left'), side('right') + arm('right')) for j in pair] + waist
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'robot.xml')
+            with open(path, 'w') as f:
+                f.write(body)
+            for places, count, edges in (('parts', 5, ['0 2', '1 2', '2 3', '2 4']), ('joints', 30, None)):
+                texts = hu.declare(names, path, places)
+                lines = texts['places.txt'].splitlines()
+                self.assertEqual(sum(x.startswith('place') for x in lines), count)
+                got = [x[5:] for x in lines if x.startswith('edge')]
+                self.assertTrue(got == edges if edges else len(got) == 29)
+                runs = [x.split() for x in texts['elements.txt'].splitlines()]
+                total = lambda s: sum(int(r[4]) for r in runs if r[0] == s)
+                self.assertEqual((total('input'), total('output')), (535 + 304 + 288, 29))
+            # the declaration for the conversion says the same as the elements by parts
+            texts = hu.declare(names, path, 'parts')
+            of = [int(r[2]) for r in (x.split() for x in texts['elements.txt'].splitlines()) if r[0] == 'input' for _ in range(int(r[4]))]
+            said, start = [None] * 1127, {'policy': 0, 'command': 535, 'feedback': 839}
+            place = lambda j: 2 if j == 'pelvis' else hu.part_of(j)
+            for w in (x.split() for x in texts['limbs.txt'].splitlines()):
+                if w[0] == 'input':
+                    run = [place(j) for j in names] * int(w[6]) if w[3] == 'joints' else [place(w[5])] * int(w[3])
+                    at = start[w[1]] + int(w[2])
+                    said[at:at + len(run)] = run
+            self.assertEqual(said, of)
+            with self.assertRaisesRegex(hu.BadInput, 'tail_joint, ear_joint'):
+                hu.declare(names + ['tail_joint', 'ear_joint'], path, 'parts')
+            with open(path, 'w') as f:
+                f.write(body.replace('waist_roll', 'belly_roll'))
+            with self.assertRaisesRegex(hu.BadInput, 'in no part of the body: belly_roll_joint'):
+                hu.declare([j for j in names if j != 'waist_roll_joint'], path, 'parts')
+
     def test_images_give_crops_and_the_set_aside_rows_come_from_the_other_directory(self):
         try:
             from PIL import Image

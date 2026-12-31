@@ -171,14 +171,17 @@ fn a_controller_is_learnt_by_the_parts_of_the_body_and_runs_divided() {
     assert_eq!(together.len(), 5);
     assert_eq!(ready.split(&x, true).unwrap(), (ready.single(&x, true), Default::default()));
     // served: two uses in, two answers out; and an input that is cut off
-    let bytes = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let bytes = |v: &[f32]| v.iter().flat_map(|v| f64::from(*v).to_le_bytes()).collect::<Vec<u8>>();
     let serve = |alone: bool, input: &[u8]| {
         let mut answers = Vec::new();
         dyne_split::sn::limbs::serve(&out, alone, true, &mut &input[..], &mut answers).map(|_| answers)
     };
     for alone in [false, true] {
         let want = [ready.single(&x, alone), ready.single(&y, alone)].concat();
-        assert_eq!(serve(alone, &[bytes(&x), bytes(&y)].concat()).unwrap(), bytes(&want));
+        let answered = serve(alone, &[bytes(&x), bytes(&y)].concat()).unwrap();
+        let (line, answers) = answered.split_at(answered.iter().position(|&b| b == b'\n').unwrap() + 1);
+        assert!(std::str::from_utf8(line).unwrap().starts_with("{\"inputs\":[{\"name\":\"state\",\"elements\":31,\"whole\":false}"));
+        assert_eq!(answers, bytes(&want));
     }
     assert!(serve(false, &bytes(&x)[..50]).unwrap_err().message.contains("ends inside"));
     // without a global model and with one exchange: as far as the part it is joined to, and the kind says so

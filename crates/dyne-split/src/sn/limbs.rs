@@ -846,16 +846,20 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     Ok(RunReport { values, values_sha256, steps: count, measured, equal_to_single: settings.verify_single.then_some(equal), text, traffic, ..RunReport::default() })
 }
 
-/// `dyne run out/ --serve`: reads the inputs of one use after another, 32-bit little-endian numbers in the model's order, and answers each with
-/// the outputs in the same form, computed by the divided model, until the input ends. `alone` (`--parts-alone`): every value between parts and every
-/// correction is zero, to see what they are good for. `check`: every use is compared with one device, bit for bit, and a difference is an error.
+/// `dyne run out/ --serve`: the form of `dyne sn-diagnose --run-with` ([`crate::sn::diagnose`]). First one line of JSON with the inputs and outputs, then for
+/// every use that is read (all inputs, 64-bit little-endian numbers in the model's order) the outputs of the divided model in the same form,
+/// until the input ends. `alone` (`--without-exchange`): every value between parts and every correction is zero, to see what they are good
+/// for. `check`: every use is compared with one device, bit for bit, and a difference is an error.
 pub fn serve(dir: &Path, alone: bool, check: bool, from: &mut dyn std::io::Read, to: &mut dyn std::io::Write) -> SplitResult<()> {
     if super::roles::form_of(dir).as_deref() != Some("limbs") {
         return Err(SplitError::bad_input("--serve", "it is for a conversion by parts of the body (--limbs-file)"));
     }
     let ready = Ready::from_dir(dir)?;
     let failed = |e: std::io::Error| SplitError::io(Path::new("standard input or output"), &e);
-    let mut bytes = vec![0u8; 4 * ready.limbs.of_input.len()];
+    let ports = |list: &[Port]| J::Arr(list.iter().map(|(n, c)| J::Obj(vec![("name", J::Str(n.clone())), ("elements", J::Num(*c as u128)), ("whole", J::Bool(false))])).collect());
+    let first = J::Obj(vec![("inputs", ports(&ready.limbs.inputs)), ("outputs", ports(&ready.limbs.outputs))]).text() + "\n";
+    to.write_all(first.as_bytes()).and_then(|_| to.flush()).map_err(failed)?;
+    let mut bytes = vec![0u8; 8 * ready.limbs.of_input.len()];
     loop {
         let mut have = 0;
         while have < bytes.len() {
@@ -865,12 +869,12 @@ pub fn serve(dir: &Path, alone: bool, check: bool, from: &mut dyn std::io::Read,
                 n => have += n,
             }
         }
-        let x: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes"))).collect();
+        let x: Vec<f32> = bytes.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("8 bytes")) as f32).collect();
         let (y, _) = ready.split(&x, alone)?;
         if check && ready.single(&x, alone).iter().zip(&y).any(|(a, b)| a.to_bits() != b.to_bits()) {
             return Err(SplitError::mode_unsupported("exact", "the split run does not agree with one device"));
         }
-        to.write_all(&floats(y)).and_then(|_| to.flush()).map_err(failed)?;
+        to.write_all(&y.into_iter().flat_map(|v| f64::from(v).to_le_bytes()).collect::<Vec<u8>>()).and_then(|_| to.flush()).map_err(failed)?;
     }
 }
 
