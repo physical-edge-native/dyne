@@ -14,7 +14,7 @@
 //!   row-major order, then one division (an average by the elements inside the input, or, if it counts the
 //!   padding, by the size of the kernel). `MaxPool`: the first largest element of the window.
 //! - `Softmax`: `exp(x - max)` divided by the sum of these over the row.
-//! - `Gelu`, `LayerNormalization` and `ReduceSumSquare` are taken apart into the operators above when a model is
+//! - `Gelu`, `LayerNormalization`, `Mish` and `ReduceSumSquare` are taken apart into the operators above when a model is
 //!   read ([`crate::opgraph`]): what is computed is that graph, in these orders.
 //! - `ScatterND` with addition: the data element, then its updates in increasing position of the update.
 //!
@@ -130,6 +130,11 @@ fn unary_forward(f: Format, kind: Unary, x: f64) -> f64 {
         Unary::Neg => f.r(-x),
         Unary::Reciprocal => f.d(1.0, x),
         Unary::Exp => f.exp(x),
+        // without overflow for a large x and without losing a small e^x; the logarithm is libm's
+        Unary::Softplus => {
+            let x = f.r(x);
+            f.r(if x > 0.0 { x + libm::log1p(crate::num::exp(-x)) } else { libm::log1p(crate::num::exp(x)) })
+        }
         // sine, cosine and tangent are libm's (pure Rust: the same bits on every platform)
         Unary::Sin => f.r(libm::sin(x)),
         Unary::Cos => f.r(libm::cos(x)),
@@ -222,6 +227,7 @@ fn unary_term(f: Format, kind: Unary, x: f64, y: f64, g: f64) -> f64 {
         Unary::Neg => f.r(-g),
         Unary::Reciprocal => f.r(-f.m(g, f.m(y, y))),
         Unary::Exp => f.m(g, y),
+        Unary::Softplus => f.m(g, f.sigmoid(x)),
         Unary::Sin => f.m(g, f.r(libm::cos(x))),
         Unary::Cos => f.r(-f.m(g, f.r(libm::sin(x)))),
         Unary::Tan => f.m(g, f.a(1.0, f.m(y, y))),
@@ -3111,6 +3117,7 @@ fn cost_of_numbers(g: &OpGraph, k: usize, i: usize) -> (u64, u64) {
             Unary::Number | Unary::IsNaN | Unary::NotZero | Unary::Whole | Unary::Low32 => (1, 0),
             Unary::Neg | Unary::Reciprocal => (1, 3),
             Unary::Exp => (20, 1),
+            Unary::Softplus => (40, 22),
             Unary::Sin | Unary::Cos | Unary::Tan => (20, 22),
             Unary::Tanh | Unary::Sigmoid => (20, 4),
             Unary::Elu(_) => (22, 3),

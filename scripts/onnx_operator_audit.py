@@ -111,11 +111,11 @@ def make_cases():
             case(op, [values(a, (2, 3))], note='one operand')
             case(op, [values(a, (2, 3)), values(a, (3,)), values(a, (2, 1))], note='three operands')
     # one operand, element by element
-    unary = {'Cos': {}, 'Elu': {'alpha': [None, 0.3]}, 'Erf': {}, 'Exp': {}, 'Gelu': {'approximate': [None, 'none', 'tanh']}, 'IsNaN': {}, 'LeakyRelu': {'alpha': [None, 0.2]}, 'Neg': {}, 'Reciprocal': {}, 'Relu': {}, 'Sigmoid': {}, 'Sin': {}, 'Sqrt': {}, 'Tan': {}, 'Tanh': {}, 'Identity': {}}
+    unary = {'Cos': {}, 'Elu': {'alpha': [None, 0.3]}, 'Erf': {}, 'Exp': {}, 'Gelu': {'approximate': [None, 'none', 'tanh']}, 'IsNaN': {}, 'LeakyRelu': {'alpha': [None, 0.2]}, 'Mish': {}, 'Neg': {}, 'Reciprocal': {}, 'Relu': {}, 'Sigmoid': {}, 'Sin': {}, 'Softplus': {}, 'Sqrt': {}, 'Tan': {}, 'Tanh': {}, 'Identity': {}}
     for op, options in unary.items():
         for a in ALL:
             for attrs in grid(**options):
-                opset = 20 if op == 'Gelu' else 17
+                opset = {'Gelu': 20, 'Mish': 18}.get(op, 17)
                 case(op, [values(a, (2, 3), 0.1 if op == 'Sqrt' else -3)], attrs, opset=opset, note='plain')
                 case(op, [special(a, (3, 5))], attrs, opset=opset, note='special')
     for a in FLOATS + WHOLE:

@@ -25,7 +25,7 @@
 //! `a = scale / sqrt(var + epsilon)` per channel, the weights become `W * a` and the bias `(b - mean) * a + B`,
 //! computed in the model's number format in this order. Otherwise it stays an element-by-element node.
 //!
-//! **Operators taken apart.** `Gelu`, `LayerNormalization` and `ReduceSumSquare` are replaced, when the model is
+//! **Operators taken apart.** `Gelu`, `LayerNormalization`, `Mish` and `ReduceSumSquare` are replaced, when the model is
 //! read, by the basic operators ONNX defines them with (`Erf` or `Tanh` with `Mul`, `Add`, `Div`; `ReduceMean`,
 //! `Sub`, `Mul`, `Sqrt`, `Div`; `Mul` and `ReduceSum`). The reference for one device is that graph.
 //!
@@ -140,6 +140,7 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Max"),
     both("MaxPool"),
     both("Min"),
+    both("Mish"),
     both("Mul"),
     both("Neg"),
     both("Pow"),
@@ -158,6 +159,7 @@ pub const OPERATORS: &[OpSupport] = &[
     both("Sin"),
     both("Slice"),
     both("Softmax"),
+    both("Softplus"),
     both("Split"),
     both("Sqrt"),
     both("Squeeze"),
@@ -590,6 +592,8 @@ pub enum Unary {
     Neg,
     Reciprocal,
     Exp,
+    /// `ln(1 + e^x)`.
+    Softplus,
     Sin,
     Cos,
     Tan,
@@ -1745,6 +1749,15 @@ impl Builder {
         Ok(())
     }
 
+    /// `Mish`, taken apart as ONNX defines it: `x * tanh(softplus(x))`.
+    fn mish(&mut self, n: &Node) -> SplitResult<()> {
+        let x = self.float_arg(n, 0)?;
+        let out = n.outputs[0].clone();
+        let soft = self.unary_as(n, &format!("{out}.softplus"), Unary::Softplus, x)?;
+        let t = self.unary_as(n, &format!("{out}.tanh"), Unary::Tanh, soft)?;
+        self.binary_as(n, &out, Binary::Mul, x, t).map(|_| ())
+    }
+
     /// `ReduceSum`, `ReduceMean` of `x` (also the sum inside `ReduceSumSquare`).
     fn reduce(&mut self, n: &Node, x: ValueId, mean: bool) -> SplitResult<()> {
         let at = n.at();
@@ -2109,6 +2122,8 @@ impl Builder {
             "Resize" => self.resize(n),
             "Tanh" => self.unary(n, Unary::Tanh),
             "Sigmoid" => self.unary(n, Unary::Sigmoid),
+            "Softplus" => self.unary(n, Unary::Softplus),
+            "Mish" => self.mish(n),
             "Erf" => self.unary(n, Unary::Erf),
             "Sqrt" => self.unary(n, Unary::Sqrt),
             "Elu" => self.unary(n, Unary::Elu(n.float("alpha", 1.0)?)),
