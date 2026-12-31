@@ -60,7 +60,7 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::error::{SplitError, SplitResult};
-use crate::numbers::Reader;
+use crate::numbers::{Numbers, Reader};
 use crate::onnx_run::{Dtype, Tensor};
 use crate::opgraph::{Arith, Binary, Format, Kind, Op, OpGraph, Unary, OPERATORS};
 use crate::fallback::Runner;
@@ -2324,7 +2324,8 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
         val.push(match &value.kind {
             Kind::Const { .. } if stored.last().is_some_and(Option::is_some) => Held::NONE,
             // (a model's 32-bit numbers read from its file are not held twice as large to be trained)
-            Kind::Const { data, .. } if train && Held::narrow(f, value) => Held::Narrow(data.narrow()?),
+            // (without a copy where they are 32-bit numbers in memory)
+            Kind::Const { data, .. } if (train || matches!(data, Numbers::Narrow(_))) && Held::narrow(f, value) => Held::Narrow(data.narrow()?),
             Kind::Const { data, .. } => Held::Wide(data.slice()?),
             // a computed value takes memory from its node to its last reader
             Kind::Node(_) | Kind::Input | Kind::View(_) => Held::NONE,
