@@ -22,7 +22,7 @@
 //!
 //! The words and the state are not named: they go to the global model. Nothing of the model changes, so the result has the
 //! original's bits. A global model that no device has room for is cut into as few consecutive pieces as fit, on devices that a
-//! wired network joins, where the fewest bytes cross ([`pieces_of`]); each piece is computed once, one after the other. Then
+//! wired network joins, where the fewest bytes cross (`pieces_of`); each piece is computed once, one after the other. Then
 //! the condition that every model is on one device is recorded as not met. The small models do not talk to each other, and the plan records that condition as not met.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-29.
