@@ -192,6 +192,13 @@ fn a_global_model_too_large_for_a_device_is_cut() {
             assert_eq!(u128::from(net.load_bps), bits.num().div_ceil(bits.den()));
         }
         let sent = plan.traffic.per_inference.unwrap();
+        // the lines say it too, part by part; tokens that two pieces read are sent to both
+        let said = |what: &str| -> u64 { run.text.lines().filter(|l| l.starts_with(what)).map(|l| l.split(": ").nth(1).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap()).sum() };
+        if n > 1 {
+            assert_eq!((said("summaries from"), said("corrections to"), said("global model, piece")), (sent.summary, sent.correction, sent.interface), "{}", run.text);
+        } else {
+            assert_eq!((said("summaries from part 0"), said("corrections to part 1")), (2 * 32, 256), "{}", run.text);
+        }
         assert_eq!((sent.interface > 0, plan.structure_native.device_mapping), (n > 1, n == 1), "{text}");
         assert!(text.contains("kind distributed") && plan.structure_native.global_model);
         for (k, p) in global.pieces.iter().enumerate() {

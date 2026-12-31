@@ -738,7 +738,7 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
     let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
     let part_of_role = part.plan.part_of_units(d.roles.roles())?;
     let parts = device_of_part.len();
-    let planned = sent(&d.bytes, &part_of_role, parts);
+    let planned = sent(&d, &part_of_role, parts);
     let decided = neighbors::Decided { place: vec![Vec::new(); d.roles.roles()], parts: Vec::new(), dropped: Vec::new(), revision: 0 };
     let facts = Facts { decided: &decided, planned: &planned, part_of_place: &part_of_role, rounds: 1, has_global: true, representative: None, number_bytes: 4 };
     inherit::fill(&mut part.plan, &facts, &part.supply, &device_of_part, rate_hz)?;
@@ -834,14 +834,15 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
     Ok(Converted { plan: part.plan, kind, divided: d, coupling, artifacts, resource_yaml: resource.to_yaml() })
 }
 
-/// Between the parts, from the bytes between the workers. Workers on one part send each other nothing.
-fn sent(bytes: &[u64], part_of_role: &[usize], parts: usize) -> Sent {
-    let (n, mut out) = (part_of_role.len() + 1, Sent::default());
+/// Between the parts, from the bytes between the workers. Workers on one part send each other nothing, and what the pieces of
+/// the global model send each other is not in it: to the parts they are one.
+fn sent(d: &Divided, part_of_role: &[usize], parts: usize) -> Sent {
+    let (n, mut out) = (d.workers(), Sent::default());
     let part = |r: usize| part_of_role.get(r).copied().unwrap_or(parts);
     for from in 0..n {
         for to in 0..n {
             // in numbers of 32 bits: whole numbers are 2 of them
-            let (a, b, numbers) = (part(from), part(to), bytes[from * n + to] / 4);
+            let (a, b, numbers) = (part(from), part(to), d.sends(from, to) / 4);
             if a == b || numbers == 0 {
                 continue;
             }
@@ -974,7 +975,7 @@ fn run_as(dir: &Path, settings: &RunSettings, in_memory: bool, took: &mut dyn Fn
         None => vec![(String::new(), d.drawn(settings.input_seed)?)],
     };
     // every number that crosses is sent once in an inference, whatever the input
-    let counted = sent(&d.bytes, &part_of_role, plan.parts.len());
+    let counted = sent(&d, &part_of_role, plan.parts.len());
     let (mut values, mut worst) = (Vec::new(), 0.0f64);
     for (name, inputs) in &sets {
         if let Some((k, t)) = inputs.iter().enumerate().find(|(k, t)| t.dims != d.graph.values[d.graph.inputs[*k]].dims) {
