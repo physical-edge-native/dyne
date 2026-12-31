@@ -78,6 +78,8 @@ fn the_parts_are_joined_as_the_body_is_and_every_number_has_one() {
         ("x 2", "x 3", "more numbers"),
         ("part left_leg l_hip", "part left_leg l_toe l_hip", "no body \\\"l_toe\\\""),
         ("mjcf body.xml", "body body.xml", "line 1"),
+        ("joints motors", "sensor tail encoder\njoints motors", "no part \\\"tail\\\""),
+        ("joints motors", "sensor trunk tilt\nsensor trunk encoder in back\njoints motors", "has a sensor already"),
     ] {
         assert!(LIMBS.contains(from));
         let e = read(&LIMBS.replacen(from, to, 1)).unwrap_err();
@@ -171,14 +173,17 @@ fn a_controller_is_learnt_by_the_parts_of_the_body_and_runs_divided() {
     assert_eq!(together.len(), 5);
     assert_eq!(ready.split(&x, true).unwrap(), (ready.single(&x, true), Default::default()));
     // served: two uses in, two answers out; and an input that is cut off
-    let bytes = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let bytes = |v: &[f32]| v.iter().flat_map(|v| f64::from(*v).to_le_bytes()).collect::<Vec<u8>>();
     let serve = |alone: bool, input: &[u8]| {
         let mut answers = Vec::new();
         dyne_split::sn::limbs::serve(&out, alone, true, &mut &input[..], &mut answers).map(|_| answers)
     };
     for alone in [false, true] {
         let want = [ready.single(&x, alone), ready.single(&y, alone)].concat();
-        assert_eq!(serve(alone, &[bytes(&x), bytes(&y)].concat()).unwrap(), bytes(&want));
+        let answered = serve(alone, &[bytes(&x), bytes(&y)].concat()).unwrap();
+        let (line, answers) = answered.split_at(answered.iter().position(|&b| b == b'\n').unwrap() + 1);
+        assert!(std::str::from_utf8(line).unwrap().starts_with("{\"inputs\":[{\"name\":\"state\",\"elements\":31,\"whole\":false}"));
+        assert_eq!(answers, bytes(&want));
     }
     assert!(serve(false, &bytes(&x)[..50]).unwrap_err().message.contains("ends inside"));
     // without a global model and with one exchange: as far as the part it is joined to, and the kind says so
@@ -199,6 +204,33 @@ fn a_controller_is_learnt_by_the_parts_of_the_body_and_runs_divided() {
     let written = p.to_json();
     std::fs::write(out.join("plan.json"), written.replacen("\"rounds\":2", "\"rounds\":1", 1)).unwrap();
     assert_eq!(main(&["verify", s(&out)]).unwrap_err().code.as_str(), "E_PLAN_INVALID");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_part_with_a_sensor_is_computed_where_the_sensor_is() {
+    let dir = prepared("sensors");
+    // the devices in another order than the parts, and one without a zone
+    let device = |id: &str, more: &str| format!("  - {{id: {id}, class: cpu, memory_bytes: 100000000, flops: 1000000000, numeric: f64{more}}}\n");
+    let zones = ["right_arm", "left_leg", "left_arm", "right_leg"];
+    let ids: Vec<String> = zones.iter().map(|z| format!("at_{z}")).collect();
+    let mut map = format!("version: 1\nnetworks:\n  - {{id: bus, kind: wired, bandwidth_bps: 100000000, strength: 1.0, latency_s: 0.001, energy_j_per_bit: 1.0e-9, devices: [middle, {}]}}\ndevices:\n", ids.join(", "));
+    map += &device("middle", "");
+    zones.iter().zip(&ids).for_each(|(z, id)| map += &device(id, &format!(", zone: {z}, sensors: [encoder]")));
+    std::fs::write(dir.join("map.yaml"), map).unwrap();
+    let with = |last: &str| zones[..3].iter().chain([&last]).zip(&zones).map(|(zone, part)| format!("sensor {part} encoder in {zone}\n")).collect::<String>();
+    let (map, file) = (dir.join("map.yaml"), dir.join("limbs.txt"));
+    std::fs::write(&file, LIMBS.to_string() + &with("right_leg")).unwrap();
+    convert(&dir, "out", &["--devices", s(&map), "--max-steps", "1"]).unwrap();
+    let p = PartitionPlan::from_json(&std::fs::read_to_string(dir.join("out/plan.json")).unwrap()).unwrap();
+    let of = p.part_of_units(5).unwrap();
+    let on: Vec<&str> = of.iter().map(|&k| p.parts[k].device.as_str()).collect();
+    assert_eq!(on, ["at_left_leg", "at_right_leg", "middle", "at_left_arm", "at_right_arm"]);
+    main(&["verify", s(&dir.join("out"))]).unwrap();
+    // a zone without a device: an error, not another device
+    std::fs::write(&file, LIMBS.to_string() + &with("tail")).unwrap();
+    assert_eq!(convert(&dir, "none", &["--devices", s(&map)]).unwrap_err().code.as_str(), "E_NO_SENSOR_DEVICE");
+    assert!(!dir.join("none").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
