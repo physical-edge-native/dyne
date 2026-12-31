@@ -7,6 +7,7 @@
 //! | `dyne partition …` without them | Up to 100 devices the fallback plans are made all the same, nothing is saved, and a device whose loss leaves no plan is a warning (`W_NO_FALLBACK`) and not an error. `--fallback-plans always\|never` chooses; above 100 devices they are made only on request |
 //! | `dyne verify out/ --plan fallback/without-<device>.json` | Checks one fallback plan: against the graph, against the `resource.yaml` that `device.yaml` gives without the device, and that it uses no device that is not alive there |
 //! | `dyne run out/ --runtime runtime.yaml [--stats stats.json] [--record folder]` (`--runtime` or `--record` selects this run) | Runs the plan under self-healing ([`crate::heal_run::HealRun`]) with the events of `runtime.yaml`; writes the statistics, the record (`folder/record.txt`), the rewritten `resource.yaml` and every plan made while running (`replans/`) |
+//! | `dyne run out/ --serve [--runtime runtime.yaml] [--stats stats.json] [--record folder]` of a controller split with `--mode realtime` | The same for a converted controller whose inputs come on the standard input ([`serve`], [`crate::sn::limb_run`]) |
 //! | `dyne replay <record> [--compare <record>] [--stats stats.json]` | Computes a recorded run again on one computer and reports the first step and part whose state differs from the record (or from the record given with `--compare`) |
 //! | `dyne replace out/ --part N --artifact FILE` | Puts another description in place of part N's, if it exchanges in the same form; only that part's hash changes |
 //!
@@ -20,6 +21,8 @@
 //! move_threshold_m: 1         # a device whose heartbeat says it moved this far has moved: the split is made again
 //! flow_turn_degrees: 45       # a flow: the split is made again when the mean direction stayed this far from
 //! flow_turn_steps: 100        # the direction at the split for this many steps in a row
+//! message_delay_s: 0.02       # a converted controller (--serve): every message takes this much more than its way's latency
+//! sensors_from_other_devices: true  # the same: a lost device's sensors and motors can be used from the one that takes over
 //! drop_rate: 0.1              # interface messages lost at the first try: with seed, or
 //! seed: 7
 //! drop_pattern: every_nth     # every n-th message of each interface,
@@ -123,6 +126,15 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     }
     fn corrected(&self, step: u64) -> bool {
         (**self).corrected(step)
+    }
+    fn take_inputs(&self, inputs: &[(usize, f64)]) -> bool {
+        (**self).take_inputs(inputs)
+    }
+    fn step_own(&self, step: u64, state: &[f64], around: &crate::heal_run::Around<'_>) -> Option<Result<crate::heal_run::Own, SplitError>> {
+        (**self).step_own(step, state, around)
+    }
+    fn replay_own(&self, step: &crate::record::StepRecord, state: &[f64]) -> Option<Result<Vec<f64>, SplitError>> {
+        (**self).replay_own(step, state)
     }
     fn step_realtime_plan(
         &self,
@@ -565,17 +577,21 @@ struct Runtime {
     faults: Vec<(u64, usize, bool, Fault, String)>,
     /// `to_device` of the events that lose messages: `(network, device, place)`.
     receivers: Vec<(String, String, String)>,
+    /// Realtime mode: seconds every message takes more than its way's latency.
+    message_delay_s: crate::rational::Rational,
+    /// A converted controller: other devices can use the sensors and motors of a lost one.
+    sensors_reachable: bool,
     /// An iterated solve: the global component's actor stops after so many iterations.
     global_until: Option<u64>,
 }
 
 fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, SplitError> {
-    let mut rt = Runtime { given: Vec::new(), mock: true, step_ns: NS_PER_S / 100, drops: Drops::default(), inputs: Vec::new(), events: Vec::new(), faults: Vec::new(), receivers: Vec::new(), global_until: None };
+    let mut rt = Runtime { given: Vec::new(), mock: true, step_ns: NS_PER_S / 100, drops: Drops::default(), inputs: Vec::new(), events: Vec::new(), faults: Vec::new(), receivers: Vec::new(), message_delay_s: crate::rational::Rational::ZERO, sensors_reachable: false, global_until: None };
     let Some(path) = path else { return Ok(rt) };
     let place = path.display().to_string();
     let root = yaml(path)?;
     let Value::Map(map) = &root.value else { return Err(bad(&place, "a mapping of settings is expected")) };
-    const KNOWN: [&str; 19] = ["move_threshold_m", "flow_turn_degrees", "flow_turn_steps", "version", "clock", "step_s", "heartbeat_interval_s", "heartbeat_timeout_s", "poll_interval_s", "switch_margin_steps", "summary_interval", "drop_rate", "seed", "drop_pattern", "n", "drop_network", "inputs", "events", "undelivered_limit"];
+    const KNOWN: [&str; 21] = ["message_delay_s", "sensors_from_other_devices", "move_threshold_m", "flow_turn_degrees", "flow_turn_steps", "version", "clock", "step_s", "heartbeat_interval_s", "heartbeat_timeout_s", "poll_interval_s", "switch_margin_steps", "summary_interval", "drop_rate", "seed", "drop_pattern", "n", "drop_network", "inputs", "events", "undelivered_limit"];
     if let Some((k, v)) = map.iter().find(|(k, _)| !KNOWN.contains(&k.as_str())) {
         return Err(bad(&std::format!("{place} line {}", v.line), std::format!("unknown setting {k:?}")));
     }
@@ -612,6 +628,14 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
     }
     heal.flow_turn_degrees = number(&root, "flow_turn_degrees", &place)?.unwrap_or(heal.flow_turn_degrees);
     heal.flow_turn_steps = number(&root, "flow_turn_steps", &place)?.unwrap_or(heal.flow_turn_steps);
+    if let Some(d) = word(&root, "message_delay_s", &place)? {
+        rt.message_delay_s = crate::rational::Rational::parse(d).ok_or_else(|| bad(&std::format!("{place}: message_delay_s"), std::format!("seconds, 0 or more, not {d:?}")))?;
+    }
+    rt.sensors_reachable = match word(&root, "sensors_from_other_devices", &place)? {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(other) => return Err(bad(&std::format!("{place}: sensors_from_other_devices"), std::format!("true or false, not {other:?}"))),
+    };
     rt.drops.rate = number(&root, "drop_rate", &place)?.unwrap_or(0.0);
     rt.drops.seed = number(&root, "seed", &place)?.unwrap_or(0);
     if !(0.0..=1.0).contains(&rt.drops.rate) {
@@ -1111,6 +1135,14 @@ fn without_effect<R: Eventful>(events: &[Event], run: &mut R) -> Vec<String> {
     ended.chain(events.iter().filter(unread).map(|e| std::format!("{} (device.yaml is read again every poll_interval_s, 1 s by default)", e.place))).collect()
 }
 
+/// Refuses the settings of the runtime file that are for a converted controller, which `dyne run --serve` runs.
+fn not_served(rt: Runtime) -> Result<Runtime, SplitError> {
+    match rt.given.iter().find(|k| ["message_delay_s", "sensors_from_other_devices"].contains(&k.as_str())) {
+        Some(k) => Err(bad(&std::format!("runtime: {k}"), "it is for a controller converted by parts of the body, run with --serve")),
+        None => Ok(rt),
+    }
+}
+
 /// `dyne run out/ --runtime …`: the plan of an output directory under self-healing. See the module's description.
 pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let plan_text = read(&dir.join("plan.json"))?;
@@ -1137,7 +1169,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     }
     let (input, stepper, model, file_steps) = model_of(dir)?;
     let (mut heal, settings, prepared_with_healing) = healing_of(dir, &plan)?;
-    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    let rt = not_served(runtime_of(args.runtime.as_deref(), &mut heal)?)?;
     let steps = args.steps.or(file_steps).ok_or_else(|| bad("--steps", "the number of steps is required for an input without one"))?;
     let device_yaml = dir.join("device.yaml");
     let devices = DeviceMapInput::from_yaml(&read(&device_yaml)?)?;
@@ -1395,7 +1427,7 @@ fn live_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resul
         return refuse("--record");
     }
     let mut heal = HealSettings::default();
-    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    let rt = not_served(runtime_of(args.runtime.as_deref(), &mut heal)?)?;
     if let Some(k) = rt.given.iter().find(|k| ["inputs", "drop_rate", "drop_pattern", "drop_network", "summary_interval", "switch_margin_steps"].contains(&k.as_str())) {
         return refuse(&std::format!("the setting {k}"));
     }
@@ -1473,7 +1505,7 @@ fn infer_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resu
         None => Input::read(&dir.join("model.dynm"))?,
     };
     let mut heal = heal.for_input(&input, &settings)?;
-    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    let rt = not_served(runtime_of(args.runtime.as_deref(), &mut heal)?)?;
     let refuse = |what: &str| Err(SplitError::mode_unsupported("inferences under --runtime", std::format!("{what} is not possible")));
     if rt.given.iter().any(|k| k == "inputs") {
         return refuse("the setting inputs (every inference draws its own input)");
@@ -1544,7 +1576,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
     let (plan, input, devices, settings) = crate::commands::training_of(dir)?;
     let (heal, _, prepared_with_healing) = healing_of(dir, &plan)?;
     let mut heal = heal.for_split(&settings)?;
-    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    let rt = not_served(runtime_of(args.runtime.as_deref(), &mut heal)?)?;
     let refuse = |what: &str| Err(SplitError::mode_unsupported("training under --runtime", std::format!("{what} is not possible")));
     if rt.given.iter().any(|k| k == "inputs") {
         return refuse("the setting inputs (a batch is given with --inputs)");
@@ -1638,7 +1670,7 @@ fn run_iterated(dir: &Path, plan: &PartitionPlan, file: &crate::problem_file::Pr
     // (a right-hand side that vanishes in 64 bits would end at once, with zeros)
     crate::solvers::check_poisson_source(file)?;
     let mut heal = HealSettings::default();
-    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    let rt = not_served(runtime_of(args.runtime.as_deref(), &mut heal)?)?;
     // what this run cannot do is refused by its name
     let refuse = |what: &str| Err(SplitError::mode_unsupported("a problem solved by iteration under --runtime", std::format!("{what} is not possible")));
     if rt.given.iter().any(|k| k == "inputs") {
@@ -1883,6 +1915,140 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     Ok(text)
 }
 
+/// The folder of a record that holds the converted controller it is of.
+const CONTROLLER: &str = "model";
+
+/// `dyne run out/ --serve` for a converted controller ([`crate::sn::limbs`]) split for the realtime mode: under self-healing, with the
+/// delays, losses and events of the runtime file. A use of the model is a step, and the time of one is `step_s`, or what the plan's uses per
+/// second say. Numbers go in and out as in [`crate::sn::limbs::serve`]; the statistics and the record are written when the input
+/// ends. Returns what the run says.
+///
+/// The statistics are those of any run under self-healing, with these in front: `stale_values_used` (uses of a value sent at an earlier step),
+/// `zeros_used` (uses of zeros where nothing had come yet), `lost_messages`, `message_delay_s`, `stability` (the plan's), `sensors_from_other_devices` and
+/// `taken_over[] = {step, at_s, what, from, to}`: a part of the body, or `global_model`, that went to another device. The `values` are the
+/// last outputs in the model's order.
+pub fn serve(dir: &Path, args: &RunArgs, from: &mut dyn std::io::Read, to: &mut dyn std::io::Write) -> Result<String, SplitError> {
+    use crate::rational::Rational;
+    if crate::sn::roles::form_of(dir).as_deref() != Some("limbs") {
+        return Err(bad("--serve", "it is for a conversion by parts of the body (--limbs-file)"));
+    }
+    let plan = PartitionPlan::from_json(&read(&dir.join("plan.json"))?)?;
+    if plan.mode != "realtime" {
+        return Err(SplitError::mode_unsupported(plan.mode, "delays, lost messages and changing devices are for a controller split with --mode realtime (--resume DIR --max-steps 0 takes the weights of DIR as they are)"));
+    }
+    let mut heal = HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, ..HealSettings::default() };
+    let rt = runtime_of(args.runtime.as_deref(), &mut heal)?;
+    if let Some(k) = rt.given.iter().find(|k| ["inputs", "drop_pattern", "drop_network", "flow_turn_degrees", "flow_turn_steps"].contains(&k.as_str())) {
+        return Err(bad(&std::format!("runtime: {k}"), "it has no effect on a converted controller"));
+    }
+    if rt.global_until.is_some() {
+        return Err(bad("runtime: stop_global_actor", "of a converted controller the device with the global model can stop (stop_device)"));
+    }
+    let (_, settings, _) = healing_of(dir, &plan)?;
+    let matcher = crate::heal::matcher_of(&PartitionSettings { mode: plan.mode.clone(), ..settings });
+    let memory_share = matcher.memory_share;
+    let moving = crate::sn::limbs::Moving::from_dir(dir, matcher, rt.sensors_reachable)?;
+    let step_ns = if rt.given.iter().any(|k| k == "step_s") { rt.step_ns } else { Rational::from_int(NS_PER_S).checked_div(moving.rate_hz).map_or(rt.step_ns, |ns| ns.to_f64() as u64).max(1) };
+    let step_s = Rational::from_int(step_ns).checked_div(Rational::from_int(NS_PER_S)).expect("not divided by zero");
+    let controller = crate::sn::limb_run::Controller::new(moving.net.clone(), step_s, (rt.drops.rate, rt.drops.seed));
+    let (order_in, order_out) = moving.order();
+    let in_order = |state: &[f64]| -> Vec<f32> {
+        let mut out = std::vec![0.0; order_out.len()];
+        order_out.iter().zip(controller.outputs(state)).for_each(|(&e, v)| out[e] = v);
+        out
+    };
+    let devices = DeviceMapInput::from_yaml(&read(&dir.join("device.yaml"))?)?;
+    check_names(&rt, &devices, moving.limbs.names.len(), false)?;
+    let split = |d: &DeviceMapInput| moving.split(d);
+    let prepared = crate::heal::prepare_with(&devices, memory_share, &heal, &split, None)?;
+    if !prepared.partitioned.plan.same_split(&plan) {
+        return Err(SplitError::plan_invalid("REQ-HEAL-5", "plan.json", "the files of the directory do not give its plan; make it again with `dyne partition`"));
+    }
+    let mock = MockClock::new();
+    let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
+    let x: Rc<RefCell<Vec<(usize, f64)>>> = Rc::default();
+    let given = x.clone();
+    let mut run = HealRun::new(prepared, devices, heal, controller.clone(), clock.clone(), std::boxed::Box::new(split))?.with_inputs(std::boxed::Box::new(move |_| given.borrow().clone()));
+    run.delay_messages(rt.message_delay_s);
+    if args.record.is_none() {
+        run.keep_hashes_only();
+    }
+    let source = Rc::new(RefCell::new(dir.join("device.yaml")));
+    let reads = source.clone();
+    run.keeper().set_source(std::boxed::Box::new(move || {
+        let path = reads.borrow().clone();
+        std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))
+    }));
+    run.keeper().set_output(dir.join("resource.yaml"))?;
+    let first_part = run.plan().part_of_units(moving.limbs.names.len())?;
+    for &(step, u, is_part, fault, ref place) in &rt.faults {
+        let unit = if is_part { first_part.iter().position(|&p| p == u) } else { Some(u).filter(|u| *u < first_part.len()) };
+        run.inject(step, unit.ok_or_else(|| bad(place, "there is no such part"))?, fault);
+    }
+    let mut events = rt.events;
+    crate::sn::limbs::answer(&moving.limbs, from, to, &mut |input| {
+        *x.borrow_mut() = order_in.iter().enumerate().map(|(k, &e)| (k, f64::from(input[e]))).collect();
+        let mut idle = 0u64;
+        while !matches!(round(&mut run, &mut events, clock.now_ns(), &source)?, Progress::Computed(_)) {
+            idle += 1;
+            if idle > 1_000_000 {
+                return Err(SplitError::mode_unsupported("self-healing run", "the run waited a million rounds for a device and nothing changed"));
+            }
+        }
+        if rt.mock {
+            mock.advance_ns(step_ns);
+        }
+        Ok(in_order(run.state()))
+    })?;
+    let unreached = without_effect(&events, &mut run);
+    let plans = write_replans(dir, &run, "step")?;
+    // who took over what, from one plan to the next
+    let places = |p: &PartitionPlan| -> Result<Vec<String>, SplitError> {
+        let parts = p.part_of_units(moving.limbs.names.len())?.into_iter().map(|k| p.parts[k].device.clone());
+        Ok(parts.chain(p.global.iter().map(|g| g.device.clone())).collect())
+    };
+    let names: Vec<&str> = moving.limbs.names.iter().map(String::as_str).chain(["global_model"]).collect();
+    let (mut taken, mut before) = (Vec::new(), places(&plan)?);
+    for (k, p) in run.installed() {
+        let (now, w) = (places(p)?, &run.stats().switches[*k]);
+        for ((what, a), b) in names.iter().zip(&before).zip(&now).filter(|((_, a), b)| a != b) {
+            taken.push((w.step, w.at_ns, what.to_string(), a.clone(), b.clone()));
+        }
+        before = now;
+    }
+    let (mut stats, mut record, state) = run.finish();
+    stats.without_effect = unreached;
+    let counts = controller.counts();
+    record.model = std::format!("body\n{}", counts.lag);
+    if let Some(folder) = &args.record {
+        std::fs::create_dir_all(folder).map_err(|e| SplitError::io(folder, &e))?;
+        crate::sn::limbs::copy_model(dir, &folder.join(CONTROLLER))?;
+        crate::error::write_file_atomic(folder.join("record.txt"), record.to_text().as_bytes())?;
+    }
+    let seconds = |ns: u64| ns as f64 / NS_PER_S as f64;
+    if let Some(path) = &args.stats {
+        let s = |x: &str| Json::Str(x.to_string()).to_json();
+        let took = taken.iter().map(|(step, at, what, a, b)| std::format!("{{\"step\":{step},\"at_s\":{},\"what\":{},\"from\":{},\"to\":{}}}", seconds(*at), s(what), s(a), s(b))).collect::<Vec<_>>().join(",");
+        let mut out = std::format!("{{\"stale_values_used\":{},\"zeros_used\":{},\"lost_messages\":{},", counts.stale_values_used, counts.zeros_used, counts.lost_messages);
+        out += &std::format!("\"message_delay_s\":{},\"stability\":{},\"sensors_from_other_devices\":{},\"taken_over\":[{took}],", rt.message_delay_s.to_f64(), s(&plan.guarantees.stability.status), rt.sensors_reachable);
+        let values: Vec<f64> = in_order(&state).into_iter().map(f64::from).collect();
+        out += stats_json(&stats, &record, &values, &plans).strip_prefix('{').expect("an object");
+        crate::error::write_file_atomic(path, out.as_bytes())?;
+    }
+    for w in &stats.warnings {
+        std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
+    }
+    let mut text = std::format!("mode realtime: {} uses of the controller, one every {} s; {} values of an earlier use, {} zeros where nothing had come, {} messages lost\n", stats.steps, step_s.to_f64(), counts.stale_values_used, counts.zeros_used, counts.lost_messages);
+    for (step, at, what, a, b) in &taken {
+        text += &std::format!("step {step}, at {} s: {what} went from {a} to {b}\n", seconds(*at));
+    }
+    text += &late_text(&stats);
+    for e in &stats.without_effect {
+        text += &std::format!("did not happen, the run ended before it: {e}\n");
+    }
+    Ok(text)
+}
+
 // ---- dyne replay ------------------------------------------------------------------------------------------------
 
 fn record_of(path: &Path) -> Result<Record, SplitError> {
@@ -1890,7 +2056,8 @@ fn record_of(path: &Path) -> Result<Record, SplitError> {
     Record::from_text(&read(&file)?)
 }
 
-fn stepper_of(record: &Record) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
+/// `folder`: where the record lies.
+fn stepper_of(record: &Record, folder: &Path) -> Result<std::boxed::Box<dyn Stepper>, SplitError> {
     if let Some((mut file, arithmetic)) = problem_of(&record.model)? {
         // the record holds the state the run started from, so the replay does not need the file of initial
         // values, only the model
@@ -1901,6 +2068,11 @@ fn stepper_of(record: &Record) -> Result<std::boxed::Box<dyn Stepper>, SplitErro
         Some(("counting", list)) => {
             let interval: Option<Vec<u64>> = list.trim().split(',').map(|x| x.parse().ok()).collect();
             Ok(std::boxed::Box::new(CountingStepper { interval: interval.ok_or_else(|| bad("record", "the model's intervals are whole numbers"))? }))
+        }
+        Some(("body", lag)) => {
+            let lag = lag.trim().parse().map_err(|_| bad("record", "how many steps a message can be late is a whole number"))?;
+            let net = crate::sn::limbs::net_of(&folder.join(CONTROLLER))?;
+            Ok(std::boxed::Box::new(crate::sn::limb_run::Controller::new(net, crate::rational::Rational::ONE, (0.0, 0)).with_lag(lag)))
         }
         _ => Err(bad("record", "the record does not say what computes its steps (a record written by `dyne run --record` does)")),
     }
@@ -1919,7 +2091,7 @@ pub fn differs(replay_text: &str) -> bool {
 /// and at it the smallest part, whose hash differs, with both hashes; the exit status is then 1 ([`differs`]). A record is a file, or a folder that holds `record.txt`.
 pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>) -> Result<String, SplitError> {
     let field = record_of(record)?;
-    let stepper = stepper_of(&field)?;
+    let stepper = stepper_of(&field, if record.is_dir() { record } else { record.parent().unwrap_or(Path::new(".")) })?;
     let (replayed, state) = replay_record(&field, &stepper)?;
     let other = match compare {
         Some(p) => record_of(p)?,

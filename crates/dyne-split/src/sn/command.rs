@@ -712,10 +712,14 @@ const LIMBS: [&str; 24] = [
 fn by_limbs(path: &Path, limbs: &str, options: &[(&str, &str)], flags: &[&str], devices: &DeviceMapInput, settings: &crate::commands::PartitionSettings, out: &Path) -> SplitResult<String> {
     use crate::sn::limbs;
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
-    if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !LIMBS.contains(k)) {
+    let realtime = settings.mode == "realtime" || settings.matcher.mode == crate::matching::Mode::Realtime;
+    if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !LIMBS.contains(k) && !(realtime && **k == "--allow-unverified")) {
         return Err(bad(k, "it has no effect on a conversion by parts of the body (--limbs-file)"));
     }
-    exact_inference(settings)?;
+    exact_inference(&crate::commands::PartitionSettings { mode: if realtime { "exact".to_string() } else { settings.mode.clone() }, ..settings.clone() })?;
+    if realtime && !flags.contains(&"--allow-unverified") {
+        return Err(SplitError::stability_unverified("a controller in the realtime mode moves a body with values that can be late or lost, and nothing shows that this is stable; --allow-unverified makes the plan, which says so"));
+    }
     if option("--convert-mode").is_some_and(|m| m != "train") {
         return Err(bad("--convert-mode", "train: the units of a fully connected model have no place in the body, so its weights cannot be kept"));
     }
@@ -724,7 +728,7 @@ fn by_limbs(path: &Path, limbs: &str, options: &[(&str, &str)], flags: &[&str], 
     }
     let data = option("--data").ok_or_else(|| bad("--data", "required: inputs of the original, with its outputs or without"))?;
     let real = |name: &str| option(name).map(|v| v.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| bad(name, format!("a number above 0, not {v:?}")))).transpose();
-    let mut s = limbs::Settings { matcher: settings.matcher.clone(), global: global_setting(&option)? == GlobalSetting::Required, ..Default::default() };
+    let mut s = limbs::Settings { matcher: crate::heal::matcher_of(settings), global: global_setting(&option)? == GlobalSetting::Required, ..Default::default() };
     for (name, to) in [("--width", &mut s.width), ("--summary-dim", &mut s.summary), ("--message-dim", &mut s.message), ("--rounds", &mut s.rounds), ("--batch", &mut s.training.batch)] {
         *to = option(name).map_or(Ok(*to), |v| whole(name, &v))?;
     }

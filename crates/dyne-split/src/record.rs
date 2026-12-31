@@ -59,7 +59,8 @@ pub struct StepRecord {
     /// The largest first value of a unit after the step.
     pub largest: f64,
     /// Realtime mode: per message of [`StepRecord::messages`], the step at which it arrived (`None`: never). Empty
-    /// in the synchronous mode, where every message arrives in time.
+    /// in the synchronous mode, where every message arrives in time. Of a computation with messages of its own
+    /// ([`Stepper::step_own`]): the steps the values it used were sent at.
     pub arrivals: Vec<Option<u64>>,
 }
 
@@ -118,7 +119,8 @@ pub struct Record {
     pub width: usize,
     /// What computes the steps, for a replay from the file alone: `problem` (`problem f32`), with ` walls ` and the
     /// cells of a voxel file when there is one, followed by the problem file's text, or
-    /// `counting` followed by the units' intervals. Empty if the caller knows.
+    /// `counting` followed by the units' intervals, or `body` and how many steps a message can be late, with the converted model in
+    /// the folder `model` beside the record. Empty if the caller knows.
     pub model: String,
     /// The state before step 0.
     pub initial: Vec<f64>,
@@ -343,15 +345,17 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
         }
         let part = record.part_at(st.step);
         let parts = st.part_sha256.len().max(part.iter().copied().max().map_or(0, |m| m + 1));
+        let own = stepper.replay_own(st, &state).transpose()?;
         let mut before = state.clone();
-        for &(u, v) in &st.inputs {
+        for &(u, v) in st.inputs.iter().filter(|_| own.is_none()) {
             if u >= n {
                 return Err(SplitError::bad_input("record", std::format!("step {}: an input for unit {u} of {n}", st.step)));
             }
             before[u * w] = stepper.plus(before[u * w], v);
         }
-        let mut after = state.clone();
-        if !st.arrivals.is_empty() {
+        let computed_already = own.is_some();
+        let mut after = own.unwrap_or_else(|| state.clone());
+        if !st.arrivals.is_empty() && !computed_already {
             // the realtime mode: the same messages, arriving at the steps they arrived at in the field
             let fits = st.arrivals.len() == st.messages.len() && st.messages.iter().all(|m| m.from < parts && m.to < parts && m.units.iter().all(|&u| u < n));
             if !fits {
@@ -367,7 +371,7 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
                 after[u * w..(u + 1) * w].copy_from_slice(&computed[u * w..(u + 1) * w]);
             }
         }
-        for p in (0..parts).filter(|_| st.arrivals.is_empty()) {
+        for p in (0..parts).filter(|_| st.arrivals.is_empty() && !computed_already) {
             // the part's view: its own values, and what it received
             let mut view = before.clone();
             for m in st.messages.iter().filter(|m| m.to == p) {

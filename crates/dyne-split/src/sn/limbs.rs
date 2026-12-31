@@ -29,6 +29,9 @@
 //! number of outputs. `--resume DIR` goes on from an earlier conversion with the same sizes: its weights, the optimiser's state, the scales and the
 //! count of processor time, which `--max-cpu-hours` limits over all trainings together.
 //!
+//! `--mode realtime` (with `--allow-unverified`: nothing shows that the closed loop is stable) makes the plan for messages that can be late or lost; `dyne run
+//! --serve` then runs it as [`crate::sn::limb_run`] says. `--resume DIR --max-steps 0` takes the weights of `DIR` as they are.
+//!
 //! **The output directory** holds, besides the plan and the declaration, the weights of every part and of the global model, and `training.bin` with
 //! `training.json` for going on. The original is not in it: its SHA-256 is recorded.
 //!
@@ -297,6 +300,8 @@ struct Converted {
     texts: Vec<(String, String)>,
     weights: Vec<(String, Vec<u8>)>,
     resource_yaml: String,
+    /// The split the plan is of.
+    part: crate::plan::Partitioned,
 }
 
 fn shape_of(limbs: &Limbs, joined: Vec<Vec<usize>>, s: &Settings) -> Shape {
@@ -352,6 +357,16 @@ fn read_floats(path: &Path, count: usize) -> SplitResult<Vec<f32>> {
 /// How the settings of the network stand in [`FILE`].
 const SIZES: [&str; 5] = ["width", "summary", "message", "rounds", "global"];
 
+/// The options of the split. In the realtime mode the body feeds the model its own output, and values are late: nothing shows that this is stable.
+fn options_of(matcher: &crate::matching::Settings) -> crate::plan::PlanOptions {
+    let mut o = tokens::options(crate::num::Format::F32);
+    if matcher.mode == crate::matching::Mode::Realtime {
+        let why = "the outputs move the body, which gives the next inputs, and values between the parts can be late or lost: neither was examined, try it with the body";
+        o.stability = crate::plan::Stability { status: "unverified".to_string(), method: "closed_loop".to_string(), evidence: vec![("note".to_string(), why.to_string())] };
+    }
+    o
+}
+
 /// The plan of `net` with part of the body `p` on the device `device_of[p]`. Everything follows from the arguments, so the check of a directory makes it again.
 #[allow(clippy::too_many_arguments)]
 fn finish(limbs: &Limbs, texts: (&str, &str), net: &Net, coupling: CouplingGraph, original: &str, metric: TaskMetric, devices: &DeviceMapInput, settings: &Settings, device_of: &[usize]) -> SplitResult<Converted> {
@@ -363,7 +378,7 @@ fn finish(limbs: &Limbs, texts: (&str, &str), net: &Net, coupling: CouplingGraph
         "trained on the original's outputs; values and sums are 32-bit".to_string(),
         format!("bytes per second, network loads and power are for {} uses of the model per second (--rate-hz)", settings.rate_hz.text()),
     ];
-    let mut part = crate::plan::plan_division(&coupling, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &tokens::options(crate::num::Format::F32), device_of)?;
+    let mut part = crate::plan::plan_division(&coupling, devices, &settings.matcher, &Provenance { notes, ..Provenance::default() }, &options_of(&settings.matcher), device_of)?;
     let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
     let part_of = part.plan.part_of_units(limbs.names.len())?;
     let decided = decided(limbs, &part_of, &device_of_part, &resource)?;
@@ -428,7 +443,7 @@ fn finish(limbs: &Limbs, texts: (&str, &str), net: &Net, coupling: CouplingGraph
         weights.push((name, bytes));
     }
     let (_, kind) = inherit::conditions(plan, &resource, &device_of_part, covered, true);
-    Ok(Converted { plan: part.plan, kind, coupling, texts: out, weights, resource_yaml: resource.to_yaml() })
+    Ok(Converted { plan: part.plan.clone(), part, kind, coupling, texts: out, weights, resource_yaml: resource.to_yaml() })
 }
 
 fn decided(limbs: &Limbs, part_of: &[usize], device_of_part: &[String], resource: &crate::resource::Resource) -> SplitResult<Decided> {
@@ -505,7 +520,7 @@ pub fn convert_file(original: &Original<'_>, limbs_file: &Path, devices: &Device
     let resource = devices.resource()?;
     let whole = shape_of(&limbs, limbs.joined.clone(), settings);
     let coupling = graph_of(&limbs, &whole, settings.rate_hz)?;
-    let split = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance::default(), &tokens::options(crate::num::Format::F32))?;
+    let split = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance::default(), &options_of(&settings.matcher))?;
     let part_of = split.plan.part_of_units(limbs.names.len())?;
     let device_of_part: Vec<String> = split.plan.parts.iter().map(|p| p.device.clone()).collect();
     let device_of: Vec<usize> = part_of.iter().map(|&p| resource.devices.iter().position(|d| d.id == device_of_part[p]).expect("a device of the map")).collect();
@@ -666,6 +681,109 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
     Ok(made.plan)
 }
 
+/// A converted model whose parts of the body can go to other devices while it runs ([`crate::sn::limb_run`]).
+pub(crate) struct Moving {
+    pub limbs: Limbs,
+    pub net: Net,
+    pub rate_hz: Rational,
+    texts: (String, String),
+    coupling: CouplingGraph,
+    original: String,
+    metric: TaskMetric,
+    matcher: crate::matching::Settings,
+    /// The device of every part of the body.
+    home: Vec<String>,
+    /// The sensors and motors of a device that is lost can be used from the device that takes over: an assumption about the body.
+    pub reachable: bool,
+}
+
+impl Moving {
+    pub fn from_dir(dir: &Path, matcher: crate::matching::Settings, reachable: bool) -> SplitResult<Moving> {
+        let (limbs, net, plan, v) = load(dir)?;
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| SplitError::io(&dir.join(name), &e));
+        let coupling = crate::dcg::read_file(&dir.join("graph.dcg"))?;
+        let rate_hz = coupling.units().iter().map(|u| u.rate_hz).max().unwrap_or(Rational::ONE);
+        let home = plan.part_of_units(limbs.names.len())?.into_iter().map(|p| plan.parts[p].device.clone()).collect();
+        let metric = plan.guarantees.task_metric.ok_or_else(|| SplitError::plan_invalid("REQ-SN-1", "guarantees.equivalence", "the measure of a converted model is missing"))?;
+        let original = v.get("original_sha256").and_then(Value::as_str).unwrap_or("").to_string();
+        Ok(Moving { limbs, net, rate_hz, texts: (read(LIMBS)?, read(BODY)?), coupling, original, metric, matcher, home, reachable })
+    }
+
+    /// Between the numbers of the model in its order and part of the body by part.
+    pub fn order(&self) -> (Vec<usize>, Vec<usize>) {
+        let n = self.limbs.names.len();
+        (Limbs::order(&self.limbs.of_input, n), Limbs::order(&self.limbs.of_output, n))
+    }
+
+    /// The plan for the devices as they are observed: every part of the body on its own device, or, if that is lost, on the one that then has the least work
+    /// for its speed (of equals, the first in the map). `E_NO_FALLBACK` where that is not allowed or no device can take it.
+    pub fn split(&self, devices: &DeviceMapInput) -> SplitResult<crate::plan::Partitioned> {
+        let resource = devices.resource()?;
+        let alive = |d: usize| resource.devices[d].observed.alive;
+        let mut device_of: Vec<Option<usize>> = self.home.iter().map(|id| resource.devices.iter().position(|d| &d.id == id).filter(|&d| alive(d))).collect();
+        let lost: Vec<usize> = (0..self.home.len()).filter(|&p| device_of[p].is_none()).collect();
+        let mut coupling = self.coupling.clone();
+        if let Some(&p) = lost.first() {
+            if !self.reachable {
+                return Err(SplitError::no_fallback(self.home[p].clone(), format!("the sensors and motors of {} are there; `sensors_from_other_devices: true` in the runtime file lets another device use them", self.limbs.names[p])));
+            }
+            // (a taken-over part asks for no sensor of its new device)
+            let units = coupling.units().iter().map(|u| if lost.contains(&(u.id as usize)) { Unit { sensor: None, zone: None, ..u.clone() } } else { u.clone() }).collect();
+            coupling = CouplingGraph::new(coupling.fields().to_vec(), units, coupling.couplings().to_vec())?;
+        }
+        let units = coupling.units().to_vec();
+        for &p in &lost {
+            let time = |d: usize| {
+                let work: u64 = (0..units.len()).filter(|&q| q == p || device_of[q] == Some(d)).map(|q| units[q].compute).sum();
+                Rational::from_int(work).checked_div(resource.devices[d].flops).unwrap_or(Rational::from_int(u64::MAX))
+            };
+            let holds = |d: usize| {
+                let bytes: u128 = (0..units.len()).filter(|&q| q == p || device_of[q] == Some(d)).map(|q| u128::from(units[q].memory)).sum();
+                bytes * u128::from(self.matcher.memory_share.1) <= u128::from(resource.devices[d].memory_bytes) * u128::from(self.matcher.memory_share.0)
+            };
+            let mut best: Option<(Rational, usize)> = None;
+            for d in (0..resource.devices.len()).filter(|&d| alive(d) && holds(d)) {
+                let t = time(d);
+                if best.as_ref().is_none_or(|b| t < b.0) {
+                    best = Some((t, d));
+                }
+            }
+            device_of[p] = Some(best.ok_or_else(|| SplitError::no_fallback(self.home[p].clone(), format!("no device that is left has the memory for {}", self.limbs.names[p])))?.1);
+        }
+        let division: Vec<usize> = device_of.into_iter().map(|d| d.expect("every part has a device now")).collect();
+        let settings = Settings { rate_hz: self.rate_hz, matcher: self.matcher.clone(), ..Settings::default() };
+        let mut part = finish(&self.limbs, (&self.texts.0, &self.texts.1), &self.net, coupling, &self.original, self.metric.clone(), devices, &settings, &division)?.part;
+        if !lost.is_empty() {
+            part.plan.decisions.push(crate::plan::Decision {
+                interface: None,
+                rule: "REQ-MAP-9".to_string(),
+                source: vec!["device".to_string()],
+                evidence: lost.iter().map(|&p| (self.limbs.names[p].clone(), format!("{} to {}", self.home[p], resource.devices[division[p]].id))).collect(),
+                alternatives: Vec::new(),
+                text: "assumed, as the runtime file says: the sensors and motors of a lost device can be used from the device that takes over its parts of the body".to_string(),
+            });
+        }
+        Ok(part)
+    }
+}
+
+/// The files of `dir` that [`load`] reads, for a record that can be replayed without the directory.
+pub(crate) fn copy_model(dir: &Path, to: &Path) -> SplitResult<()> {
+    let plan = PartitionPlan::from_json(&std::fs::read_to_string(dir.join("plan.json")).map_err(|e| SplitError::io(&dir.join("plan.json"), &e))?)?;
+    let parts = (0..plan.parts.len()).flat_map(|k| [format!("parts/part-{k:04}.json"), format!("parts/part-{k:04}.weights.bin")]);
+    let global = plan.global.iter().map(|_| "global.weights.bin".to_string());
+    for name in ["plan.json", FILE, LIMBS, BODY, "resource.yaml", "device.yaml", "graph.dcg"].map(str::to_string).into_iter().chain(parts).chain(global) {
+        let bytes = std::fs::read(dir.join(&name)).map_err(|e| SplitError::io(&dir.join(&name), &e))?;
+        crate::error::write_file_atomic(to.join(&name), &bytes)?;
+    }
+    Ok(())
+}
+
+/// The network of a directory or of [`copy_model`].
+pub(crate) fn net_of(dir: &Path) -> SplitResult<Net> {
+    Ok(load(dir)?.1)
+}
+
 /// A converted model ready to be used again and again, divided over its devices or on one.
 pub struct Ready {
     pub limbs: Limbs,
@@ -804,6 +922,9 @@ impl Ready {
 /// `dyne run out/` for this conversion. With `verify_single` every output is compared, bit for bit, with the same converted model on one device.
 pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     let ready = Ready::from_dir(dir)?;
+    if ready.plan.mode == "realtime" {
+        return Err(SplitError::mode_unsupported("realtime", "one use of a controller has no earlier values to go on with; `dyne run --serve` uses it again and again"));
+    }
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "one use of the model is run"));
     }
@@ -869,11 +990,22 @@ pub fn serve(dir: &Path, alone: bool, check: bool, from: &mut dyn std::io::Read,
         return Err(SplitError::bad_input("--serve", "it is for a conversion by parts of the body (--limbs-file)"));
     }
     let ready = Ready::from_dir(dir)?;
+    answer(&ready.limbs, from, to, &mut |x| {
+        let (y, _) = ready.split(x, alone)?;
+        if check && ready.single(x, alone).iter().zip(&y).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            return Err(SplitError::mode_unsupported("exact", "the split run does not agree with one device"));
+        }
+        Ok(y)
+    })
+}
+
+/// The loop of [`serve`]: `with` gives the outputs for the inputs of one use, both in the model's order.
+pub(crate) fn answer(limbs: &Limbs, from: &mut dyn std::io::Read, to: &mut dyn std::io::Write, with: &mut dyn FnMut(&[f32]) -> SplitResult<Vec<f32>>) -> SplitResult<()> {
     let failed = |e: std::io::Error| SplitError::io(Path::new("standard input or output"), &e);
     let ports = |list: &[Port]| J::Arr(list.iter().map(|(n, c)| J::Obj(vec![("name", J::Str(n.clone())), ("elements", J::Num(*c as u128)), ("whole", J::Bool(false))])).collect());
-    let first = J::Obj(vec![("inputs", ports(&ready.limbs.inputs)), ("outputs", ports(&ready.limbs.outputs))]).text() + "\n";
+    let first = J::Obj(vec![("inputs", ports(&limbs.inputs)), ("outputs", ports(&limbs.outputs))]).text() + "\n";
     to.write_all(first.as_bytes()).and_then(|_| to.flush()).map_err(failed)?;
-    let mut bytes = vec![0u8; 8 * ready.limbs.of_input.len()];
+    let mut bytes = vec![0u8; 8 * limbs.of_input.len()];
     loop {
         let mut have = 0;
         while have < bytes.len() {
@@ -884,11 +1016,7 @@ pub fn serve(dir: &Path, alone: bool, check: bool, from: &mut dyn std::io::Read,
             }
         }
         let x: Vec<f32> = bytes.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("8 bytes")) as f32).collect();
-        let (y, _) = ready.split(&x, alone)?;
-        if check && ready.single(&x, alone).iter().zip(&y).any(|(a, b)| a.to_bits() != b.to_bits()) {
-            return Err(SplitError::mode_unsupported("exact", "the split run does not agree with one device"));
-        }
-        to.write_all(&y.into_iter().flat_map(|v| f64::from(v).to_le_bytes()).collect::<Vec<u8>>()).and_then(|_| to.flush()).map_err(failed)?;
+        to.write_all(&with(&x)?.into_iter().flat_map(|v| f64::from(v).to_le_bytes()).collect::<Vec<u8>>()).and_then(|_| to.flush()).map_err(failed)?;
     }
 }
 
