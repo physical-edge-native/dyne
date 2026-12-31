@@ -135,6 +135,20 @@ pub trait Stepper {
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
         None
     }
+    /// Takes the inputs of the step that comes, which are then not added to the state (`false`: they are). For a
+    /// computation that is given all its inputs in every step.
+    fn take_inputs(&self, _inputs: &[(usize, f64)]) -> bool {
+        false
+    }
+    /// One step of the realtime mode by a computation that sends other things than its units' values and keeps account of its messages itself.
+    /// `None`: it does not. What it used is recorded in place of the arrivals ([`Stepper::replay_own`]).
+    fn step_own(&self, _step: u64, _state: &[f64], _around: &Around<'_>) -> Option<Result<Own, SplitError>> {
+        None
+    }
+    /// The state after a recorded step of [`Stepper::step_own`], from the state before it; `None`: no such computation.
+    fn replay_own(&self, _step: &StepRecord, _state: &[f64]) -> Option<Result<Vec<f64>, SplitError>> {
+        None
+    }
     /// Whether the plan's global component took part in step `step`, asked after it.
     fn corrected(&self, step: u64) -> bool {
         self.corrects(step)
@@ -166,10 +180,35 @@ pub trait Stepper {
 }
 
 /// The delay of a way and the computation time of the sender, in steps.
-type Way = (crate::rational::Rational, crate::rational::Rational);
+pub type Way = (crate::rational::Rational, crate::rational::Rational);
 
 fn arrives((delay, compute): Way, sent: u64) -> u64 {
     crate::realtime_run::arrival_time(delay, compute, sent)
+}
+
+/// What a computation that has messages of its own ([`Stepper::step_own`]) is told of a step's surroundings.
+pub struct Around<'a> {
+    pub plan: &'a PartitionPlan,
+    pub table: &'a ExchangeTable,
+    /// Per part of the plan: it is not computed; and: what it sends goes out.
+    pub stands: &'a [bool],
+    pub sends: &'a [bool],
+    /// Per flow of the table, and per part to the global component and back.
+    pub ways: &'a [Way],
+    pub global_ways: &'a [[Way; 2]],
+    /// The global component's device is there.
+    pub global_there: bool,
+}
+
+/// The result of [`Stepper::step_own`].
+pub struct Own {
+    pub after: Vec<f64>,
+    /// Per value that was used, in an order of the computation's own, the step it was sent at; `None`: there was none.
+    pub used: Vec<Option<u64>>,
+    /// Per part of the plan: it used a value of an earlier step, or none where there should be one.
+    pub older: Vec<bool>,
+    /// The global component answered.
+    pub corrected: bool,
 }
 
 /// When a message between a part and the global component arrives: by the part, the way and the step it is sent at.
@@ -640,6 +679,10 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     flight: Option<Flight>,
     /// Realtime mode: per flow of the table, the delay of the way between the two devices, in steps.
     delay: Vec<Way>,
+    /// Realtime mode: seconds that every message takes besides its way's latency.
+    message_delay_s: crate::rational::Rational,
+    /// The record keeps the states' hashes and not what a step was computed from: it cannot be replayed.
+    hashes_only: bool,
     /// The same per part to the global component, and back.
     summary_delay: Vec<[Way; 2]>,
 }
@@ -761,6 +804,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             matcher,
             flight: None,
             delay: Vec::new(),
+            message_delay_s: crate::rational::Rational::ZERO,
+            hashes_only: false,
             summary_delay: Vec::new(),
             prepared,
         };
@@ -930,6 +975,17 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
 
     pub fn stats(&self) -> &RunStats {
         &self.stats
+    }
+
+    /// Realtime mode: every message between two devices takes `seconds` more than its way's latency.
+    pub fn delay_messages(&mut self, seconds: crate::rational::Rational) {
+        self.message_delay_s = seconds;
+        (self.delay, self.summary_delay) = self.delays();
+    }
+
+    /// Keeps of every step the hashes of its state alone, for a run without an end that nobody replays.
+    pub fn keep_hashes_only(&mut self) {
+        self.hashes_only = true;
     }
 
     /// What every device received, step by step, with the hashes of the states.
@@ -1509,7 +1565,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             None => self.inputs.as_mut().map(|f| f(s)).unwrap_or_default(),
         };
         let mut before = self.state.clone();
-        for &(u, v) in &inputs {
+        for &(u, v) in inputs.iter().filter(|_| !self.stepper.take_inputs(&inputs)) {
             if u < self.stepper.units() {
                 before[u * w] = self.stepper.plus(before[u * w], v);
             }
@@ -1517,7 +1573,16 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let missed = self.count_messages(s)?;
         let mut arrivals = Vec::new();
         let mut realtime = None;
+        let mut own = None;
         if self.mode == "realtime" {
+            if self.plan().global.is_some() && self.global_down() {
+                self.open_degraded("no_global", Vec::new());
+            }
+            let (stands, sends) = (self.stands(), self.sends());
+            let around = Around { plan: self.plan(), table: &self.table, stands: &stands, sends: &sends, ways: &self.delay, global_ways: &self.summary_delay, global_there: self.plan().global.is_some() && !self.global_down() };
+            own = self.stepper.step_own(s, &before, &around).transpose()?;
+        }
+        if self.mode == "realtime" && own.is_none() {
             // a lost message, and one from a device that is down or out of reach, never arrives; the others after their way's delay
             let sends = self.sends();
             arrivals = (0..self.table.flows.len())
@@ -1534,17 +1599,22 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             let now = &self.prepared.partitioned;
             realtime = self.stepper.step_realtime_plan(s, &before, self.flight.take(), &self.table, &arrivals, &now.plan, &now.demand, &summary).transpose()?;
         }
-        self.count_late(s, &arrivals);
+        self.count_late(s, &arrivals, own.as_ref().map(|o| &o.older[..]));
         if realtime.is_none() {
             // (what is computed does not depend on them)
             arrivals.clear();
         }
-        let (mut after, other_way) = match realtime {
-            Some((after, flight)) => {
+        let has_own = own.as_ref().map(|o| o.corrected);
+        let (mut after, other_way) = match (realtime, own) {
+            (_, Some(own)) => {
+                arrivals = own.used;
+                (own.after, false)
+            }
+            (Some((after, flight)), None) => {
                 self.flight = Some(flight);
                 (after, false)
             }
-            None => self.stepper.step_plan(s, &before, &self.table, without_global.as_ref().unwrap_or(&self.prepared.partitioned.plan), &self.prepared.partitioned.demand)?,
+            (None, None) => self.stepper.step_plan(s, &before, &self.table, without_global.as_ref().unwrap_or(&self.prepared.partitioned.plan), &self.prepared.partitioned.demand)?,
         };
         if other_way && !self.other_way {
             self.stats.direction_switches.push(s);
@@ -1562,9 +1632,17 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             };
         }
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
-        self.record.push(StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()) });
+        let mut now = StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()) };
+        if has_own.is_some() {
+            // (its messages follow from the inputs and from which were used)
+            now.messages.clear();
+        }
+        if self.hashes_only {
+            (now.inputs, now.arrivals) = Default::default();
+        }
+        self.record.push(now);
         self.state = after;
-        let corrected = self.plan().global.is_some() && without_global.is_none() && self.stepper.corrected(s);
+        let corrected = self.plan().global.is_some() && without_global.is_none() && has_own.unwrap_or_else(|| self.stepper.corrected(s));
         if goes_on {
             // an iteration: what its check exchanged is counted by `count_check`
             self.sent_under.last_mut().expect("there is always one").corrections += u64::from(corrected);
@@ -1596,12 +1674,12 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     }
 
     /// Counts which parts are behind at step `s`. `arrivals`: the step at which each flow's message of this step arrives;
-    /// empty where every message that is sent is there in time.
-    fn count_late(&mut self, s: u64, arrivals: &[Option<u64>]) {
+    /// empty where every message that is sent is there in time. `known`: the parts on older values, where the computation says it.
+    fn count_late(&mut self, s: u64, arrivals: &[Option<u64>], known: Option<&[bool]>) {
         let np = self.plan().parts.len();
         let stands = self.stands();
-        let mut older = vec![false; np];
-        for (i, f) in self.table.flows.iter().enumerate().filter(|(_, f)| s % f.period_steps.max(1) == f.phase_steps && f.to < np) {
+        let mut older = known.map_or(vec![false; np], <[bool]>::to_vec);
+        for (i, f) in self.table.flows.iter().enumerate().filter(|(_, f)| known.is_none() && s % f.period_steps.max(1) == f.phase_steps && f.to < np) {
             older[f.to] |= match arrivals.get(i) {
                 Some(at) => at.is_none_or(|a| a > s),
                 None => stands.get(f.from).copied().unwrap_or(false),
@@ -1764,7 +1842,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         };
         let graph = self.keeper.resource().graph();
         let ways = crate::commands::Ways::of(plan, &graph);
-        let way = |from: &str, to: &str, work: u64| ways.message(from, to, work, dt).unwrap_or(none);
+        let more = self.message_delay_s.checked_div(dt).unwrap_or(Rational::ZERO);
+        let way = |from: &str, to: &str, work: u64| {
+            let (delay, compute) = ways.message(from, to, work, dt).unwrap_or(none);
+            if from == to { (delay, compute) } else { (delay.checked_add(more).unwrap_or(delay), compute) }
+        };
         let flows = self.table.flows.iter().map(|f| (&plan.parts[f.from], &plan.parts[f.to])).map(|(a, b)| way(&a.device, &b.device, a.compute)).collect();
         let sums = plan.global.iter().flat_map(|g| plan.parts.iter().map(|p| [way(&p.device, &g.device, p.compute), way(&g.device, &p.device, 0)])).collect();
         (flows, sums)

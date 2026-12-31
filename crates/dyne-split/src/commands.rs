@@ -14,6 +14,7 @@
 //! dyne run out/ [--steps N] [--verify-single] [--stats stats.json] [--skip-verify]                (a problem)
 //! dyne run out/ [--input-seed S] [--verify-single] [--stats stats.json] [--skip-verify]           (a network)
 //! dyne run out/ --serve [--without-exchange] [--verify-single] [--skip-verify]                    (a converted body's controller: numbers in, numbers out)
+//! dyne run out/ --serve [--runtime runtime.yaml] [--stats stats.json] [--record folder]           (the same split with --mode realtime: late and lost messages, stopping devices)
 //! dyne run out/ --inputs FOLDER [--outputs FOLDER] [--verify-single] [--stats stats.json]     (an ONNX model)
 //! dyne run out/ [--steps N] [--rate R] [--input-seed S] [--target-seed T] [--verify-single]     (a plan for training)
 //! dyne run <lbm problem.toml> --parts NxMxK|NxM [--steps N] [--verify-single]
@@ -3815,7 +3816,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             }
             Ok(report.text)
         }
-        "run" if option("--runtime").is_some() || option("--record").is_some() => {
+        "run" if (option("--runtime").is_some() || option("--record").is_some()) && !set.contains(&"--serve") => {
             // a run under self-healing, with events, statistics and a record (heal_cmd)
             allowed(&["--steps", "--verify-single", "--skip-verify", "--runtime", "--stats", "--record", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range"])?;
             // what a training step is made with, for a directory of the task `train`
@@ -3858,10 +3859,22 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
         }
         // a converted controller, used again and again by a program that moves the body (sn::limbs)
         "run" if set.contains(&"--serve") => {
-            allowed(&["--serve", "--without-exchange", "--verify-single", "--skip-verify"])?;
+            allowed(&["--serve", "--without-exchange", "--verify-single", "--skip-verify", "--runtime", "--stats", "--record"])?;
             let dir = one("output directory")?;
             if !set.contains(&"--skip-verify") {
                 verify_to_run(&dir)?;
+            }
+            // in the realtime mode under self-healing, with statistics (heal_cmd)
+            let given = ["--runtime", "--stats", "--record"].into_iter().any(|o| option(o).is_some());
+            if given || PartitionPlan::from_json(&read_text(&dir.join("plan.json"))?)?.mode == "realtime" {
+                if let Some(k) = ["--without-exchange", "--verify-single"].into_iter().find(|k| set.contains(k)) {
+                    return Err(SplitError::mode_unsupported(k, "it is for a controller split for the synchronous mode (`exact`), run without --runtime, --stats and --record"));
+                }
+                let path = |o: &str| option(o).map(PathBuf::from);
+                let args = crate::heal_cmd::RunArgs { steps: None, runtime: path("--runtime"), stats: path("--stats"), record: path("--record"), verify_single: false, training: TrainSettings::default(), training_options: Vec::new() };
+                // (the standard output is the controller's)
+                std::eprint!("{}", crate::heal_cmd::serve(&dir, &args, &mut std::io::stdin().lock(), &mut std::io::stdout().lock())?);
+                return Ok(String::new());
             }
             crate::sn::limbs::serve(&dir, set.contains(&"--without-exchange"), set.contains(&"--verify-single"), &mut std::io::stdin().lock(), &mut std::io::stdout().lock())?;
             Ok(String::new())
