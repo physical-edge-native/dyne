@@ -14,7 +14,11 @@
 //! input state 0 joints motors x 10            # a value per joint of the list, ten times over
 //! input state 290 3 at pelvis                 # three values that belong to a body or a joint
 //! output action 0 joints motors
+//! sensor left_leg encoder in left_leg         # (optional) the part's readings are of this kind, in this zone
 //! ```
+//!
+//! A part with a `sensor` line is computed on a device that has that kind of sensor, in the zone if one is named (REQ-MAP-9): where no device has it, the
+//! conversion ends with `E_NO_SENSOR_DEVICE`. The other parts go where the matching puts them.
 //!
 //! A joint is of the part that names it. So is a body; one that no part names is of the part of its joint, or else of the body it hangs on.
 //! A number of an input or output that no line gives a place is an error that lists it: no small model gets the whole body's inputs, and nothing is
@@ -72,6 +76,8 @@ pub struct Limbs {
     /// The part of every input and output number, all inputs one after the other.
     pub of_input: Vec<usize>,
     pub of_output: Vec<usize>,
+    /// The kind of sensor each part reads, and the zone it is in, if the declaration says them.
+    pub sensors: Vec<Option<(String, Option<String>)>>,
 }
 
 /// Whether `name` is of the form `pattern`, where `*` stands for anything.
@@ -149,12 +155,19 @@ impl Limbs {
                     let of = |j: &&str| tree.joints.iter().position(|x| x.0 == **j).ok_or_else(|| wrong(*k, format!("the body has no joint {j:?}")));
                     lists.insert(name, joints.iter().map(of).collect::<SplitResult<_>>()?);
                 }
-                ["mjcf", _] | ["input" | "output", _, _, "joints", _] | ["input" | "output", _, _, "joints", _, "x", _] | ["input" | "output", _, _, _, "at", _] => {}
-                _ => return Err(wrong(*k, "a line is `mjcf <file>`, `part <name> <joint or body> ...`, `joints <list> <joint> ...`, `input|output <name> <first> joints <list> [x <times>]` or `input|output <name> <first> <count> at <joint or body>`".to_string())),
+                ["mjcf", _] | ["sensor", _, _] | ["sensor", _, _, "in", _] | ["input" | "output", _, _, "joints", _] | ["input" | "output", _, _, "joints", _, "x", _] | ["input" | "output", _, _, _, "at", _] => {}
+                _ => return Err(wrong(*k, "a line is `mjcf <file>`, `part <name> <joint or body> ...`, `joints <list> <joint> ...`, `sensor <part> <kind> [in <zone>]`, `input|output <name> <first> joints <list> [x <times>]` or `input|output <name> <first> <count> at <joint or body>`".to_string())),
             }
         }
         if parts.len() < 2 {
             return Err(SplitError::bad_input("limbs", "at least two parts are needed"));
+        }
+        let mut sensors = vec![None; parts.len()];
+        for (k, words) in lines.iter().filter(|(_, w)| w[0] == "sensor") {
+            let p = parts.iter().position(|p| p.0 == words[1]).ok_or_else(|| wrong(*k, format!("there is no part {:?}", words[1])))?;
+            if sensors[p].replace((words[2].to_string(), words.get(4).map(|z| z.to_string()))).is_some() {
+                return Err(wrong(*k, format!("the part {:?} has a sensor already", words[1])));
+            }
         }
         // the part of every joint and body
         let named = |name: &str| parts.iter().enumerate().filter(|(_, p)| p.1.iter().any(|x| matches(x, name))).map(|p| p.0).collect::<Vec<usize>>();
@@ -238,7 +251,7 @@ impl Limbs {
         if let Some((p, _)) = parts.iter().enumerate().find(|(p, _)| !of_input.contains(p) && !of_output.contains(p)) {
             return Err(SplitError::bad_input("limbs", format!("the part {:?} has no input and no output", parts[p].0)));
         }
-        Ok(Limbs { names: parts.into_iter().map(|p| p.0).collect(), joined: joined.into_iter().map(|s| s.into_iter().collect()).collect(), inputs: inputs.to_vec(), outputs: outputs.to_vec(), of_input, of_output })
+        Ok(Limbs { names: parts.into_iter().map(|p| p.0).collect(), joined: joined.into_iter().map(|s| s.into_iter().collect()).collect(), inputs: inputs.to_vec(), outputs: outputs.to_vec(), of_input, of_output, sensors })
     }
 
     /// Where the numbers of every part are among all of the model: part 0's first, in their order.
@@ -296,7 +309,8 @@ fn graph_of(limbs: &Limbs, shape: &Shape, rate_hz: Rational) -> SplitResult<Coup
     let mut field = Field::new(0, Reach::Finite { hops: 1 });
     field.label = "parts of the body".to_string();
     let scales = |p: usize| 2 * (shape.inputs[p] + shape.outputs[p]) as u64;
-    let units = (0..shape.parts()).map(|p| Unit::new(p as u64, 0, 2 * shape.work(p), 4 * (shape.numbers_of(p).len() as u64 + scales(p) + shape.inputs[p] as u64 + shape.width as u64), rate_hz)).collect();
+    let unit = |p: usize| Unit::new(p as u64, 0, 2 * shape.work(p), 4 * (shape.numbers_of(p).len() as u64 + scales(p) + shape.inputs[p] as u64 + shape.width as u64), rate_hz);
+    let units = limbs.sensors.iter().enumerate().map(|(p, s)| Unit { sensor: s.as_ref().map(|s| s.0.clone()), zone: s.as_ref().and_then(|s| s.1.clone()), ..unit(p) }).collect();
     let bytes = 4 * (shape.message * shape.rounds) as u64;
     let couplings = limbs.joined.iter().enumerate().flat_map(|(p, l)| l.iter().map(move |&q| Coupling::new(q as u64, p as u64, Rational::ONE, Timescale::Inf, Kind::Info, bytes))).collect();
     Ok(CouplingGraph::new(vec![field], units, couplings)?)

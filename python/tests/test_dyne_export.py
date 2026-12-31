@@ -8,6 +8,8 @@ skipped without them, unless REQUIRE_ONNX=1. No model is downloaded and none is 
 
 Written by an AI assistant (Claude Code), 2026-12-28.
 """
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -370,46 +372,53 @@ class Pairs(unittest.TestCase):
         kinds = dict(zip(g.KINDS, g.kinds_of(squares)))
         self.assertEqual((kinds['geopotential'], kinds['2m_temperature'], kinds['temperature']), (1.0, 2.0, 0.0))
 
-    def test_every_number_of_a_humanoid_s_controller_has_a_place(self):
-        from dyne_export import humanoid as hu
+    def test_a_controller_learns_from_the_states_it_comes_to(self):
+        if onnx is None or os.name == 'nt':
+            self.skipTest('needs onnx and onnxruntime, and a system that reports the processor time of child processes')
+        import dyne
 
-        side = lambda s: [f'{s}_{j}_joint' for j in ('hip_pitch', 'hip_roll', 'hip_yaw', 'knee', 'ankle_pitch', 'ankle_roll')]
-        arm = lambda s: [f'{s}_{j}_joint' for j in ('shoulder_pitch', 'shoulder_roll', 'shoulder_yaw', 'elbow', 'wrist_roll', 'wrist_pitch', 'wrist_yaw')]
-        waist = [f'waist_{j}_joint' for j in ('yaw', 'roll', 'pitch')]
-        chain = lambda js, inside='': ''.join(f'<body name="{j[:-6]}_link" pos="0 0 -0.1"><joint name="{j}"/>' for j in js) + inside + '</body>' * len(js)
-        body = '<mujoco><worldbody><body name="pelvis"><freejoint/>' + chain(side('left')) + chain(side('right')) + chain(waist, chain(arm('left')) + chain(arm('right'))) + '</body></worldbody></mujoco>'
-        # left and right in turn, not limb by limb
-        names = [j for pair in zip(side('left') + arm('left'), side('right') + arm('right')) for j in pair] + waist
+        try:
+            binary = dyne.binary()
+        except dyne.DyneError as e:
+            self.skipTest(str(e))
+        sys.path.insert(0, os.path.dirname(__file__))
+        import balancing_body
+        from dyne_export import imitate
+
         with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, 'robot.xml')
-            with open(path, 'w') as f:
-                f.write(body)
-            for places, count, edges in (('parts', 5, ['0 2', '1 2', '2 3', '2 4']), ('joints', 30, None)):
-                texts = hu.declare(names, path, places)
-                lines = texts['places.txt'].splitlines()
-                self.assertEqual(sum(x.startswith('place') for x in lines), count)
-                got = [x[5:] for x in lines if x.startswith('edge')]
-                self.assertTrue(got == edges if edges else len(got) == 29)
-                runs = [x.split() for x in texts['elements.txt'].splitlines()]
-                total = lambda s: sum(int(r[4]) for r in runs if r[0] == s)
-                self.assertEqual((total('input'), total('output')), (535 + 304 + 288, 29))
-            # the declaration for the conversion says the same as the elements by parts
-            texts = hu.declare(names, path, 'parts')
-            of = [int(r[2]) for r in (x.split() for x in texts['elements.txt'].splitlines()) if r[0] == 'input' for _ in range(int(r[4]))]
-            said, start = [None] * 1127, {'policy': 0, 'command': 535, 'feedback': 839}
-            place = lambda j: 2 if j == 'pelvis' else hu.part_of(j)
-            for w in (x.split() for x in texts['limbs.txt'].splitlines()):
-                if w[0] == 'input':
-                    run = [place(j) for j in names] * int(w[6]) if w[3] == 'joints' else [place(w[5])] * int(w[3])
-                    at = start[w[1]] + int(w[2])
-                    said[at:at + len(run)] = run
-            self.assertEqual(said, of)
-            with self.assertRaisesRegex(hu.BadInput, 'tail_joint, ear_joint'):
-                hu.declare(names + ['tail_joint', 'ear_joint'], path, 'parts')
-            with open(path, 'w') as f:
-                f.write(body.replace('waist_roll', 'belly_roll'))
-            with self.assertRaisesRegex(hu.BadInput, 'in no part of the body: belly_roll_joint'):
-                hu.declare([j for j in names if j != 'waist_roll_joint'], path, 'parts')
+            at = lambda name: os.path.join(d, name)
+            for name, text in zip(('limbs.txt', 'body.xml'), balancing_body.limbs()):
+                with open(at(name), 'w') as f:
+                    f.write(text)
+            balancing_body.controller(at('c.onnx'))
+
+            def run(out, *more):
+                given = ['--dyne', binary, '--model', at('c.onnx'), '--limbs-file', at('limbs.txt'), '--devices', '5', '--body', 'balancing_body:Body', '--out', at(out), '--steps', '60', '--rolls', '2', '--first-rolls', '2']
+                with contextlib.redirect_stdout(io.StringIO()) as said, contextlib.redirect_stderr(io.StringIO()):
+                    imitate.main([*given, *more, '--', '--width', '16', '--summary-dim', '4', '--message-dim', '4'])
+                return json.loads(said.getvalue().splitlines()[-1])
+
+            # (a few steps only: the body falls, and the states on the way there are in the data of the next round)
+            whole = run('whole', '--max-rounds', '3')
+            self.assertGreater(whole['alone']['score'], 0)
+            rounds = [np.load(at(f'whole/rolls-{k:04}.npy')) for k in range(4)]
+            self.assertEqual(rounds[0].shape, (800, 26 + 12 + 12))
+            teacher, inputs = imitate.original(at('c.onnx'))
+            for row in rounds[1][:5]:
+                np.testing.assert_array_equal(teacher(row[:inputs]), row[inputs:])
+            # stopped after a round and gone on with: the same states and the same models
+            run('parts', '--max-rounds', '1')
+            again = run('parts', '--max-rounds', '3')
+            self.assertEqual(again['alone'], whole['alone'])
+            self.assertEqual(os.path.basename(again['model']), os.path.basename(whole['model']))
+            for k in range(4):
+                np.testing.assert_array_equal(np.load(at(f'parts/rolls-{k:04}.npy')), rounds[k])
+            # no time left: nothing is trained, and what was spent is kept
+            with open(at('whole/spent.json')) as f:
+                spent = json.load(f)['cpu_seconds']
+            self.assertGreater(spent, 0)
+            run('whole', '--max-rounds', '5', '--max-cpu-hours', str(spent / 7200))
+            self.assertFalse(os.path.exists(at('whole/rolls-0004.npy')))
 
     def test_images_give_crops_and_the_set_aside_rows_come_from_the_other_directory(self):
         try:
