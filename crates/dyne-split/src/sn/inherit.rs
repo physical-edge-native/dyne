@@ -854,6 +854,7 @@ pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply,
             form: None,
             representative: facts.representative,
             replica: None,
+            pieces: Vec::new(),
         });
     }
     plan.networks = supply

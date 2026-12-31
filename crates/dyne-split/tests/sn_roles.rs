@@ -147,3 +147,76 @@ fn it_computes_in_the_models_own_format_on_every_device() {
     common::computes_in_its_own_format(&dir, &base, 3, "f32");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Devices with `memory` bytes each, on one wired network, and one with much more that only a wireless network reaches.
+fn map(memory: &[u64]) -> String {
+    let ids: Vec<String> = (0..memory.len()).map(|k| format!("d{k}")).collect();
+    let mut text = format!("version: 1\nnetworks:\n  - {{id: lan, kind: wired, devices: [{}]}}\n  - {{id: air, kind: wireless, devices: [d0, far]}}\ndevices:\n", ids.join(", "));
+    for (id, m) in ids.iter().zip(memory) {
+        text += &format!("  - {{id: {id}, class: cpu, memory_bytes: {m}}}\n");
+    }
+    text + "  - {id: far, class: cpu, memory_bytes: 1100}\n"
+}
+
+/// A global model that no device can hold is cut into consecutive pieces: the same numbers, every device within its memory,
+/// and the plan says what the pieces send each other.
+#[test]
+fn a_global_model_too_large_for_a_device_is_cut() {
+    use dyne_split::plan::PartitionPlan;
+    use dyne_split::rational::Rational;
+    let named = "encoder front images 0 6 on d0\nencoder side images 6 6 on d0\naction x_t on d1\naction time\nloop x_t v_t time 4\n";
+    let mut pieces = Vec::new();
+    for memory in [4000u64, 1100, 700] {
+        let (dir, mut args) = scratch(&format!("cut-{memory}"), named);
+        let device_yaml = dir.join("device.yaml");
+        std::fs::write(&device_yaml, map(&[memory; 6])).unwrap();
+        let at = args.iter().position(|a| a == "--devices").unwrap();
+        args[at + 1] = device_yaml.to_str().unwrap().to_string();
+        let text = dyne(&args).unwrap();
+        let plan = PartitionPlan::from_json(&std::fs::read_to_string(dir.join("out/plan.json")).unwrap()).unwrap();
+        let global = plan.global.as_ref().unwrap();
+        on(&dir, "verify", &[]).unwrap();
+        let took = std::cell::RefCell::new(Vec::new());
+        let settings = dyne_split::commands::RunSettings { verify_single: true, ..Default::default() };
+        let run = dyne_split::sn::roles::run_dir_timed(&dir.join("out"), &settings, &mut |role, device, seconds| took.borrow_mut().push((role.to_string(), device.to_string(), seconds))).unwrap();
+        assert!(run.text.contains("= 0e0, within 1e-4: yes"), "{}", run.text);
+        // every piece is computed once, the action computation in each of the 4 steps
+        let took = took.into_inner();
+        let n = global.pieces.len().max(1);
+        assert_eq!((took.len(), took.iter().filter(|t| t.0.starts_with("global model")).count(), took.iter().filter(|t| t.0 == "action computation").count()), (2 + n + 4, n, 4));
+        // what the run sent is what the plan says, and each network's load follows from it
+        assert_eq!(run.traffic.as_ref().unwrap().total, plan.traffic.total);
+        assert_eq!(run.traffic.as_ref().unwrap().networks, plan.traffic.networks);
+        for (net, (_, row)) in plan.networks.iter().zip(&plan.traffic.networks) {
+            let bits = row.interface.checked_add(row.summary).unwrap().checked_mul(Rational::from_int(8)).unwrap();
+            assert_eq!(u128::from(net.load_bps), bits.num().div_ceil(bits.den()));
+        }
+        let sent = plan.traffic.per_inference.unwrap();
+        assert_eq!((sent.interface > 0, plan.structure_native.device_mapping), (n > 1, n == 1), "{text}");
+        assert!(text.contains("kind distributed") && plan.structure_native.global_model);
+        for (k, p) in global.pieces.iter().enumerate() {
+            let small: u64 = plan.parts.iter().filter(|x| x.device == p.device).map(|x| x.memory_bytes).sum();
+            assert!(10 * (p.memory_bytes + small) <= 9 * memory && p.device != "far", "{p:?}");
+            assert_eq!(took[2 + k].1, p.device);
+            // a wrong figure is found
+            if k == 0 {
+                let path = dir.join("out/plan.json");
+                let good = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, good.replacen(&format!("\"memory_bytes\":{}}}", p.memory_bytes), &format!("\"memory_bytes\":{}}}", p.memory_bytes - 1), 1)).unwrap();
+                assert!(on(&dir, "verify", &[]).is_err());
+            }
+        }
+        pieces.push(n);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    assert!(pieces[0] == 1 && pieces[1] == 2 && pieces[2] > 2, "{pieces:?}");
+    // too small for any cut
+    let (dir, mut args) = scratch("cut-none", named);
+    let device_yaml = dir.join("device.yaml");
+    std::fs::write(&device_yaml, map(&[4000, 4000, 60, 60, 60, 60]).replace("4000", "700")).unwrap();
+    let at = args.iter().position(|a| a == "--devices").unwrap();
+    args[at + 1] = device_yaml.to_str().unwrap().to_string();
+    let e = dyne(&args).unwrap_err();
+    assert_eq!(e.code, dyne_split::error::ErrorCode::InfeasibleMemory, "{e:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -21,7 +21,9 @@
 //! ```
 //!
 //! The words and the state are not named: they go to the global model. Nothing of the model changes, so the result has the
-//! original's bits. The small models do not talk to each other, and the plan records that condition as not met.
+//! original's bits. A global model that no device has room for is cut into as few consecutive pieces as fit, on devices that a
+//! wired network joins, where the fewest bytes cross ([`pieces_of`]); each piece is computed once, one after the other. Then
+//! the condition that every model is on one device is recorded as not met. The small models do not talk to each other, and the plan records that condition as not met.
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-29.
 
@@ -35,9 +37,11 @@ use crate::coupling::{CouplingGraph, Field, Reach, SharedWeights, Unit};
 use crate::device_map::DeviceMapInput;
 use crate::error::{SplitError, SplitResult};
 use crate::json::Value;
+use crate::numbers::Numbers;
 use crate::onnx_run::{Dtype, Tensor};
 use crate::opgraph::{Kind, OpGraph, ValueId};
-use crate::plan::{PartitionPlan, Provenance, J};
+use crate::matching::Supply;
+use crate::plan::{GlobalPiece, PartitionPlan, PerInference, Provenance, Traffic, J};
 use crate::rational::Rational;
 use crate::run_list::RunList;
 use crate::sha256::sha256_hex;
@@ -154,10 +158,11 @@ impl Label {
 }
 
 /// The model with its numbers assigned to roles: encoder `k`, the action computation (`encoders`), the global model
-/// (`encoders + 1`).
+/// (`encoders + 1`, and the numbers after it for the further pieces of a global model that is cut).
 struct Divided {
     graph: OpGraph,
     roles: Roles,
+    pieces: usize,
     /// Per value that is given or computed; empty for the others.
     role: Vec<RunList<u8>>,
     /// Per worker: what it computes. Its inputs are the model's that it reads and the values it receives; its outputs are what
@@ -227,35 +232,73 @@ impl Divided {
         if g.outputs.iter().any(|&v| (0..g.values[v].len()).any(|e| { let (r, e) = g.root(v, e); role[r].get(e) != Some(&action) })) {
             return Err(SplitError::mode_unsupported("--roles-file", "an output of the model is not of the action computation"));
         }
-        let (own, bytes) = apart(&g, &role, roles.encoders.len() + 2);
+        let (own, bytes) = apart(&g, &role, roles.encoders.len(), 1);
         if let Some(e) = roles.encoders.iter().enumerate().find(|(k, _)| bytes[k * (roles.encoders.len() + 2) + usize::from(action)] > 0).map(|e| e.1) {
             return Err(SplitError::mode_unsupported("--roles-file", format!("the action computation reads the tokens of encoder {:?} directly, not through the global model", e.name)));
         }
-        Ok(Divided { files: tokens::hashes(model)?, graph: g, roles, role, own, bytes })
+        Ok(Divided { files: tokens::hashes(model)?, graph: g, roles, pieces: 1, role, own, bytes })
     }
 
     fn workers(&self) -> usize {
-        self.roles.roles() + 1
+        self.roles.roles() + self.pieces
     }
 
-    /// Runs the workers: the encoders and the global model once, the action computation for every step. Every worker computes
-    /// its own graph from what it is given and what it received.
-    fn run(&self, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
+    /// The nodes of the global model in their order, as numbers of nodes of the graph.
+    fn global_nodes(&self) -> Vec<usize> {
+        let global = self.roles.roles() as u8;
+        (0..self.graph.nodes.len()).filter(|&k| self.role[self.graph.nodes[k].out].get(0).is_some_and(|&r| r >= global)).collect()
+    }
+
+    /// The same with the global model cut before the nodes `cuts` (places in [`Divided::global_nodes`], rising).
+    fn cut(mut self, cuts: &[usize]) -> Divided {
+        let first = self.roles.roles();
+        for (place, k) in self.global_nodes().into_iter().enumerate() {
+            let piece = cuts.iter().filter(|&&c| c <= place).count();
+            let out = self.graph.nodes[k].out;
+            let mut role = RunList::new();
+            role.push((first + piece) as u8, self.graph.values[out].len());
+            self.role[out] = role;
+        }
+        self.pieces = cuts.len() + 1;
+        (self.own, self.bytes) = apart(&self.graph, &self.role, self.roles.encoders.len(), self.pieces);
+        self
+    }
+
+    /// What worker `from` sends to worker `to` in one inference.
+    fn sends(&self, from: usize, to: usize) -> u64 {
+        self.bytes[from * self.workers() + to]
+    }
+
+    /// Runs the workers: the encoders and the global model once, piece after piece, and the action computation for every step.
+    /// Every worker computes its own graph from what it is given and what it received. `in_memory`: the weights of one
+    /// worker at a time are in memory while it computes, not read from the file. `took` gets each worker and the seconds of one
+    /// computation of its graph.
+    fn run(&self, inputs: &[Tensor], in_memory: bool, took: &mut dyn FnMut(usize, f64)) -> SplitResult<Vec<Tensor>> {
         let mut known: BTreeMap<ValueId, Tensor> = self.graph.inputs.iter().copied().zip(inputs.iter().cloned()).collect();
-        let compute = |g: &OpGraph, known: &BTreeMap<ValueId, Tensor>| {
+        let mut loaded: Option<(usize, OpGraph)> = None;
+        let mut compute = |r: usize, known: &BTreeMap<ValueId, Tensor>| {
+            if in_memory && loaded.as_ref().is_none_or(|l| l.0 != r) {
+                // (the last worker's go first)
+                loaded = None;
+                loaded = Some((r, with_weights(&self.own[r])?));
+            }
+            let g = loaded.as_ref().map_or(&self.own[r], |l| &l.1);
             let given: Vec<Tensor> = g.inputs.iter().map(|v| known[v].clone()).collect();
-            crate::oprun::infer(g, &given)
+            let start = std::time::Instant::now();
+            let out = crate::oprun::infer(g, &given);
+            took(r, start.elapsed().as_secs_f64());
+            out
         };
         let action = self.roles.encoders.len();
         for r in (0..self.workers()).filter(|&r| r != action) {
-            let out = compute(&self.own[r], &known)?;
+            let out = compute(r, &known)?;
             known.extend(self.own[r].outputs.iter().copied().zip(out));
         }
         let mut given = inputs.to_vec();
         let mut outputs = Vec::new();
         self.each_step(&mut given, &mut |_, given| {
             known.extend(self.graph.inputs.iter().copied().zip(given.iter().cloned()));
-            outputs = compute(&self.own[action], &known)?;
+            outputs = compute(action, &known)?;
             Ok(outputs.clone())
         })?;
         if let Some(l) = &self.roles.repeat {
@@ -309,8 +352,30 @@ impl Divided {
     }
 }
 
-/// The graph of every worker and the bytes from worker to worker.
-fn apart(g: &OpGraph, role: &[RunList<u8>], workers: usize) -> (Vec<OpGraph>, Vec<u64>) {
+/// `g` with the stored numbers its nodes read in memory.
+fn with_weights(g: &OpGraph) -> SplitResult<OpGraph> {
+    let mut read: BTreeSet<ValueId> = BTreeSet::new();
+    for v in g.nodes.iter().flat_map(|n| n.op.operands()) {
+        match &g.values[v].kind {
+            Kind::View(of) => read.extend(of.roots()),
+            _ => { read.insert(v); }
+        }
+    }
+    let mut out = g.clone();
+    for v in read {
+        if let Kind::Const { data, .. } = &mut out.values[v].kind {
+            if data.held().is_none() {
+                *data = if g.format.bytes() == 4 { Numbers::Narrow(data.narrow()?.into_owned()) } else { data.to_vec()?.into() };
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The graph of every worker and the bytes from worker to worker: `encoders`, the action computation, and `pieces` of the
+/// global model.
+fn apart(g: &OpGraph, role: &[RunList<u8>], encoders: usize, pieces: usize) -> (Vec<OpGraph>, Vec<u64>) {
+    let workers = encoders + 1 + pieces;
     let of = |v: ValueId| match g.values[v].kind { Kind::Node(_) => role[v].get(0).map(|&r| usize::from(r)), _ => None };
     // per worker: the given and the received values it reads, and of the received ones which numbers
     let mut reads: Vec<BTreeMap<ValueId, Vec<bool>>> = vec![BTreeMap::new(); workers];
@@ -352,7 +417,7 @@ fn apart(g: &OpGraph, role: &[RunList<u8>], workers: usize) -> (Vec<OpGraph>, Ve
             own.values[v].kind = Kind::Input;
         }
         // the action computation gives the model's outputs, the others what is read of them
-        if r + 2 != workers {
+        if r != encoders {
             own.outputs = read_by_others.iter().copied().filter(|&v| of(v) == Some(r)).collect();
         }
         crate::sn::attention::only_needed(&mut own, nodes);
@@ -445,6 +510,187 @@ fn weights_of_roles(d: &Divided) -> BTreeMap<Vec<u8>, u64> {
     out
 }
 
+/// What a piece of the global model takes on its device: its weights and the most it holds at one time.
+fn memory_of_global(d: &Divided, role: u8) -> u64 {
+    work_of_role(d, role).1 + weights_of_roles(d).iter().filter(|(r, _)| r.contains(&role)).map(|(_, b)| b).sum::<u64>()
+}
+
+fn path(supply: &Supply, a: usize, b: usize) -> SplitResult<crate::matching::SupplyPath> {
+    if a == b {
+        return Ok(crate::matching::SupplyPath { devices: vec![a], networks: Vec::new() });
+    }
+    supply.paths[a][b].clone().ok_or_else(|| SplitError::global_without_coarse("places"))
+}
+
+/// The most places at which a cut of the global model is looked for: those that the fewest bytes cross.
+const CUTS: usize = 200;
+
+/// Where the global model runs when it has no room beside the small model nearest to all: the places of the cuts
+/// ([`Divided::cut`]) and the device of every piece. The devices are taken from those that reach every small model, the one
+/// with the most room first, and wired networks join them. As few as possible; then the fewest bytes from piece to
+/// piece; then the smallest largest piece; then the earliest cuts. `E_INFEASIBLE_MEMORY` if all of them together are too small.
+fn pieces_of(d: &Divided, supply: &Supply, small: &[usize], room: &dyn Fn(usize) -> u64) -> SplitResult<(Vec<usize>, Vec<usize>)> {
+    let mut devices: Vec<usize> = (0..supply.devices.len()).filter(|&x| supply.devices[x].alive && small.iter().all(|&p| p == x || supply.paths[p][x].is_some())).collect();
+    devices.sort_by_key(|&x| (core::cmp::Reverse(room(x)), core::cmp::Reverse(supply.devices[x].flops), x));
+    let wired = |a: usize, b: usize| supply.paths[a][b].as_ref().is_some_and(|p| p.networks.iter().all(|&n| !supply.networks[n].wireless));
+    // groups that wired networks join, each begun with another device
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    for &first in &devices {
+        let mut chain = vec![first];
+        for &x in &devices {
+            if x != first && chain.iter().all(|&c| wired(c, x)) {
+                chain.push(x);
+            }
+        }
+        if !chains.iter().any(|c| c.len() == chain.len() && chain.iter().all(|x| c.contains(x))) {
+            chains.push(chain);
+        }
+    }
+    let line = Line::new(d);
+    let places = line.places();
+    // per group, `best[j]`: the cheapest way for the pieces so far to end before place `j`
+    type Best = Option<((u64, u64), Vec<usize>)>;
+    let mut best: Vec<Vec<Best>> = vec![Vec::new(); chains.len()];
+    for k in 0..chains.iter().map(Vec::len).max().unwrap_or(0) {
+        for (chain, best) in chains.iter().zip(&mut best).filter(|(c, _)| k < c.len()) {
+            let space = room(chain[k]);
+            *best = (0..places.len()).map(|j| {
+                let from: Vec<(usize, (u64, u64), Vec<usize>)> = if k == 0 {
+                    vec![(0, (0, 0), Vec::new())]
+                } else {
+                    (0..j).filter_map(|i| best[i].as_ref().map(|(cost, cuts)| (places[i], (cost.0 + line.crossing[places[i]], cost.1), [&cuts[..], &[places[i]]].concat()))).collect()
+                };
+                from.into_iter().filter_map(|(a, cost, cuts)| {
+                    let memory = line.memory(a, places[j]);
+                    (memory <= space).then(|| ((cost.0, cost.1.max(memory)), cuts))
+                }).min()
+            }).collect();
+        }
+        let done = chains.iter().zip(&best).filter(|(c, _)| k < c.len()).filter_map(|(c, b)| b.last().cloned().flatten().map(|b| (b, c)));
+        if let Some(((_, cuts), chain)) = done.min_by(|a, b| a.0.cmp(&b.0)) {
+            return Ok((cuts, chain[..=k].to_vec()));
+        }
+    }
+    let together = |c: &Vec<usize>| c.iter().map(|&x| room(x)).sum::<u64>();
+    Err(SplitError::infeasible_memory(line.memory(0, line.nodes.len()), chains.iter().map(together).max().unwrap_or(0)))
+}
+
+/// The global model as a line of nodes, for the choice of its cuts.
+struct Line {
+    /// Per node: its result, and the given or computed values and the stored numbers it reads.
+    nodes: Vec<(ValueId, Vec<ValueId>, Vec<ValueId>)>,
+    bytes: Vec<u64>,
+    /// `crossing[c]`: the bytes of the results made before place `c` and read from there on.
+    crossing: Vec<u64>,
+    /// Per node: the place of the last node, of any role, that reads its result: until then its device keeps it.
+    until: Vec<usize>,
+}
+
+impl Line {
+    fn new(d: &Divided) -> Line {
+        let g = &d.graph;
+        let of_node = |k: usize| {
+            let mut roots: BTreeSet<ValueId> = BTreeSet::new();
+            for v in g.nodes[k].op.operands() {
+                match &g.values[v].kind {
+                    Kind::View(of) => roots.extend(of.roots()),
+                    _ => { roots.insert(v); }
+                }
+            }
+            let (stored, other) = roots.into_iter().partition(|&r| matches!(g.values[r].kind, Kind::Const { .. }));
+            (g.nodes[k].out, other, stored)
+        };
+        let global = d.global_nodes();
+        let nodes: Vec<(ValueId, Vec<ValueId>, Vec<ValueId>)> = global.iter().map(|&k| of_node(k)).collect();
+        let mut place_of: BTreeMap<ValueId, usize> = nodes.iter().enumerate().map(|(k, n)| (n.0, k)).collect();
+        for k in 0..g.nodes.len() {
+            let place = global.partition_point(|&x| x <= k).saturating_sub(1);
+            for v in of_node(k).1 {
+                if let Some(until) = place_of.get_mut(&v) {
+                    *until = place.max(*until);
+                }
+            }
+        }
+        let until = nodes.iter().map(|n| place_of[&n.0]).collect();
+        let bytes = g.values.iter().map(|v| v.len() as u64 * if v.int { 8 } else { g.format.bytes() }).collect::<Vec<u64>>();
+        let mut last = BTreeMap::new();
+        nodes.iter().enumerate().for_each(|(k, n)| n.1.iter().for_each(|&v| { last.insert(v, k); }));
+        let mut change = vec![0i64; nodes.len() + 2];
+        for (k, n) in nodes.iter().enumerate() {
+            if let Some(&end) = last.get(&n.0) {
+                change[k + 1] += bytes[n.0] as i64;
+                change[end + 1] -= bytes[n.0] as i64;
+            }
+        }
+        let crossing = change.iter().scan(0i64, |sum, c| { *sum += c; Some(*sum as u64) }).take(nodes.len() + 1).collect();
+        Line { nodes, bytes, crossing, until }
+    }
+
+    /// The places where a piece may end, rising; the last one is the end.
+    fn places(&self) -> Vec<usize> {
+        let mut inner: Vec<usize> = (1..self.nodes.len()).collect();
+        inner.sort_by_key(|&c| (self.crossing[c], c));
+        inner.truncate(CUTS);
+        inner.push(self.nodes.len());
+        inner.sort_unstable();
+        inner
+    }
+
+    /// What the nodes `a..b` take on a device, counted as [`memory_of_global`] counts it.
+    fn memory(&self, a: usize, b: usize) -> u64 {
+        let mut stored = BTreeSet::new();
+        // from where to where a value is held: from its node to its last reader, or from its first to its last reader here
+        let mut held: BTreeMap<ValueId, (usize, usize)> = BTreeMap::new();
+        for (k, (out, read, numbers)) in self.nodes.iter().enumerate().take(b).skip(a) {
+            stored.extend(numbers.iter().copied());
+            for &v in read {
+                let span = held.entry(v).or_insert((k, k));
+                span.1 = k.max(span.1);
+            }
+            held.insert(*out, (k, self.until[k].min(b - 1)));
+        }
+        let mut change = vec![0i64; b - a + 1];
+        for (v, (from, to)) in held {
+            change[from - a] += self.bytes[v] as i64;
+            change[to - a + 1] -= self.bytes[v] as i64;
+        }
+        let most = change.iter().scan(0i64, |sum, c| { *sum += c; Some(*sum) }).max().unwrap_or(0);
+        most as u64 + stored.iter().map(|&v| self.bytes[v]).sum::<u64>()
+    }
+}
+
+/// What an inference sends in the plan's classes, in bytes per second at `rate_hz` of them: summaries from an encoder to a piece of the
+/// global model, corrections from a piece to the action computation, and as `interface` what the pieces send each other. For
+/// a global model that is not on the device of [`inherit::fill`].
+fn traffic_of(d: &Divided, plan: &Traffic, supply: &Supply, device_of_worker: &[usize], rate_hz: Rational) -> SplitResult<Traffic> {
+    let wide = || SplitError::plan_invalid("REQ-TRAF-1", "traffic", "a figure leaves exact 128-bit fractions");
+    let mut out = plan.clone();
+    for row in out.networks.iter_mut().map(|x| &mut x.1).chain([&mut out.total]) {
+        (row.interface, row.summary) = (Rational::ZERO, Rational::ZERO);
+    }
+    let mut each = PerInference { interface: 0, summary: 0, correction: 0 };
+    let action = d.roles.encoders.len();
+    for from in 0..d.workers() {
+        for to in 0..d.workers() {
+            let (bytes, a, b) = (d.sends(from, to), device_of_worker[from], device_of_worker[to]);
+            if bytes == 0 || a == b {
+                continue;
+            }
+            let inner = from > action && to > action;
+            *(if inner { &mut each.interface } else if to > action { &mut each.summary } else { &mut each.correction }) += bytes;
+            let per_second = Rational::from_int(bytes).checked_mul(rate_hz).ok_or_else(wide)?;
+            let way = path(supply, a, b)?;
+            for row in way.networks.into_iter().map(Some).chain([None]) {
+                let row = match row { Some(n) => &mut out.networks[n].1, None => &mut out.total };
+                let of = if inner { &mut row.interface } else { &mut row.summary };
+                *of = of.checked_add(per_second).ok_or_else(wide)?;
+            }
+        }
+    }
+    out.per_inference = Some(each);
+    Ok(out)
+}
+
 fn graph_of(d: &Divided, rate_hz: Rational) -> SplitResult<CouplingGraph> {
     let n = d.roles.roles();
     let mut field = Field::new(0, Reach::Finite { hops: 1 });
@@ -496,6 +742,35 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
     let decided = neighbors::Decided { place: vec![Vec::new(); d.roles.roles()], parts: Vec::new(), dropped: Vec::new(), revision: 0 };
     let facts = Facts { decided: &decided, planned: &planned, part_of_place: &part_of_role, rounds: 1, has_global: true, representative: None, number_bytes: 4 };
     inherit::fill(&mut part.plan, &facts, &part.supply, &device_of_part, rate_hz)?;
+    // the global model where that puts it, if there is room beside the small model there; else elsewhere, cut if it must be
+    let used: Vec<u64> = part.supply.devices.iter().map(|x| part.plan.parts.iter().filter(|p| p.device == x.id).map(|p| p.memory_bytes).sum()).collect();
+    let chosen = part.plan.global.as_ref().and_then(|g| part.supply.devices.iter().position(|x| x.id == g.device));
+    let room = |x: usize| (u128::from(part.supply.devices[x].memory_bytes) * u128::from(matcher.memory_share.0) / u128::from(matcher.memory_share.1.max(1))).saturating_sub(u128::from(used[x])) as u64;
+    let (mut on, mut starts) = (None, vec![0]);
+    let mut d = d;
+    if chosen.is_none_or(|x| room(x) < memory_of_global(&d, d.roles.roles() as u8)) {
+        let small: Vec<usize> = device_of_part.iter().filter_map(|id| part.supply.devices.iter().position(|x| x.id == *id)).collect();
+        let (cuts, devices) = pieces_of(&d, &part.supply, &small, &room)?;
+        d = d.cut(&cuts);
+        starts.extend(cuts);
+        let g = part.plan.global.as_mut().ok_or_else(|| SplitError::global_without_coarse("places"))?;
+        g.device = part.supply.devices[devices[0]].id.clone();
+        g.links = small.iter().map(|&p| path(&part.supply, p, devices[0]).map(|w| w.devices.iter().map(|&x| part.supply.devices[x].id.clone()).collect())).collect::<SplitResult<_>>()?;
+        if devices.len() > 1 {
+            g.pieces = devices.iter().enumerate().map(|(k, &x)| GlobalPiece { device: part.supply.devices[x].id.clone(), memory_bytes: memory_of_global(&d, (d.roles.roles() + k) as u8) }).collect();
+        }
+        let device_of_worker: Vec<usize> = part_of_role.iter().map(|&p| small[p]).chain(devices.iter().copied()).collect();
+        part.plan.traffic = traffic_of(&d, &part.plan.traffic, &part.supply, &device_of_worker, rate_hz)?;
+        for (net, (_, row)) in part.plan.networks.iter_mut().zip(&part.plan.traffic.networks) {
+            let bits = row.interface.checked_add(row.summary).and_then(|x| x.checked_mul(Rational::from_int(8))).unwrap_or(Rational::ZERO);
+            net.load_bps = bits.num().div_ceil(bits.den()).min(u128::from(u64::MAX)) as u64;
+        }
+        part.plan.analysis.notes.push(match devices.len() {
+            1 => format!("the global model is on {}, the device with the most room: beside the small model on the nearest device it does not fit", part.supply.devices[devices[0]].id),
+            n => format!("no device has room for the global model: it is cut as it is into {n} consecutive pieces, computed one after the other; its device is that of the first piece, and the condition that every model is on one device is not met"),
+        });
+        on = (devices.len() > 1).then_some(devices);
+    }
     let plan = &mut part.plan;
     let g = &mut plan.guarantees;
     g.equivalence = "tolerance".to_string();
@@ -504,17 +779,29 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
     g.conversion = Some("inherit".to_string());
     g.sums = Some(d.graph.format.name().to_string());
     let line = |v: J| { let mut s = v.text(); s.push('\n'); s };
-    let sizes = |r: usize| J::Num(u128::from(d.bytes[r * d.workers() + d.workers() - 1]));
-    let file = line(J::Obj(vec![
+    let global = d.roles.roles()..d.workers();
+    let sizes = |r: usize| J::Num(global.clone().map(|q| u128::from(d.sends(r, q))).sum());
+    let mut file = vec![
         ("form", J::Str("roles".to_string())),
         ("steps", J::Num(steps as u128)),
         ("encoders", J::Arr(d.roles.encoders.iter().enumerate().map(|(k, e)| J::Obj(vec![("name", J::Str(e.name.clone())), ("part", J::Num(part_of_role[k] as u128)), ("summary_bytes", sizes(k))])).collect())),
         ("action_part", J::Num(part_of_role[d.roles.encoders.len()] as u128)),
-        ("correction_bytes", J::Num(u128::from(d.bytes[(d.workers() - 1) * d.workers() + d.roles.encoders.len()]))),
+        ("correction_bytes", J::Num(global.clone().map(|q| u128::from(d.sends(q, d.roles.encoders.len()))).sum())),
         // what the device of the global model needs besides what is planned for its part
-        ("global_memory_bytes", J::Num(u128::from(work_of_role(&d, d.workers() as u8 - 1).1 + weights_of_roles(&d).iter().filter(|(r, _)| r.contains(&(d.workers() as u8 - 1))).map(|(_, b)| b).sum::<u64>()))),
+        ("global_memory_bytes", J::Num(global.clone().map(|q| u128::from(memory_of_global(&d, q as u8))).sum())),
         ("model_sha256", tokens::files_json(&d.files)),
-    ]));
+    ];
+    if let Some(on) = &on {
+        let first = d.roles.roles();
+        file.push(("global_pieces", J::Arr(on.iter().enumerate().map(|(k, &x)| J::Obj(vec![
+            ("device", J::Str(part.supply.devices[x].id.clone())),
+            ("first_operator", J::Num(starts[k] as u128)),
+            ("memory_bytes", J::Num(u128::from(memory_of_global(&d, (first + k) as u8)))),
+            ("operations", J::Num(u128::from(work_of_role(&d, (first + k) as u8).0))),
+            ("sends", J::Arr((k + 1..d.pieces).filter(|&to| d.sends(first + k, first + to) > 0).map(|to| J::Obj(vec![("piece", J::Num(to as u128)), ("bytes", J::Num(u128::from(d.sends(first + k, first + to))))])).collect())),
+        ])).collect())));
+    }
+    let file = line(J::Obj(file));
     if let Some(g) = &mut plan.global {
         g.artifact_sha256 = Some(sha256_hex(file.as_bytes()));
     }
@@ -535,7 +822,15 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
         part.artifact_sha256 = Some(sha256_hex(text.as_bytes()));
         artifacts.push((path, text));
     }
-    let (_, kind) = inherit::conditions(plan, &resource, &device_of_part, false, true);
+    let (_, mut kind) = inherit::conditions(plan, &resource, &device_of_part, false, true);
+    if on.is_some() {
+        // a global model on several devices is not on exactly one
+        let mut c = plan.structure_native.clone();
+        c.device_mapping = false;
+        kind = PlanKind::of(&crate::sn::Conditions { device_mapping: false, matching: c.matching, neighbor_only: c.neighbor_only, global_model: c.global_model }, true, true);
+        plan.kind = kind.name().to_string();
+        plan.structure_native = c;
+    }
     Ok(Converted { plan: part.plan, kind, divided: d, coupling, artifacts, resource_yaml: resource.to_yaml() })
 }
 
@@ -589,6 +884,12 @@ pub fn convert_file(model: &Path, text: &str, devices: &DeviceMapInput, settings
     let mut text = format!("{}: kind {}, {} small models, global model on {}\n", out.display(), c.kind.name(), c.plan.parts.len(), c.plan.global.as_ref().map_or("no device", |g| &g.device));
     text += &super::command::computes_in(c.divided.graph.format.name(), false);
     text += &format!("weights inherited, nothing trained; to agree with the original within {TOLERANCE:e} (1 + |expected|)\n");
+    for (k, p) in c.plan.global.iter().flat_map(|g| g.pieces.iter().enumerate()) {
+        text += &format!("global model, piece {k}: on {}, {} bytes of memory\n", p.device, p.memory_bytes);
+    }
+    if let Some(t) = c.plan.traffic.per_inference.filter(|t| t.interface > 0) {
+        text += &format!("bytes per picture and instruction between the pieces of the global model: {}\n", t.interface);
+    }
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per picture and instruction: {} summaries, {} corrections; nothing per denoising step\n", t.summary, t.correction);
     }
@@ -631,15 +932,43 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
 /// `dyne run out/`: one inference with all its denoising steps. The outputs are those of the last step and, with a loop, the
 /// tensor it changed. With `verify_single` they are compared with the original's, which computes everything in every step.
 pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
+    run_as(dir, settings, false, &mut |_, _, _| {})
+}
+
+/// [`run_dir`], telling `took` for every computation of a role, in the order they are made: the role (`encoder NAME`, `global
+/// model` or `global model, piece K`, `action computation`), its device, and the seconds. The roles are computed one at a time
+/// in this process, on one thread, and what they send each other is not in the seconds. The weights of a role are read into memory
+/// before its first computation, as a device has them, and that is not in the seconds either.
+pub fn run_dir_timed(dir: &Path, settings: &RunSettings, took: &mut dyn FnMut(&str, &str, f64)) -> SplitResult<RunReport> {
+    run_as(dir, settings, true, took)
+}
+
+fn run_as(dir: &Path, settings: &RunSettings, in_memory: bool, took: &mut dyn FnMut(&str, &str, f64)) -> SplitResult<RunReport> {
     let text = std::fs::read_to_string(dir.join("plan.json")).map_err(|e| SplitError::io(&dir.join("plan.json"), &e))?;
     let plan = PartitionPlan::from_json(&text)?;
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "one inference is run; how many denoising steps it has is in roles.txt"));
     }
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| SplitError::io(&dir.join(name), &e));
-    let d = Divided::new(&dir.join("model.onnx"), Roles::from_text(&read(ROLES)?)?)?;
-    tokens::same_model(&crate::json::parse(&read(FILE)?).map_err(|e| SplitError::bad_input(FILE, format!("{e:?}")))?, &d.files)?;
+    let mut d = Divided::new(&dir.join("model.onnx"), Roles::from_text(&read(ROLES)?)?)?;
+    let file = crate::json::parse(&read(FILE)?).map_err(|e| SplitError::bad_input(FILE, format!("{e:?}")))?;
+    tokens::same_model(&file, &d.files)?;
+    let global = plan.global.as_ref().ok_or_else(|| SplitError::plan_invalid("REQ-SN-1", "global", "the plan has no global model"))?;
+    if !global.pieces.is_empty() {
+        let starts: Option<Vec<usize>> = file.get("global_pieces").and_then(Value::as_arr).and_then(|l| l.iter().map(|p| p.get("first_operator").and_then(Value::as_u64).map(|n| n as usize)).collect());
+        let last = d.global_nodes().len();
+        let starts = starts.filter(|s| s.len() == global.pieces.len() && s[0] == 0 && s.windows(2).all(|w| w[0] < w[1]) && s.last().is_some_and(|&x| x < last));
+        d = d.cut(&starts.ok_or_else(|| SplitError::bad_input(FILE, "global_pieces does not say where the pieces in plan.json begin"))?[1..]);
+    }
     let part_of_role = plan.part_of_units(d.roles.roles())?;
+    let device_of_worker: Vec<&str> = part_of_role.iter().map(|&p| plan.parts[p].device.as_str()).chain(if global.pieces.is_empty() { vec![global.device.as_str()] } else { global.pieces.iter().map(|p| p.device.as_str()).collect() }).collect();
+    let action = d.roles.encoders.len();
+    let name_of_worker: Vec<String> = (0..d.workers()).map(|r| match r {
+        _ if r < action => format!("encoder {}", d.roles.encoders[r].name),
+        _ if r == action => "action computation".to_string(),
+        _ if d.pieces == 1 => "global model".to_string(),
+        _ => format!("global model, piece {}", r - action - 1),
+    }).collect();
     let sets: Vec<(String, Vec<Tensor>)> = match &settings.inputs {
         Some(folder) => crate::model_inputs::input_sets(folder, d.graph.inputs.len())?,
         None => vec![(String::new(), d.drawn(settings.input_seed)?)],
@@ -651,7 +980,7 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
         if let Some((k, t)) = inputs.iter().enumerate().find(|(k, t)| t.dims != d.graph.values[d.graph.inputs[*k]].dims) {
             return Err(SplitError::bad_input("--inputs", format!("input {k} of {name:?} has the shape {:?}; the model reads {:?}", t.dims, d.graph.values[d.graph.inputs[k]].dims)));
         }
-        let outputs = d.run(inputs)?;
+        let outputs = d.run(inputs, in_memory, &mut |r, seconds| took(&name_of_worker[r], device_of_worker[r], seconds))?;
         if let Some(folder) = &settings.outputs {
             for (k, t) in outputs.iter().enumerate() {
                 crate::error::write_file_atomic(folder.join(name).join(format!("output_{k}.pb")), &t.to_bytes())?;
@@ -670,6 +999,11 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
             text += &format!("{what} part {p}: {} bytes per inference\n", 4 * numbers);
         }
     }
+    for from in action + 1..d.workers() {
+        for to in (from + 1..d.workers()).filter(|&to| d.sends(from, to) > 0) {
+            text += &format!("{} on {} to {} on {}: {} bytes per inference\n", name_of_worker[from], device_of_worker[from], name_of_worker[to], device_of_worker[to], d.sends(from, to));
+        }
+    }
     let equal = settings.verify_single.then(|| {
         let within = worst <= TOLERANCE;
         text += &format!("against the original model on one device: largest |got - expected| / (1 + |expected|) = {worst:e}, within {TOLERANCE:e}: {}\n", if within { "yes" } else { "no" });
@@ -678,7 +1012,15 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     let values_sha256 = sha256_hex(&values.iter().flat_map(|v: &f64| v.to_le_bytes()).collect::<Vec<u8>>());
     let of = |p: usize| [&counted.summaries, &counted.corrections].iter().map(|m| u128::from(m.get(&p).copied().unwrap_or(0))).sum::<u128>();
     let with_global: Vec<(usize, u128)> = (0..plan.parts.len()).map(|p| (p, 4 * u128::from(count) * of(p))).collect();
-    let traffic = Some(super::run::counted_traffic(dir, &plan, &[], &with_global, count)?);
+    // (an inference sends the same whatever its input)
+    let supply = Supply::from_device_graph(&super::run::resource_of(dir)?.graph());
+    let numbers: Option<Vec<usize>> = device_of_worker.iter().map(|id| supply.devices.iter().position(|x| x.id == *id)).collect();
+    let numbers = numbers.ok_or_else(|| SplitError::plan_invalid("REQ-MAP-1", "parts", "a device is not in resource.yaml"))?;
+    let traffic = Some(if d.pieces == 1 {
+        super::run::counted_traffic(dir, &plan, &[], &with_global, count)?
+    } else {
+        Traffic { per_inference: None, ..traffic_of(&d, &plan.traffic, &supply, &numbers, super::run::rate_of(dir, &plan)?)? }
+    });
     Ok(RunReport { values, values_sha256, steps: count, measured: Vec::new(), equal_to_single: equal, text, traffic, ..RunReport::default() })
 }
 

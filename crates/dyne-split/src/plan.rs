@@ -368,6 +368,19 @@ pub struct PlanGlobal {
     /// A second device that gets the summaries as well and can go on with the component
     /// ([`crate::replica::add_global_replica`]). `None` without one; written only when present.
     pub replica: Option<GlobalReplica>,
+    /// For a global model that no single device can hold: the devices that compute it one after another, `device` first
+    /// ([`crate::sn::roles`]). It is cut as it is, so nothing it computes changes. Empty otherwise; written only when not
+    /// empty.
+    pub pieces: Vec<GlobalPiece>,
+}
+
+/// One device's piece of a global model that is cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalPiece {
+    pub device: String,
+    /// What the piece takes there: its weights and the most numbers it holds at one time. A small model on the same device
+    /// takes its own memory besides.
+    pub memory_bytes: u64,
 }
 
 pub use crate::replica::add_global_replica;
@@ -1262,6 +1275,7 @@ pub fn build_plan_with_means(
             form: None,
             representative: None,
             replica: None,
+            pieces: Vec::new(),
         })
     };
     let networks: Vec<PlanNetwork> = supply
@@ -2164,6 +2178,9 @@ impl PartitionPlan {
                     members.push(("summary", J::Obj(vec![("mode", J::s("representative"))])));
                     members.push(("representative", J::Obj(vec![("vertices", J::Num(r.vertices as u128)), ("edges", J::Num(r.edges as u128))])));
                 }
+                if !g.pieces.is_empty() {
+                    members.push(("pieces", J::Arr(g.pieces.iter().map(|p| J::Obj(vec![("device", J::s(p.device.clone())), ("memory_bytes", J::Num(p.memory_bytes as u128))])).collect())));
+                }
                 if let Some(r) = &g.replica {
                     let links = r.links.iter().map(|l| J::Arr(l.iter().map(|d| J::s(d.clone())).collect())).collect();
                     members.push(("replica", J::Obj(vec![("device", J::s(r.device.clone())), ("links", J::Arr(links))])));
@@ -3062,6 +3079,7 @@ fn partition_with_global_units(
         form: None,
         representative: None,
             replica: None,
+            pieces: Vec::new(),
     });
     out.plan.structure_native.global_model = true;
     out.plan.kind = out.plan.structure_native.kind(out.plan.mode == "exact").to_string();
@@ -3509,6 +3527,10 @@ impl PartitionPlan {
                 replica: match g.get("replica") {
                     None => None,
                     Some(r) => Some(GlobalReplica { device: text_of(r, "global.replica", "device")?, links: links_of(r, "global.replica")? }),
+                },
+                pieces: match g.get("pieces") {
+                    None => Vec::new(),
+                    Some(_) => list(g, "global", "pieces")?.iter().map(|p| Ok(GlobalPiece { device: text_of(p, "global.pieces[]", "device")?, memory_bytes: num(p, "global.pieces[]", "memory_bytes")? })).collect::<Result<_, SplitError>>()?,
                 },
             })
         };
