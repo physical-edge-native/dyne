@@ -76,7 +76,19 @@ pub struct Converted {
 }
 
 pub(crate) fn hashes(model: &Path) -> SplitResult<Vec<(String, String)>> {
-    let read = |p: &Path| std::fs::read(p).map(|b| sha256_hex(&b)).map_err(|e| SplitError::io(p, &e));
+    // (piece by piece: the weights of a large model take as much memory as the computer has)
+    let read = |p: &Path| {
+        let digest = || -> std::io::Result<String> {
+            let (mut file, mut hash, mut piece) = (std::fs::File::open(p)?, crate::sha256::Sha256::new(), vec![0u8; 1 << 20]);
+            loop {
+                match std::io::Read::read(&mut file, &mut piece)? {
+                    0 => return Ok(hash.finish_hex()),
+                    n => hash.update(&piece[..n]),
+                }
+            }
+        };
+        digest().map_err(|e| SplitError::io(p, &e))
+    };
     let mut files = vec![("model.onnx".to_string(), read(model)?)];
     for name in OpGraph::external_files_of(model)? {
         let sha = read(&model.parent().unwrap_or(Path::new(".")).join(&name))?;

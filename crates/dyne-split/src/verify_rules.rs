@@ -191,6 +191,7 @@ fn split_is_allowed(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, S
     let mut named: Vec<(String, &str)> = plan.parts.iter().map(|p| (format!("parts[{}].device", p.id), p.device.as_str())).collect();
     named.extend(plan.global.iter().map(|g| ("global.device".to_string(), g.device.as_str())));
     named.extend(plan.global.iter().filter_map(|g| g.replica.as_ref()).map(|r| ("global.replica.device".to_string(), r.device.as_str())));
+    named.extend(plan.global.iter().flat_map(|g| g.pieces.iter().enumerate()).map(|(k, p)| (format!("global.pieces[{k}].device"), p.device.as_str())));
     for (place, id) in &named {
         let Some(d) = devices.iter().find(|d| d.id == *id) else {
             return Err(SplitError::plan_invalid("REQ-MAP-1", place.clone(), format!("{id} is not a device of resource.yaml")));
@@ -207,6 +208,15 @@ fn split_is_allowed(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, S
     let known = settings_of(plan, given.settings)?;
     // without the settings: the rules that do not depend on them (all of a device's memory, no time limits)
     let settings = known.as_ref().map_or(Settings { memory_share: (1, 1), ..Settings::default() }, |k| k.matcher.clone());
+    // a piece of a global model beside the small model on its device
+    for (k, piece) in plan.global.iter().flat_map(|g| g.pieces.iter().enumerate()) {
+        let has = devices.iter().find(|d| d.id == piece.device).map_or(0, |d| d.memory_bytes);
+        let limit = has as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128;
+        let taken = piece.memory_bytes + plan.parts.iter().filter(|p| p.device == piece.device).map(|p| p.memory_bytes).sum::<u64>();
+        if taken as u128 > limit {
+            return Err(SplitError::plan_invalid("REQ-SP-5", format!("global.pieces[{k}].memory_bytes"), format!("{taken} bytes on {} with what is there besides, which may use {limit}", piece.device)));
+        }
+    }
     for p in &plan.parts {
         let has = devices.iter().find(|d| d.id == p.device).map_or(0, |d| d.memory_bytes);
         let limit = has as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128;

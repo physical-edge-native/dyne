@@ -1445,6 +1445,7 @@ impl Converted {
                 form: Some("size_free".to_string()),
                 representative: None,
                 replica: None,
+                pieces: Vec::new(),
             });
             self.global_form = Some("size_free".to_string());
             global_ok = true;
