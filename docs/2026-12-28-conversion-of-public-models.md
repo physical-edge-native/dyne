@@ -195,6 +195,9 @@ The kind is `distributed`: three of the four conditions of a structure-native pl
 their neighbours" does not, because the encoders and the action computation do not talk to each other. Dividing the
 action computation by joints would need training on a robot's data and was not done.
 
+pi0 was divided in the same way later, its global model over two devices, and the time of every part was measured:
+[pi0 divided by roles](2026-12-31-pi0-by-roles.md).
+
 ## While devices change
 
 A model converted by training, or from the coefficients of a problem, can be used while devices are lost, come back or
