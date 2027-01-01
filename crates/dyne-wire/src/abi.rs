@@ -650,6 +650,14 @@ pub mod small_model {
     /// A classical solver's coefficients compute the place; the global model's correction is not applied.
     pub const PLACE_CLASSICAL: u32 = 2;
 
-    /// `dyne_step` result: the model is to run again, but its output cannot be its next input.
+    /// `dyne_step` result: the model is to run again, but its output cannot be its next input, or `dyne_input` gave only some
+    /// of the values.
     pub const STEP_NO_INPUT: i32 = 3;
+
+    /// Result of the optional export `dyne_input(k: u32, value: f64) -> i32` (issue #608): input value `k` of the next use is
+    /// taken. A solver with this export has `dyne_input_len() -> u32` too, the number of values of one use. All of them
+    /// are given in order from 0, before the use's first message is read from the outbox.
+    pub const INPUT_OK: i32 = 0;
+    /// `dyne_input` result: not now (within a use) or not this value (out of order or too many); nothing changed.
+    pub const INPUT_REFUSED: i32 = 1;
 }
