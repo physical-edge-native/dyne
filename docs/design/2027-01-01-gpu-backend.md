@@ -1,8 +1,11 @@
 # How Dyne computes on a GPU (2027-01-01)
 
 Written by an AI assistant (Claude Code) for issue #569. It compares the ways in which the parts of a divided model
-can be computed on a GPU and recommends one. **The choice is the maintainer's and is open**; what is built in the
-meantime is the part that is right under every option.
+can be computed on a GPU and recommends one.
+
+**Provisional decision of the maintainer, 2027-01-01** (passed on by the coordinating agent): option (c) below. Neural
+networks go through ONNX Runtime, CUDA first; physics simulation gets CUDA kernels of Dyne's own as the second step;
+results agree with the CPU within a stated tolerance, never bit for bit.
 
 ## Recommendation
 
@@ -67,7 +70,7 @@ first choice; it is the way to GPUs of other makers in 32 bits, if that is wante
 NVIDIA's pages could not be opened from the machine this was written on; the statements on CUDA 13, NVRTC and the card
 are from search extracts of those pages. That double-precision operations are rounded as IEEE 754 asks was not confirmed.
 
-## What is built now (right under every option)
+## What is built now
 
 The crate `crates/dyne-gpu`:
 
