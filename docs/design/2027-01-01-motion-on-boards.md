@@ -109,7 +109,9 @@ rows leaves 23 to 44 ms for the sensor and the radio.
 
 The time on a real board. `scripts/hwday_parts.py` measures it on 2027-01-12 with three boards: the case `motion` (50 steps, at
 most 700 rows) and `motionfull` (10 steps, every shift in full). The solver makes its own moving picture for this, no
-sensors are needed, and the checksums show whether the boards have the bits of the PC. Also open:
+sensors are needed, and the checksums show whether the boards have the bits of the PC. `motion` also says how many of the neighbours'
+messages come within 10, 20, 30 and 50 ms, which tells how long a board by the clock should wait. That is with three boards in a row, at
+most two neighbours each, and without the error of the synchronised clocks; the demonstration has up to five neighbours. Also open:
 
 - steps by the clock on real boards. While a board computes, messages wait in a queue of 6 (lwIP's default), and five can come from
   the neighbours, more if some are late: the queue should be longer;

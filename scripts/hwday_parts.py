@@ -224,7 +224,8 @@ def run_case(a, obs, name, case, run):
         rows.append(dict(part=b["part"], board=b["node"], expected=b["want"], reported=got["crc32"],
                          equal=got["crc32"] == b["want"], calls_timed=calls, compute_ms=compute,
                          exchange_ms=None if step is None else round(step - compute, 3), call_ms=step,
-                         sent=got.get("sent"), resent=got.get("resend"), dropped=got.get("test_dropped")))
+                         sent=got.get("sent"), resent=got.get("resend"), dropped=got.get("test_dropped"),
+                         came_within=got.get("came_within")))
     timed = [r for r in rows if r["call_ms"] is not None]
     result = dict(case=name, ok=all(r["equal"] for r in rows), seconds=round(seconds, 1), boards=rows, joined=said)
     if "calls" in case and timed:
@@ -259,6 +260,12 @@ def markdown(a, results, commit):
             lines.append(f"- **{r['case']}**: one {what} took {r['use_ms']} ms on the slowest board "
                          f"({r['calls_per_use']} calls), {r['use_compute_ms']} ms of it computation"
                          + (f", {r['ns_per_instruction']} ns per WebAssembly instruction." if "ns_per_instruction" in r else "."))
+    came = [(r["case"], b["came_within"]) for r in results for b in r.get("boards", []) if r["case"] == "motion" and b.get("came_within")]
+    if came:
+        total = {k: sum(c[k] for _, c in came) for k in ("10", "20", "30", "50", "all")}
+        lines += ["- **motion**: of " + str(total["all"]) + " neighbours' messages, "
+                  + ", ".join(f"{100 * total[k] / total['all']:.1f} % had come within {k} ms" for k in ("10", "20", "30", "50"))
+                  + " after the board began to send its own of the same step."]
     lines += ["", "The times are means over the run without its first tenth, as the boards report them. Written by scripts/hwday_parts.py.", ""]
     return "\n".join(lines)
 

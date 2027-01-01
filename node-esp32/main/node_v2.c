@@ -609,6 +609,10 @@ _Static_assert(sizeof(v2link_t) <= 5952, "a link takes more memory than dyne par
 
 static uint64_t st_sent, st_resend, st_replay, st_bad_env, st_rejected, st_missing;
 static uint64_t st_echo, st_stall; /* 2026-11-15: 同じステップの重複への応答 (replay にも含む)・止まっていることの報告の数 */
+/* 2027-01-01 (issue #656): in the synchronous mode, how many of the neighbours' messages had come 10, 20, 30 and 50 ms after this board
+ * began to send its own of the same step; the last place counts all. It says how long a board that steps by the clock should wait */
+static const int s_wait_ms[] = { 10, 20, 30, 50 };
+static uint32_t st_wait[5];
 static uint64_t st_test_drop;      /* 2026-11-15: mode.test_drop でわざと捨てた数 */
 /* 2026-11-13: センサの受け渡しの計数 */
 static uint64_t st_shape_sent, st_shape_skip; /* 2026-11-13 */
@@ -830,6 +834,12 @@ static void send_slot_rec(int sock, v2link_t *l, int si, bool resend)
     if (s_perf.rec)
         dyne_perf_tx(&s_perf, l->id, (uint32_t)l->slot[si].step, dyne_time_at_local(esp_timer_get_time()),
                      l->slot[si].ulen, resend);
+}
+
+static void count_wait(int64_t us)
+{
+    for (int i = 0; i < 4; i++) st_wait[i] += us <= (int64_t)s_wait_ms[i] * 1000;
+    st_wait[4]++;
 }
 
 static void perf_begin(void)
@@ -1614,6 +1624,7 @@ void dyne_v2_run_bsp(void)
 
     st_sent = st_resend = st_replay = st_bad_env = st_rejected = st_missing = 0;
     st_echo = st_stall = st_test_drop = 0;
+    memset(st_wait, 0, sizeof(st_wait));
     st_rf_fed = st_rf_skip = st_rf_rej = st_imu_pushed = st_imu_late = st_imu_early = st_imu_lost = 0;
     st_imu_wait_to = 0;
     st_shape_sent = st_shape_skip = 0;
@@ -1686,6 +1697,7 @@ void dyne_v2_run_bsp(void)
                 }
                 links[i].got = true;
                 links[i].pend.valid = false;
+                count_wait(0); /* (it was here before this board sent) */
             }
         }
         /* 3) 全界面が揃うまで受信・再送 */
@@ -1742,6 +1754,7 @@ void dyne_v2_run_bsp(void)
                     fail = "inbox rejected";
                 }
                 l->got = true;
+                count_wait(now - t0);
                 break;
             case DYNE_SYNC_HOLD:
                 memcpy(l->pend.buf, pl, pn);
@@ -1902,6 +1915,9 @@ void dyne_v2_run_bsp(void)
                        (unsigned long long)st_imu_wait_to);
     if (s_c.from_part) en += snprintf(extra + en, sizeof(extra) - en, ",\"part\":%u", (unsigned)s_c.part.part);
     en += snprintf(extra + en, sizeof(extra) - en, "%s", live);
+    if (st_wait[4] > 0) /* 2027-01-01 (issue #656) */
+        en += snprintf(extra + en, sizeof(extra) - en, ",\"came_within\":{\"10\":%u,\"20\":%u,\"30\":%u,\"50\":%u,\"all\":%u}", (unsigned)st_wait[0],
+                       (unsigned)st_wait[1], (unsigned)st_wait[2], (unsigned)st_wait[3], (unsigned)st_wait[4]);
     if (s_c.clock_ms > 0) /* 2027-01-01 (issue #656) */
         en += snprintf(extra + en, sizeof(extra) - en, ",\"clock\":{\"steps\":%llu,\"skipped\":%llu,\"late_us_max\":%llu,\"busy_us_max\":%llu,\"log_skip\":%llu}",
                        (unsigned long long)s_ck.steps, (unsigned long long)s_ck.skipped, (unsigned long long)s_ck.late_us_max,

@@ -66,7 +66,8 @@ def main():
     need(not firmware or all(b["dropped"] > 0 for r in results if r["case"] == "loss" for b in r["boards"]), "datagrams were dropped")
     need(all(b["resent"] < 50 for r in results if r["case"] != "loss" for b in r["boards"]), "no board waits for the PC to join")
     text = open(os.path.join(out, "2", "results.md"), encoding="utf-8").read()
-    need("Rehearsal on a PC" in text and (not firmware or "one use of the model took" in text and "one step of the prediction took" in text), "the text for the issue")
+    need("Rehearsal on a PC" in text and (not firmware or "one use of the model took" in text and "one step of the prediction took" in text
+                                                     and "neighbours' messages, " in text), "the text for the issue")
     # ports another program holds: the run takes others and says so
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         tcp.bind(("127.0.0.1", 0))
