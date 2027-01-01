@@ -327,7 +327,7 @@ impl Loaded {
             let projection = numbers(w.get("summary")?).filter(|p| ci > 0 && p.len() % ci == 0).ok_or_else(|| w.bad("summary"))?;
             parts.push(Model {
                 format,
-                places: Places { pos: pos.clone(), edges: Vec::new(), boundary: boundary.clone() },
+                places: Places { pos: pos.clone(), edges: Vec::new(), boundary: boundary.clone(), reads: Vec::new() },
                 part_of_place: part_of_place.clone(),
                 parts: plan.parts.len(),
                 values_in: ci,

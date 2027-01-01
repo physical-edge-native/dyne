@@ -881,6 +881,7 @@ pub fn summary(dir: &Path, c: &Converted) -> String {
         c.equivalence.threshold.map_or("none".to_string(), |t| t.text()),
         c.equivalence.steps
     );
+    text += &c.plan.traffic.sensor_input_line();
     for p in &c.plan.parts {
         let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
         text += &format!("part {} on {}: {units} places\n", p.id, p.device);
