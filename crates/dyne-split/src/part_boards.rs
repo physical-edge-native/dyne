@@ -14,6 +14,11 @@
 //! refuses the message. The expected result is the CRC-32 of the part's values at the end, from `dyne run` of the same
 //! directory, which is compared with the run on one device first. So a board that reports it has the bits of one device.
 //!
+//! **A converted model** (`dyne partition --ai-mode structure-native`, issue #574) has files for boards only once its input is
+//! known: [`small_model_boards`] makes them ([`crate::sn::boards`]), with the messages and the expected results. Its global
+//! model runs on a larger device, which [`join`]s the boards' run over the network, and so does a small model that the plan puts
+//! on a larger device. The addresses then name the device of the global model too, as `global`.
+//!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 
 use std::collections::BTreeMap;
@@ -26,7 +31,10 @@ use crate::board::crc32;
 use crate::commands::{run_verified, RunSettings};
 use crate::error::SplitError;
 use crate::part_module::{read_part_module, section_of};
+use crate::peer::{take_part, Node, Traffic, Waits};
 use crate::plan::PartitionPlan;
+use crate::sn::boards::{one_device, BoardModels};
+use crate::sn::run::Loaded;
 
 /// One board's part of a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,21 +106,115 @@ pub fn part_boards(dir: &Path, addresses: &BTreeMap<String, String>, steps: Opti
         let config = read_part_module(&bytes)?;
         let mut peers = Vec::with_capacity(config.links.len());
         for &(_, other) in &config.links {
-            peers.push(format!("{{\"part\":{other},\"peer\":\"{}\"}}", address(other)?));
+            peers.push((other, address(other)?.clone()));
         }
         let values: Vec<f64> = config.own.iter().flat_map(|&v| run.values[v * per_unit..(v + 1) * per_unit].iter().copied()).collect();
         out.push(PartBoard {
             part: i,
             device: part.device.clone(),
             file: file.clone(),
-            message: format!(
-                "{{\"gen\":{generation},\"cluster\":{{\"steps\":{},\"step_period_ms\":0}},\"node\":{{\"idx\":{i}}},\"part\":{{\"crc32\":{},\"peers\":[{}]}},\"mode\":{{\"field_every\":0,\"rt_every\":100}}}}",
-                run.steps,
-                dyne_wire::envelope::crc32(section_of(&bytes)?),
-                peers.join(",")
-            ),
+            message: message(generation, run.steps, i, section_of(&bytes)?, &peers),
             expected_crc32: crc32(&values),
         });
     }
     Ok(out)
+}
+
+/// The message for the board with part `part`, whose file has the configuration `section`; `peers`: the parts at the
+/// other ends of its links and their addresses.
+fn message(generation: u32, steps: u64, part: usize, section: &[u8], peers: &[(usize, String)]) -> String {
+    let peers: Vec<String> = peers.iter().map(|(q, at)| format!("{{\"part\":{q},\"peer\":\"{at}\"}}")).collect();
+    format!(
+        "{{\"gen\":{generation},\"cluster\":{{\"steps\":{steps},\"step_period_ms\":0}},\"node\":{{\"idx\":{part}}},\"part\":{{\"crc32\":{},\"peers\":[{}]}},\"mode\":{{\"field_every\":0,\"rt_every\":100}}}}",
+        dyne_wire::envelope::crc32(section),
+        peers.join(",")
+    )
+}
+
+/// The name of the global model's device in the addresses.
+pub const GLOBAL: &str = "global";
+
+/// A converted model ready to run on boards and a larger device.
+#[derive(Clone, Debug)]
+pub struct SmallModelBoards {
+    pub models: BoardModels,
+    /// Per part its message and its expected checksum; `file` is where the command writes the part's file, and is not in the
+    /// plan's directory.
+    pub boards: Vec<PartBoard>,
+    /// How often the model is used.
+    pub uses: u64,
+    /// The outputs without a place of the last use, which the global model gives.
+    pub free_outputs: Vec<f64>,
+    /// The address of every part, then of the global model.
+    addresses: Vec<String>,
+}
+
+/// The files, messages and expected results for the converted model in `dir`. The input is that of `dyne run` with the same
+/// `settings` (`input_seed` or `inputs`), and `steps` the uses of the model. The results are those of the converted model on
+/// one device, and the files were run here against them.
+pub fn small_model_boards(dir: &Path, addresses: &BTreeMap<String, String>, settings: &RunSettings, generation: u32) -> Result<SmallModelBoards, SplitError> {
+    crate::commands::verify(dir)?;
+    let loaded = Loaded::from_dir(dir)?;
+    let (x, uses, _) = crate::sn::run::input(dir, &loaded, settings)?;
+    let (places, free_outputs) = one_device(&loaded, &x, uses)?;
+    let models = BoardModels::new(&loaded, &x)?;
+    let missing = |name: &str| SplitError::bad_input("addresses", format!("{name} has none"));
+    let parts = &loaded.plan.parts;
+    let mut at: Vec<String> = parts.iter().map(|p| addresses.get(&p.device).cloned().ok_or_else(|| missing(&p.device))).collect::<Result<_, _>>()?;
+    if let Some(g) = &loaded.plan.global {
+        // a device with a part as well needs an address of its own for the global model
+        let own = addresses.get(&g.device).filter(|_| parts.iter().all(|p| p.device != g.device));
+        at.push(addresses.get(GLOBAL).or(own).cloned().ok_or_else(|| missing("the global model (a line `global ip:port`)"))?);
+    }
+    let run = models.run(uses)?;
+    let co = loaded.parts[0].values_out;
+    let mut boards = Vec::with_capacity(parts.len());
+    for (p, m) in models.modules.iter().enumerate() {
+        let want: Vec<f64> = loaded.parts[p].places_of(p).iter().flat_map(|&i| places[i * co..(i + 1) * co].iter().copied()).collect();
+        if !want.iter().zip(&run.values[p]).all(|(a, b)| a.to_bits() == b.to_bits()) || want.len() != run.values[p].len() {
+            return Err(SplitError::plan_invalid("REQ-SN-1", format!("parts[{p}]"), "its file does not give the values of the converted model on one device"));
+        }
+        let peers: Vec<(usize, String)> = read_part_module(&m.bytes)?.links.iter().map(|&(_, q)| (q, at[q].clone())).collect();
+        boards.push(PartBoard { part: p, device: parts[p].device.clone(), file: m.path.clone(), message: message(generation, uses, p, section_of(&m.bytes)?, &peers), expected_crc32: crc32(&want) });
+    }
+    Ok(SmallModelBoards { models, boards, uses, free_outputs, addresses: at })
+}
+
+/// What a device that [`join`]ed a run did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Joined {
+    /// The values it holds at the end: a part's, or the global model's outputs without a place.
+    pub values: Vec<f64>,
+    pub traffic: Traffic,
+}
+
+/// Takes part in the boards' run as `who`: `None` the global model, `Some(p)` the small model of part `p`. Listens on the
+/// port of its address and returns when the run is done.
+pub fn join(run: &SmallModelBoards, who: Option<usize>, waits: &Waits) -> Result<Joined, SplitError> {
+    let me = who.unwrap_or(run.models.global_part);
+    let links: Vec<(u32, usize)> = match who {
+        Some(p) if p < run.boards.len() => read_part_module(&run.models.modules[p].bytes)?.links,
+        Some(p) => return Err(SplitError::bad_input("--join", format!("there is no part {p}"))),
+        None => run.models.global_links.clone(),
+    };
+    let of = |part: usize| run.addresses[part].parse::<std::net::SocketAddr>().map_err(|e| SplitError::bad_input("addresses", format!("{e}")));
+    let links = links.into_iter().map(|(id, q)| Ok((id, of(q)?))).collect::<Result<Vec<_>, SplitError>>()?;
+    let port = match run.addresses.get(me) {
+        Some(_) => of(me)?.port(),
+        None => return Err(SplitError::bad_input("--join", "this model has no global model")),
+    };
+    let socket = std::net::UdpSocket::bind(("0.0.0.0", port)).map_err(|e| SplitError::bad_input("addresses", format!("port {port}: {e}")))?;
+    let go = |node: &mut dyn Node| take_part(node, &socket, &links, me as u32, run.uses * run.models.calls, waits);
+    match who {
+        Some(p) => {
+            let mut node = run.models.part_node(p)?;
+            let traffic = go(&mut node)?;
+            Ok(Joined { values: node.values()?, traffic })
+        }
+        None => {
+            let mut node = run.models.global_node().ok_or_else(|| SplitError::bad_input("--join", "this model has no global model"))?;
+            let traffic = go(&mut node)?;
+            Ok(Joined { values: node.free_outputs, traffic })
+        }
+    }
 }

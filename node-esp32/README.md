@@ -50,6 +50,20 @@ m2-esp32 はマイルストーン成果物として凍結し、以後の実機�
 別の部分や別の計画のファイルを持つ台は、設定を断る。**実機ではまだ確かめていない。** ファームの C のコードは、PC で
 1台を1プロセスとして動かして確かめている(`host_run/`、CI の 100 番)。
 
+### 変換したモデルの小モデル(issue #574)
+
+`dyne partition --ai-mode structure-native` で変換したモデルも、小モデルをマイコンで、大域モデルを PC などの大きな機器で
+動かせる。入力の値が部分のファイルに入るので、ファイルは `dyne-split-boards` が書く。
+
+1. `boards.txt` に、大域モデルの行 `global IP:ポート` を足す(PC のアドレス)。
+2. `dyne-split-boards out/ --addresses boards.txt --input-seed 0 -o messages/` が、`messages/parts/part-NNNN.wasm` と
+   各台への設定と CRC-32 を書く。上と同じ手順で各台へ送る。
+3. PC で `dyne-split-boards out/ --addresses boards.txt --input-seed 0 --join global`。PC は同じメッセージで実行に加わる。
+   小モデルを PC に置いた計画では、その機器の名前で `--join` をもう1つ動かす。
+
+1台の相手は4つまで(大域モデルを含む)。上限と費用の見積もりは docs/design/2027-01-01-small-models-on-boards.md。
+**これも実機ではまだ確かめていない。**
+
 ## 備考
 
 - **WASMは縮小版 heat1d_actor_small.wasm(線形メモリ1ページ=64KB)を使う**

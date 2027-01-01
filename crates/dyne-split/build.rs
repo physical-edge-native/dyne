@@ -1,4 +1,4 @@
-//! Builds `crates/split-actor` and `crates/lbm-actor`, the solvers for microcontrollers, for `wasm32-unknown-unknown`, so that they are part
+//! Builds `crates/split-actor`, `crates/lbm-actor` and `crates/sn-actor`, the solvers for microcontrollers, for `wasm32-unknown-unknown`, so that they are part
 //! of this library and `dyne partition` can write a module for every part on a microcontroller without being told
 //! where the solver is (issue #561).
 //!
@@ -40,6 +40,12 @@ fn lay_out(crates: &Path, stage: &Path, name: &str) -> Result<(), String> {
     let version = libm.lines().find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"')).ok_or("crates/split-actor/Cargo.lock: libm has no version")?;
     // per crate: what it depends on, of this repository's and of the others
     let fluid = name == "lbm-actor";
+    if name == "sn-actor" {
+        // it compiles one file of this crate as a module of its own, by the path it has in the repository
+        let (from, to) = (crates.join("dyne-split/src/num.rs"), stage.join("dyne-split/src"));
+        std::fs::create_dir_all(&to).map_err(io)?;
+        std::fs::write(to.join("num.rs"), std::fs::read_to_string(&from).map_err(io)?.replace("\r\n", "\n")).map_err(io)?;
+    }
     let packages: Vec<(&str, Vec<&str>)> = if fluid { vec![("dyne-wire", vec![]), ("flow3d-core", vec!["libm"]), (name, vec!["dyne-wire", "flow3d-core"])] } else { vec![("dyne-wire", vec![]), (name, vec!["dyne-wire", "libm"])] };
     let write = |name: &str, text: String| std::fs::write(stage.join(name), text).map_err(io);
     let head = lock.split("[[package]]").next().unwrap_or("");
@@ -48,7 +54,7 @@ fn lay_out(crates: &Path, stage: &Path, name: &str) -> Result<(), String> {
         copy_sources(&crates.join(package).join("src"), &stage.join(package).join("src")).map_err(io)?;
         let mut text = format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n");
         if *package == name {
-            text += if fluid { "\n[features]\nsmall = []\nmedium = []\n" } else { "\n[features]\nsmall = []\n" };
+            text += if name != "split-actor" { "\n[features]\nsmall = []\nmedium = []\n" } else { "\n[features]\nsmall = []\n" };
             text += "\n[lib]\ncrate-type = [\"cdylib\"]\n";
         }
         let mut entry = format!("[[package]]\nname = \"{package}\"\nversion = \"0.0.0\"\n");
@@ -115,7 +121,7 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("set by cargo"));
     let crates = here.parent().unwrap_or(&here).to_path_buf();
     println!("cargo:rerun-if-changed=build.rs");
-    for path in ["split-actor/src", "split-actor/Cargo.toml", "split-actor/Cargo.lock", "lbm-actor/src", "lbm-actor/Cargo.toml", "flow3d-core/src", "flow3d-core/Cargo.toml", "dyne-wire/src", "dyne-wire/Cargo.toml"] {
+    for path in ["split-actor/src", "split-actor/Cargo.toml", "split-actor/Cargo.lock", "lbm-actor/src", "lbm-actor/Cargo.toml", "flow3d-core/src", "flow3d-core/Cargo.toml", "dyne-wire/src", "dyne-wire/Cargo.toml", "sn-actor/src", "sn-actor/Cargo.toml", "dyne-split/src/num.rs"] {
         println!("cargo:rerun-if-changed={}", crates.join(path).display());
     }
     // the library without `std` is for microcontrollers, which make no modules
@@ -126,6 +132,9 @@ fn main() {
         ("lbm_actor.wasm", "lbm-actor", None),
         ("lbm_actor_medium.wasm", "lbm-actor", Some("medium")),
         ("lbm_actor_small.wasm", "lbm-actor", Some("small")),
+        ("sn_actor.wasm", "sn-actor", None),
+        ("sn_actor_medium.wasm", "sn-actor", Some("medium")),
+        ("sn_actor_small.wasm", "sn-actor", Some("small")),
     ];
     let made = if std::env::var_os("CARGO_FEATURE_STD").is_none() {
         Err("this library was built without the feature std".to_string())

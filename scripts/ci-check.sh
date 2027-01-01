@@ -399,8 +399,9 @@
 #  97. the microcontrollers' solver that dyne-split's build puts into the library (crates/dyne-split/build.rs, issue
 #      #561), built with the pinned toolchain of step 49: its SHA-256 and size equal
 #      crates/dyne-split/data/solver_sha256.txt (a line per build: parts of up to 2048 units, up to 1024, then
-#      the lattice Boltzmann solver for up to 640, 256 and 96 cells) on every system and from every directory. A change of
-#      crates/split-actor, crates/lbm-actor, flow3d-core or dyne-wire changes the file: write the new line with
+#      the lattice Boltzmann solver for up to 640, 256 and 96 cells, then the solver for small models in 1, 4 and 16
+#      pages) on every system and from every directory. A change of
+#      crates/split-actor, crates/lbm-actor, crates/sn-actor, dyne-split/src/num.rs, flow3d-core or dyne-wire changes the file: write the new line with
 #      `cargo +1.97.0 run -q -p dyne-split --example solver_sha256 > crates/dyne-split/data/solver_sha256.txt`;
 #      a difference between systems is a fault of the build
 #  98. a split lattice Boltzmann problem on microcontrollers (crates/lbm-actor, issue #561): its modules on simulated
@@ -411,7 +412,8 @@
 # 100. the parts of a plan through the firmware's own C code (node-esp32/host_run, issue #573): node_v2.c and the files
 #      it uses, compiled here, one process per board, UDP between them. Heat, waves, vibration, transport and the 3D
 #      airflow, in f64, f32 and mixed fixed point, with and without 30 % of the datagrams dropped: the checksum of the
-#      run on one device. Linux and macOS
+#      run on one device. And the small models of a converted model (crates/sn-actor, issue #574) on such boards, with the
+#      global model and one small model on a computer that takes part over the same messages. Linux and macOS
 set -euo pipefail
 
 EXE=""
@@ -2064,11 +2066,11 @@ for c in heat1d-pinn-actor heat2d-mlp-actor imu-fusion-actor swarm-agent-actor; 
   fi
 done
 
-echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issue #573) =="
+echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issues #573, #574) =="
 if [ -n "$EXE" ]; then
   echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
 elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
-  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals: the bits of the run on one device)"
+  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models with a global model on a computer: the bits of the run on one device)"
 else
   cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
 fi
