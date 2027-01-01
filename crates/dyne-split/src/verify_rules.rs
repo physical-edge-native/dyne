@@ -365,6 +365,17 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
             not_compared.push("the nodes of the parts ONNX Runtime runs");
         }
     }
+    // another runtime than Dyne's own computes parts of the model (the crate dyne-gpu): no bit is promised
+    if let Some(backend) = &plan.guarantees.backend {
+        if plan.guarantees.equivalence_tolerance.is_none() {
+            return Err(SplitError::plan_invalid("REQ-EX-1", "guarantees.equivalence.tolerance", format!("{backend} computes parts of the model, and the plan states no tolerance")));
+        }
+        want.guarantees.equivalence = "tolerance".to_string();
+        want.guarantees.equivalence_reference = None;
+        want.guarantees.equivalence_tolerance = plan.guarantees.equivalence_tolerance;
+        want.guarantees.backend = Some(backend.clone());
+        not_compared.push("the tolerance of the parts another runtime computes");
+    }
     if matches!(given.source, Source::Problem { replaced: true, .. }) {
         let files = given.from_files.ok_or_else(|| SplitError::plan_invalid("REQ-HY-1", "parts", "the networks of the replaced solvers are missing"))?;
         for (w, p) in want.parts.iter_mut().zip(&files.parts) {

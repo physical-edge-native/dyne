@@ -1,0 +1,20 @@
+[package]
+name = "dyne-gpu"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "Computes the parts of a divided model on a GPU, each written as an ONNX file; Dyne's own arithmetic on the CPU is the reference"
+publish = false
+
+[features]
+# Computing the parts with ONNX Runtime, on a GPU (CUDA, DirectML) or on the CPU (src/ort.rs). Off by default. It links
+# nothing: it starts a Python that has the packages numpy and onnxruntime.
+onnxruntime = []
+
+[dependencies]
+dyne-split = { path = "../dyne-split" }
+
+[[bin]]
+name = "dyne-gpu-check"
+required-features = ["onnxruntime"]

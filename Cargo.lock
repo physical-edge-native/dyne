@@ -72,6 +72,13 @@ name = "dyne-export"
 version = "0.3.0"
 
 [[package]]
+name = "dyne-gpu"
+version = "0.3.0"
+dependencies = [
+ "dyne-split",
+]
+
+[[package]]
 name = "dyne-host"
 version = "0.3.0"
 dependencies = [

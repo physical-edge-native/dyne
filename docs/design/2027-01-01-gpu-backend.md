@@ -89,6 +89,13 @@ Choices made on the way:
 - **The tolerance is set before measuring**: `|gpu - cpu| <= t * (1 + |cpu|)`, with `t = 1e-4` for a model in 32 bits
   (the measure `dyne-split` already uses for ONNX Runtime) and `t = 1e-9` for one in 64 bits.
 
+## State on 2027-01-01
+
+- Nothing has run on a GPU yet. `scripts/gpu_check.py` does it with one command on a PC that has one (`hands-on`).
+- Through ONNX Runtime's CPU provider, dense layers, an attention layer and convolutions, whole and in two parts, differ
+  from Dyne's own arithmetic by at most 2.6e-6 in 32 bits and 4.9e-15 in 64 bits, in the measure above (without the
+  64-bit convolution, which that provider lacks).
+
 ## Not in this step
 
 - physics simulation on a GPU, and training on a GPU;
