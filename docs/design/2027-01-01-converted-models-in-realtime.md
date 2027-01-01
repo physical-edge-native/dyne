@@ -111,8 +111,8 @@ Going on from its own output, the problem's own coefficients, 4 devices, mean er
 
 - **Delay costs much more than loss.** One step of delay costs about ten times as much as 10 % lost messages.
 - **The error does not go away.** With the problem's own coefficients the last tenth of the steps has the same error as the tenth
-  before (factor 0.99 to 1.00): late values change the total amount of heat, and nothing brings it back. Something
-  that knows the total could; that is a question for the global model.
+  before (factor 0.99 to 1.00): late values change the total amount of heat, and nothing brings it back. Measured with share 0.05
+  and every message one step late: after 3000 steps the error is 3.0 %, and 0.003 % once the change of the mean is taken out.
 - **A poor model hides this.** The trained model with share 0.25 on 4 devices is close to the solver for one step (0.943) and far from it after
   300 synchronous steps (L2 norm 10.6, the solver's 1.44). Its error with late messages went up and down without a pattern
   (1 step late: 25 %, and 5.7 % when 10 % were lost as well). The distance to the synchronous run says something only where the
