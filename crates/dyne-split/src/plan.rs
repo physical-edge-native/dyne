@@ -2618,13 +2618,10 @@ impl PartitionPlan {
     /// exchange, exchanges)`, in the order of [`Self::exchange_table`]'s flows. The runtime's measurement must equal
     /// this (REQ-EXC-2). Where one direction of an interface is one exchange, its bytes are the plan's bytes of
     /// that direction; where pairs of fields with different periods make it several exchanges, each one's bytes
-    /// are those of the values it carries (a unit's value has the largest `bytes` of its edges).
+    /// are those of the values it carries (a unit's value has the largest `bytes` of its edges into the reading part).
     pub fn expected_exchange(&self, demand: &Demand, table: &crate::exec::ExchangeTable, steps: u64) -> Vec<(usize, usize, usize, u64, u64)> {
-        let mut value_bytes = vec![0u64; demand.units.len()];
-        for e in &demand.edges {
-            value_bytes[e.src] = value_bytes[e.src].max(e.bytes);
-        }
-        let full = |f: &crate::exec::Flow| -> u64 { f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u])).sum() };
+        let largest = demand.largest_into(&table.part, &|_| true);
+        let full = |f: &crate::exec::Flow| -> u64 { f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or_else(|| largest.get(&(u, f.to)).copied().unwrap_or(0))).sum() };
         table
             .flows
             .iter()
