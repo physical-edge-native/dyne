@@ -980,16 +980,32 @@ pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, convert
 
 /// [`write_output`] with the files to put beside the conversion's own: `(name, content)`.
 pub fn write_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])]) -> SplitResult<()> {
-    staged_files(dir, devices, converted, more)?.commit_output()
+    staged_files(dir, devices, converted, more, false)?.commit_output()
 }
 
 /// [`write_files`] into the directory of the same conversion after a change of one part: its other files, as the copy
 /// of the input, stay.
 pub(crate) fn update_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])]) -> SplitResult<()> {
-    staged_files(dir, devices, converted, more)?.commit()
+    staged_files(dir, devices, converted, more, true)?.commit()
 }
 
-fn staged_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])]) -> SplitResult<StagedDir> {
+/// Copies what `from` has and `to` has not, but not the folders `but`.
+fn copy_missing(from: &Path, to: &Path, but: &[&str]) -> SplitResult<()> {
+    for entry in std::fs::read_dir(from).map_err(|e| SplitError::io(from, &e))? {
+        let name = entry.map_err(|e| SplitError::io(from, &e))?.file_name();
+        let (a, b) = (from.join(&name), to.join(&name));
+        if a.is_dir() && !but.iter().any(|n| name == *n) {
+            std::fs::create_dir_all(&b).map_err(|e| SplitError::io(&b, &e))?;
+            copy_missing(&a, &b, &[])?;
+        } else if a.is_file() && !b.exists() {
+            std::fs::copy(&a, &b).map_err(|e| SplitError::io(&a, &e))?;
+        }
+    }
+    Ok(())
+}
+
+/// `update`: the other files of `dir` stay, and are staged too, because the files for boards are made from some of them.
+fn staged_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])], update: bool) -> SplitResult<StagedDir> {
     let staged = StagedDir::begin(dir)?;
     staged.write("plan.json", converted.plan_json().as_bytes())?;
     for (name, text) in &converted.artifacts {
@@ -1001,6 +1017,14 @@ fn staged_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, mor
     write_settings(&staged, &converted.settings.matcher)?;
     for (name, bytes) in more {
         staged.write(name, bytes)?;
+    }
+    if update {
+        copy_missing(dir, staged.path(), &["parts", crate::board_files::FOLDER])?;
+    }
+    if let Some(files) = crate::board_files::place(&staged, &converted.plan)? {
+        let mut with = converted.clone();
+        files.into_iter().zip(&mut with.plan.parts).for_each(|(f, p)| p.board_file = f);
+        staged.write("plan.json", with.plan_json().as_bytes())?;
     }
     Ok(staged)
 }

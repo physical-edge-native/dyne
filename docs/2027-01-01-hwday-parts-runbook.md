@@ -1,7 +1,7 @@
 # 分割した部分を実機で動かす日の手順(issue #581)
 
 作成: 2027-01-01(AI アシスタント(Claude Code)が書いた)。実機では**まだ一度も通していない**手順。PC の上では、
-ファームの C のコードを動かす偽のボード3台で、手順 5 の7つの場合がすべて通っている(CI の 101 番)。
+ファームの C のコードを動かす偽のボード3台で、手順 5 の9つの場合がすべて通っている(CI の 101 番)。
 
 - 確かめること: `dyne partition` が書いた部分のファイルが実機で動き、CRC-32 が1台の結果と一致すること(#573)。
   変換したモデルの小モデル(#574)とポアソン方程式(#575)も同じ日に測る。1回の推論の時間と、無線の1回の交換の時間が出る。
@@ -27,7 +27,7 @@ cargo build --release -p dyne-split
 python scripts\hwday_parts.py --practice
 ```
 
-期待する出力: 最後の行が `7 of 7 cases PASS. This was practice; ...`。時間の欄は `-` になる(測るのは実機だけ)。
+期待する出力: 最後の行が `9 of 9 cases PASS. This was practice; ...`。時間の欄は `-` になる(測るのは実機だけ)。
 
 ## 2. ファームを作る(前の日までに。約 15 分)
 
@@ -81,7 +81,7 @@ python scripts\hwday_parts.py --broker <PC> --nodes 11,12,13 --check
 python scripts\hwday_parts.py --broker <PC> --nodes 11,12,13
 ```
 
-期待する出力: 7つの場合ごとに `PASS`、最後に `7 of 7 cases PASS. Paste this file into issue #581: ...results.md`。
+期待する出力: 9つの場合ごとに `PASS`、最後に `9 of 9 cases PASS. Paste this file into issue #581: ...results.md`。
 途中で通信の許可を聞かれたら「許可」を押す(モデルとポアソン方程式では PC も計算に加わる)。
 
 | 場合 | 中身 |
@@ -92,6 +92,8 @@ python scripts\hwday_parts.py --broker <PC> --nodes 11,12,13
 | model | 変換したモデルの小モデル3つと、PC の上の大域モデル。50 回 |
 | demo | デモの最初の小モデルと同じ大きさ(幅 8、1台 21 箇所)。重みは学習していない。50 回 |
 | poisson | ポアソン方程式。大域成分は PC |
+| motion | 等速の予測。1台 25 区画、1ステップに比べる行は 700 まで。**見積もりは 1 ステップ 46〜67 ms(計算だけ)**(#656) |
+| motionfull | 同じ予測で、全部のずれを調べる。見積もりは 1 ステップ約 1.4 秒。10 ステップだけ |
 
 - 1つが `FAIL` でも残りは続く。終わってから、失敗したものだけもう一度: `... --nodes 11,12,13 --only heat,model`
 - `not done within` や `did not answer` のとき: 3台の電源を入れ直して、その場合だけもう一度。

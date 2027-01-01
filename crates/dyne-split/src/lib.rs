@@ -40,6 +40,8 @@ pub mod balance;
 #[cfg(feature = "std")]
 pub mod board;
 #[cfg(feature = "std")]
+pub mod board_files;
+#[cfg(feature = "std")]
 pub mod boards_sim;
 pub mod blocks;
 pub mod build;
@@ -71,6 +73,8 @@ pub mod fixed;
 pub mod fixed_run;
 #[cfg(feature = "std")]
 pub mod formats;
+#[cfg(feature = "std")]
+pub mod motion;
 #[cfg(feature = "std")]
 pub mod part_boards;
 #[cfg(feature = "std")]

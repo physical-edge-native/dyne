@@ -316,6 +316,9 @@ run by ONNX Runtime agree within a tolerance. The plan states what holds.
 --mode says how the devices run, and not how the model is split. --mode exact, the default, is the
 synchronous mode: a device waits until its neighbours' values are there. --mode realtime is the realtime mode:
 no device waits, and each goes on with the last values that arrived.
+
+--verify-single compares a run with the same model on one device. Both use the same arithmetic of Dyne, so it does
+not notice a mistake that both make, such as sums added in another order.
 ";
 
 /// [`USAGE`] for reading: every command on lines of its own, no line wider than 110 characters where the options
@@ -1283,6 +1286,11 @@ fn finish_output(staged: StagedDir, plan: &PartitionPlan, more: &[(String, Vec<u
         staged.write(name, bytes)?;
     }
     staged.write("plan.json", plan.to_json().as_bytes())?;
+    if let Some(files) = crate::board_files::place(&staged, plan)? {
+        let mut with = plan.clone();
+        files.into_iter().zip(&mut with.parts).for_each(|(f, p)| p.board_file = f);
+        staged.write("plan.json", with.to_json().as_bytes())?;
+    }
     staged.commit_output()
 }
 
@@ -1692,6 +1700,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
             crate::part_module::check_memory(part, bytes)?;
         }
     }
+    crate::board_files::check(dir, &out.plan)?;
     // the mandatory rules (REQ-IN-1), for the plan and for every fallback plan
     let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, out)?) };
     let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
@@ -4043,7 +4052,7 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
             // an ONNX model that is converted from recorded pairs need not be read as a graph of operators: its
             // declared shapes are enough. Where the file declares none, the graph gives them
             match crate::sn::command::from_onnx_file(&path, &options, &set, &devices, &settings, &out) {
-                Ok(Some(text)) => return Ok(text),
+                Ok(Some(text)) => return Ok(text + &crate::board_files::text(&out)?),
                 Ok(None) => {}
                 Err(e) if e.code == crate::error::ErrorCode::DynamicShape => {}
                 Err(e) => return Err(e),
@@ -4051,7 +4060,7 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
             let input = settings.read_input_on(&path, Some(&devices))?;
             // `--ai-mode structure-native` converts instead of splitting: its own module, its own output
             if let Some(text) = crate::sn::command::from_command_line(&options, &set, &input, &devices, &settings, &out)? {
-                return Ok(text);
+                return Ok(text + &crate::board_files::text(&out)?);
             }
             if let Some(wish) = &wish {
                 if let Some(other) = ["--recovery", "--fallback-plans", "--checkpoint-interval", "--replicas", "--actor"].into_iter().find(|n| option(n).is_some()).or(["--allow-no-fallback", "--global-replica"].into_iter().find(|n| set.contains(n))) {
@@ -4154,7 +4163,7 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
                 }
             }
             text += &crate::heal_cmd::run_note(&part.plan, &input, &settings);
-            Ok(text + &crate::part_module::modules_text(&part))
+            Ok(text + &crate::part_module::modules_text(&part) + &crate::board_files::text(&out)?)
         }
         "train" => {
             allowed(&["-o", "--devices", "--nodes", "--mode", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--grain", "--set", "--steps", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range", "--verify-single", "--weights-on-disk", "--allow-unverified", "--save", "--resume", "--save-every"])?;
@@ -4447,7 +4456,8 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
                     if set.contains(&"--allow-unverified") {
                         return Err(SplitError::bad_input("--allow-unverified", "for a converted model the conversion's own option applies"));
                     }
-                    return crate::sn::kept::replace(&one("output directory")?, part, Path::new(solver));
+                    let dir = one("output directory")?;
+                    return Ok(crate::sn::kept::replace(&dir, part, Path::new(solver))? + &crate::board_files::text(&dir)?);
                 }
                 (Some(_), None) if one("output directory")?.join(crate::sn::kept::FILE).exists() => {
                     return Err(SplitError::mode_unsupported("replace", "in a converted model a part's solver is replaced by a heat problem (.toml), not by a network"));

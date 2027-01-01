@@ -1,0 +1,1 @@
+Diffusion with a coefficient per axis (`anisotropic_diffusion`) has modules for microcontrollers, in `f64` and in `f32`, with the bits of the run on one device (`MODEL_DIFFUSION`, `MODEL_DIFFUSION_SINGLE`) (#575).
