@@ -163,6 +163,26 @@ fn unknown_settings_are_said_and_the_other_claims_are_checked() {
     std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
 }
 
+/// What a realtime plan says about late values is worked out again: verified for heat with its own numbers only.
+#[test]
+fn a_realtime_plan_claims_only_what_is_shown() {
+    let out = made("late", &["--mode", "realtime", "--set", "deadline_s=1/10"]);
+    verify(&out).unwrap();
+    let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+    assert!(plan.contains("weighted_mean_of_earlier_values"), "{plan}");
+    let changes: [(&str, fn(&mut PartitionPlan)); 2] = [
+        ("the delay", |p| p.guarantees.stability.evidence.retain(|(k, _)| k != "realtime: not shown")),
+        ("the method", |p| p.guarantees.stability.method = "explicit_step_limit".to_string()),
+    ];
+    for (name, change) in changes {
+        edit(&out.join("plan.json"), change);
+        let e = verify(&out).expect_err(name).to_json();
+        assert!(e.contains("REQ-ST-1"), "{name}: {e}");
+        std::fs::write(out.join("plan.json"), &plan).unwrap();
+    }
+    std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+}
+
 /// `dyne run` does not compute a plan that `dyne verify` refuses, unless it is told to leave the check out.
 #[test]
 fn a_run_refuses_a_plan_that_verify_refuses() {

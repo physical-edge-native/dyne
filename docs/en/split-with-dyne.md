@@ -201,7 +201,8 @@ equal to one device bit for bit: yes
 ```
 
 The two computers that are left went back to the last save, took over the points of `lab`, and finished with the same
-bits as before.
+bits as before. The failure is simulated: `lab` is marked as lost, but its values are not really taken away. That recovery
+works when the values are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)).
 
 ## Split a neural network that does not fit on one device
 
@@ -218,6 +219,10 @@ guarantees that the result equals the run on one device. Use it when a model is 
 is what `dyne partition` does unless you ask for something else (the option `--ai-mode exact` says it explicitly), and
 it works for training too, with `--task train`.
 
+For a model from an ONNX file this has not been measured with separated parts yet: one computation runs, and Dyne counts what
+each device would hold and send. That the bits are equal follows from the fixed order of computation. Running the parts
+with separate memories is in progress ([#636](https://github.com/physical-edge-native/dyne/issues/636)).
+
 The guarantee has limits, and `plan.json` always states the one that holds (`guarantees`):
 
 - training with `--train-guarantee deterministic` does **not** guarantee the result of one device, only the same result
@@ -231,6 +236,43 @@ The guarantee has limits, and `plan.json` always states the one that holds (`gua
 
 `--ai-mode structure-native` is something else: it converts the model into small ones that mostly talk to their
 neighbours. That changes the model and its results.
+
+## Run the parts on several computers
+
+A split that was made with `--parts` can run on several computers of one network. Every computer needs the same version of
+`dyne`. On each computer but the one you work on, start a node with that computer's own address:
+
+```bash
+dyne node --listen 192.168.1.20:4700
+```
+
+It prints its address and a key, and waits. On the computer that has the output directory, write a file that says where
+each device of the map is, one device per line (`here` is this computer):
+
+```text
+# computers.txt
+gpu-pc    here
+notebook  192.168.1.20:4700 KEY
+```
+
+```bash
+dyne run out/ --on computers.txt --verify-single
+```
+
+The plan's files go to the nodes, each node computes its devices, and the results come back. The result has the bits of one
+device; with `--engine`, it agrees within the tolerance that the run prints. The run also says what went between the
+computers. Computing on several computers is often **slower** than on one that holds everything: it is for models that do
+not fit, and the measured time tells.
+
+- **Broken connections** are made again. A computer without a connection for 10 seconds ends the run everywhere, with an
+  error that names it; nobody takes over its parts.
+- **Not encrypted.** Both sides prove that they know the key, which is never sent, but whoever can read or change the
+  network's traffic can read or change the model and the values. Use it in a network of your own or through a tunnel.
+  A node takes only addresses of private networks; `--allow-any-address` lifts that.
+- Not possible yet: `--save`, training, and boards in the same run.
+
+`python scripts/two_computers.py --practice` tries all of it on one computer. It has been tested with several processes on
+one computer, and not yet on two real ones.
 
 ## Other inputs
 

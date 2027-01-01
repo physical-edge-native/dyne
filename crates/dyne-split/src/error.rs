@@ -372,6 +372,60 @@ impl SplitError {
         )
     }
 
+    /// The error of a split of some of a graph's units, with the units' numbers in the whole graph: `old[u]` is the number
+    /// of unit `u` there (`crate::suspend::without`). `is_group` says whether a number names a constraint group of the
+    /// graph: a group that only couplings hold together is named by its first unit.
+    pub(crate) fn with_unit_numbers(mut self, old: &[u64], is_group: impl Fn(u64) -> bool) -> SplitError {
+        let to = |u: u64| old.get(u as usize).copied().unwrap_or(u);
+        let Json::Object(details) = &mut self.details else { return self };
+        let renumber = |j: &mut Json| {
+            if let Json::UInt(u) = j {
+                *j = Json::UInt(to(*u));
+            }
+        };
+        // the message and the reason name a unit as the details do: (the words there, the words now)
+        let mut words: Vec<(String, String)> = Vec::new();
+        if let Some(Json::UInt(u)) = details.get("unit") {
+            words.push((alloc::format!("unit {u} "), alloc::format!("unit {} ", to(*u))));
+        }
+        let named = match details.get("group") {
+            Some(Json::UInt(g)) if self.code == ErrorCode::ConstraintTooLarge && !is_group(*g) => Some(*g),
+            _ => None,
+        };
+        if let Some(g) = named {
+            words.push((alloc::format!("group {g} "), alloc::format!("group {} ", to(g))));
+            details.insert("group".to_string(), Json::UInt(to(g)));
+        }
+        if let Some(j) = details.get_mut("unit") {
+            renumber(j);
+        }
+        for key in ["units", "edge"] {
+            if let Some(Json::Array(list)) = details.get_mut(key) {
+                let text = |list: &[Json]| match list {
+                    [a, b] if key == "edge" => alloc::format!("edge ({},{}) ", a.to_json(), b.to_json()),
+                    _ => alloc::format!("units {} ", Json::Array(list.to_vec()).to_json()),
+                };
+                let before = text(list);
+                list.iter_mut().for_each(renumber);
+                words.push((before, text(list)));
+            }
+        }
+        if let Some(Json::Array(list)) = details.get_mut("missing") {
+            for item in list {
+                if let Json::Object(o) = item {
+                    o.get_mut("unit").into_iter().for_each(renumber);
+                }
+            }
+        }
+        for (before, now) in words {
+            self.message = self.message.replace(&before, &now);
+            if let Some(Json::Str(s)) = details.get_mut("reason") {
+                *s = s.replace(&before, &now);
+            }
+        }
+        self
+    }
+
     /// `E_NO_SENSOR_DEVICE`. `unit`: the unit that reads the sensor; `sensor`: the kind of sensor.
     /// A unit requires a runtime that no device in use has: `E_UNSUPPORTED_OP` with the unit, the runtime and the
     /// reason (the unit stands for a part of the model that only that runtime runs).
@@ -739,7 +793,7 @@ mod output {
     }
 
     /// What Dyne writes into an output directory besides the copy of the input: made by a split or by a later command.
-    const GENERATED: [&str; 22] = [
+    const GENERATED: [&str; 24] = [
         "schedule.json",
         "plan.json",
         "resource.yaml",
@@ -762,6 +816,8 @@ mod output {
         "conversion.json",
         "conversion",
         "original.json",
+        "replaced.json",
+        "replaced",
     ];
 
     /// The copies of a split's input. The input itself can be one of them (`-o .`), so Dyne removes none.

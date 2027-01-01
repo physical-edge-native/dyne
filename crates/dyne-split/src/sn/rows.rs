@@ -701,13 +701,17 @@ impl Program {
     pub fn work_per_row(&self) -> Vec<u64> {
         let mut work = vec![0u64; self.spaces.len()];
         for o in &self.ops {
-            let own = match (&o.kind, &o.inputs[..]) {
-                (Kind::Product { .. }, [_, Operand::Shared(w), ..]) => self.constants[*w].data.len(),
-                _ => self.value_row[o.out].iter().product(),
-            };
-            work[self.value_space[o.out]] += own as u64;
+            work[self.value_space[o.out]] += self.work_of(o);
         }
         work
+    }
+
+    /// The work of one operation for one row of its result.
+    fn work_of(&self, o: &Op) -> u64 {
+        match (&o.kind, &o.inputs[..]) {
+            (Kind::Product { .. }, [_, Operand::Shared(w), ..]) => self.constants[*w].data.len() as u64,
+            _ => self.value_row[o.out].iter().product::<usize>() as u64,
+        }
     }
 
     /// The most numbers one row of a space holds at any time, over all values alive.
@@ -1127,12 +1131,138 @@ pub struct Share {
 
 /// How the rows are divided: one share per small model, and the edges of the global model. Every vertex is in one
 /// share; an edge is in the share of the vertex it goes to, or the global model's.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Division {
     pub parts: Vec<Share>,
     /// The edges the global model computes, per space; it holds no vertex.
     pub global: Option<Share>,
     pub sending: Sending,
+    /// The parts whose outputs a solver gives, each at most once.
+    pub solved: Vec<Solved>,
+}
+
+/// A part whose outputs come from one step of a linear solver instead of the network. Its worker goes on computing the
+/// network for those of its rows that the other workers' values depend on ([`strip`]), so what it sends them is what it would have
+/// sent without the solver.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Solved {
+    pub part: usize,
+    /// The set of vertices of the inputs and outputs: a vertex is a place of the solver.
+    pub space: usize,
+    /// Per value of a place the number of the model it is read from: `value = factor x number + offset`.
+    pub reads: Vec<Number>,
+    /// Per value of a place the number of the model it becomes, and whether that number is the value's change in the step
+    /// (then it has no offset).
+    pub writes: Vec<(Number, bool)>,
+    /// Per vertex of the part, in the order of its rows, and per value: the constant and the terms `(vertex, value,
+    /// coefficient)` of the solver's step.
+    pub step: Vec<(f64, Vec<(u32, usize, f64)>)>,
+}
+
+/// A column of an input or an output of the model, and the units it is in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Number {
+    /// The input's or the output's number, and the column in its rows.
+    pub of: usize,
+    pub column: usize,
+    pub factor: f64,
+    pub offset: f64,
+}
+
+impl Solved {
+    /// The vertices outside the part that the solver reads, by the part that holds them.
+    pub fn needs(&self, d: &Division) -> BTreeMap<usize, BTreeSet<u32>> {
+        let own = &d.parts[self.part].rows[self.space];
+        let mut out: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+        for v in self.step.iter().flat_map(|(_, terms)| terms).map(|t| t.0) {
+            if own.binary_search(&v).is_err() {
+                let holder = d.parts.iter().position(|s| s.rows[self.space].binary_search(&v).is_ok()).expect("every vertex is in a part");
+                out.entry(holder).or_default().insert(v);
+            }
+        }
+        out
+    }
+
+    /// The solver's values at some vertices, from the model's inputs.
+    fn values(&self, inputs: &[Block], rows: impl Iterator<Item = u32>) -> Vec<f32> {
+        rows.flat_map(|r| self.reads.iter().map(move |n| (r, n)))
+            .map(|(r, n)| {
+                let x = &inputs[n.of];
+                (n.factor * f64::from(x.data[r as usize * x.width() + n.column]) + n.offset) as f32
+            })
+            .collect()
+    }
+
+    /// The model's outputs at the part's vertices `own`, from the solver's values at `vertices` (`values`, place by
+    /// place).
+    fn outputs(&self, p: &Program, own: &[u32], vertices: &BTreeMap<u32, usize>, values: &[f32]) -> Vec<Block> {
+        let n = self.reads.len();
+        let at = |v: u32, value: usize| f64::from(values[vertices[&v] * n + value]);
+        let mut out: Vec<Block> = p
+            .outputs
+            .iter()
+            .map(|&v| {
+                let mut dims = vec![own.len()];
+                dims.extend(&p.value_row[v]);
+                Block { data: vec![0.0; dims.iter().product()], dims }
+            })
+            .collect();
+        for (k, &v) in own.iter().enumerate() {
+            for (value, (number, change)) in self.writes.iter().enumerate() {
+                let (constant, terms) = &self.step[k * n + value];
+                let next = terms.iter().fold(*constant, |sum, &(from, c, a)| sum + a * at(from, c));
+                let y = if *change { (next - at(v, value)) / number.factor } else { (next - number.offset) / number.factor };
+                let o = &mut out[number.of];
+                let width = o.width();
+                o.data[k * width + number.column] = y as f32;
+            }
+        }
+        out
+    }
+}
+
+/// The rows of every value that the worker of part `part` has to compute so that every other worker gets the values it
+/// would get if the part computed the whole network: found backwards from what it sends. Without other rounds than those that
+/// exchange ([`Sending::is_full`]).
+pub fn strip(p: &Program, d: &Division, part: usize) -> SplitResult<Vec<Vec<u32>>> {
+    Ok(strip_of(p, d, &exchanges(p, d)?, part))
+}
+
+fn strip_of(p: &Program, d: &Division, x: &BTreeMap<usize, Arc<Exchange>>, part: usize) -> Vec<Vec<u32>> {
+    let share = &d.parts[part];
+    let mut needed: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); p.value_space.len()];
+    for (k, o) in p.ops.iter().enumerate().rev() {
+        let rows = core::mem::take(&mut needed[o.out]);
+        match (&o.kind, o.inputs[0]) {
+            (Kind::Gather { list }, Operand::Value(v)) => {
+                let own = &share.rows[p.value_space[v]];
+                needed[v].extend(rows.iter().map(|&e| list[e as usize]).filter(|r| own.binary_search(r).is_ok()));
+                // what the others read of it, with this gathering or a later one
+                for (_, at) in x.get(&k).iter().flat_map(|x| &x.messages).filter(|((from, _), _)| *from == part) {
+                    needed[v].extend(at.iter().map(|&a| own[a as usize]));
+                }
+            }
+            (Kind::Scatter { list }, Operand::Value(v)) => needed[v].extend(share.rows[p.value_space[v]].iter().copied().filter(|&e| rows.contains(&list[e as usize]))),
+            _ => {
+                for i in &o.inputs {
+                    if let Operand::Value(v) = i {
+                        needed[*v].extend(rows.iter().copied());
+                    }
+                }
+            }
+        }
+        needed[o.out] = rows;
+    }
+    needed.into_iter().map(|s| s.into_iter().collect()).collect()
+}
+
+/// The work of part `part` in the network when it computes `rows` of every value, and when it computes all of its own:
+/// multiplications of matrix products and single results, as [`Program::work_per_row`] counts them.
+pub fn strip_work(p: &Program, d: &Division, part: usize, rows: &[Vec<u32>]) -> (u64, u64) {
+    p.ops.iter().fold((0, 0), |(some, all), o| {
+        let work = p.work_of(o);
+        (some + work * rows[o.out].len() as u64, all + work * d.parts[part].rows[p.value_space[o.out]].len() as u64)
+    })
 }
 
 /// How often the workers send each other values in the rounds inside one set of vertices (on the mesh), and in which
@@ -1211,7 +1341,7 @@ struct Exchange {
 impl Division {
     /// All rows in one share: the model on one device.
     pub fn single(p: &Program) -> Division {
-        Division { parts: vec![Share { rows: p.spaces.iter().map(|s| (0..s.rows as u32).collect()).collect() }], global: None, sending: Sending::default() }
+        Division { parts: vec![Share { rows: p.spaces.iter().map(|s| (0..s.rows as u32).collect()).collect() }], global: None, sending: Sending::default(), solved: Vec::new() }
     }
 
     fn workers(&self) -> Vec<&Share> {
@@ -1364,6 +1494,12 @@ pub fn planned(p: &Program, d: &Division) -> SplitResult<Sent> {
     let global = d.global.as_ref().map(|_| d.parts.len());
     let x = exchanges(p, d)?;
     let rounds = rounds_inside(p, d, &x)?;
+    // the solvers' own values from their neighbours, once per use
+    for s in &d.solved {
+        for (from, rows) in s.needs(d) {
+            *sent.between.entry((from, s.part)).or_default() += (rows.len() * s.reads.len()) as u64;
+        }
+    }
     for (k, o) in p.ops.iter().enumerate() {
         if let (Some(x), Operand::Value(v)) = (x.get(&k), o.inputs[0]) {
             let width = p.value_row[v].iter().product::<usize>() as u64;
@@ -1446,6 +1582,10 @@ pub fn run_late(p: &Program, division: &Division, inputs: &[Block], options: Opt
     let rounds = rounds_inside(p, division, &x)?;
     let workers = division.workers();
     let count = workers.len();
+    if !division.solved.is_empty() && !division.sending.is_full() {
+        return Err(SplitError::mode_unsupported("a solver in place of a part", "a conversion that does not exchange everything in every round"));
+    }
+    let strips: BTreeMap<usize, Vec<Vec<u32>>> = division.solved.iter().map(|s| (s.part, strip_of(p, division, &x, s.part))).collect();
     let mut ends: Vec<(Outgoing, Incoming)> = (0..count).map(|_| (BTreeMap::new(), BTreeMap::new())).collect();
     for from in 0..count {
         for to in (0..count).filter(|&to| to != from) {
@@ -1459,8 +1599,8 @@ pub fn run_late(p: &Program, division: &Division, inputs: &[Block], options: Opt
             .into_iter()
             .enumerate()
             .map(|(w, (out, inc))| {
-                let (x, workers, rounds) = (&x, &workers, &rounds);
-                scope.spawn(move || Worker { p, division, me: w, share: workers[w], x, rounds, out, inc, options, sent: Sent::default(), last: BTreeMap::new(), late, exchange: 0, numbers: BTreeMap::new() }.run(inputs))
+                let (x, workers, rounds, some) = (&x, &workers, &rounds, strips.get(&w));
+                scope.spawn(move || Worker { p, division, me: w, share: workers[w], some, x, rounds, out, inc, options, sent: Sent::default(), last: BTreeMap::new(), late, exchange: 0, numbers: BTreeMap::new() }.run(inputs))
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(stopped()))).collect()
@@ -1507,6 +1647,8 @@ struct Worker<'a> {
     division: &'a Division,
     me: usize,
     share: &'a Share,
+    /// The rows of every value that are computed, where it is not the whole share ([`strip`]).
+    some: Option<&'a Vec<Vec<u32>>>,
     x: &'a BTreeMap<usize, Arc<Exchange>>,
     rounds: &'a BTreeMap<usize, Round>,
     out: Outgoing,
@@ -1522,7 +1664,7 @@ struct Worker<'a> {
     numbers: BTreeMap<usize, u32>,
 }
 
-impl Worker<'_> {
+impl<'a> Worker<'a> {
     fn is_global(&self) -> bool {
         self.me == self.division.parts.len()
     }
@@ -1580,38 +1722,84 @@ impl Worker<'_> {
         Sending::due(round, if other == global || self.is_global() { sending.global } else { sending.neighbors })
     }
 
+    /// The rows of a value that this worker computes.
+    fn rows(&self, value: usize) -> &'a [u32] {
+        match self.some {
+            Some(rows) => &rows[value],
+            None => &self.share.rows[self.p.value_space[value]],
+        }
+    }
+
+    /// Sends the solvers of neighbouring parts the physical values they read here, and gives the outputs of this part's own
+    /// solver, if it has one.
+    fn solve(&mut self, inputs: &[Block]) -> SplitResult<Option<Vec<Block>>> {
+        let d = self.division;
+        let mut out = None;
+        for s in &d.solved {
+            let needs = s.needs(d);
+            if let Some(rows) = needs.get(&self.me) {
+                self.send(s.part, s.values(inputs, rows.iter().copied()))?;
+            }
+            if s.part == self.me {
+                let own = &self.share.rows[s.space];
+                let mut vertices: BTreeMap<u32, usize> = own.iter().enumerate().map(|(k, &v)| (v, k)).collect();
+                let mut values = s.values(inputs, own.iter().copied());
+                for (from, rows) in needs {
+                    let numbers = self.receive(from, rows.len() * s.reads.len())?;
+                    *self.sent.between.entry((from, self.me)).or_default() += numbers.len() as u64;
+                    values.extend(numbers);
+                    let first = vertices.len();
+                    vertices.extend(rows.into_iter().enumerate().map(|(k, v)| (v, first + k)));
+                }
+                out = Some(s.outputs(self.p, own, &vertices, &values));
+            }
+        }
+        Ok(out)
+    }
+
     fn run(mut self, inputs: &[Block]) -> SplitResult<(Vec<Block>, Sent)> {
         let p = self.p;
+        let solved = self.solve(inputs)?;
         let mut values: Vec<Option<Block>> = vec![None; p.value_space.len()];
         for (v, x) in inputs.iter().enumerate() {
-            values[v] = Some(x.rows(&self.share.rows[p.value_space[v]]));
+            values[v] = Some(x.rows(self.rows(v)));
         }
         // the rows of vertices received for a value: their numbers and values
         let mut halo: BTreeMap<usize, (Arc<Exchange>, Block)> = BTreeMap::new();
         for (k, o) in p.ops.iter().enumerate() {
-            let own = &self.share.rows[p.value_space[o.out]];
+            let own = self.rows(o.out);
             let result = match (&o.kind, o.inputs[0]) {
                 (Kind::Gather { list }, Operand::PerRow(c)) => p.constants[c].rows(&own.iter().map(|&e| list[e as usize]).collect::<Vec<u32>>()),
                 (Kind::Gather { list }, Operand::Value(v)) => {
                     if let Some(x) = self.x.get(&k) {
-                        let received = self.exchange(x, self.rounds.get(&k), values[v].as_ref().expect("computed before"))?;
+                        let received = self.exchange(x, self.rounds.get(&k), v, values[v].as_ref().expect("computed before"))?;
                         halo.insert(v, (x.clone(), received));
                     }
                     let mine = values[v].as_ref().expect("computed before");
                     let (x, others) = &halo[&v];
-                    self.gather(own, list, &self.share.rows[p.value_space[v]], mine, &x.received[self.me], others)
+                    self.gather(own, list, self.rows(v), mine, &x.received[self.me], others)
                 }
                 (Kind::Scatter { list }, Operand::Value(v)) => self.scatter(o, self.rounds.get(&k), list, v, values[v].as_ref().expect("computed before"))?,
                 (kind, _) => {
-                    let sliced: Vec<Option<Block>> = o.inputs.iter().map(|i| if let Operand::PerRow(c) = i { Some(p.constants[*c].rows(own)) } else { None }).collect();
+                    let sliced: Vec<Option<Block>> = o.inputs.iter().map(|i| match i {
+                        Operand::PerRow(c) => Some(p.constants[*c].rows(own)),
+                        // (in a strip a value can be there for more rows than this operation needs)
+                        Operand::Value(v) if self.rows(*v).len() != own.len() => {
+                            let all = self.rows(*v);
+                            let at: Vec<u32> = own.iter().map(|r| all.binary_search(r).expect("what is read is computed") as u32).collect();
+                            Some(values[*v].as_ref().expect("computed before").rows(&at))
+                        }
+                        _ => None,
+                    }).collect();
                     let operands: Vec<&Block> = o
                         .inputs
                         .iter()
                         .zip(&sliced)
                         .map(|(i, s)| match (i, s) {
-                            (Operand::Value(v), _) => values[*v].as_ref().expect("computed before"),
+                            (_, Some(s)) => s,
+                            (Operand::Value(v), None) => values[*v].as_ref().expect("computed before"),
                             (Operand::Shared(c), _) => &p.constants[*c],
-                            (Operand::PerRow(_), s) => s.as_ref().expect("sliced"),
+                            (Operand::PerRow(_), None) => unreachable!("sliced"),
                         })
                         .collect();
                     eval(kind, &operands)
@@ -1623,17 +1811,28 @@ impl Worker<'_> {
                 halo.remove(&v);
             }
         }
+        if let Some(outputs) = solved {
+            return Ok((outputs, self.sent));
+        }
         let outputs = p.outputs.iter().map(|&v| values[v].clone().expect("an output is kept")).collect();
         Ok((outputs, self.sent))
     }
 
     /// Sends the rows others read and receives the rows this worker reads.
-    fn exchange(&mut self, x: &Exchange, round: Option<&Round>, mine: &Block) -> SplitResult<Block> {
+    fn exchange(&mut self, x: &Exchange, round: Option<&Round>, value: usize, mine: &Block) -> SplitResult<Block> {
         let (width, me) = (mine.width(), self.me);
         self.exchange += 1;
         for ((_, to), at) in x.messages.iter().filter(|((from, _), _)| *from == me) {
             if self.due(round, *to) {
-                self.send(*to, mine.rows(at).data)?;
+                let numbers = match self.some {
+                    None => mine.rows(at).data,
+                    // (the positions are those in the whole share)
+                    Some(_) => {
+                        let (all, some) = (&self.share.rows[self.p.value_space[value]], self.rows(value));
+                        mine.rows(&at.iter().map(|&a| some.binary_search(&all[a as usize]).expect("what is sent is computed") as u32).collect::<Vec<u32>>()).data
+                    }
+                };
+                self.send(*to, numbers)?;
             }
         }
         let mut data = Vec::with_capacity(x.received[self.me].len() * width);
@@ -1683,10 +1882,16 @@ impl Worker<'_> {
         let (edges, vertices) = (p.value_space[from], p.value_space[o.out]);
         let width = updates.width();
         let mut dims = updates.dims.clone();
+        let edges_here = self.rows(from);
         let add = |rows: &[u32]| -> SplitResult<Vec<f64>> {
             let mut sums = vec![0.0f64; rows.len() * width];
-            for (k, &e) in self.share.rows[edges].iter().enumerate() {
-                let at = rows.binary_search(&list[e as usize]).map_err(|_| SplitError::plan_invalid("REQ-SN-5", "parts", format!("edge {e} is not in the part of the vertex it goes to")))?;
+            for (k, &e) in edges_here.iter().enumerate() {
+                let at = match rows.binary_search(&list[e as usize]) {
+                    Ok(at) => at,
+                    // (in a strip: the edge is kept for its own value, and this sum is not needed)
+                    Err(_) if self.some.is_some() => continue,
+                    Err(_) => return Err(SplitError::plan_invalid("REQ-SN-5", "parts", format!("edge {e} is not in the part of the vertex it goes to"))),
+                };
                 for (s, v) in sums[at * width..(at + 1) * width].iter_mut().zip(&updates.data[k * width..(k + 1) * width]) {
                     *s += f64::from(*v);
                 }
@@ -1695,8 +1900,8 @@ impl Worker<'_> {
         };
         let rounded = |sums: Vec<f64>| sums.into_iter().map(|v| v as f32).collect::<Vec<f32>>();
         let Some(global) = &self.division.global else {
-            dims[0] = self.share.rows[vertices].len();
-            return Ok(Block { data: rounded(add(&self.share.rows[vertices])?), dims });
+            dims[0] = self.rows(o.out).len();
+            return Ok(Block { data: rounded(add(self.rows(o.out))?), dims });
         };
         let targets = corrected(p, self.division, global, list, edges, vertices);
         self.exchange += 1;
@@ -1715,7 +1920,7 @@ impl Worker<'_> {
             }
             return Ok(Block { dims, data: Vec::new() });
         }
-        let rows = &self.share.rows[vertices];
+        let rows = self.rows(o.out);
         let mut sums = add(rows)?;
         if let Some((_, to)) = targets.iter().find(|(part, _)| *part == self.me) {
             let correction = self.received(round, None, self.division.parts.len(), to.len() * width, due)?;
@@ -1724,7 +1929,8 @@ impl Worker<'_> {
             }
             if !self.options.without_corrections {
                 for (r, c) in to.iter().zip(correction.chunks_exact(width)) {
-                    let at = rows.binary_search(r).expect("the part holds the vertex");
+                    // (a vertex that is not computed needs none)
+                    let Ok(at) = rows.binary_search(r) else { continue };
                     sums[at * width..(at + 1) * width].iter_mut().zip(c).for_each(|(s, v)| *s += f64::from(*v));
                 }
             }

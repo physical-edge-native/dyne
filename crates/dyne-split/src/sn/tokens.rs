@@ -33,11 +33,13 @@ use crate::error::{SplitError, SplitResult};
 use crate::json::Value;
 use crate::onnx_run::{Dtype, Tensor};
 use crate::opgraph::OpGraph;
+use crate::oprun::turns::{self, Hooks, Received, Trace, Turn, Turns};
 use crate::plan::{PartitionPlan, PlanOptions, Provenance, TaskMetric, J};
 use crate::rational::Rational;
 use crate::sha256::sha256_hex;
 use crate::sn::attention::{self, Reach, Rewritten};
 use crate::sn::inherit::{self, Facts, FILE, TOLERANCE};
+use crate::sn::mailbox::{Mailboxes, Which};
 use crate::sn::neighbors;
 use crate::sn::places::{PlaceGraph, Places};
 use crate::sn::rows::Sent;
@@ -131,7 +133,7 @@ impl Ground {
         let couplings = near.adj.iter().enumerate().flat_map(|(i, adj)| adj.iter().map(|&j| (i, j)).collect::<Vec<_>>()).map(|(i, j)| Coupling::new(j as u64, i as u64, Rational::ONE, Timescale::Inf, Kind::Info, work.token.max(1))).collect();
         let mut field = Field::new(0, FieldReach::Finite { hops: 1 });
         field.label = "places".to_string();
-        let coupling = CouplingGraph::new(vec![field], units, couplings)?.with_shared(vec![SharedWeights { bytes: work.stored, units: vec![(0, places.len() as u64 - 1)] }])?;
+        let coupling = CouplingGraph::new(vec![field], units, couplings)?.with_shared(vec![SharedWeights { bytes: work.stored, units: vec![(0, places.len() as u64 - 1)] }])?.with_deliveries(places.reads.clone())?;
         Ok(Ground { files: hashes(model)?, graph, places, near, elements, reach, coupling })
     }
 
@@ -203,11 +205,14 @@ fn finish(ground: Ground, part_of_place: &[usize], device_of_part: &[String], de
     let numbers = numbers.ok_or_else(|| SplitError::bad_input("parts", "a part's device is not in the device map"))?;
     let device_of_unit: Vec<usize> = part_of_place.iter().map(|&q| numbers[q]).collect();
     let reach = ground.reach;
-    let notes = vec![
+    let mut notes = vec![
         "structure conversion that keeps the original's weights: one unit per place, with the average work of a place in the original model".to_string(),
         format!("Attention: in full to the tokens at most {} steps from the part and to those without a place; beyond, to means over {} places along every axis, whose keys and values the global model computes", reach.halo, reach.pool),
         format!("bytes per second, network loads and power are for {} uses of the model per second (--rate-hz; 1/3600 unless it is given)", rate_hz.text()),
     ];
+    if matcher.mode == crate::matching::Mode::Realtime {
+        notes.push(crate::sn::stability::LATE_NOTE.to_string());
+    }
     let mut part = crate::plan::plan_division(&ground.coupling, devices, matcher, &Provenance { notes, ..Provenance::default() }, &options(ground.graph.format), &device_of_unit)?;
     if part.plan.parts.iter().map(|p| &p.device).ne(device_of_part) {
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", "the parts are not in the order of the split"));
@@ -293,6 +298,9 @@ fn places_text(places: &Places, near: &PlaceGraph) -> String {
     for (a, b) in near.edges() {
         s += &format!("edge {a} {b}\n");
     }
+    for r in &places.reads {
+        s += &format!("reads {} {} {}\n", r.unit, r.device, r.bytes);
+    }
     s
 }
 
@@ -331,7 +339,7 @@ fn measure(c: &Converted, data: &Path) -> SplitResult<TaskMetric> {
     let ports: Vec<(String, usize)> = g.outputs.iter().map(|&v| (g.values[v].name.clone(), g.values[v].len())).collect();
     let (value, each) = crate::sn::data::by_group(&got, &want, &crate::sn::data::groups(&ports, &want));
     let groups = if each.len() > 1 { each.into_iter().map(|(name, v)| (name, format!("{v:?}"))).collect() } else { Vec::new() };
-    Ok(TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups })
+    Ok(TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups, measured_at_revision: None })
 }
 
 /// Converts the ONNX file `model` and writes the output directory; returns what `dyne partition` prints.
@@ -380,6 +388,7 @@ fn summary(dir: &Path, c: &Converted) -> String {
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per inference: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);
     }
+    text += &c.plan.traffic.sensor_input_line();
     for (p, (halo, means)) in c.plan.parts.iter().zip(&c.rewritten.seen) {
         let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
         text += &format!("part {} on {}: {units} places, refers to {halo} tokens of others and {means} means\n", p.id, p.device);
@@ -422,6 +431,69 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
         made.plan.guarantees.task_metric.clone_from(&plan.guarantees.task_metric);
     }
     Ok(made.plan)
+}
+
+/// A converted model that is ready to be used in the realtime mode ([`crate::sn::realtime`]). The workers are threads, each
+/// with the values of its own tokens and those it was sent ([`crate::oprun::turns`]); a message is known by the value it is of.
+pub struct Ready {
+    graph: OpGraph,
+    trace: Trace,
+    turns: Turns,
+    /// Per value: which exchange of a use its messages belong to, from 1: one more than the last one its computation needs.
+    exchange: Vec<u64>,
+    sent: Sent,
+}
+
+impl Ready {
+    pub fn from_dir(dir: &Path, plan: &PartitionPlan) -> SplitResult<Ready> {
+        let c = again(dir, plan, &crate::matching::Settings::default())?;
+        Ready::new(c.rewritten, plan.parts.len())
+    }
+
+    fn new(model: Rewritten, parts: usize) -> SplitResult<Ready> {
+        let graph = model.graph;
+        let trace = turns::trace(&graph, (&model.worker).into())?;
+        let mut exchange = vec![1; graph.values.len()];
+        for node in &graph.nodes {
+            let mut needs = 1;
+            for v in node.op.operands() {
+                turns::roots_of(&graph, v, &mut |r| needs = needs.max(exchange[r] + u64::from(!trace.sent[r].is_empty())));
+            }
+            exchange[node.out] = needs;
+        }
+        let sent = sent(&trace.bytes(&graph), trace.devices, parts);
+        let all = Turns { turns: vec![Turn { nodes: (0, graph.nodes.len()), streamed: Vec::new() }], ahead: false, piece: 1 << 20, kept: 1 << 20 };
+        Ok(Ready { graph, trace, turns: all, exchange, sent })
+    }
+
+    /// What one use sends.
+    pub fn sent(&self) -> &Sent {
+        &self.sent
+    }
+
+    /// The shapes of the inputs.
+    pub fn shapes(&self) -> Vec<Vec<usize>> {
+        self.graph.inputs.iter().map(|&v| self.graph.values[v].dims.clone()).collect()
+    }
+}
+
+impl crate::sn::realtime::Model for Ready {
+    type Number = f64;
+    fn workers(&self) -> usize {
+        self.trace.devices
+    }
+    fn run(&self, x: &crate::sn::realtime::Numbers, late: Option<&Mailboxes<f64>>) -> SplitResult<crate::sn::realtime::Numbers> {
+        let g = &self.graph;
+        let float = if g.format == crate::num::Format::F32 { Dtype::F32 } else { Dtype::F64 };
+        let inputs = g.inputs.iter().zip(x).map(|(&v, x)| Tensor::new(if g.values[v].int { Dtype::I64 } else { float }, g.values[v].dims.clone(), x.clone())).collect::<Result<Vec<_>, _>>()?;
+        let newest = |m: Received| match late {
+            Some(boxes) => boxes.exchange(m.from, m.to, Which { number: m.value as u32, exchange: self.exchange[m.value] }, m.numbers),
+            None => m.numbers,
+        };
+        let mut hooks = Hooks { received: late.is_some().then_some(&newest), ..Default::default() };
+        let run = turns::run_with(g, Some(&self.trace), &self.turns, &[inputs], &mut hooks)?;
+        Ok(run.outputs.into_iter().flatten().map(|t| t.data).collect())
+    }
 }
 
 /// `dyne run out/` for this conversion. With `verify_single` every output is compared with the original's; with groups of

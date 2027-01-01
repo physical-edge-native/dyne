@@ -23,6 +23,8 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
 use super::*;
+use crate::computers::{gather, Away};
+use crate::engine::{self, Engine};
 use crate::opgraph::Elements;
 
 /// Elements `.0 .. .1` of a value.
@@ -49,6 +51,7 @@ pub struct Turns {
 }
 
 /// Who computes, sends and reads what on several devices.
+#[derive(Clone)]
 pub struct Trace {
     pub devices: usize,
     /// per input and computed value and device: the elements the device computes (an element computed from stored numbers
@@ -467,7 +470,7 @@ impl<'g> State<'g> {
             return self.compute(k, true);
         }
         if self.val[out].len() == 0 {
-            self.val[out] = Held::zeros(self.f, &g.values[out]);
+            self.val[out] = Held::filled(self.f, &g.values[out], self.unsent);
         }
         let done = match self.f {
             Format::F32 => self.blocks_in::<f32>(k, own),
@@ -640,6 +643,10 @@ impl<'g> Held<'g> {
         }
     }
 
+    fn all(&self) -> Vec<f64> {
+        (0..self.len()).map(|e| self.get(e)).collect()
+    }
+
     /// The elements `of`, one after another.
     pub(super) fn taken(&self, of: &[Stretch]) -> Held<'g> {
         match self {
@@ -755,6 +762,49 @@ fn mine<'g>(g: &OpGraph, trace: Option<&Trace>, d: usize, v: usize, x: &Held<'g>
     y
 }
 
+fn own_of(g: &OpGraph, trace: Option<&Trace>, v: usize, d: usize) -> Vec<Stretch> {
+    trace.map_or_else(|| vec![(0, g.values[v].len())], |t| t.own[v][d].clone())
+}
+
+/// What a caller of [`go`] puts in the runner's way.
+#[derive(Default)]
+pub struct Hooks<'h> {
+    /// Per device: what computes its parts in place of Dyne's own arithmetic ([`crate::engine`]). Empty: nothing does.
+    pub engines: &'h mut [Option<Box<dyn Engine>>],
+    /// The devices that other computers compute ([`crate::computers`]); `None`: all are threads here.
+    pub away: Option<Away<'h>>,
+    /// For tests: an element that a device neither computed nor was sent is NaN there and not 0, so that reading it shows.
+    pub mark_missing: bool,
+    /// What a device goes on with in place of a message it takes from the network: as many numbers as the message has. `None`:
+    /// the message itself. (The run still waits for the message; whoever lets messages be late decides here what was there.)
+    pub received: Option<&'h (dyn Fn(Received) -> Vec<f64> + Sync)>,
+}
+
+/// A message that has come to a device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Received {
+    /// The value it is of. In one inference a device sends another at most one message of a value.
+    pub value: usize,
+    pub from: usize,
+    pub to: usize,
+    /// Its numbers in the order of the sender's stretches ([`Trace::sent`]).
+    pub numbers: Vec<f64>,
+}
+
+/// Where a device's messages to another one go.
+enum To<'g, 'a> {
+    Thread(Sender<Message<'g>>),
+    Computer(&'a (dyn Fn(usize, usize, &[f64]) -> SplitResult<()> + Sync)),
+}
+
+/// Where they come from: a computer's in pieces.
+enum From<'g, 'a> {
+    Thread(Receiver<Message<'g>>),
+    Computer(&'a mut Receiver<Vec<f64>>),
+    /// A device that nothing comes from.
+    Nowhere,
+}
+
 struct Worker<'g, 'a> {
     g: &'g OpGraph,
     d: usize,
@@ -765,11 +815,13 @@ struct Worker<'g, 'a> {
     st: State<'g>,
     /// per set of inputs: the values that are there between two turns
     sets: Vec<BTreeMap<usize, Held<'g>>>,
-    to: Vec<Sender<Message<'g>>>,
-    from: Vec<Receiver<Message<'g>>>,
+    to: Vec<To<'g, 'a>>,
+    from: Vec<From<'g, 'a>>,
     /// per node: the values given back after it
     done: Vec<Vec<usize>>,
     spent: Vec<Spent>,
+    engine: Option<&'a mut Box<dyn Engine>>,
+    received: Option<&'a (dyn Fn(Received) -> Vec<f64> + Sync)>,
 }
 
 const GONE: &str = "another device stopped";
@@ -781,14 +833,30 @@ impl<'g> Worker<'g, '_> {
         let Some(trace) = self.trace else { return Ok(()) };
         for (_, to, stretches) in trace.sent[v].iter().filter(|x| x.0 == self.d) {
             let numbers = self.st.val[v].taken(stretches);
-            self.to[*to].send(Message { numbers }).map_err(|_| bad("a run in turns", GONE))?;
+            match &self.to[*to] {
+                To::Thread(t) => t.send(Message { numbers }).map_err(|_| bad("a run in turns", GONE))?,
+                To::Computer(send) => send(self.d, *to, &numbers.all())?,
+            }
         }
         for (from, _, stretches) in trace.sent[v].iter().filter(|x| x.1 == self.d) {
             let started = Instant::now();
-            let message = self.from[*from].recv().map_err(|_| bad("a run in turns", GONE))?;
+            let message = match &mut self.from[*from] {
+                From::Thread(f) => f.recv().ok(),
+                From::Computer(f) => gather(f, size(stretches)).map(|x| Message { numbers: Held::Wide(Cow::Owned(x)) }),
+                From::Nowhere => None,
+            };
+            let mut message = message.ok_or_else(|| bad("a run in turns", GONE))?;
             spent.waiting += started.elapsed().as_secs_f64();
             if self.st.val[v].len() == 0 {
-                self.st.val[v] = Held::zeros(self.st.f, &self.g.values[v]);
+                self.st.val[v] = Held::filled(self.st.f, &self.g.values[v], self.st.unsent);
+            }
+            if let Some(received) = self.received {
+                let count = message.numbers.len();
+                let numbers = received(Received { value: v, from: *from, to: self.d, numbers: (0..count).map(|e| message.numbers.get(e)).collect() });
+                if numbers.len() != count {
+                    return Err(bad("a run in turns", format!("{} numbers in place of a message of {count}", numbers.len())));
+                }
+                message.numbers = Held::Wide(Cow::Owned(numbers));
             }
             self.st.val[v].give(stretches, &message.numbers);
         }
@@ -818,8 +886,128 @@ impl<'g> Worker<'g, '_> {
         Ok(())
     }
 
+    /// The stretches of a turn: the device's nodes up to where it receives something, with what it computes of them and what
+    /// of that is needed elsewhere or later.
+    #[cold]
+    fn stretches(&self, turn: &Turn) -> Vec<engine::Stretch> {
+        let (g, d) = (self.g, self.d);
+        let sent = |k: usize| self.trace.map_or(&[][..], |t| &t.sent[g.nodes[k].out]);
+        let own = |k: usize| self.trace.map_or_else(|| vec![(0, g.values[g.nodes[k].out].len())], |t| t.own[g.nodes[k].out][d].clone());
+        let make = |nodes: (usize, usize)| {
+            let over: BTreeSet<usize> = self.done[nodes.0..nodes.1].iter().flatten().copied().collect();
+            let mut gives: Vec<engine::Share> = (nodes.0..nodes.1)
+                .map(|k| {
+                    let value = g.nodes[k].out;
+                    // all of a value that is read after the stretch; of another what the other devices read
+                    let elements = if over.contains(&value) { together(sent(k).iter().filter(|x| x.0 == d).map(|x| x.2.clone()).collect()) } else { own(k) };
+                    engine::Share { value, elements }
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            gives.sort_by_key(|s| s.value);
+            engine::Stretch { nodes, computes: (nodes.0..nodes.1).map(own).collect(), gives }
+        };
+        engine::cut(turn.nodes, |k| sent(k).iter().any(|x| x.1 == d)).into_iter().map(make).collect()
+    }
+
+    /// [`Worker::nodes`] by the device's engine, which has loaded the stretches.
+    #[cold]
+    fn nodes_by_engine(&mut self, stretches: &[(engine::Stretch, engine::Loaded)], spent: &mut Spent) -> SplitResult<()> {
+        let g = self.g;
+        let wrong = |what: &str| bad("an engine", format!("it gave {what} than it was asked for"));
+        for (s, loaded) in stretches {
+            let started = Instant::now();
+            let engine = self.engine.as_mut().expect("the device has an engine");
+            let given = engine
+                .reads(*loaded)
+                .iter()
+                .map(|share| {
+                    let x = &self.st.val[share.value];
+                    if share.elements.last().is_some_and(|r| r.1 > x.len()) {
+                        return Err(bad("an engine", format!("it reads {}, which the device does not have", g.values[share.value].name)));
+                    }
+                    let dtype = if g.values[share.value].int { crate::onnx_run::Dtype::I64 } else if g.format == Format::F32 { crate::onnx_run::Dtype::F32 } else { crate::onnx_run::Dtype::F64 };
+                    Tensor::new(dtype, vec![share.len()], share.elements.iter().flat_map(|r| r.0..r.1).map(|e| x.get(e)).collect())
+                })
+                .collect::<SplitResult<Vec<_>>>()?;
+            let got = engine.compute(*loaded, &given)?;
+            if got.len() != s.gives.len() {
+                return Err(wrong("another number of values"));
+            }
+            for (share, t) in s.gives.iter().zip(got) {
+                if t.data.len() != share.len() {
+                    return Err(wrong("another number of elements"));
+                }
+                let mut x = Held::filled(g.format, &g.values[share.value], self.st.unsent);
+                x.give(&share.elements, &Held::Wide(Cow::Owned(t.data)));
+                self.st.val[share.value] = x;
+            }
+            spent.computing += started.elapsed().as_secs_f64();
+            // what other devices wait for goes out in the order of the nodes, as without an engine
+            for k in s.nodes.0..s.nodes.1 {
+                self.exchange(g.nodes[k].out, spent)?;
+            }
+            for &v in self.done[s.nodes.0..s.nodes.1].iter().flatten() {
+                self.st.val[v] = Held::NONE;
+            }
+        }
+        Ok(())
+    }
+
+    /// The turns of a device with an engine: it reads the stored numbers itself, for one turn after another.
+    #[cold]
+    fn run_by_engine(&mut self) -> SplitResult<()> {
+        let g = self.g;
+        for t in self.range.0..self.range.1 {
+            let turn = &self.turns.turns[t];
+            if turn.streamed.iter().any(|&k| self.trace.is_none_or(|x| !x.own[g.nodes[k].out][self.d].is_empty())) {
+                return Err(SplitError::mode_unsupported("an engine", "a part has an operator whose weights are read in pieces because they are too large for the device, and an engine loads them whole"));
+            }
+            let mut spent = Spent::default();
+            let started = Instant::now();
+            let mut stretches = Vec::new();
+            for s in self.stretches(turn) {
+                let loaded = self.engine.as_mut().expect("the device has an engine").load(g, &s)?;
+                stretches.push((s, loaded));
+            }
+            (spent.loading, spent.exchanging) = (started.elapsed().as_secs_f64(), started.elapsed().as_secs_f64());
+            for s in 0..self.sets.len() {
+                for (v, x) in std::mem::take(&mut self.sets[s]) {
+                    self.st.val[v] = x;
+                }
+                if t == 0 {
+                    for &v in &g.inputs {
+                        self.exchange(v, &mut spent)?;
+                    }
+                }
+                self.nodes_by_engine(&stretches, &mut spent)?;
+                self.keep(s);
+            }
+            let started = Instant::now();
+            for (_, loaded) in stretches {
+                self.engine.as_mut().expect("the device has an engine").unload(loaded)?;
+            }
+            spent.exchanging += started.elapsed().as_secs_f64();
+            self.spent.push(spent);
+        }
+        Ok(())
+    }
+
+    /// Puts the values that are there aside for the next turn of set `s`.
+    #[cold]
+    fn keep(&mut self, s: usize) {
+        for (v, value) in self.g.values.iter().enumerate() {
+            if !matches!(value.kind, Kind::Const { .. }) && self.st.val[v].len() > 0 {
+                self.sets[s].insert(v, std::mem::replace(&mut self.st.val[v], Held::NONE));
+            }
+        }
+    }
+
     #[cold]
     fn run(&mut self) -> SplitResult<()> {
+        if self.engine.is_some() {
+            return self.run_by_engine();
+        }
         let g = self.g;
         let (trace, d, turns) = (self.trace, self.d, self.turns);
         // (nothing of a stored tensor is kept but what a turn loads, or the pieces of one that is read from the file)
@@ -874,11 +1062,7 @@ impl<'g> Worker<'g, '_> {
                         }
                     }
                     self.nodes(turn, &mut spent)?;
-                    for (v, value) in g.values.iter().enumerate() {
-                        if !matches!(value.kind, Kind::Const { .. }) && self.st.val[v].len() > 0 {
-                            self.sets[s].insert(v, std::mem::replace(&mut self.st.val[v], Held::NONE));
-                        }
-                    }
+                    self.keep(s);
                 }
                 let started = Instant::now();
                 let arrived = loader.map(|l| l.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).transpose()?;
@@ -918,36 +1102,57 @@ pub fn begin<'g>(g: &'g OpGraph, trace: Option<&Trace>, sets: &[Vec<Tensor>]) ->
 /// Computes the turns `range.0 .. range.1` from the values `live`, and gives the values after them and the times
 /// `[turn][device]`.
 #[cold]
-pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usize, usize), sets: &[Vec<Tensor>], live: Live<'g>) -> SplitResult<(Live<'g>, Vec<Vec<Spent>>)> {
+pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usize, usize), sets: &[Vec<Tensor>], live: Live<'g>, hooks: &mut Hooks<'_>) -> SplitResult<(Live<'g>, Vec<Vec<Spent>>)> {
     let nd = trace.map_or(1, |t| t.devices);
     let follow = turns.turns.iter().try_fold(0, |at, t| (t.nodes.0 == at && t.nodes.1 >= at).then_some(t.nodes.1));
-    if follow != Some(g.nodes.len()) || range.0 > range.1 || range.1 > turns.turns.len() || live.devices.len() != nd || live.devices.iter().any(|s| s.len() != sets.len()) {
+    if follow != Some(g.nodes.len()) || range.0 > range.1 || range.1 > turns.turns.len() || live.devices.len() != nd || (0..nd).any(|d| hooks.is_here(d) && live.devices[d].len() != sets.len()) {
         return Err(bad("turns", format!("{:?} are not the model's {} nodes in order, or the values are of another run", turns.turns.iter().map(|t| t.nodes).collect::<Vec<_>>(), g.nodes.len())));
     }
-    // a channel for every ordered pair of devices
-    let (mut to, mut from): (Vec<Vec<Sender<Message<'g>>>>, Vec<Vec<Receiver<Message<'g>>>>) = ((0..nd).map(|_| Vec::new()).collect(), (0..nd).map(|_| Vec::new()).collect());
-    for out in to.iter_mut() {
-        for arrive in from.iter_mut() {
+    if !hooks.engines.is_empty() && hooks.engines.len() != nd {
+        return Err(bad("engines", format!("{} for {nd} devices", hooks.engines.len())));
+    }
+    let is_here: Vec<bool> = (0..nd).map(|d| hooks.is_here(d)).collect();
+    let is_here = &is_here;
+    let mark = hooks.mark_missing;
+    let received = hooks.received;
+    let engines = hooks.engines.iter_mut().map(Option::as_mut).chain(std::iter::repeat_with(|| None)).take(nd);
+    // a channel for every ordered pair of devices, or a connection to a device elsewhere
+    let (send, mut receive) = match &mut hooks.away {
+        Some(a) => (Some(a.send), a.receive.iter_mut().map(|(k, r)| (*k, r)).collect::<BTreeMap<_, _>>()),
+        None => (None, BTreeMap::new()),
+    };
+    let (mut to, mut from): (Vec<Vec<To<'g, '_>>>, Vec<Vec<From<'g, '_>>>) = ((0..nd).map(|_| Vec::new()).collect(), (0..nd).map(|_| Vec::new()).collect());
+    for (a, out) in to.iter_mut().enumerate() {
+        for (b, arrive) in from.iter_mut().enumerate() {
+            if let (Some(send), true) = (send, is_here[a] != is_here[b]) {
+                out.push(To::Computer(send));
+                arrive.push(receive.remove(&(a, b)).map_or(From::Nowhere, From::Computer));
+                continue;
+            }
             let (tx, rx) = std::sync::mpsc::channel();
-            out.push(tx);
-            arrive.push(rx);
+            out.push(To::Thread(tx));
+            arrive.push(From::Thread(rx));
         }
     }
     let done = &last_readers(g);
-    let work = move |d: usize, mine, to, from| -> SplitResult<(Vec<BTreeMap<usize, Held<'g>>>, Vec<Spent>)> {
+    let work = move |d: usize, mine, to: Vec<To<'g, '_>>, from: Vec<From<'g, '_>>, engine| -> SplitResult<(Vec<BTreeMap<usize, Held<'g>>>, Vec<Spent>)> {
+        if !is_here[d] {
+            return Ok((mine, vec![Spent::default(); range.1 - range.0]));
+        }
         let mut st = prepare(g, &sets[0], None, None, false)?;
         st.piece = turns.piece;
+        st.unsent = if mark { f64::NAN } else { 0.0 };
         g.inputs.iter().for_each(|&v| st.val[v] = Held::NONE);
-        let mut w = Worker { g, d, trace, turns, range, st, sets: mine, to, from, done: done.clone(), spent: Vec::new() };
+        let mut w = Worker { g, d, trace, turns, range, st, sets: mine, to, from, done: done.clone(), spent: Vec::new(), engine, received };
         w.run()?;
         Ok((w.sets, w.spent))
     };
-    let each = live.devices.into_iter().zip(to).zip(from).enumerate();
+    let each = live.devices.into_iter().zip(to).zip(from).zip(engines).enumerate();
     let results: Vec<SplitResult<_>> = if nd == 1 {
-        each.map(|(d, ((mine, to), from))| work(d, mine, to, from)).collect()
+        each.map(|(d, (((mine, to), from), engine))| work(d, mine, to, from, engine)).collect()
     } else {
         std::thread::scope(|scope| {
-            let threads: Vec<_> = each.map(|(d, ((mine, to), from))| scope.spawn(move || work(d, mine, to, from))).collect();
+            let threads: Vec<_> = each.map(|(d, (((mine, to), from), engine))| scope.spawn(move || work(d, mine, to, from, engine))).collect();
             threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         })
     };
@@ -989,7 +1194,94 @@ pub fn end(g: &OpGraph, trace: Option<&Trace>, sets: &[Vec<Tensor>], mut live: L
     Ok(outputs)
 }
 
+impl Hooks<'_> {
+    fn is_here(&self, d: usize) -> bool {
+        self.away.as_ref().is_none_or(|a| a.here.contains(&d))
+    }
+}
+
+/// The given and computed values that the model's outputs are made of.
+#[cold]
+pub fn output_values(g: &OpGraph) -> Vec<usize> {
+    let mut out = BTreeSet::new();
+    g.outputs.iter().for_each(|&v| roots_of(g, v, &mut |r| {
+        if matches!(g.values[r].kind, Kind::Node(_)) {
+            out.insert(r);
+        }
+    }));
+    out.into_iter().collect()
+}
+
+/// Inputs of the model's shapes whose numbers are all 0: for a computer that is sent its elements.
+#[cold]
+pub fn blank(g: &OpGraph) -> SplitResult<Vec<Tensor>> {
+    let of = |v: &usize| {
+        let value = &g.values[*v];
+        let dtype = if value.int { crate::onnx_run::Dtype::I64 } else if g.format == Format::F32 { crate::onnx_run::Dtype::F32 } else { crate::onnx_run::Dtype::F64 };
+        Tensor::new(dtype, value.dims.clone(), vec![0.0; value.len()])
+    };
+    g.inputs.iter().map(of).collect()
+}
+
 impl<'g> Live<'g> {
+    /// The inputs' elements that a device does not have are NaN ([`Hooks::mark_missing`]).
+    #[cold]
+    fn mark_inputs(&mut self, g: &'g OpGraph, t: &Trace) {
+        for (d, sets) in self.devices.iter_mut().enumerate() {
+            for (&v, x) in sets.iter_mut().flatten() {
+                let mut y = Held::filled(g.format, &g.values[v], f64::NAN);
+                y.give(&t.own[v][d], &x.taken(&t.own[v][d]));
+                *x = y;
+            }
+        }
+    }
+
+    /// Nothing for any device.
+    #[cold]
+    pub fn none(trace: Option<&Trace>) -> Live<'g> {
+        Live { devices: (0..trace.map_or(1, |t| t.devices)).map(|_| Vec::new()).collect() }
+    }
+
+    /// Device `d`'s own elements of the values `of`, set after set: what [`Live::put`] takes.
+    #[cold]
+    pub fn of_device(&self, g: &OpGraph, trace: Option<&Trace>, d: usize, of: &[usize]) -> Vec<f64> {
+        let mut out = Vec::new();
+        for set in &self.devices[d] {
+            for &v in of {
+                let own = own_of(g, trace, v, d);
+                if let Some(x) = set.get(&v).filter(|_| !own.is_empty()) {
+                    out.extend(own.iter().flat_map(|s| s.0..s.1).map(|e| x.get(e)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Device `d` has its own elements of the values `of` for `sets` sets of inputs, and nothing else.
+    #[cold]
+    pub fn put(&mut self, g: &'g OpGraph, trace: Option<&Trace>, d: usize, of: &[usize], sets: usize, x: &[f64]) -> SplitResult<()> {
+        let each: usize = of.iter().map(|&v| size(&own_of(g, trace, v, d))).sum();
+        if x.len() != each * sets {
+            return Err(bad("values", format!("{} came and {} were expected", x.len(), each * sets)));
+        }
+        let mut at = 0;
+        self.devices[d] = (0..sets)
+            .map(|_| {
+                let mut set = BTreeMap::new();
+                for &v in of {
+                    let own = own_of(g, trace, v, d);
+                    let n = size(&own);
+                    let mut y = Held::zeros(g.format, &g.values[v]);
+                    y.give(&own, &Held::Wide(Cow::Borrowed(&x[at..at + n])));
+                    at += n;
+                    set.insert(v, y);
+                }
+                set
+            })
+            .collect();
+        Ok(())
+    }
+
     /// Writes the values as 64-bit words, which [`Live::read`] reads.
     pub fn write(&self, to: &mut crate::saves::Part) -> SplitResult<()> {
         let words = |to: &mut crate::saves::Part, x: &[u64]| to.write(&x.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
@@ -1059,8 +1351,17 @@ impl<'g> Live<'g> {
 /// A model with parts that another runtime runs is refused.
 #[cold]
 pub fn run(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor>]) -> SplitResult<TurnsRun> {
-    let live = begin(g, trace, sets)?;
-    let (live, spent) = go(g, trace, turns, (0, turns.turns.len()), sets, live)?;
+    run_with(g, trace, turns, sets, &mut Hooks::default())
+}
+
+/// [`run`] with what `hooks` says. With an engine the outputs have the bits of [`super::infer`] only if the engine's do.
+#[cold]
+pub fn run_with(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor>], hooks: &mut Hooks<'_>) -> SplitResult<TurnsRun> {
+    let mut live = begin(g, trace, sets)?;
+    if let (true, Some(t)) = (hooks.mark_missing, trace) {
+        live.mark_inputs(g, t);
+    }
+    let (live, spent) = go(g, trace, turns, (0, turns.turns.len()), sets, live, hooks)?;
     Ok(TurnsRun { outputs: end(g, trace, sets, live)?, bytes: bytes_of(g, trace, sets.len()), spent })
 }
 

@@ -4,7 +4,7 @@
 //! dyne partition <input> --devices device.yaml|N --ai-mode structure-native -o out/
 //!      [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R]
 //!      [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]]
-//!      [--metric-threshold X] [--max-steps N] [--summary-dim D] [--seed S]
+//!      [--metric-threshold X] [--max-steps N] [--max-influence X] [--summary-dim D] [--seed S]
 //!      [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false]
 //!      [--target kind=wave,c=C,dt=T,spacing=S] [--recurrent] [--allow-unverified]
 //! ```
@@ -15,9 +15,16 @@
 //! required. A problem (`.toml`) of a linear equation ([`LINEAR`]): the original model is one explicit step of the
 //! solver, read off by running the single-device solver on unit inputs (a place of a `wave` or a `vibration` has two values,
 //! the one now and the one a step earlier); the places, their positions and their
-//! couplings are the problem's coupling graph; it computes in the number format of its devices, f32 or f64. An ONNX model (`.onnx`) with places like a network's: it is known
+//! couplings are the problem's coupling graph; it computes in the number format of its devices, f32 or f64. Airflow
+//! (`lbm`) is no linear equation: a place holds its 9 or 19 populations, and its small model is the solver's own step ([`AirModel`]), or a
+//! trained network with `--direct-conversion forbid`; data that are generated are air near rest. An ONNX model (`.onnx`) with places like a network's: it is known
 //! through recorded pairs, so `--data` must name a file with its inputs and outputs (`python -m
 //! dyne_export.pairs` writes one by running the model in ONNX Runtime).
+//!
+//! **`--convert-mode solvers`** is for a problem file (`heat`, `advection_upwind`, `lbm`, `wave`, `vibration`) and converts
+//! nothing: every part computes with the equation's own solver, and one global model balances what the parts exchange
+//! ([`crate::balance`]). In the synchronous mode the result is that of one device, bit for bit. The command line splits such
+//! a problem with [`crate::commands::partition`]; the only option is the setting `balance_every`.
 //!
 //! **`--convert-mode inherit`** keeps the trained weights and formulas of a message-passing model (a graph network
 //! over constant lists of edges, `.onnx`) and only divides the work anew ([`crate::sn::inherit`]); it is the default
@@ -65,15 +72,15 @@ use crate::device_map::DeviceMapInput;
 use crate::error::{Json, SplitError, SplitResult, StagedDir};
 use crate::num::Format;
 use crate::rational::Rational;
-use crate::sn::{convert, inherit, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
+use crate::sn::{convert, inherit, AirModel, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
-pub const OPTIONS: [&str; 31] =
-    ["--convert-mode", "--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format", "--limbs-file", "--width", "--message-dim", "--learning-rate", "--resume", "--max-cpu-hours", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const OPTIONS: [&str; 32] =
+    ["--convert-mode", "--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format", "--limbs-file", "--width", "--message-dim", "--learning-rate", "--resume", "--max-cpu-hours", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--max-influence", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
 pub const FLAGS: [&str; 2] = ["--recurrent", "--uneven-places"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--exchange-every N] [--global-exchange-every N] [--exchange-format f32|f16] [--rate-hz X] [--roles-file FILE] [--limbs-file FILE [--width N] [--message-dim N] [--learning-rate X] [--resume DIR] [--max-cpu-hours X]] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--convert-mode inherit|train|solvers] [--representatives N] [--representative-limit X] [--exchange-every N] [--global-exchange-every N] [--exchange-format f32|f16] [--rate-hz X] [--roles-file FILE] [--limbs-file FILE [--width N] [--message-dim N] [--learning-rate X] [--resume DIR] [--max-cpu-hours X]] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--max-influence X] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -178,6 +185,9 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
     }
     if let Some(v) = option("--metric-threshold") {
         s.metric_threshold = if v == "none" { None } else { Some(Rational::parse(&v).ok_or_else(|| bad("--metric-threshold", format!("a number or none, not {v:?}")))?) };
+    }
+    if let Some(v) = option("--max-influence") {
+        s.max_influence = Some(Rational::parse(&v).ok_or_else(|| bad("--max-influence", format!("a number above 0 and below 1, not {v:?}")))?);
     }
     if let Some(v) = option("--max-steps") {
         s.max_steps = whole("--max-steps", &v)?;
@@ -311,10 +321,70 @@ pub fn problem_step(file: &crate::problem_file::ProblemFile) -> SplitResult<Line
     Ok(LinearModel { format: Format::F64, inputs: n * values, constant: vec![0.0; rows.len()], rows })
 }
 
+/// One explicit step of a problem as a model of its places: [`problem_step`] of a linear equation, or one step of airflow
+/// ([`AirModel`], `lbm`), whose places hold 9 populations on a 2D grid and 19 on a 3D one.
+pub fn problem_model(file: &crate::problem_file::ProblemFile) -> SplitResult<Original> {
+    if file.kind != "lbm" {
+        return problem_step(file).map(Original::Linear);
+    }
+    if file.voxel.is_some() || file.instance.solid.is_some() {
+        return Err(SplitError::mode_unsupported("structure-native", "a problem with solid cells is not taken"));
+    }
+    crate::plan::instance_stability(&file.template(), &file.instance, false)?;
+    let (lattice, tau) = crate::lattice::Lattice::of(&file.instance, &|why| SplitError::mode_unsupported("structure-native", why))?;
+    let dims = [0, 1, 2].map(|a| file.instance.grid.get(a).map_or(1, |&g| i64::from(g)));
+    let periodic = file.instance.boundary == crate::template::Boundary::Periodic;
+    let n = dims.iter().product::<i64>();
+    let from = (0..n).map(|v| {
+        let at = [v % dims[0], v / dims[0] % dims[1], v / (dims[0] * dims[1])];
+        (0..lattice.q).map(|k| {
+            let c = lattice.from(k);
+            let mut q = [0i64; 3];
+            for a in 0..3 {
+                let x = at[a] + i64::from(c[a]);
+                q[a] = if periodic { x.rem_euclid(dims[a]) } else { x };
+                if q[a] < 0 || q[a] >= dims[a] {
+                    return None;
+                }
+            }
+            Some((q[0] + dims[0] * (q[1] + dims[1] * q[2])) as usize)
+        }).collect()
+    }).collect();
+    Ok(Original::Air(AirModel { format: Format::F64, tau, from }))
+}
+
+/// The step of a problem in the number format its small models compute in.
+pub(crate) fn in_format(model: &mut Original, format: Format) {
+    match model {
+        Original::Linear(m) => m.round_to(format),
+        Original::Air(m) => m.format = format,
+        _ => {}
+    }
+}
+
+/// Inputs for a step of airflow from generated numbers: air at rest of the density 1 whose populations are changed by up to
+/// about a twentieth. (Any numbers would be no air: a density of zero or less has no next step.)
+fn of_air(data: Data, values: usize, places: usize) -> SplitResult<Data> {
+    if !matches!(data, Data::Generated { .. }) {
+        return Ok(data);
+    }
+    let axes = if values == 19 { 3 } else { 2 };
+    let rest = crate::lattice::Lattice::for_axes(axes).expect("2 or 3 axes").at_rest(crate::builtin_run::Arithmetic::F64, 1.0);
+    let drawn = crate::sn::data::samples(&data, values * places, values * places)?;
+    let held_out = drawn.held_out.len();
+    let inputs: Vec<Vec<f64>> = drawn.train.into_iter().chain(drawn.held_out).map(|x| x.iter().enumerate().map(|(k, v)| rest[k % values] * (1.0 + 0.05 * v.clamp(-3.0, 3.0))).collect()).collect();
+    let sha256 = crate::sha256::sha256_hex(&inputs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    Ok(Data::Given { inputs, answers: None, held_out, sha256 })
+}
+
 /// The values the steps of [`problem_step`] start from: the problem's initial values, and for `wave` and `vibration`, which start from
 /// rest, the values a step earlier with which the first step is the solver's own (up to rounding).
 pub fn problem_start(file: &crate::problem_file::ProblemFile) -> SplitResult<Vec<f64>> {
     use crate::exec::VertexModel;
+    if file.kind == "lbm" {
+        // air at rest of the given densities
+        return Ok(crate::builtin_run::BuiltinState::initial("lbm", &file.instance, &file.start()?).values);
+    }
     let u = file.initial_state().map_err(SplitError::from)?;
     if values_of(&file.kind) == 1 {
         return Ok(u);
@@ -342,14 +412,14 @@ pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places
             let count = |ids: &[usize]| ids.iter().map(|&v| graph.values[v].len()).sum();
             Ok((Original::Recorded { format: graph.format, inputs: count(&graph.inputs), outputs: count(&graph.outputs) }, given()?, "neural"))
         }
-        Input::Problem { file, .. } if LINEAR.contains(&file.kind.as_str()) => {
+        Input::Problem { file, .. } if file.kind == "lbm" || LINEAR.contains(&file.kind.as_str()) => {
             if grid.is_some() || declared.is_some() {
                 return Err(bad("--places", "a problem's places are its grid; --places is for a network"));
             }
             let graph = file.graph().map_err(SplitError::from)?.graph;
-            Ok((Original::Linear(problem_step(file)?), Places::from_coupling_graph(&graph)?, "classical"))
+            Ok((problem_model(file)?, Places::from_coupling_graph(&graph)?, "classical"))
         }
-        Input::Problem { file, .. } => Err(SplitError::mode_unsupported("structure-native", format!("the conversion reads the original model off the solver of a linear equation ({}) or a network; the equation {:?} is not converted", LINEAR.join(", "), file.kind))),
+        Input::Problem { file, .. } => Err(SplitError::mode_unsupported("structure-native", format!("the conversion reads the original model off the solver of a linear equation ({}) or of airflow (lbm), or a network; the equation {:?} is not converted", LINEAR.join(", "), file.kind))),
         _ => Err(SplitError::mode_unsupported("structure-native", "the conversion needs a model that can be run: a network (.dynm), an ONNX model with recorded pairs (.onnx) or a problem (.toml)")),
     }
 }
@@ -368,10 +438,14 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
         Input::Operators { graph, .. } => graph.outputs.iter().map(|&v| (graph.values[v].name.clone(), graph.values[v].len())).collect(),
         _ => Vec::new(),
     };
-    let timed = Arguments { settings: Settings { outputs, problem: matches!(input, Input::Problem { .. }), rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
-    if let (Original::Linear(step), Input::Problem { .. }) = (&mut model, input) {
+    let mut timed = Arguments { settings: Settings { outputs, problem: matches!(input, Input::Problem { .. }), rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
+    if let Input::Problem { .. } = input {
+        let values = model.values_per_place(places.len())?;
+        if matches!(model, Original::Air(_)) {
+            timed.settings.data = of_air(timed.settings.data, values.0, places.len())?;
+        }
         let settings = Settings { matcher: matcher.clone(), solver: solver.to_string(), ..timed.settings.clone() };
-        step.round_to(devices_format(&places, devices, &settings)?);
+        in_format(&mut model, devices_format(&places, devices, &settings, values)?);
     }
     let mut converted = convert_given(&model, &places, solver, devices, &timed, matcher)?;
     if arguments.rate_hz.is_none() {
@@ -383,7 +457,7 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
     }
     // one step of a problem whose step limit was checked when the step was read off, with its own coefficients
     if matches!(input, Input::Problem { .. }) && converted.direct && !arguments.settings.recurrent {
-        converted.plan.guarantees.stability = if matcher.mode == crate::matching::Mode::Realtime { super::stability::late(&own_step()) } else { own_step() };
+        converted.plan.guarantees.stability = if matcher.mode == crate::matching::Mode::Realtime { super::stability::late(&own_step(), &converted.model, arguments.settings.allow_unverified) } else { own_step() };
     }
     Ok(converted)
 }
@@ -393,7 +467,7 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
 /// has the shortest step.
 ///
 /// `E_MODE_UNSUPPORTED` when no device computes in 32- or 64-bit floating point, the formats a small model runs in.
-fn devices_format(places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Format> {
+fn devices_format(places: &Places, devices: &DeviceMapInput, settings: &Settings, values: (usize, usize)) -> SplitResult<Format> {
     use crate::device_graph::numeric_of;
     let resource = devices.resource()?;
     let alive = || resource.devices.iter().filter(|d| d.observed.alive);
@@ -416,7 +490,7 @@ fn devices_format(places: &Places, devices: &DeviceMapInput, settings: &Settings
     let mut best = None;
     let mut failed = None;
     for f in formats {
-        match super::layout(places, f, devices, settings, (1, 1)) {
+        match super::layout(places, f, devices, settings, values) {
             Ok(l) => {
                 let o = l.part.matching.objective;
                 let key = (o.weighted, o.t_exact.clone(), o);
@@ -638,6 +712,14 @@ pub(crate) fn with_saves(mut converted: Converted, options: &[(&str, &str)], fla
     Ok((converted, Some(("healing.yaml".to_string(), crate::heal_cmd::healing_yaml(&heal, options, flags).into_bytes()))))
 }
 
+/// Whether `--convert-mode solvers` goes with the other options: nothing is converted, so none of the conversion's apply.
+pub(crate) fn only_solvers(options: &[(&str, &str)], flags: &[&str]) -> SplitResult<()> {
+    match options.iter().map(|(k, _)| *k).chain(flags.iter().copied()).find(|k| *k != "--convert-mode" && (OPTIONS.contains(k) || FLAGS.contains(k))) {
+        Some(k) => Err(bad(k, "--convert-mode solvers keeps the equation's own solver in every part and converts nothing, so this option has no effect (--set balance_every=N sets how often the global model balances)")),
+        None => Ok(()),
+    }
+}
+
 fn global_setting(option: &dyn Fn(&str) -> Option<String>) -> SplitResult<GlobalSetting> {
     match option("--global").as_deref() {
         None | Some("require") => Ok(GlobalSetting::Required),
@@ -722,10 +804,7 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         return by_limbs(path, &limbs, options, flags, devices, settings, out).map(Some);
     }
     if mode.as_deref() != Some("train") && (mode.is_some() || option("--roles-file").is_some() || may_pass_messages(path)?) {
-        if option("--roles-file").is_none() && !may_pass_messages(path)? {
-            exact_inference(settings)?;
-        }
-        let settings = &for_mode(settings, false, flags)?;
+        let settings = &for_mode(settings)?;
         if let Some(roles) = option("--roles-file") {
             if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !INHERIT_ROLES.contains(k)) {
                 return Err(bad(k, "it has no effect on a conversion by roles (--roles-file)"));
@@ -755,24 +834,45 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         return Ok(None);
     }
     refuse_for(false, options, flags)?;
-    let settings = &for_mode(settings, flags.contains(&"--recurrent"), flags)?;
+    let settings = &for_mode(settings)?;
     let mut arguments = arguments(&option, &|name| flags.contains(&name))?;
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
     let (model, tensors, _) = declared(&bytes)?;
-    let (inputs, outputs) = model.elements()?;
-    arguments.settings.outputs = tensors;
-    let mut converted = convert_given(&model, &given_places(&arguments)?, "neural", devices, &arguments, &settings.matcher)?;
-    if arguments.rate_hz.is_none() {
-        converted.plan.analysis.notes.push(neutral_rate(&arguments.settings.rate_hz.text()));
-    }
-    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let mut original = Json::object([("file", Json::from(name)), ("inputs", Json::from(inputs as u64)), ("outputs", Json::from(outputs as u64)), ("sha256", Json::from(crate::sha256::sha256_hex(&bytes)))]).to_json();
-    original.push('\n');
+    arguments.settings.outputs = tensors.clone();
+    let (converted, _) = from_recorded(&model, devices, &arguments, &settings.matcher)?;
+    let original = original_json(path, &bytes, &model, &tensors)?;
     let (converted, healing) = with_saves(converted, options, flags, false)?;
+    // with the options and the recorded pairs, so that the conversion can be made again (`dyne replace`)
+    let kept = crate::sn::kept::files_for(options, flags)?;
     let mut more = vec![("original.json", original.as_bytes())];
+    more.extend(kept.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())));
     more.extend(healing.iter().map(|(name, text)| (name.as_str(), text.as_slice())));
     write_files(out, devices, &converted, &more)?;
     Ok(Some(finished(out, &converted)))
+}
+
+/// The text of `original.json`: the file `path` (its `bytes`) that was converted from recorded pairs, and the form of the model in it.
+fn original_json(path: &Path, bytes: &[u8], model: &Original, tensors: &[(String, usize)]) -> SplitResult<String> {
+    let (inputs, outputs) = model.elements()?;
+    let json = Json::object([
+        ("file", Json::from(path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))),
+        ("inputs", Json::from(inputs as u64)),
+        ("outputs", Json::from(outputs as u64)),
+        ("format", Json::from(model.format().name())),
+        ("output_tensors", Json::Array(tensors.iter().map(|(name, n)| Json::Array([Json::from(name.clone()), Json::from(*n as u64)].into())).collect())),
+        ("sha256", Json::from(crate::sha256::sha256_hex(bytes))),
+    ]);
+    Ok(format!("{}\n", json.to_json()))
+}
+
+/// The conversion of a model known through recorded pairs, and its places.
+pub(crate) fn from_recorded(model: &Original, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<(Converted, Places)> {
+    let places = given_places(arguments)?;
+    let mut converted = convert_given(model, &places, "neural", devices, arguments, matcher)?;
+    if arguments.rate_hz.is_none() {
+        converted.plan.analysis.notes.push(neutral_rate(&arguments.settings.rate_hz.text()));
+    }
+    Ok((converted, places))
 }
 
 /// What a conversion by parts of the body reads ([`crate::sn::limbs`]).
@@ -832,7 +932,7 @@ fn by_limbs(path: &Path, limbs: &str, options: &[(&str, &str)], flags: &[&str], 
 /// The settings of a conversion for either mode: for the realtime mode the matcher's mode is set, the deadline is allowed, and the
 /// rest is checked as for the synchronous mode. A model that goes on from its own output (`feeds`) needs
 /// `--allow-unverified` there: nothing shows what late values do to it in the long run.
-fn for_mode(settings: &crate::commands::PartitionSettings, feeds: bool, flags: &[&str]) -> SplitResult<crate::commands::PartitionSettings> {
+fn for_mode(settings: &crate::commands::PartitionSettings) -> SplitResult<crate::commands::PartitionSettings> {
     let mut s = settings.clone();
     if settings.mode != "realtime" && settings.matcher.mode != crate::matching::Mode::Realtime {
         exact_inference(&s)?;
@@ -841,9 +941,6 @@ fn for_mode(settings: &crate::commands::PartitionSettings, feeds: bool, flags: &
     s.mode = "exact".to_string();
     s.matcher.deadline_s = None;
     exact_inference(&s)?;
-    if feeds && !flags.contains(&"--allow-unverified") {
-        return Err(SplitError::stability_unverified("in the realtime mode a model that reads its own output goes on with values that can be late or lost, and nothing shows that this is stable; --allow-unverified makes the plan, which says so"));
-    }
     (s.matcher.mode, s.matcher.deadline_s) = (crate::matching::Mode::Realtime, settings.matcher.deadline_s);
     Ok(s)
 }
@@ -910,7 +1007,8 @@ fn staged_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, mor
 
 /// The settings of the split when they are not the defaults, for `dyne verify`.
 pub(crate) fn write_settings(staged: &StagedDir, matcher: &crate::matching::Settings) -> SplitResult<()> {
-    let settings = crate::commands::PartitionSettings { matcher: matcher.clone(), ..Default::default() };
+    let mode = if matcher.mode == crate::matching::Mode::Realtime { "realtime" } else { "exact" };
+    let settings = crate::commands::PartitionSettings { matcher: matcher.clone(), mode: mode.to_string(), ..Default::default() };
     match crate::verify_rules::settings_file(&settings) {
         Some((name, text)) => staged.write(&name, text.as_bytes()),
         None => Ok(()),
@@ -941,12 +1039,17 @@ pub fn summary(dir: &Path, c: &Converted) -> String {
     }
     text += &format!(
         "{}: {} = {:?} on the data set aside (threshold {}), {} training steps\n",
-        if c.direct { "weights cut out of the Jacobian" } else { "weights trained" },
+        match &c.model.local {
+            _ if !c.direct => "weights trained",
+            crate::sn::model::Local::PerPlace(w) if matches!(w.first(), Some(crate::sn::model::Weights::Air(_))) => "the solver's own step",
+            _ => "weights cut out of the Jacobian",
+        },
         c.equivalence.metric,
         c.equivalence.value,
         c.equivalence.threshold.map_or("none".to_string(), |t| t.text()),
         c.equivalence.steps
     );
+    text += &c.plan.traffic.sensor_input_line();
     for p in &c.plan.parts {
         let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
         text += &format!("part {} on {}: {units} places\n", p.id, p.device);
@@ -978,7 +1081,7 @@ pub fn from_command_line(
     if let Some(m) = options.iter().find(|(k, v)| *k == "--convert-mode" && *v != "train") {
         return Err(bad("--convert-mode", format!("train, not {:?}: only an ONNX model of message passing, or one with Attention, can keep its weights", m.1)));
     }
-    let settings = &for_mode(settings, flags.contains(&"--recurrent") || matches!(input, Input::Problem { .. }), flags)?;
+    let settings = &for_mode(settings)?;
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
     let arguments = arguments(&option, &|name| flags.contains(&name))?;
     // (what cannot be saved is said before the conversion is made)
@@ -997,6 +1100,12 @@ pub fn from_command_line(
             }
         }
         Input::Network { bytes } => files.push(("model.dynm".to_string(), bytes.clone())),
+        // (a file whose outputs have no declared shape: the graph gave them)
+        Input::Operators { path, graph, .. } => {
+            let tensors: Vec<(String, usize)> = graph.outputs.iter().map(|&v| (graph.values[v].name.clone(), graph.values[v].len())).collect();
+            let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+            files.push(("original.json".to_string(), original_json(path, &bytes, &crate::sn::Original::Recorded { format: graph.format, inputs: graph.inputs.iter().map(|&v| graph.values[v].len()).sum(), outputs: tensors.iter().map(|t| t.1).sum() }, &tensors)?.into_bytes()));
+        }
         _ => {}
     }
     let more: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();

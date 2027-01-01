@@ -9,6 +9,8 @@
 //! - `summary`: the summaries and corrections the run counted for the parts that are not on the global
 //!   component's device, in bytes (two numbers up, one number per part down, 8 bytes each).
 //! - `raw_sensor`: 0. A run sends only what its exchange table lists, and a plan never cuts a raw edge.
+//! - `sensor_input` (only when the plan has it): the plan's figure, not a measured one. A run on a computer reads the
+//!   model's inputs from files or makes them; it does not send what a board's sensor would say to another board.
 //! - `centralized_baseline`: the plan's figure. It is the traffic of another arrangement (all raw data to the
 //!   fastest device), which this run did not make; it stands in the row for the comparison.
 //!
@@ -67,7 +69,7 @@ pub fn measured_traffic_at(plan: &PartitionPlan, run: &RunCounts<'_>, steps_per_
         return Err(SplitError::bad_input("steps", "a run of no steps has no traffic per second"));
     }
     let wide = || SplitError::plan_invalid("REQ-TRAF-1", "traffic", "a figure leaves exact 128-bit fractions");
-    let zero = |r: &TrafficRow| TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, centralized_baseline: r.centralized_baseline };
+    let zero = |r: &TrafficRow| TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, sensor_input: r.sensor_input, centralized_baseline: r.centralized_baseline };
     let mut out = Traffic { networks: plan.traffic.networks.iter().map(|(id, r)| (id.clone(), zero(r))).collect(), total: zero(&plan.traffic.total), per_inference: None };
     for m in run.measured {
         let Some(i) = plan.interfaces.get(m.interface) else {
@@ -121,6 +123,56 @@ pub fn training_traffic(plan: &PartitionPlan, steps_per_second: Ratio) -> Result
 }
 
 impl Traffic {
+    /// Adds what devices' sensors say about the units' places ([`crate::coupling::Delivery`]): from the device of the
+    /// sensor to the one that computes the unit (`device_of`; `None`: nothing computes it now), on every network of the
+    /// path and once in the total, as `sensor_input`; and from the device of the sensor to the fastest device as
+    /// `centralized_baseline`, since one device that does the same work alone gets the same data. A device that is not
+    /// there delivers nothing. Without deliveries nothing changes.
+    ///
+    /// Errors: `E_BAD_INPUT` for a device that the device map does not have, or that has no way to the unit's device.
+    pub(crate) fn deliver(&mut self, deliveries: &[crate::matching::DemandDelivery], device_of: &dyn Fn(usize) -> Option<usize>, supply: &crate::matching::Supply) -> Result<(), SplitError> {
+        if deliveries.is_empty() {
+            return Ok(());
+        }
+        let wide = || SplitError::plan_invalid("REQ-TRAF-1", "traffic", "a figure leaves exact 128-bit fractions");
+        for row in self.networks.iter_mut().map(|(_, r)| r).chain([&mut self.total]) {
+            row.sensor_input.get_or_insert(Ratio::ZERO);
+        }
+        let fastest = supply.fastest();
+        for d in deliveries {
+            let place = || format!("deliveries of unit {}", d.unit);
+            let Some(from) = supply.devices.iter().position(|x| x.id == d.device) else {
+                return Err(SplitError::bad_input(place(), format!("`{}` is not a device of the device map", d.device)));
+            };
+            if !supply.devices[from].alive {
+                continue;
+            }
+            let per_second = d.rate_hz.checked_mul(Ratio::from_int(d.bytes)).ok_or_else(wide)?;
+            let to_unit = device_of(d.unit);
+            if let Some(to) = to_unit.filter(|&to| to != from) {
+                let Some(path) = &supply.paths[from][to] else {
+                    return Err(SplitError::bad_input(place(), format!("`{}` has no way to `{}`, which computes the unit", d.device, supply.devices[to].id)));
+                };
+                for row in path.networks.iter().map(|&n| Some(n)).chain([None]) {
+                    let row = match row { Some(n) => &mut self.networks[n].1, None => &mut self.total };
+                    row.sensor_input = Some(row.sensor_input.unwrap_or(Ratio::ZERO).checked_add(per_second).ok_or_else(wide)?);
+                }
+            }
+            if let Some(path) = fastest.filter(|&to| to != from).and_then(|to| supply.paths[from][to].as_ref()) {
+                for row in path.networks.iter().map(|&n| Some(n)).chain([None]) {
+                    let row = match row { Some(n) => &mut self.networks[n].1, None => &mut self.total };
+                    row.centralized_baseline = row.centralized_baseline.checked_add(per_second).ok_or_else(wide)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The line of a summary that says how much of the sensors' derived data goes between devices, if the plan knows.
+    pub(crate) fn sensor_input_line(&self) -> String {
+        self.total.sensor_input.map_or(String::new(), |x| format!("data derived from sensors, sent to the devices that compute the places seen: {} bytes per second\n", crate::device_map::decimal(x)))
+    }
+
     /// The sum with another run's traffic, network by network; `None` if a figure leaves exact 128-bit fractions.
     pub fn plus(mut self, other: &Traffic) -> Option<Traffic> {
         let add = |a: &mut TrafficRow, b: &TrafficRow| -> Option<()> {
@@ -139,11 +191,11 @@ impl Traffic {
         Some(self)
     }
 
-    /// The mean over `steps` steps of a sum over them (the baseline is no sum and stays).
+    /// The mean over `steps` steps of a sum over them (the baseline and the sensors' input are no sums and stay).
     pub fn per(&self, steps: u64) -> Option<Traffic> {
         let share = Ratio::new(1, steps as u128)?;
         let row = |r: &TrafficRow| -> Option<TrafficRow> {
-            Some(TrafficRow { raw_sensor: r.raw_sensor.checked_mul(share)?, interface: r.interface.checked_mul(share)?, summary: r.summary.checked_mul(share)?, centralized_baseline: r.centralized_baseline })
+            Some(TrafficRow { raw_sensor: r.raw_sensor.checked_mul(share)?, interface: r.interface.checked_mul(share)?, summary: r.summary.checked_mul(share)?, sensor_input: r.sensor_input, centralized_baseline: r.centralized_baseline })
         };
         Some(Traffic { per_inference: self.per_inference, networks: self.networks.iter().map(|(id, r)| Some((id.clone(), row(r)?))).collect::<Option<_>>()?, total: row(&self.total)? })
     }
