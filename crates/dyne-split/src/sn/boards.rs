@@ -483,6 +483,21 @@ impl PartNode {
         Ok(PartNode { part: config.idx, board, instructions: 0 })
     }
 
+    /// [`PartNode::new`] for steps by the clock: [`PartNode::set_step`] says which call is next, and messages of every step are taken.
+    pub fn by_clock(file: &[u8]) -> SplitResult<PartNode> {
+        let mut node = PartNode::new(file)?;
+        let part = node.part;
+        let code: i32 = node.board.call("dyne_by_clock", ()).map_err(|e| stopped(part, e))?;
+        if code == 0 { Ok(node) } else { Err(SplitError::bad_input(format!("part {part}"), "its solver refuses steps by the clock")) }
+    }
+
+    /// The next call of `dyne_step` is number `call`.
+    pub fn set_step(&mut self, call: u64) -> SplitResult<()> {
+        let part = self.part;
+        let code: i32 = self.board.call("dyne_set_step", call).map_err(|e| stopped(part, e))?;
+        if code == 0 { Ok(()) } else { Err(SplitError::bad_input(format!("part {part}"), format!("the solver refuses call {call}"))) }
+    }
+
     /// New input for the next use: the values of the part's places, in the order of its units.
     pub fn input(&mut self, x: &[f64]) -> SplitResult<()> {
         let part = self.part;

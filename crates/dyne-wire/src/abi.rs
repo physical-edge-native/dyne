@@ -587,6 +587,9 @@ pub mod split {
 /// Keys of `dyne_cfg` for `crates/motion-actor`, constant-velocity prediction of one area of a room (issue #656). A step of
 /// the problem has two calls of `dyne_step` ([`split::CFG_SUBSTEPS`] = 2): in the first the neighbours exchange cells and
 /// every board looks for shifts, in the second they exchange shifts and every board predicts. Values are whole numbers.
+///
+/// Steps by the clock: after `dyne_init2d` the optional `dyne_by_clock()` (0 = yes) makes `dyne_inbox_write` take messages of any
+/// call, and `dyne_step` compute with the newest there are; `dyne_set_step(call)` says which call is next.
 pub mod motion {
     /// Width of the room in patches of 3 by 3 cells.
     pub const CFG_ROOM_W: u32 = 40;
@@ -609,7 +612,8 @@ pub mod motion {
     /// Four values per area, in patches: first column, first row, width, height. The own area first, then that of every
     /// link in the order of the faces.
     pub const CFG_AREA: u32 = 49;
-    /// Times ahead that are predicted (ms); `dyne_get` gives the own cells for each in turn, 0 to 255.
+    /// Times ahead that are predicted (ms); `dyne_get` gives for every own patch its nine cells at each of them
+    /// in turn, 0 to 255, and `dyne_input` takes the nine cells of every own patch.
     pub const AHEAD_MS: [i32; 4] = [500, 1000, 1500, 2000];
     /// Bytes in one value of a message: the value is the whole number with these as its lowest bytes, the first byte lowest.
     pub const BYTES_PER_VALUE: usize = 6;

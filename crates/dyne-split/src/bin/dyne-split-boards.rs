@@ -113,7 +113,7 @@ fn run(args: &[String]) -> Result<String, SplitError> {
             let read = |p: &String| std::fs::read_to_string(p).map_err(|e| SplitError::io(std::path::Path::new(p), &e));
             let map = dyne_split::device_map::DeviceMapInput::from_yaml(&read(devices)?)?;
             let names: Vec<String> = map.map.devices.iter().filter(|d| !map.map.global_model.contains(&d.id)).map(|d| d.id.clone()).collect();
-            let made = dyne_split::motion::trial(&names, &read_addresses(&read(addresses)?)?, dyne_split::motion::Trial { steps: steps.parse().map_err(|_| wrong())?, limit }, 1)?;
+            let made = dyne_split::motion::trial(&names, &read_addresses(&read(addresses)?)?, dyne_split::motion::Trial { steps: steps.parse().map_err(|_| wrong())?, limit, clock: None }, 1)?;
             let out = std::path::Path::new(out);
             std::fs::create_dir_all(out.join("parts")).map_err(|e| SplitError::io(out, &e))?;
             let write = |name: &str, bytes: &[u8]| std::fs::write(out.join(name), bytes).map_err(|e| SplitError::io(&out.join(name), &e));

@@ -33,6 +33,7 @@ impl Calls for Box<Solver> {
     fn input(&mut self, cells: &[u8]) {
         assert_eq!(self.input_len(), cells.len());
         cells.iter().enumerate().for_each(|(k, &c)| assert_eq!(self.take_input(k, c.into()), 0));
+        assert_eq!(self.take_input(cells.len(), 0.0), 1, "no more");
     }
     fn outbox(&mut self) -> Vec<u8> {
         let n = Solver::outbox(self, usize::MAX);
@@ -176,7 +177,9 @@ fn six_solvers_give_the_bits_of_one_board_with_the_whole_room() {
         assert!(one.begin(step, &cells(whole)));
         one.search(u32::MAX);
         for (s, a) in six.iter_mut().zip(AREAS) {
-            s.input(&cells(Area { x: a[0] as usize, y: a[1] as usize, w: a[2] as usize, h: a[3] as usize }));
+            // patch after patch
+            let (w, c) = (a[2] as usize * 3, cells(Area { x: a[0] as usize, y: a[1] as usize, w: a[2] as usize, h: a[3] as usize }));
+            s.input(&(0..c.len()).map(|k| c[(k / 9 / (w / 3) * 3 + k % 9 / 3) * w + k / 9 % (w / 3) * 3 + k % 3]).collect::<Vec<_>>());
         }
         for _ in 0..2 {
             let messages = exchange(&mut six);
@@ -192,14 +195,62 @@ fn six_solvers_give_the_bits_of_one_board_with_the_whole_room() {
             one.predict(ahead, &mut want);
             for (s, [x, y, w, h]) in six.iter_mut().zip(AREAS) {
                 let got = s.values();
-                let n = (w * h * 9) as usize;
-                for i in 0..n {
-                    let (cx, cy) = (x as usize * 3 + i % (w as usize * 3), y as usize * 3 + i / (w as usize * 3));
-                    assert_eq!(got[k * n + i], f64::from(want[cy * 42 + cx]), "step {step}, {ahead} ms, cell {cx}, {cy}");
+                for i in 0..(w * h * 9) as usize {
+                    let (p, c) = (i / 9, i % 9);
+                    let (cx, cy) = ((x as usize + p % w as usize) * 3 + c % 3, (y as usize + p / w as usize) * 3 + c / 3);
+                    assert_eq!(got[p * 36 + k * 9 + c], f64::from(want[cy * 42 + cx]), "step {step}, {ahead} ms, cell {cx}, {cy}");
                 }
             }
         }
     }
+}
+
+#[test]
+fn by_the_clock_a_step_takes_what_there_is() {
+    // two boards side by side: one gives its first messages, then is silent
+    let both = || {
+        let mut s: Vec<Box<Solver>> = (0..2).map(|_| Box::new(Solver::NEW)).collect();
+        for (i, s) in s.iter_mut().enumerate() {
+            for (key, value) in [(CFG_ROOM_W, 10), (CFG_ROOM_H, 5), (CFG_BACK, 5), (CFG_STEP_MS, 100), (CFG_OLDEST, 10), (CFG_OLDEST_SHIFT, 3), (CFG_TEST_PICTURE, 1)] {
+                Calls::cfg(s, key, value);
+            }
+            for a in [i, 1 - i] {
+                [5 * a as u32, 0, 5, 5].iter().for_each(|&n| Calls::cfg(s, CFG_AREA, n));
+            }
+            Calls::face(s, 0, 7);
+            assert_eq!(Calls::init(s), 0);
+            assert!(s.by_clock() && s.set_step(3) == -1);
+        }
+        s
+    };
+    // (the picture moves to the right: the left one's values matter to the right one)
+    let (mut s, mut alone) = (both(), both());
+    let mut differs = 0;
+    for step in [0u64, 1, 2, 5, 6, 16, 17] {
+        assert_eq!((s[1].set_step(2 * step), alone[1].set_step(2 * step)), (0, 0));
+        for phase in 0..2 {
+            let _ = (Calls::outbox(&mut s[1]), Calls::outbox(&mut alone[1]));
+            if step < 3 {
+                if phase == 0 {
+                    assert_eq!(s[0].set_step(2 * step), 0);
+                }
+                let m = Calls::outbox(&mut s[0]);
+                assert_eq!(Calls::step(&mut s[0]), 0);
+                assert_eq!((Calls::inbox(&mut s[1], &m), Calls::inbox(&mut s[1], &m)), (0, 0), "a second copy is no fault");
+            }
+            assert_eq!((Calls::step(&mut s[1]), Calls::step(&mut alone[1])), (0, 0));
+        }
+        let (with, without) = (Calls::values(&mut s[1]), Calls::values(&mut alone[1]));
+        if step == 17 {
+            // the neighbour's last values are 15 steps old and nothing comes from them
+            assert_eq!(s[1].age(0), None);
+        } else {
+            differs += u32::from(with != without);
+        }
+    }
+    assert!(differs >= 3, "the neighbour's values change the prediction: {differs}");
+    assert_eq!(s[1].set_step(10), -1, "not back");
+    assert_eq!(s[1].rejected, 0);
 }
 
 #[test]

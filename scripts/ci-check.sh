@@ -2097,7 +2097,7 @@ echo "== [100] the parts of a plan through the firmware's own C code, one proces
 if [ -n "$EXE" ]; then
   echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
 elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
-  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device)"
+  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device; six boards by the clock, messages lost and late, one board off: every recorded step computed again)"
 else
   cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
 fi

@@ -50,6 +50,27 @@ above one half. "Wrong" is the share of cells that differ from what came 0.5 and
 Differences in the third decimal are noise. That shifts up to 0.33 s old cost no visible contacts with the robot was tested in
 oersted (experiment 4, G8), not here.
 
+## Steps by the clock
+
+In the synchronous mode every board waits for every neighbour, so one lost board stops all. For a room that is watched, the
+firmware has a second mode, `"clock":{"period_ms":100,"wait_ms":10,"t0_us":T,"log":true}` in the start message:
+
+- step k begins at T + k * 100 ms of the synchronised time, on every board by itself. A board that is late leaves steps out; one
+  that was off joins at the step the clock says, without being told;
+- each message is sent once. The solver gets every message when it comes and computes with the newest it has;
+- a board waits at most `wait_ms` for its neighbours' messages of the same step, twice per step, and not at all for a neighbour it has not heard
+  for a second;
+- with `log` a board publishes after each step which messages its solver got, in their order, and the checksum of its prediction. A
+  computer computes the step again from all boards' records (`dyne_split::motion::replay`), and must get the same bits;
+- it needs a solver with `dyne_by_clock` and `dyne_set_step`. The other solvers keep the synchronous mode.
+
+Tried with the firmware's own C code, six processes on one PC with the areas above (`node-esp32/host_run/tests/clock.rs`): 20 %
+of the messages lost, the others up to 150 ms late, one corner board off for 2 s and back. All boards kept to 10 steps per second, and
+all 340 recorded steps had the same bits when computed again. The PC is much faster than a board, so this says nothing about time.
+
+On a board a step has to hold: 2 * `wait_ms`, the sensor, sending, and the computation above. With 10 ms of waiting, about 70 ms are
+left for the computation, which at 310 ns is the limit of 700 rows and at 450 ns about 300.
+
 ## The other ways
 
 | Way | Estimate for the slowest board's step | Same bits as the PC | Why not, or not now |
@@ -66,5 +87,8 @@ oersted (experiment 4, G8), not here.
 
 The time on a real board. `scripts/hwday_parts.py` measures it on 2027-01-12 with three boards: the case `motion` (50 steps, at
 most 700 rows) and `motionfull` (10 steps, every shift in full). The solver makes its own moving picture for this, no
-sensors are needed, and the checksums show whether the boards have the bits of the PC. The firmware has no mode yet that steps by the clock
-(#656); until then this runs in step only.
+sensors are needed, and the checksums show whether the boards have the bits of the PC. Also open:
+
+- steps by the clock on real boards. While a board computes, messages wait in a queue of 6 (lwIP's default), and up to 10 can come
+  from five neighbours: the queue has to be longer, or messages are lost;
+- the map from real sensors as the input, and the global model on the PC, which is oersted's.

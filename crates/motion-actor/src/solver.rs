@@ -30,6 +30,8 @@ pub struct Solver {
     links: [Option<u32>; MAX_LINKS],
     ready: bool,
     begun: bool,
+    /// Steps by the clock: messages of any step are taken, and nothing waits for them.
+    clock: bool,
     /// Calls of `dyne_step` done.
     call: u64,
     got: [bool; MAX_LINKS],
@@ -69,6 +71,7 @@ impl Solver {
         links: [None; MAX_LINKS],
         ready: false,
         begun: false,
+        clock: false,
         call: 0,
         got: [false; MAX_LINKS],
         rejected: 0,
@@ -117,7 +120,7 @@ impl Solver {
             let whole = Area { x: 0, y: 0, w: self.set.room.0, h: self.set.room.1 };
             self.board.recall(|k, cells| test_picture(self.picture, 0u32.wrapping_sub(k), whole, cells));
         }
-        (self.ready, self.begun, self.call, self.rejected) = (good, false, 0, 0);
+        (self.ready, self.begun, self.clock, self.call, self.rejected) = (good, false, false, 0, 0);
         self.got.fill(false);
         self.input.fill(0);
         self.predicted.iter_mut().for_each(|p| p.fill(0));
@@ -129,13 +132,40 @@ impl Solver {
         if self.ready && self.picture == 0 { self.board.own_cells() } else { 0 }
     }
 
-    /// Cell `k` of the own area's next picture, 0 to 255. Not while a step is under way.
+    /// From now on the steps go by the clock: [`Solver::set_step`] says which one it is, messages of every step are taken when
+    /// they come, and a step is computed with the newest there are. Right after [`Solver::init`].
+    pub fn by_clock(&mut self) -> bool {
+        self.clock = self.ready && self.call == 0 && !self.begun;
+        self.clock
+    }
+
+    /// The next call is number `call`, the first one of a step. Only forward, between two steps, and by the clock; 0 = taken.
+    pub fn set_step(&mut self, call: u64) -> i32 {
+        if !self.clock || self.begun || self.call % 2 == 1 || call % 2 == 1 || call < self.call || call / 2 > u32::MAX as u64 {
+            return -1;
+        }
+        if self.call == 0 && (call > 0 || self.picture == 0) {
+            // a board that joins later has no picture from before
+            self.board.first_step((call / 2) as u32);
+        }
+        self.call = call;
+        0
+    }
+
+    /// Cell `k` of the own area's next picture, 0 to 255; nine per patch, patch after patch. Not while a step is under way.
     pub fn take_input(&mut self, k: usize, value: f64) -> i32 {
         if k >= self.input_len() || self.begun || self.call % 2 == 1 {
             return wire::abi::small_model::INPUT_REFUSED;
         }
-        self.input[k] = value.clamp(0.0, 255.0) as u8;
+        let at = self.place(k / 9, k % 9);
+        self.input[at] = value.clamp(0.0, 255.0) as u8;
         wire::abi::small_model::INPUT_OK
+    }
+
+    /// Where cell `c` of the own patch `p` is in the own picture, which is kept row by row.
+    fn place(&self, p: usize, c: usize) -> usize {
+        let w = self.areas[0].w;
+        (p / w * 3 + c / 3) * w * 3 + p % w * 3 + c % 3
     }
 
     fn step_number(&self) -> u32 {
@@ -183,7 +213,9 @@ impl Solver {
         if !self.ready || len > SCRATCH {
             return INBOX_REJECTED;
         }
-        self.begin();
+        if !self.clock {
+            self.begin();
+        }
         let (mut result, mut at) = (INBOX_OK, 0);
         while at + 4 <= len {
             let n = u32::from_le_bytes([self.scratch[at], self.scratch[at + 1], self.scratch[at + 2], self.scratch[at + 3]]) as usize;
@@ -200,8 +232,8 @@ impl Solver {
             at += 4 + n;
             let link = self.links.iter().position(|&l| l == Some(head.src));
             let taken = match (link, payload) {
-                (Some(l), wire::Payload::IfaceBand { data, count, per_point: 1 }) if head.step == self.call => {
-                    let (cells, step) = (self.call % 2 == 0, self.step_number());
+                (Some(l), wire::Payload::IfaceBand { data, count, per_point: 1 }) if self.clock || head.step == self.call => {
+                    let (cells, step) = (head.step % 2 == 0, (head.step / 2) as u32);
                     let want = if cells { self.board.cells_from(l) } else { self.board.shifts_from(l) };
                     let mut bytes = [0u8; MOST];
                     let good = count as usize == want.div_ceil(BYTES_PER_VALUE)
@@ -209,8 +241,9 @@ impl Solver {
                     // (a message that comes twice was taken the first time)
                     let took = good && (self.got[l]
                         || if cells { self.board.take_cells(l, step, &bytes[..want]) } else { self.board.take_shifts(l, step, &bytes[..want]) });
-                    self.got[l] |= took;
-                    took
+                    self.got[l] |= took && !self.clock;
+                    // (by the clock an older message after a newer one is no fault)
+                    took || (good && self.clock)
                 }
                 _ => false,
             };
@@ -224,7 +257,7 @@ impl Solver {
 
     /// One call: the shifts, or the predictions. Nothing is computed while a neighbour's message is missing.
     pub fn step(&mut self) -> i32 {
-        if !self.ready || self.links.iter().zip(&self.got).any(|(l, got)| l.is_some() && !got) {
+        if !self.ready || (!self.clock && self.links.iter().zip(&self.got).any(|(l, got)| l.is_some() && !got)) {
             return STEP_MISSING_GHOST;
         }
         self.begin();
@@ -243,6 +276,11 @@ impl Solver {
         STEP_OK
     }
 
+    /// How many steps old the newest cells from `link` are; none if they are too old to be used.
+    pub fn age(&self, link: usize) -> Option<u32> {
+        self.board.age(link)
+    }
+
     pub fn len(&self) -> usize {
         if self.ready { self.board.own_cells() * AHEAD_MS.len() } else { 0 }
     }
@@ -251,12 +289,14 @@ impl Solver {
         self.len() == 0
     }
 
+    /// The prediction: patch after patch, for each the nine cells at every time ahead in turn.
     pub fn get(&self, k: usize) -> f64 {
         if k >= self.len() {
             return f64::NAN;
         }
-        let n = self.board.own_cells();
-        self.predicted[k / n][k % n] as f64
+        let per_patch = 9 * AHEAD_MS.len();
+        let (p, ahead, c) = (k / per_patch, k % per_patch / 9, k % 9);
+        self.predicted[ahead][self.place(p, c)] as f64
     }
 }
 
@@ -331,6 +371,18 @@ mod module {
     #[no_mangle]
     pub extern "C" fn dyne_step() -> i32 {
         solver().step()
+    }
+
+    /// Steps by the clock from now on (right after `dyne_init2d`); 0 = yes.
+    #[no_mangle]
+    pub extern "C" fn dyne_by_clock() -> i32 {
+        if solver().by_clock() { 0 } else { -1 }
+    }
+
+    /// The number of the next call, when the steps go by the clock; 0 = taken.
+    #[no_mangle]
+    pub extern "C" fn dyne_set_step(call: u64) -> i32 {
+        solver().set_step(call)
     }
 
     #[no_mangle]

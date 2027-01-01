@@ -198,6 +198,12 @@ impl Board {
         step as usize % PICTURES
     }
 
+    /// The run begins at step `step` instead of the one given to [`Board::start`], and there is no earlier picture. Cells of
+    /// neighbours that have come already are kept.
+    pub fn first_step(&mut self, step: u32) {
+        self.compare_from = step.saturating_add(self.set.back as u32);
+    }
+
     /// Gives the pictures of the whole room from before the first step, so that it is searched like the later ones:
     /// `cells(k, picture)` writes the one of `k` steps before. Right after [`Board::start`].
     pub fn recall(&mut self, mut cells: impl FnMut(u32, &mut [u8])) {
@@ -213,9 +219,9 @@ impl Board {
         if cells.len() != self.own_cells() || step < self.step {
             return false;
         }
-        let missed = (step - self.step).min(PICTURES as u32);
-        for s in step - missed..step {
-            self.picture[(s as usize + 1) % PICTURES] = self.picture[s as usize % PICTURES];
+        let last = self.slot(self.step);
+        for back in 0..(step - self.step).min(PICTURES as u32) {
+            self.picture[self.slot(step - back)] = self.picture[last];
         }
         self.step = step;
         let (at, w) = (self.slot(step), self.own.w * 3);
