@@ -251,7 +251,7 @@ pub fn plan(pf: &ProblemFile, devices: &DeviceMapInput, share: (u64, u64), forma
     }
     let (machines, supply) = machines(devices, share)?;
     let mut p = Planner { pf, machines, supply, format, compared: Vec::new(), found: Vec::new() };
-    let mut order: Vec<usize> = (0..p.machines.len()).filter(|&d| p.supply.devices[d].alive).collect();
+    let mut order: Vec<usize> = (0..p.machines.len()).filter(|&d| p.supply.devices[d].takes_parts()).collect();
     order.sort_by(|&a, &b| p.machines[b].flops.total_cmp(&p.machines[a].flops).then(a.cmp(&b)));
     for &d in &order {
         // (an unstable problem, or one that is not computed in turns, is the same on every device)
@@ -280,7 +280,7 @@ pub fn plan(pf: &ProblemFile, devices: &DeviceMapInput, share: (u64, u64), forma
     let compared = p.compared;
     let Some(s) = chosen else {
         let why: Vec<&str> = compared.iter().filter_map(|c| c.outcome.as_ref().err().map(String::as_str)).collect();
-        let most = p.machines.iter().map(|m| m.memory).max().unwrap_or(0);
+        let most = order.iter().map(|&d| p.machines[d].memory).max().unwrap_or(0);
         let mut e = SplitError::infeasible_memory(most + 1, most);
         e.message = format!("no way to compute the problem in turns fits: {}", why.join("; "));
         return Err(e);
@@ -433,7 +433,10 @@ fn checked(dir: &Path, v: &Value) -> SplitResult<(GridSchedule, ProblemFile)> {
     }
     let map = dir.join("device.yaml");
     let devices = DeviceMapInput::from_yaml(&std::fs::read_to_string(&map).map_err(|e| SplitError::io(&map, &e))?)?;
-    let (all, _) = machines(&devices, (1, 1))?;
+    let (all, supply) = machines(&devices, (1, 1))?;
+    if let Some(d) = supply.devices.iter().find(|d| !d.takes_parts() && schedule.devices.contains(&d.id)) {
+        return Err(wrong("devices", format!("device.yaml says `parts: false` for {}", d.id)));
+    }
     for (id, needs) in schedule.devices.iter().zip(&memory) {
         let m = all.iter().find(|m| m.id == *id).ok_or_else(|| wrong("devices", format!("{id:?} is not in device.yaml")))?;
         if let Some(x) = needs.iter().find(|&&x| x > m.memory) {
