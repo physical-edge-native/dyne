@@ -67,9 +67,20 @@ def main():
     need(all(b["resent"] < 50 for r in results if r["case"] != "loss" for b in r["boards"]), "no board waits for the PC to join")
     text = open(os.path.join(out, "2", "results.md"), encoding="utf-8").read()
     need("Rehearsal on a PC" in text and (not firmware or "one use of the model took" in text), "the text for the issue")
+    # ports another program holds: the run takes others and says so
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        tcp.bind(("127.0.0.1", 0))
+        tcp.listen()
+        udp.bind(("0.0.0.0", 0))
+        held = [str(s.getsockname()[1]) for s in (tcp, udp)]
+        code, text = day("--only", "model", "--http-port", held[0], "--pc-port", held[1])
+        need(code == 0 and all(f"port {p} for " in text for p in held), "ports that are in use are replaced")
+        taken = subprocess.run([sys.executable, os.path.join(SCRIPTS, "dyne_mqtt_lite.py"), "broker", "--port", held[0]],
+                               capture_output=True, text=True, timeout=30)
+        need(taken.returncode == 1 and f"port {held[0]} cannot be used" in taken.stderr, "a second broker says so")
     boards[1].wrong = True
     code, said = day("--only", "heat")
-    text = open(os.path.join(out, "3", "results.md"), encoding="utf-8").read()
+    text = open(os.path.join(out, str(n), "results.md"), encoding="utf-8").read()
     need("restarting boards [11, 12, 13]" in said, "the addresses after an earlier run")
     need(code == 1 and "**NO**: 0x00000000" in text, "a wrong checksum is a failure")
     boards[1].wrong, boards[1].refuses = False, True
@@ -79,7 +90,7 @@ def main():
     code, text = day("--only", "heat")
     need(code == 2 and "boards [12] are not online" in text, "a board that is off")
     broker.stop()
-    print("7 cases on 3 fake boards that run " + ("the firmware's C code" if firmware else "the parts' files without it") + "; a wrong checksum, a refusal and a board that is off are found")
+    print("7 cases on 3 fake boards that run " + ("the firmware's C code" if firmware else "the parts' files without it") + "; a wrong checksum, a refusal and a board that is off are found, and ports in use replaced")
 
 
 if __name__ == "__main__":
