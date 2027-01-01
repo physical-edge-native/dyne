@@ -182,8 +182,8 @@ fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
     if !["heat", "wave", "vibration"].contains(&file.kind.as_str()) {
         return Err(no(format!("the solver \"{}\" is not one of heat, anisotropic_diffusion, fourth_order, one_way_pair, wave, vibration, advection_upwind and lbm", file.kind)));
     }
-    if inst.solid.is_some() {
-        return Err(no("solid cells".to_string()));
+    if needs_faces(file) {
+        return face_modules(actor, arithmetic, file, split);
     }
     crate::template::check_stability(&file.template(), inst, false)?;
     crate::template::whole_steps_only(&file.template(), inst)?;
@@ -241,6 +241,78 @@ fn pair_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
 
 /// The modules of the lattice Boltzmann method (`crates/lbm-actor`): the bits of [`crate::builtin_run`]'s run. A
 /// border cell travels as its nineteen populations, as the plan counts, in several messages per step.
+/// Whether the problem is one of `crates/face-actor`: solid cells, or heat with a coefficient per place.
+fn needs_faces(file: &ProblemFile) -> bool {
+    let inst = &file.instance;
+    let given = |c: &str| inst.coefficients.get(c).is_some_and(|c| c.values.is_some());
+    match file.kind.as_str() {
+        "heat" => inst.solid.is_some() || given("alpha"),
+        // (the run on one device has no arithmetic for a coefficient per place here)
+        "wave" | "vibration" => inst.solid.is_some() && inst.coefficients.values().all(|c| c.values.is_none()),
+        _ => false,
+    }
+}
+
+fn face_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    use crate::builtin_run::{faces_of, Across};
+    use dyne_wire::abi::split::*;
+    let inst = &file.instance;
+    crate::template::check_stability(&file.template(), inst, false)?;
+    crate::template::whole_steps_only(&file.template(), inst)?;
+    let actor = if let Solver::Own = actor { Solver::OwnFaces } else { actor };
+    let faces = faces_of(arithmetic, &file.kind, inst)?;
+    let problem = file.graph().map_err(SplitError::from)?.graph.to_problem();
+    let grid = crate::fixed_run::grid_only(inst, file.start()?, 0.0);
+    let model = if arithmetic == Arithmetic::F32 { MODEL_FACES_SINGLE } else { MODEL_FACES };
+    let mut units = std::vec![0usize; split.device.iter().copied().max().map_or(0, |m| m + 1)];
+    split.device.iter().for_each(|&d| units[d] += 1);
+    let most = FACE_SIZES[FACE_SIZES.len() - 1];
+    if let (Solver::OwnFaces, Some(part)) = (actor, units.iter().position(|&n| n > most)) {
+        return Err(no(format!("part {part} has {} units, and the solver for solid cells and a coefficient per place holds {most}", units[part])));
+    }
+    let values = |own: &[usize]| {
+        let mut out = std::vec![(CFG_MODEL, Val::Int(u64::from(model))), (CFG_LEAPFROG, Val::Int(u64::from(file.kind != "heat"))), (CFG_NDIM, Val::Int(inst.grid.len() as u64))];
+        out.extend(grid.actor_values(own).into_iter().filter(|(k, _)| [CFG_INIT, CFG_INIT_REPEAT].contains(k)));
+        let place: BTreeMap<usize, usize> = own.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+        let received: BTreeSet<usize> = own.iter().flat_map(|&v| &faces[v]).filter_map(|f| if let Across::Unit(w, _) = f { Some(*w) } else { None }).filter(|w| !place.contains_key(w)).collect();
+        let received: BTreeMap<usize, usize> = received.into_iter().enumerate().map(|(i, v)| (v, own.len() + i)).collect();
+        // every coefficient once, by its bits
+        let mut numbers: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut codes: Vec<Vec<(u64, u64)>> = Vec::with_capacity(own.len());
+        for &v in own {
+            let mut number = |k: f64| {
+                let next = numbers.len() as u64;
+                *numbers.entry(k.to_bits()).or_insert_with(|| {
+                    out.push((CFG_COEFFICIENT, Val::Float(k)));
+                    next
+                })
+            };
+            codes.push(faces[v].iter().map(|f| match *f {
+                Across::Nothing => (u64::from(FACE_CLOSED), 0),
+                Across::Edge(k) => (u64::from(FACE_EDGE), number(k)),
+                Across::Unit(w, k) => (u64::from(FACE_UNIT) + place.get(&w).or_else(|| received.get(&w)).copied().unwrap_or(0) as u64, number(k)),
+            }).collect());
+        }
+        let mut i = 0;
+        while i < codes.len() {
+            out.extend(codes[i].iter().map(|&(to, k)| (CFG_FACE, Val::Int(to + FACE_SCALE * k))));
+            let follows = |a: &[(u64, u64)], b: &[(u64, u64)]| a.iter().zip(b).all(|(a, b)| a.1 == b.1 && b.0 == if a.0 >= u64::from(FACE_UNIT) { a.0 + 1 } else { a.0 });
+            let same = codes[i..].windows(2).take_while(|w| follows(&w[0], &w[1])).count();
+            if same > 0 {
+                out.push((CFG_FACE_REPEAT, Val::Int(same as u64)));
+            }
+            i += 1 + same;
+        }
+        out
+    };
+    let made = modules_sized(actor, &problem, split, &values, &|_| None, &|part| (units[part], 0))?;
+    // (how many different coefficients and received values it takes, the solver says itself)
+    for m in &made {
+        crate::boards_sim::start_board(solver_of(&m.bytes)?, &read_part_module(&m.bytes)?).map_err(|e| no(format!("the solver for solid cells and a coefficient per place does not take part {}: {e:?}", m.part)))?;
+    }
+    Ok(made)
+}
+
 fn lbm_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
     use dyne_wire::abi::split::{CFG_MODEL, CFG_SUBSTEPS, LBM_CELLS_PER_MESSAGE, MODEL_LBM, MODEL_LBM_SINGLE};
     let inst = &file.instance;
@@ -656,7 +728,9 @@ pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crat
     let inst = &file.instance;
     let steady_flow = file.kind == "advection_upwind" && file.velocity_schedule.entries.is_empty();
     let fluid = file.kind == "lbm" && fluid_not_computed(file).is_none();
-    let computed = (fluid || steady_flow || ["heat", "anisotropic_diffusion", "fourth_order", "one_way_pair", "wave", "vibration"].contains(&file.kind.as_str())) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
+    let faces = needs_faces(file);
+    let whole_steps = crate::template::whole_steps_only(&file.template(), inst).is_ok();
+    let computed = (faces && whole_steps) || (fluid || steady_flow || ["heat", "anisotropic_diffusion", "fourth_order", "one_way_pair", "wave", "vibration"].contains(&file.kind.as_str())) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && whole_steps;
     if !computed {
         return Ok(None);
     }
@@ -665,9 +739,10 @@ pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crat
         Ok((units as u64, m.linear, counted_code(m.code)))
     };
     let builds = match actor {
-        Some(given) => std::vec![build(if fluid { LBM_SIZES[LBM_SIZES.len() - 1].0 } else { MAX_OWN }, given)?],
+        Some(given) => std::vec![build(if fluid { LBM_SIZES[LBM_SIZES.len() - 1].0 } else if faces { FACE_SIZES[FACE_SIZES.len() - 1] } else { MAX_OWN }, given)?],
         None if built().is_err() => return Ok(None),
         None if fluid => LBM_SIZES.iter().map(|&(cells, _)| build(cells, lbm_solver_for(cells, 0)?)).collect::<Result<_, _>>()?,
+        None if faces => FACE_SIZES.iter().map(|&units| build(units, face_solver_for(units)?)).collect::<Result<_, _>>()?,
         None => std::vec![build(SMALL_OWN, solver_for(SMALL_OWN)?)?, build(MAX_OWN, solver_for(MAX_OWN)?)?],
     };
     Ok(Some(crate::matching::ModuleSizes { builds }))
@@ -695,7 +770,7 @@ pub(crate) fn sizes_of_plan(plan: &PartitionPlan) -> Option<crate::matching::Mod
 pub(crate) fn given_solver(dir: &std::path::Path, plan: &PartitionPlan) -> Result<Option<Vec<u8>>, SplitError> {
     for part in &plan.parts {
         let (Some(name), Some(m)) = (part.artifact.as_ref().filter(|a| a.ends_with(".wasm")), &part.module) else { continue };
-        let own = [solver_for(SMALL_OWN), solver_for(MAX_OWN)].into_iter().chain(LBM_SIZES.iter().map(|&(cells, _)| lbm_solver_for(cells, 0)));
+        let own = [solver_for(SMALL_OWN), solver_for(MAX_OWN)].into_iter().chain(LBM_SIZES.iter().map(|&(cells, _)| lbm_solver_for(cells, 0))).chain(FACE_SIZES.map(face_solver_for));
         if own.flatten().filter_map(|b| module_memory(b).ok()).any(|own| (own.linear, counted_code(own.code)) == (m.total() - m.code, m.code)) {
             continue;
         }
@@ -755,6 +830,16 @@ pub fn small_model_solvers() -> Result<[&'static [u8]; 3], SplitError> {
     ])
 }
 
+/// The builds of `crates/face-actor`, smallest first: the most units a part has.
+pub const FACE_SIZES: [usize; 2] = [448, 1024];
+
+/// The build of this library's solver for solid cells and a coefficient per place for a part of `units` units: the smallest that
+/// holds it.
+pub fn face_solver_for(units: usize) -> Result<&'static [u8], SplitError> {
+    built()?;
+    Ok(if units <= FACE_SIZES[0] { include_bytes!(concat!(env!("OUT_DIR"), "/face_actor_small.wasm")) } else { include_bytes!(concat!(env!("OUT_DIR"), "/face_actor.wasm")) })
+}
+
 /// This library's build of `crates/motion-actor`, constant-velocity prediction of one area ([`crate::motion`]).
 pub fn motion_solver() -> Result<&'static [u8], SplitError> {
     built()?;
@@ -792,6 +877,8 @@ enum Solver<'a> {
     Own,
     /// This library's lattice Boltzmann solver
     OwnFluid,
+    /// This library's solver with a list of faces
+    OwnFaces,
 }
 
 impl<'a> Solver<'a> {
@@ -801,6 +888,7 @@ impl<'a> Solver<'a> {
             Solver::Given(actor) => Ok(actor),
             Solver::Own => solver_for(units),
             Solver::OwnFluid => lbm_solver_for(units, received),
+            Solver::OwnFaces => face_solver_for(units),
         }
     }
 }

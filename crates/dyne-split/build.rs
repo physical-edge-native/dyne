@@ -1,4 +1,4 @@
-//! Builds `crates/split-actor`, `crates/lbm-actor`, `crates/sn-actor` and `crates/motion-actor`, the solvers for microcontrollers, for `wasm32-unknown-unknown`, so that they are part
+//! Builds `crates/split-actor`, `crates/lbm-actor`, `crates/sn-actor`, `crates/motion-actor` and `crates/face-actor`, the solvers for microcontrollers, for `wasm32-unknown-unknown`, so that they are part
 //! of this library and `dyne partition` can write a module for every part on a microcontroller without being told
 //! where the solver is (issue #561).
 //!
@@ -46,7 +46,7 @@ fn lay_out(crates: &Path, stage: &Path, name: &str) -> Result<(), String> {
         std::fs::create_dir_all(&to).map_err(io)?;
         std::fs::write(to.join("num.rs"), std::fs::read_to_string(&from).map_err(io)?.replace("\r\n", "\n")).map_err(io)?;
     }
-    let moving = name == "motion-actor";
+    let moving = name == "motion-actor" || name == "face-actor"; // (neither needs libm)
     let packages: Vec<(&str, Vec<&str>)> = if moving { vec![("dyne-wire", vec![]), (name, vec!["dyne-wire"])] } else if fluid { vec![("dyne-wire", vec![]), ("flow3d-core", vec!["libm"]), (name, vec!["dyne-wire", "flow3d-core"])] } else { vec![("dyne-wire", vec![]), (name, vec!["dyne-wire", "libm"])] };
     let write = |name: &str, text: String| std::fs::write(stage.join(name), text).map_err(io);
     let head = lock.split("[[package]]").next().unwrap_or("");
@@ -73,7 +73,7 @@ fn lay_out(crates: &Path, stage: &Path, name: &str) -> Result<(), String> {
     }
     // the release profile of the solvers' own Cargo.toml
     let members: Vec<String> = packages.iter().map(|(p, _)| format!("{p:?}")).collect();
-    write("Cargo.toml", format!("[workspace]\nresolver = \"2\"\nmembers = [{}]\n\n[profile.release]\npanic = \"abort\"\nopt-level = \"{}\"\nlto = true\nstrip = \"symbols\"\n", members.join(", "), if moving { "s" } else { "z" }))?;
+    write("Cargo.toml", format!("[workspace]\nresolver = \"2\"\nmembers = [{}]\n\n[profile.release]\npanic = \"abort\"\nopt-level = \"{}\"\nlto = true\nstrip = \"symbols\"\n", members.join(", "), if name == "motion-actor" { "s" } else { "z" }))?;
     locked.sort_unstable();
     write("Cargo.lock", format!("{head}{}", locked.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n")))
 }
@@ -148,7 +148,7 @@ fn main() -> std::process::ExitCode {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("set by cargo"));
     let crates = here.parent().unwrap_or(&here).to_path_buf();
     println!("cargo:rerun-if-changed=build.rs");
-    for path in ["split-actor/src", "split-actor/Cargo.toml", "split-actor/Cargo.lock", "lbm-actor/src", "lbm-actor/Cargo.toml", "flow3d-core/src", "flow3d-core/Cargo.toml", "dyne-wire/src", "dyne-wire/Cargo.toml", "sn-actor/src", "sn-actor/Cargo.toml", "motion-actor/src", "motion-actor/Cargo.toml", "dyne-split/src/num.rs"] {
+    for path in ["split-actor/src", "split-actor/Cargo.toml", "split-actor/Cargo.lock", "lbm-actor/src", "lbm-actor/Cargo.toml", "flow3d-core/src", "flow3d-core/Cargo.toml", "dyne-wire/src", "dyne-wire/Cargo.toml", "sn-actor/src", "sn-actor/Cargo.toml", "motion-actor/src", "motion-actor/Cargo.toml", "face-actor/src", "face-actor/Cargo.toml", "dyne-split/src/num.rs"] {
         println!("cargo:rerun-if-changed={}", crates.join(path).display());
     }
     // the library without `std` is for microcontrollers, which make no modules
@@ -163,6 +163,8 @@ fn main() -> std::process::ExitCode {
         ("sn_actor_medium.wasm", "sn-actor", Some("medium")),
         ("sn_actor_small.wasm", "sn-actor", Some("small")),
         ("motion_actor.wasm", "motion-actor", None),
+        ("face_actor.wasm", "face-actor", None),
+        ("face_actor_small.wasm", "face-actor", Some("small")),
     ];
     let made = if std::env::var_os("CARGO_FEATURE_STD").is_none() {
         Err("this library was built without the feature std".to_string())

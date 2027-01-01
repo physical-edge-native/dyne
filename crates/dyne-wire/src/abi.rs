@@ -536,6 +536,28 @@ pub mod split {
     pub const CFG_SOURCE_EVERY: u32 = 30;
     /// Configuration key ([`MODEL_PAIR`]): `gamma · dt`.
     pub const CFG_DRIVE: u32 = 31;
+    /// Model of `crates/face-actor` (issue #675): heat, wave or vibration given as a list of faces, in `f64`. It takes the units, the
+    /// links, the initial values, [`CFG_NDIM`] and [`CFG_LEAPFROG`] like the others.
+    pub const MODEL_FACES: u32 = 20;
+    /// [`MODEL_FACES`] in `f32`.
+    pub const MODEL_FACES_SINGLE: u32 = 21;
+    /// Configuration key ([`MODEL_FACES`]): append a face coefficient.
+    pub const CFG_COEFFICIENT: u32 = 170;
+    /// Configuration key ([`MODEL_FACES`]): append a face, `to + FACE_SCALE * coefficient's number`. Every own unit has the lower and the
+    /// upper face of each axis in turn. `to` is [`FACE_CLOSED`], [`FACE_EDGE`], or [`FACE_UNIT`] and more: the own units in their
+    /// order, then the received units in theirs.
+    pub const CFG_FACE: u32 = 171;
+    /// Configuration key ([`MODEL_FACES`]): that many more units with the faces of the last one, each neighbour's number one
+    /// higher from unit to unit. After [`CFG_NDIM`].
+    pub const CFG_FACE_REPEAT: u32 = 172;
+    /// Nothing comes through the face, or there is none.
+    pub const FACE_CLOSED: u32 = 0;
+    /// The face is on a fixed edge, where the value is 0.
+    pub const FACE_EDGE: u32 = 1;
+    /// The first own unit.
+    pub const FACE_UNIT: u32 = 2;
+    /// See [`CFG_FACE`].
+    pub const FACE_SCALE: u64 = 1 << 16;
     /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2); for
     /// [`MODEL_DIFFUSION`] the axis's `alpha·dt/h²`.
     pub const CFG_COURANT: u32 = 22;
