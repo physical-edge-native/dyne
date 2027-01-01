@@ -49,6 +49,9 @@ impl Backend for Lent<'_> {
     fn run(&mut self, piece: PieceId, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
         self.0.run(piece, inputs)
     }
+    fn unload(&mut self, piece: PieceId) -> SplitResult<()> {
+        self.0.unload(piece)
+    }
 }
 
 struct Options {
@@ -116,6 +119,9 @@ fn measure(g: &OpGraph, pieces: &parts::Pieces, backend: &mut OrtBackend, inputs
             computing.push(backend.seconds() - before);
         }
     }
+    for id in ids {
+        backend.unload(id)?;
+    }
     Ok(Measured { first, round_trip: median(round_trip), computing: median(computing), difference: most, agrees, partly_on_cpu: backend.partly_on_cpu() - partly_before })
 }
 
@@ -142,6 +148,9 @@ impl Backend for Loaded<'_> {
     }
     fn run(&mut self, piece: PieceId, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
         self.backend.run(piece, inputs)
+    }
+    fn unload(&mut self, piece: PieceId) -> SplitResult<()> {
+        self.backend.unload(piece)
     }
 }
 

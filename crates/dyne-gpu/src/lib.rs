@@ -17,13 +17,14 @@
 //! the model says. Any other backend adds in an order of its own, so its result agrees with the CPU **within a tolerance
 //! and never bit for bit**, whatever a single run shows. [`Agreement::record`] writes that into a plan.
 //!
-//! **Limits.** Inference of neural networks read from ONNX files, no training. All weights are
-//! held in memory as 64-bit numbers while the pieces are written. What [`parts`] cannot write is an error that names it.
+//! **Limits.** Inference of neural networks read from ONNX files, no training. While a piece is
+//! written, the weights of one operator at a time are held as 64-bit numbers, and the file itself. What [`parts`] cannot write is an error that names it.
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 
 pub mod backend;
 pub mod cpu;
+pub mod engine;
 mod lower;
 pub mod models;
 mod onnx;

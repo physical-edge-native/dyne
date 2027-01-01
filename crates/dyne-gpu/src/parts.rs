@@ -12,11 +12,12 @@
 
 use std::collections::BTreeMap;
 
+use dyne_split::engine::Stretch;
 use dyne_split::error::{SplitError, SplitResult};
 use dyne_split::num::Format;
 use dyne_split::opgraph::{Kind, Op, OpGraph, ValueId};
 
-use crate::lower::{self, Emit, Needs, Stored};
+use crate::lower::{self, Emit, Needs};
 
 /// Elements that a piece is given or gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,20 +83,27 @@ fn follows(g: &OpGraph, owners: &[Vec<u32>], op: &Op, i: usize) -> u32 {
     }
 }
 
-/// Writes the pieces of the model `g` whose point `p` ([`OpGraph::point_ranges`]) is on device `device_of_point[p]`.
-/// An operator that cannot be written is `E_UNSUPPORTED_OP` naming it.
-pub fn write(g: &OpGraph, device_of_point: &[usize]) -> SplitResult<Pieces> {
+/// Per value of the model, the device that has each of its elements (empty for a stored value and a view).
+pub fn owners(g: &OpGraph, device_of_point: &[usize]) -> SplitResult<Vec<Vec<u32>>> {
     if device_of_point.len() != g.points() {
         return Err(SplitError::bad_input("device_of_point", format!("the model has {} points and {} devices were given", g.points(), device_of_point.len())));
     }
-    let devices = device_of_point.iter().max().map_or(1, |d| d + 1);
-    let stored = Stored::of(g)?;
-
-    // who has every element that is given or computed
-    let mut owners: Vec<Vec<u32>> = vec![Vec::new(); g.values.len()];
+    let mut out: Vec<Vec<u32>> = vec![Vec::new(); g.values.len()];
     for r in g.point_ranges() {
-        owners[r.value] = device_of_point[r.first..r.first + r.len].iter().map(|&d| d as u32).collect();
+        out[r.value] = device_of_point[r.first..r.first + r.len].iter().map(|&d| d as u32).collect();
     }
+    for n in g.nodes.iter().filter(|n| n.op.is_elementwise()) {
+        out[n.out] = (0..g.values[n.out].len()).map(|i| follows(g, &out, &n.op, i)).collect();
+    }
+    Ok(out)
+}
+
+/// Writes the pieces of the model `g` whose point `p` ([`OpGraph::point_ranges`]) is on device `device_of_point[p]`.
+/// An operator that cannot be written is `E_UNSUPPORTED_OP` naming it.
+pub fn write(g: &OpGraph, device_of_point: &[usize]) -> SplitResult<Pieces> {
+    let devices = device_of_point.iter().max().map_or(1, |d| d + 1);
+
+    let owners = owners(g, device_of_point)?;
 
     // the nodes of every piece, with the elements the piece computes; and what each node reads
     struct Task {
@@ -105,15 +113,12 @@ pub fn write(g: &OpGraph, device_of_point: &[usize]) -> SplitResult<Pieces> {
     let mut stage_of: BTreeMap<(ValueId, u32), usize> = BTreeMap::new();
     let mut pieces: BTreeMap<(usize, u32), Vec<(usize, Task)>> = BTreeMap::new();
     for (k, n) in g.nodes.iter().enumerate() {
-        if n.op.is_elementwise() {
-            owners[n.out] = (0..g.values[n.out].len()).map(|i| follows(g, &owners, &n.op, i)).collect();
-        }
         let mut own_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for (i, &d) in owners[n.out].iter().enumerate() {
             own_of.entry(d).or_default().push(i as u32);
         }
         for (d, own) in own_of {
-            let mut note = Emit::noting(g, &stored);
+            let mut note = Emit::noting(g);
             lower::node(&mut note, k, &own)?;
             let needs = note.needs();
             let mut stage = 0;
@@ -176,28 +181,74 @@ pub fn write(g: &OpGraph, device_of_point: &[usize]) -> SplitResult<Pieces> {
 
     let mut out = Vec::with_capacity(pieces.len());
     for ((stage, d), tasks) in pieces {
-        let port = |what: &str, v: ValueId, elements: Vec<u32>| Port { name: format!("{what}{v}"), value: v, elements, int: g.values[v].int };
-        let inputs: Vec<Port> = given.remove(&(stage, d)).unwrap_or_default().into_iter().map(|(v, list)| port("in", v, list)).collect();
-        let mut s = Emit::writing(g, &stored);
-        for p in &inputs {
-            s.hold(p.value, p.name.clone(), p.elements.clone());
-        }
-        let mut outputs = Vec::new();
-        for (k, task) in tasks {
-            let v = g.nodes[k].out;
-            let name = lower::node(&mut s, k, &task.own)?;
+        let inputs = given.remove(&(stage, d)).unwrap_or_default();
+        let mut outputs = Needs::new();
+        for (k, _) in &tasks {
+            let v = g.nodes[*k].out;
             let list: Vec<u32> = wanted.get(&v).into_iter().flatten().copied().filter(|&e| owners[v][e as usize] == d).collect();
             if !list.is_empty() {
-                outputs.push(port("out", v, list));
+                outputs.insert(v, list);
             }
-            s.hold(v, name, task.own);
         }
         // a piece whose results nobody reads is not computed
-        if outputs.is_empty() {
-            continue;
+        if !outputs.is_empty() {
+            out.push(piece(g, d as usize, stage, tasks.into_iter().map(|(k, task)| (k, task.own)), inputs, outputs)?);
         }
-        let onnx = s.finish(&inputs.iter().map(|p| (p.name.clone(), p.value, p.elements.len())).collect::<Vec<_>>(), &outputs.iter().map(|p| (p.name.clone(), p.value, &p.elements[..])).collect::<Vec<_>>())?;
-        out.push(Piece { device: d as usize, stage, inputs, outputs, onnx });
     }
     Ok(Pieces { devices, format: g.format, pieces: out, sent })
+}
+
+/// The file of the elements `own` of some nodes, in order, from `inputs`, with `outputs` as its results.
+fn piece(g: &OpGraph, device: usize, stage: usize, own: impl Iterator<Item = (usize, Vec<u32>)>, inputs: Needs, outputs: Needs) -> SplitResult<Piece> {
+    let ports = |what: &str, of: Needs| -> Vec<Port> { of.into_iter().map(|(v, elements)| Port { name: format!("{what}{v}"), value: v, elements, int: g.values[v].int }).collect() };
+    let (inputs, outputs) = (ports("in", inputs), ports("out", outputs));
+    let mut s = Emit::writing(g);
+    for p in &inputs {
+        s.hold(p.value, p.name.clone(), p.elements.clone());
+    }
+    for (k, own) in own {
+        let name = lower::node(&mut s, k, &own)?;
+        s.hold(g.nodes[k].out, name, own);
+    }
+    let onnx = s.finish(&inputs.iter().map(|p| (p.name.clone(), p.value, p.elements.len())).collect::<Vec<_>>(), &outputs.iter().map(|p| (p.name.clone(), p.value, &p.elements[..])).collect::<Vec<_>>())?;
+    Ok(Piece { device, stage, inputs, outputs, onnx })
+}
+
+/// The file of a stretch of a runner ([`dyne_split::engine`]). Its inputs are what the nodes read and do not compute.
+pub fn write_stretch(g: &OpGraph, stretch: &Stretch) -> SplitResult<Piece> {
+    let wrong = |why: &str| SplitError::bad_input("stretch", format!("nodes {:?}: {why}", stretch.nodes));
+    if stretch.nodes.1 > g.nodes.len() || stretch.nodes.0 + stretch.computes.len() != stretch.nodes.1 {
+        return Err(wrong("they are not the model's, or not as many as the lists of elements"));
+    }
+    let listed = |runs: &[(usize, usize)]| -> Vec<u32> { runs.iter().flat_map(|r| r.0 as u32..r.1 as u32).collect() };
+    let mut computed = Needs::new();
+    let mut inputs = Needs::new();
+    for (k, runs) in (stretch.nodes.0..).zip(&stretch.computes).filter(|x| !x.1.is_empty()) {
+        let own = listed(runs);
+        let mut note = Emit::noting(g);
+        lower::node(&mut note, k, &own)?;
+        for (v, elements) in note.needs() {
+            let here = computed.get(&v).map_or(&[][..], |c| &c[..]);
+            inputs.entry(v).or_default().extend(elements.into_iter().filter(|e| here.binary_search(e).is_err()));
+        }
+        computed.insert(g.nodes[k].out, own);
+    }
+    inputs.retain(|_, list| !list.is_empty());
+    for list in inputs.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+    if stretch.gives.iter().any(|s| s.is_empty()) || stretch.gives.windows(2).any(|w| w[0].value >= w[1].value) {
+        return Err(wrong("what it gives is not in increasing order, each value once and with elements"));
+    }
+    let mut outputs = Needs::new();
+    for share in &stretch.gives {
+        let list = listed(&share.elements);
+        if !computed.get(&share.value).is_some_and(|c| list.iter().all(|e| c.binary_search(e).is_ok())) {
+            return Err(wrong(&format!("it does not compute what it is to give of {}", g.values[share.value].name)));
+        }
+        outputs.insert(share.value, list);
+    }
+    let own = (stretch.nodes.0..).zip(&stretch.computes).filter(|x| !x.1.is_empty()).map(|(k, runs)| (k, listed(runs)));
+    piece(g, 0, stretch.nodes.0, own, inputs, outputs)
 }
