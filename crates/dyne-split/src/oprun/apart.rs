@@ -440,7 +440,7 @@ pub(crate) fn fits(g: &OpGraph, devices: usize) -> bool {
 }
 
 /// [`super::advance`] with every device by itself. The update of a number needs its own gradient and its own state only,
-/// and is made for all devices in one place.
+/// and is made for all devices in one place: no device sends updated parameters here, [`super::SplitStep`] only counts them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn advance_apart(g: &OpGraph, devices: Devices<'_>, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &crate::train::Hyper, kept: &mut Kept, guarantee: TrainGuarantee) -> SplitResult<(Advance, Sent)> {
     let (rule, powers) = crate::train::Rule::new(kept.optimizer, g.format, rate, hyper, kept.powers)?;

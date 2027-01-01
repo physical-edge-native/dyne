@@ -245,7 +245,7 @@ fn storage(on_disk: bool, file: &mut Option<NumbersFile>) -> Storage<'_> {
 const PARTS_APART: &str = "every step was taken again by every part by itself, with its own and received numbers, and compared\n";
 
 /// The note of a plan for training a model of operators: what its guarantee rests on.
-pub const ONE_COMPUTATION_NOTE: &str = "a training step of this model is one computation that counts what every part would hold and send, so guarantees.training holds by construction; a run with --verify-single takes every step again with every part by itself and compares, unless the parameters are on disk or the parts need too much memory for one computer, which it says";
+pub const ONE_COMPUTATION_NOTE: &str = "a training step of this model is one computation that counts what every part would hold and send, so guarantees.training holds by construction; a run with --verify-single takes every step again with every part by itself and compares, unless the parameters are on disk or the parts need too much memory for one computer, which it says; that comparison makes the update of the parameters for all parts in one place, from the gradients the parts worked out, and the updated parameters a part sends to another are counted, not sent";
 
 /// Which stored numbers a training step updates, for the plan's notes.
 pub(crate) fn trained_note(g: &OpGraph) -> String {
