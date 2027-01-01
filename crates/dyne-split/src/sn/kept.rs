@@ -7,7 +7,9 @@
 //! ([`Converted::replace_solver`]) and writes the directory. Replacements are kept too and made again in their
 //! order. Making a conversion again takes as long as it did, training included.
 //!
-//! Not kept: a conversion of an ONNX model, whose directory does not hold the model.
+//! Of an ONNX model that was converted from recorded pairs the directory has the pairs, and the model's form in
+//! `original.json`; the model itself is not needed to make the conversion again. Nothing is kept of a conversion that keeps an
+//! ONNX model's weights ([`crate::sn::inherit`] can be made again from its own files).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -114,9 +116,14 @@ pub(crate) fn keeps(k: &str, v: &str) -> bool {
 
 /// The files that keep a conversion made with these options; none for an input the directory does not hold.
 pub fn files_of(options: &[(&str, &str)], flags: &[&str], input: &Input) -> SplitResult<Vec<(String, Vec<u8>)>> {
-    if !matches!(input, Input::Problem { .. } | Input::Network { .. }) {
+    if !matches!(input, Input::Problem { .. } | Input::Network { .. } | Input::Operators { .. }) {
         return Ok(Vec::new());
     }
+    files_for(options, flags)
+}
+
+/// [`files_of`] for a conversion that is made again from its options and the files they name.
+pub(crate) fn files_for(options: &[(&str, &str)], flags: &[&str]) -> SplitResult<Vec<(String, Vec<u8>)>> {
     let mut kept = Kept { options: Vec::new(), flags: flags.iter().map(|f| f.to_string()).collect(), replaced: Vec::new(), copies: Vec::new() };
     // the output is the directory itself, and a device map given as a file is its device.yaml; a map generated
     // from a number of devices is another input in the plan, so the number is kept
@@ -143,13 +150,30 @@ fn solver_of(text: &str, place: &str, c: &Converted) -> SplitResult<(Original, S
     Ok((step, file.kind))
 }
 
+/// What was converted: an input of the command, or a model known through recorded pairs with the names and sizes of its outputs.
+enum Converting {
+    Given(Input),
+    Recorded(Original, Vec<(String, usize)>),
+}
+
+/// The recorded model that `original.json` describes.
+fn recorded(text: &str) -> SplitResult<Converting> {
+    let wrong = || SplitError::bad_input("original.json", "`format`, `inputs`, `outputs` and `output_tensors` of the converted model are expected (a directory that an older version of Dyne wrote lacks some: convert the model again)");
+    let v = crate::json::parse(text).map_err(|_| wrong())?;
+    let number = |x: Option<&crate::json::Value>| x.and_then(|x| x.as_u64()).map(|n| n as usize).ok_or_else(wrong);
+    let format = v.get("format").and_then(|f| f.as_str()).and_then(|f| [crate::num::Format::F32, crate::num::Format::F64].into_iter().find(|x| x.name() == f)).ok_or_else(wrong)?;
+    let tensors = v.get("output_tensors").and_then(|t| t.as_arr()).ok_or_else(wrong)?;
+    let tensors = tensors.iter().map(|t| match t.as_arr() { Some([name, n]) => Ok((name.as_str().ok_or_else(wrong)?.to_string(), number(Some(n))?)), _ => Err(wrong()) }).collect::<SplitResult<_>>()?;
+    Ok(Converting::Recorded(Original::Recorded { format, inputs: number(v.get("inputs"))?, outputs: number(v.get("outputs"))? }, tensors))
+}
+
 /// `dyne replace out/ --part N --solver problem.toml` on the output of a conversion: part `N`'s small model is
 /// replaced by one step of the problem's solver behind the same interface. See the module's description;
 /// the errors are [`Converted::replace_solver`]'s, `E_BAD_INPUT` for a directory without [`FILE`], and
 /// `E_PLAN_INVALID` when the conversion made again is not the one in the directory. Nothing is changed then.
 pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
     if !dir.join(FILE).exists() {
-        return Err(SplitError::bad_input("--solver", format!("a problem file as the solver is for the output of a conversion (--ai-mode structure-native) of a problem or a .dynm network, which has {FILE}; {} has none", dir.display())));
+        return Err(SplitError::bad_input("--solver", format!("a problem file as the solver is for the output of a conversion (--ai-mode structure-native) that is made again from its own files, which has {FILE}; {} has none", dir.display())));
     }
     let mut kept = Kept::read(dir)?;
     let text = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| SplitError::io(&dir.join(name), &e));
@@ -160,9 +184,11 @@ pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
         if file.voxel.is_some() {
             return Err(SplitError::mode_unsupported("replace", "the directory does not hold the problem's voxel file"));
         }
-        Input::Problem { file, text }
+        Converting::Given(Input::Problem { file, text })
+    } else if dir.join("original.json").exists() {
+        recorded(&text("original.json")?)?
     } else {
-        Input::Network { bytes: std::fs::read(dir.join("model.dynm")).map_err(|e| SplitError::io(&dir.join("model.dynm"), &e))? }
+        Converting::Given(Input::Network { bytes: std::fs::read(dir.join("model.dynm")).map_err(|e| SplitError::io(&dir.join("model.dynm"), &e))? })
     };
     let devices = match kept.options.iter().find(|(k, _)| k == "--devices" || k == "--nodes") {
         Some((_, n)) => DeviceMapInput::from_arg(Some(n))?,
@@ -176,10 +202,18 @@ pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
     let options: Vec<(&str, &str)> = at.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let flags: Vec<&str> = kept.flags.iter().map(String::as_str).collect();
     let settings = crate::commands::partition_settings(&options, &flags)?;
-    let arguments = command::arguments(&|name| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()), &|name| flags.contains(&name))?;
-    let mut converted = command::partition(&input, &devices, &arguments, &settings.matcher)?;
-    let declared = arguments.places_file.as_ref().map(|p| std::fs::read_to_string(p).map_err(|e| SplitError::io(Path::new(p), &e)).and_then(|t| crate::sn::Places::from_text(&t))).transpose()?;
-    let (mut original, _, _) = command::original(&input, arguments.places, declared)?;
+    let mut arguments = command::arguments(&|name| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()), &|name| flags.contains(&name))?;
+    let (mut converted, mut original) = match input {
+        Converting::Given(input) => {
+            let converted = command::partition(&input, &devices, &arguments, &settings.matcher)?;
+            let declared = arguments.places_file.as_ref().map(|p| std::fs::read_to_string(p).map_err(|e| SplitError::io(Path::new(p), &e)).and_then(|t| crate::sn::Places::from_text(&t))).transpose()?;
+            (converted, command::original(&input, arguments.places, declared)?.0)
+        }
+        Converting::Recorded(original, outputs) => {
+            arguments.settings.outputs = outputs;
+            (command::from_recorded(&original, &devices, &arguments, &settings.matcher)?.0, original)
+        }
+    };
     if converted.settings.problem {
         command::in_format(&mut original, converted.model.format);
     }
