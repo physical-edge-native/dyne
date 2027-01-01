@@ -289,3 +289,54 @@ fn a_device_is_missed_by_its_messages_within_a_few_steps() {
     assert_eq!(alarms(&many), 0, "{}", losses(&many));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The record of a controller holds the inputs and which step every used value is of (issue #672). Without one of either, or with another step, the replay differs or
+/// stops.
+#[test]
+fn everything_in_a_controllers_record_is_needed() {
+    let dir = prepared("record");
+    let (_, bytes) = inputs(20);
+    serve(&dir, "message_delay_s: 0.011\ndrop_rate: 0.1\nseed: 3\n", &bytes);
+    let record = dir.join("record/record.txt");
+    let whole = std::fs::read_to_string(&record).unwrap();
+    let lines: Vec<String> = whole.lines().map(str::to_string).collect();
+    let step = lines.iter().position(|l| l.starts_with("step 8 ")).unwrap();
+    let end = (step..lines.len()).find(|&i| lines[i].starts_with("state ")).unwrap();
+    let same = |lines: &[String]| {
+        std::fs::write(&record, lines.join("\n") + "\n").unwrap();
+        let (ok, said, _) = dyne(&["replay", s(&dir.join("record"))], &[]);
+        ok && String::from_utf8(said).unwrap().contains("\"first_difference\":null")
+    };
+    assert!(same(&lines));
+    let inputs: Vec<usize> = (step..end).filter(|&i| lines[i].starts_with("input ")).collect();
+    assert_eq!(inputs.len(), 14);
+    for i in inputs {
+        let mut l = lines.clone();
+        l.remove(i);
+        assert!(!same(&l), "without {}", lines[i]);
+    }
+    let arrivals = (step..end).find(|&i| lines[i].starts_with("arrivals ")).unwrap();
+    let used: Vec<String> = lines[arrivals][9..].split(',').map(str::to_string).collect();
+    assert!(used.contains(&"8".to_string()) && used.contains(&"7".to_string()), "{used:?}");
+    let with = |used: &[String]| {
+        let mut l = lines.clone();
+        l[arrivals] = format!("arrivals {}", used.join(","));
+        l
+    };
+    let mut quiet = 0;
+    for k in 0..used.len() {
+        let mut less = used.clone();
+        less.remove(k);
+        assert!(!same(&with(&less)), "without value {k}");
+        let with_other = |other: &str| {
+            let mut changed = used.clone();
+            changed[k] = other.to_string();
+            used[k] != other && !same(&with(&changed))
+        };
+        // (a message of zeros that never came makes no difference: four are such in this step)
+        quiet += usize::from(used[k] != "-" && !with_other("-"));
+        assert!(with_other(if used[k] == "8" { "7" } else { "8" }), "value {k} is of step {}", used[k]);
+    }
+    assert!(quiet <= 4, "{quiet}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

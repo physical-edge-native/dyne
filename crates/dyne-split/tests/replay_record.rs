@@ -64,3 +64,71 @@ fn every_message_of_a_record_is_needed() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The realtime mode: what is used is the last value that arrived, so the record holds when each message arrived. Messages are taken out of one step, with and
+/// without their arrival, or are said never to have come, or have another value.
+#[test]
+fn every_message_of_a_realtime_record_is_needed() {
+    let dir = std::env::temp_dir().join(format!("dyne-replay-realtime-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    let run = |a: &[&str]| main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>()).unwrap_or_else(|e| panic!("{a:?}: {}", e.message));
+    std::fs::write(at("map.yaml"), MAP).unwrap();
+    std::fs::write(at("lossy.yaml"), "drop_rate: 0.1\nseed: 2\n").unwrap();
+    let cases = [
+        ("heat", head("heat", "[12, 8]", 14) + "[coefficients]\nalpha = 0.5\n"),
+        ("wave", head("wave", "[12, 8]", 14) + "[coefficients]\nc = 20\n"),
+        ("vibration", head("vibration", "[12, 8]", 14) + "[coefficients]\nk = 200000\nm = 1\n"),
+        ("flow", head("advection_upwind", "[24]", 14) + "[flow]\nvelocity = [10]\n[boundary]\nkind = \"periodic\"\n"),
+        ("airflow", head("lbm", "[12, 8]", 14) + "[coefficients]\ntau = 0.8\n[boundary]\nkind = \"periodic\"\n"),
+    ];
+    for (name, problem) in cases {
+        let (file, out, rec) = (at(&format!("{name}.toml")), at(name), at(&format!("{name}-record")));
+        std::fs::write(&file, problem).unwrap();
+        run(&["partition", &file, "--devices", &at("map.yaml"), "--mode", "realtime", "--set", "latency_factor=1", "--allow-unverified", "-o", &out]);
+        run(&["run", &out, "--runtime", &at("lossy.yaml"), "--record", &rec]);
+        let record = std::path::Path::new(&rec).join("record.txt");
+        let whole = std::fs::read_to_string(&record).unwrap();
+        let lines: Vec<String> = whole.lines().map(str::to_string).collect();
+        let step = lines.iter().position(|l| l.starts_with("step 8 ")).unwrap();
+        let end = (step..lines.len()).find(|&i| lines[i].starts_with("state ")).unwrap();
+        let messages: Vec<usize> = (step..end).filter(|&i| lines[i].starts_with("message ")).collect();
+        let arrivals = (step..end).find(|&i| lines[i].starts_with("arrivals ")).unwrap();
+        let came: Vec<&str> = lines[arrivals][9..].split(',').collect();
+        assert!(came.len() == messages.len() && messages.len() >= 3, "{name}");
+        let replay = |lines: &[String]| {
+            std::fs::write(&record, lines.join("\n") + "\n").unwrap();
+            main(&["replay".to_string(), rec.clone()])
+        };
+        assert!(replay(&lines).unwrap().contains("\"first_difference\":null"), "{name}");
+        let shows = |r: Result<String, dyne_split::error::SplitError>| r.map_or(true, |t| !t.contains("\"first_difference\":null"));
+        let mut needed = 0;
+        for (k, &m) in messages.iter().enumerate() {
+            let without = |of: &[&str]| {
+                let mut l = lines.clone();
+                l[arrivals] = format!("arrivals {}", of.join(","));
+                l
+            };
+            let mut less = came.clone();
+            less.remove(k);
+            let (mut line, mut both) = (lines.clone(), without(&less));
+            line.remove(m);
+            both.remove(m);
+            assert!(shows(replay(&line)), "{name}: {} taken out", lines[m]);
+            let mut never = came.clone();
+            never[k] = "-";
+            let mut other = lines.clone();
+            let last = other[m].pop().unwrap();
+            other[m].push(if last == '0' { '1' } else { '0' });
+            assert!(shows(replay(&other)), "{name}: another value in {}", lines[m]);
+            let (gone, lost) = (shows(replay(&both)), came[k] == "-" || shows(replay(&without(&never))));
+            // (one that brought the same numbers as the step before is not missed if it is said to be late)
+            let news = !lines[..step].iter().rev().take_while(|l| !l.starts_with("step 7 ")).any(|l| *l == lines[m]);
+            assert!(gone && (lost || !news), "{name}: {}", lines[m]);
+            needed += usize::from(gone);
+        }
+        assert_eq!(needed, messages.len(), "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

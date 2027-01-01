@@ -375,6 +375,7 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
     let mut out = Record { steps: Vec::new(), kept_inputs: BTreeMap::new(), ..record.clone() };
     let mut state = record.initial.clone();
     let mut flight = None;
+    let mut equal = true;
     for st in &record.steps {
         for (u, values) in record.taken_away.iter().chain(&record.made_up).filter(|m| m.0 == st.step).flat_map(|m| &m.1) {
             let row = &mut state[u * w..(u + 1) * w];
@@ -404,6 +405,11 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
             let fits = st.arrivals.len() == st.messages.len() && st.messages.iter().all(|m| m.from < parts && m.to < parts && m.units.iter().all(|&u| u < n));
             if !fits {
                 return Err(SplitError::bad_input("record", std::format!("step {}: its messages and their arrivals do not fit", st.step)));
+            }
+            // (the parts are computed together, each message from its sender's state: as long as that was the field's, it has to be what was recorded)
+            let sent = |m: &Message| m.units.iter().flat_map(|&u| &before[u * w..(u + 1) * w]).map(|x| x.to_bits()).eq(m.values.iter().map(|x| x.to_bits()));
+            if let Some(m) = st.messages.iter().find(|m| equal && record.version >= 2 && !sent(m)) {
+                return Err(SplitError::bad_input("record", std::format!("step {}: the message from part {} to part {} is not what that part had", st.step, m.from, m.to)));
             }
             let flows = st.messages.iter().enumerate().map(|(i, m)| crate::exec::Flow { interface: i, from: m.from, to: m.to, units: m.units.clone(), period_steps: 1, phase_steps: 0 }).collect();
             let table = ExchangeTable { part: part.to_vec(), parts, flows, interval: vec![1; n] };
@@ -440,6 +446,7 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
                 after[u * w..(u + 1) * w].copy_from_slice(&computed[u * w..(u + 1) * w]);
             }
         }
+        equal &= hash_units(&after, w, 0..n) == st.state_sha256;
         out.steps.push(StepRecord {
             state_sha256: hash_units(&after, w, 0..n),
             part_sha256: part_hashes(&after, w, part, parts),

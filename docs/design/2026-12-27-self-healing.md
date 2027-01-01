@@ -327,7 +327,7 @@ messages were only counted. Such a run reports the right events and cannot show 
 | sending lost sums and corrections of a global component again (`poisson`; since #663) | yes: without them a round has no correction, and the solve takes other iterations to other bits |
 | the same in the realtime mode | no: there the sums arrive late and are never lost |
 | all devices agree on a loss and on the step of a switch; a save arrives whole | no: assumed |
-| a record holds every message the replay needs (since #672) | yes, in the synchronous mode for problem files: a part is replayed from its own values and what it received, and without a message the replay differs or stops |
+| a record holds every message the replay needs (since #672) | yes, for problem files in both modes and for converted controllers: without a message, its arrival, or an input the replay differs or stops |
 | what sending again takes in time (since #663) | modelled: per lost message the latency of its path there and back, for the messages of a step at the same time. The step takes that much longer on the simulated clock, in whole rounds, and the statistics give the sum (`resend_wait_s`) |
 
 **A limit of the comparison.** On a small heat problem a part that holds little of the total can be replaced by zeros and the result stays
@@ -348,4 +348,12 @@ values are not a number there. Two records turned out to lack something, and wer
 - **Places with small steps** send the sum of a face's flux over the small steps, which the values of the units do not say. The record holds these sums (`flux` lines).
 
 The form of the record is version 2. Version 1 is still read; its replay sees all values, as before, and says so. Older versions of dyne do not read version 2.
-The realtime mode and converted controllers replay from the recorded arrivals on another path, which this does not change.
+
+**The realtime mode and converted controllers** replay on paths of their own, which were examined with the same test and had no such gap:
+
+- In the realtime mode the parts are computed together, and the record says when each message arrived. A message taken out of the record makes the
+  replay stop or differ. What was not looked at were the recorded values: a message with another value than its sender had now stops the replay,
+  as long as the states before it are the record's.
+- Of a converted controller the record holds the inputs and of which step every used value is, not the messages. Without one of either, or with another step,
+  the replay stops or differs.
+- A message that brought nothing new (the same numbers as before, or zeros) makes no difference when the record calls it late or lost.
