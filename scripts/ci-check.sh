@@ -408,6 +408,10 @@
 #      builds hold the cells they say in 1, 2 and 4 pages; and `dyne partition`, `verify`, `run --verify-single`
 #  99. the unit tests of the actors outside the workspace that no other step runs: heat1d-pinn-actor,
 #      heat2d-mlp-actor, imu-fusion-actor and swarm-agent-actor (issue #561)
+# 100. the parts of a plan through the firmware's own C code (node-esp32/host_run, issue #573): node_v2.c and the files
+#      it uses, compiled here, one process per board, UDP between them. Heat, waves, vibration, transport and the 3D
+#      airflow, in f64, f32 and mixed fixed point, with and without 30 % of the datagrams dropped: the checksum of the
+#      run on one device. Linux and macOS
 set -euo pipefail
 
 EXE=""
@@ -571,6 +575,7 @@ if [ -z "$cc_bin" ]; then
   echo "wire2            SKIP (no C compiler)"
   echo "wire2_malformed  SKIP (no C compiler)"
   echo "energy           SKIP (no C compiler)"
+  echo "part             SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -585,6 +590,8 @@ else
   host_test wire2_malformed node-esp32/host_test/wire2_malformed_test.c node-esp32/main/dyne_wire2.c
   # issue #310: schedule of the energy measurement's sending state (rate exact over time, request limits)
   host_test energy node-esp32/host_test/energy_test.c node-esp32/main/dyne_energy_core.c
+  # issue #573: the part of a split plan in a solver's file, whole and damaged
+  host_test part node-esp32/host_test/part_test.c node-esp32/main/dyne_part_core.c
   rm -rf "$tdir"
 fi
 
@@ -2056,6 +2063,15 @@ for c in heat1d-pinn-actor heat2d-mlp-actor imu-fusion-actor swarm-agent-actor; 
     cat "target/ci-$c.log"; echo "$c FAIL (unit tests; issue #561)"; fail=1
   fi
 done
+
+echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issue #573) =="
+if [ -n "$EXE" ]; then
+  echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
+elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
+  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals: the bits of the run on one device)"
+else
+  cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
+fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"
