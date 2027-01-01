@@ -46,6 +46,7 @@ pub mod expected;
 pub mod feed;
 pub mod inherit;
 pub mod kept;
+pub mod late;
 pub mod limb_net;
 pub mod limb_run;
 pub mod limbs;
@@ -57,6 +58,7 @@ pub mod neighbors;
 pub mod places;
 pub mod replace;
 pub mod roles;
+pub mod strip;
 pub mod rows;
 pub mod run;
 pub mod stability;
@@ -66,7 +68,7 @@ pub mod train;
 pub use check::Structure;
 pub use data::{Data, Distribution};
 pub use direct::LinearModel;
-pub use model::{GlobalModel, LinearWeights, Local, Model, NetWeights, Run, Summary, Term, Weights};
+pub use model::{AirModel, AirWeights, GlobalModel, LinearWeights, Local, Model, NetWeights, Run, Summary, Term, Weights};
 pub use neighbors::{Decided, Neighbors, PartPair};
 pub use places::{PlaceGraph, Places};
 
@@ -87,6 +89,8 @@ use crate::sha256::sha256_hex;
 pub enum Original {
     /// `y = A x + b`.
     Linear(LinearModel),
+    /// One step of airflow.
+    Air(AirModel),
     /// A dense network.
     Network(Network),
     /// A model that is not evaluated here: it is known through recorded pairs of inputs and outputs (made by
@@ -105,6 +109,13 @@ impl Original {
                     return Err(SplitError::bad_input("model", "a linear model needs one row and one constant per output, and entries that name inputs"));
                 }
                 Ok((m.inputs, m.rows.len()))
+            }
+            Original::Air(m) => {
+                let (n, q) = (m.from.len(), m.values());
+                if ![9, 19].contains(&q) || m.from.iter().any(|f| f.len() != q || f.iter().flatten().any(|&j| j >= n)) {
+                    return Err(SplitError::bad_input("model", "a step of airflow has 9 or 19 populations per place, each from a place that there is"));
+                }
+                Ok((n * q, n * q))
             }
             Original::Network(net) => {
                 let w = net.widths();
@@ -132,6 +143,7 @@ impl Original {
     pub fn format(&self) -> Format {
         match self {
             Original::Linear(m) => m.format,
+            Original::Air(m) => m.format,
             Original::Network(net) => net.arithmetic.format,
             Original::Recorded { format, .. } => *format,
         }
@@ -142,7 +154,7 @@ impl Original {
         match self {
             Original::Linear(m) => Some(m.clone()),
             Original::Network(net) => LinearModel::of_network(net),
-            Original::Recorded { .. } => None,
+            Original::Air(_) | Original::Recorded { .. } => None,
         }
     }
 
@@ -152,6 +164,12 @@ impl Original {
             Original::Linear(m) => {
                 if x.len() != m.inputs {
                     return Err(SplitError::bad_input("input", format!("{} values for {} inputs", x.len(), m.inputs)));
+                }
+                Ok(m.eval(x))
+            }
+            Original::Air(m) => {
+                if x.len() != m.from.len() * m.values() {
+                    return Err(SplitError::bad_input("input", format!("{} values for {} inputs", x.len(), m.from.len() * m.values())));
                 }
                 Ok(m.eval(x))
             }
@@ -458,6 +476,9 @@ pub struct Settings {
     /// with `E_STABILITY_UNVERIFIED` unless `allow_unverified` is set.
     pub recurrent: bool,
     pub allow_unverified: bool,
+    /// While the small models are trained, the sum of all influences on a new value is kept at most this, a number below 1: then
+    /// late and lost values are shown to do no harm where the model reads its own output ([`late`]). It costs accuracy.
+    pub max_influence: Option<Rational>,
     /// How often the model runs, for the plan's traffic (1 Hz by default).
     pub rate_hz: Rational,
     /// What the plan calls the parts' solver: `neural` (the default), or `classical` when the original is a
@@ -504,6 +525,7 @@ impl Default for Settings {
             target: None,
             recurrent: false,
             allow_unverified: false,
+            max_influence: None,
             rate_hz: Rational::ONE,
             solver: "neural".to_string(),
             matcher: crate::matching::Settings::default(),
@@ -599,6 +621,17 @@ pub struct Equivalence {
     pub steps: u64,
     /// The measure of every output tensor, when there are several ([`Settings::outputs`]).
     pub by_output: Vec<(String, f64)>,
+    /// `Some(r)`: the value does not hold for the present neighbours ([`crate::plan::TaskMetric::measured_at_revision`]);
+    /// [`Converted::measure_again`] gives the one that does.
+    pub measured_at_revision: Option<u64>,
+}
+
+/// With which neighbours a measure was made: each place's, and the parts the global model did not reach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MeasuredWith {
+    neighbors: Vec<Vec<usize>>,
+    degraded: Vec<usize>,
+    revision: u64,
 }
 
 /// How the weights came to be shared or not, for the plan.
@@ -657,6 +690,9 @@ pub struct Converted {
     /// `Some(n)` when the weights were trained or cut out on a domain of `n` places and then laid over this one
     /// ([`Converted::deploy`]); the measure in [`Converted::equivalence`] is then the one reached on that domain.
     pub deployed_from_places: Option<usize>,
+    /// What [`Converted::equivalence`] was measured with; `None` when that is not known (a directory that was written
+    /// after the neighbours had changed).
+    measured_with: Option<MeasuredWith>,
 }
 
 fn num(v: f64) -> J {
@@ -682,6 +718,11 @@ fn weights_json(w: &Weights) -> J {
             ("form", J::Str("linear".to_string())),
             ("own", nums(&l.own)),
             ("terms", J::Arr(l.terms.iter().map(|t| J::Obj(vec![("rel", nums(&t.rel)), ("own", nums(&t.own)), ("neighbor", nums(&t.neighbor))])).collect())),
+        ]),
+        Weights::Air(a) => J::Obj(vec![
+            ("form", J::Str("airflow".to_string())),
+            ("tau", num(a.tau)),
+            ("from", J::Arr(a.from.iter().map(|f| f.map_or(J::Null, |j| J::Num(j as u128))).collect())),
         ]),
         Weights::Net(n) => J::Obj(vec![("form", J::Str("network".to_string())), ("rel_scale", num(n.rel_scale)), ("phi", network_json(&n.phi)), ("psi", network_json(&n.psi))]),
     }
@@ -768,7 +809,7 @@ fn place_coupling_graph(places: &Places, graph: &PlaceGraph, format: Format, hid
             couplings.push(Coupling::new(j as u64, i as u64, Rational::ONE, Timescale::Inf, Kind::Info, format.bytes() * ci as u64));
         }
     }
-    Ok(CouplingGraph::new(vec![field], units, couplings)?)
+    Ok(CouplingGraph::new(vec![field], units, couplings)?.with_deliveries(places.reads.clone())?)
 }
 
 /// Whether the device that the map names for the global model, if it names one, can be reached from every part.
@@ -901,7 +942,7 @@ fn output_groups(outputs: &[(String, usize)], arrangement: &Arrangement, want: &
 
 /// The outputs of the original and of the converted model on the data set aside, and the measure. The samples
 /// are laid out for the converted model.
-fn measure(original: &Original, arrangement: &Arrangement, model: &Model, samples: &data::Samples, groups: &[data::Group]) -> SplitResult<Measured> {
+fn measure(original: &Original, arrangement: &Arrangement, model: &dyn Fn(&[f64]) -> SplitResult<Run>, samples: &data::Samples, groups: &[data::Group]) -> SplitResult<Measured> {
     let near = |got: &[Vec<f64>], want: &[Vec<f64>]| if groups.is_empty() { (data::one_minus_relative_l2(got, want), Vec::new()) } else { data::by_group(got, want, groups) };
     // a value a place does not have counts for nothing: zero on both sides
     let present = |mut y: Vec<f64>| {
@@ -911,7 +952,7 @@ fn measure(original: &Original, arrangement: &Arrangement, model: &Model, sample
     let answers: Option<Vec<Vec<f64>>> = samples.held_out_answers.as_ref().map(|a| a.iter().cloned().map(present).collect());
     let mut got = Vec::with_capacity(samples.held_out.len());
     for x in &samples.held_out {
-        let run = model.run(x)?;
+        let run = model(x)?;
         let mut y = run.outputs;
         y.extend(run.free_outputs);
         got.push(present(y));
@@ -1030,7 +1071,7 @@ pub(crate) fn divided(places: &Places, devices: &DeviceMapInput, settings: &Sett
 /// Converts `original` into small models and a global model over the devices of `devices`.
 ///
 /// Errors: `E_BAD_INPUT` when the places cannot be made into a graph or do not fit the model, or a setting is
-/// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads;
+/// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads ([`check::reach`]);
 /// `E_GLOBAL_WITHOUT_COARSE` when the global model is required and cannot be placed; `E_TASK_METRIC` when the
 /// measure does not reach the threshold within [`Settings::max_steps`]; `E_STABILITY_UNVERIFIED` for a
 /// [`Settings::recurrent`] model whose gain is not shown to be below 1; and the partitioner's errors.
@@ -1056,9 +1097,10 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     // how far the model reads in one step, against how far its target travels
     if let Some(target) = &settings.target {
         let required = target.required_reach()?;
-        let reach = u64::from(settings.halo) * u64::from(settings.rounds);
-        if reach < required {
-            return Err(SplitError::receptive_field(reach, required));
+        // (the halo and the rounds bound it from above; what the model does read is found below, before any training)
+        let most = u64::from(settings.halo) * u64::from(settings.rounds);
+        if most < required {
+            return Err(SplitError::receptive_field(most, required));
         }
     }
     let Layout { graph, coupling, mut part, part_of_place, device_of_part, by_hand, decided, resource } = layout(places, format, devices, settings, (values_in, values_out))?;
@@ -1090,7 +1132,20 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
             }
         }
     }
+    if let (true, 1, Original::Air(m), true) = (settings.direct_conversion, settings.rounds, original, arrangement.is_plain()) {
+        if (0..n).all(|i| m.reads(i).all(|j| decided.place[i].binary_search(&j).is_ok())) {
+            sharing.reason = "per_place".to_string();
+            local = Some(Local::PerPlace((0..n).map(|i| m.weights(i)).collect()));
+        }
+    }
     let direct = local.is_some();
+    let (realtime, feeds) = (settings.matcher.mode == crate::matching::Mode::Realtime, settings.recurrent || settings.problem);
+    if settings.max_influence.is_some_and(|x| x.is_zero() || x >= Rational::ONE) {
+        return Err(SplitError::bad_input("--max-influence", "a number above 0 and below 1"));
+    }
+    if direct && settings.max_influence.is_some() {
+        return Err(SplitError::bad_input("--max-influence", "it is for small models that are trained; here the weights are the coefficients of the original model (--direct-conversion forbid trains)"));
+    }
     let outside = match (&linear, direct) {
         (Some(lin), true) => lin.constant.clone(),
         _ => vec![0.0; n * values_out],
@@ -1129,21 +1184,34 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         },
         global,
     };
+    if !direct {
+        sharing.shared = true;
+        sharing.reason = if settings.share_weights == Some(true) { "setting" } else { "trained" }.to_string();
+        model.local = Local::Shared(Weights::Net(train::initial(format, settings.hidden, settings.seed, train::rel_scale(places, &graph), values_in, values_out)));
+    }
+    if let Some(target) = &settings.target {
+        // the structure of the model as it is: a wide halo helps only a model that reads that far
+        let (reach, required) = (u64::from(check::reach(&model, &places.graph(&settings.neighbors)?)), target.required_reach()?);
+        if reach < required {
+            return Err(SplitError::receptive_field(reach, required));
+        }
+    }
     let mut steps = 0u64;
     // without a threshold nothing stops training early and nothing fails
     let threshold = settings.metric_threshold.map_or(f64::INFINITY, |t| t.to_f64());
     let (metric, value, by_output) = if direct {
-        measure(original, &arrangement, &model, &samples, &[])?
+        measure(original, &arrangement, &|x| model.run(x), &samples, &[])?
     } else {
         if settings.rounds != 1 {
             return Err(SplitError::mode_unsupported("structure-native", "training with more than one round of exchange is not implemented"));
         }
+        // (what nothing would show afterwards is said before the training)
+        if realtime && feeds && !settings.allow_unverified && settings.max_influence.is_none() {
+            return Err(SplitError::stability_unverified("in the realtime mode a model that reads its own output goes on with values that can be late or lost. For a model trained without a limit nothing shows that this is stable: --max-influence X with a number below 1 trains one for which it is shown, at a cost in accuracy; --allow-unverified makes the plan without, which says so"));
+        }
         if settings.share_weights == Some(false) {
             return Err(SplitError::mode_unsupported("structure-native", "trained weights are shared by every place; training one set per place is not implemented"));
         }
-        sharing.shared = true;
-        sharing.reason = if settings.share_weights == Some(true) { "setting" } else { "trained" }.to_string();
-        model.local = Local::Shared(Weights::Net(train::initial(format, settings.hidden, settings.seed, train::rel_scale(places, &graph), values_in, values_out)));
         let want = match (original, &samples.train_answers) {
             (Original::Recorded { .. }, Some(recorded)) => recorded.clone(),
             (Original::Recorded { .. }, None) => return Err(SplitError::bad_input("data", "a recorded model needs data with its outputs")),
@@ -1165,14 +1233,14 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         });
         // a recorded model's outputs come in whatever units it has
         let scale = matches!(original, Original::Recorded { .. }).then(|| train::OutputScale::of(format, &want, n, values_out));
-        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, scale.as_ref(), weight.as_deref(), &mut |m: &Model| {
-            last = measure(original, &arrangement, m, &samples, &groups)?;
+        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, scale.as_ref(), weight.as_deref(), settings.max_influence.map(|x| x.to_f64()), &mut |m: &Model| {
+            last = measure(original, &arrangement, &|x| m.run(x), &samples, &groups)?;
             Ok(last.1)
         })?;
         steps = fit.steps;
         if last.0.is_empty() {
             // no step was allowed: the measure of the initial weights
-            measure(original, &arrangement, &model, &samples, &groups)?
+            measure(original, &arrangement, &|x| model.run(x), &samples, &groups)?
         } else {
             last
         }
@@ -1184,23 +1252,28 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     }
     if settings.recurrent {
         let record = stability::record(&stability::model_gain(&model));
-        stability::require(&record, settings.allow_unverified)?;
+        // (in the realtime mode what is asked for is shown below, for every delay, none among them)
+        if !realtime {
+            stability::require(&record, settings.allow_unverified)?;
+        }
         part.plan.guarantees.stability = record;
     }
     if settings.allow_unverified {
         stability::allow(&mut part.plan.guarantees.stability);
     }
-    if settings.matcher.mode == crate::matching::Mode::Realtime {
+    if realtime {
         part.plan.analysis.notes.push(stability::LATE_NOTE.to_string());
-        if settings.recurrent || settings.problem {
-            part.plan.guarantees.stability = stability::late(&part.plan.guarantees.stability);
+        if feeds {
+            model.neighbors = decided.place.clone();
+            part.plan.guarantees.stability = stability::late(&part.plan.guarantees.stability, &model, settings.allow_unverified);
+            stability::require_late(&part.plan.guarantees.stability, settings.allow_unverified)?;
         }
     }
     // small models trained on data are networks, whatever the original was
     if !direct && settings.solver == "classical" {
         part.plan.parts.iter_mut().for_each(|p| p.solver = "neural".to_string());
     }
-    let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, batch: (!direct).then_some(settings.batch as u64), steps, by_output };
+    let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, batch: (!direct).then_some(settings.batch as u64), steps, by_output, measured_at_revision: None };
     model.neighbors = decided.place.clone();
     let mut out = Converted {
         plan: part.plan,
@@ -1224,8 +1297,10 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         settings: settings.clone(),
         arrangement,
         deployed_from_places: None,
+        measured_with: None,
     };
     out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
+    out.measured_with = Some(out.present());
     Ok(out)
 }
 
@@ -1269,7 +1344,7 @@ impl Converted {
         let wrong = |what: &str| SplitError::bad_input("plan.json", format!("{what} is missing or not of its form"));
         let plan = loaded.plan.clone();
         let m = plan.guarantees.task_metric.clone().ok_or_else(|| wrong("the measure of a converted model"))?;
-        let equivalence = Equivalence { kind: "task_metric".to_string(), value: m.value.parse().map_err(|_| wrong("the measure's value"))?, metric: m.metric, threshold: m.threshold, data_sha256: m.data_sha256, seed: m.seed, batch: m.batch, steps: m.steps, by_output: m.groups.iter().map(|(name, v)| Ok((name.clone(), v.parse().map_err(|_| wrong("the measure of an output"))?))).collect::<SplitResult<_>>()? };
+        let equivalence = Equivalence { kind: "task_metric".to_string(), value: m.value.parse().map_err(|_| wrong("the measure's value"))?, metric: m.metric, threshold: m.threshold, data_sha256: m.data_sha256, seed: m.seed, batch: m.batch, steps: m.steps, by_output: m.groups.iter().map(|(name, v)| Ok((name.clone(), v.parse().map_err(|_| wrong("the measure of an output"))?))).collect::<SplitResult<_>>()?, measured_at_revision: m.measured_at_revision };
         // how the weights came about: from the layout, whose hash was checked, and not from what the plan says of it
         let layout = crate::json::parse(&read(run::LAYOUT)?).map_err(|e| SplitError::bad_input(run::LAYOUT, format!("{e:?}")))?;
         let missing = |key: &str| SplitError::bad_input(run::LAYOUT, format!("{key:?} is missing"));
@@ -1337,7 +1412,11 @@ impl Converted {
             ..Settings::default()
         };
         let c = plan.structure_native;
+        // parts on a device that the global model does not reach have no way to it
+        let degraded: Vec<usize> = plan.global.as_ref().map_or(Vec::new(), |g| (0..g.links.len()).filter(|&p| g.links[p].is_empty()).collect());
+        let measured_with = equivalence.measured_at_revision.is_none().then(|| MeasuredWith { neighbors: model.neighbors.clone(), degraded, revision: decided.revision });
         Ok(Converted {
+            measured_with,
             kind: PlanKind::of(&Conditions { device_mapping: c.device_mapping, matching: c.matching, neighbor_only: c.neighbor_only, global_model: c.global_model }, true, plan.global.is_some()),
             conditions: Conditions { device_mapping: c.device_mapping, matching: c.matching, neighbor_only: c.neighbor_only, global_model: c.global_model },
             structure: check::check(&model, &decided.parts.iter().map(|p| (p.a, p.b)).collect::<Vec<_>>(), summary_limit),
@@ -1503,7 +1582,7 @@ impl Converted {
             None => Vec::new(),
         };
         if self.plan.traffic.networks.len() != supply.networks.len() {
-            let none = crate::plan::TrafficRow { raw_sensor: Rational::ZERO, interface: Rational::ZERO, summary: Rational::ZERO, centralized_baseline: Rational::ZERO };
+            let none = crate::plan::TrafficRow::ZERO;
             self.plan.traffic.networks = supply.networks.iter().map(|n| (n.id.clone(), none.clone())).collect();
         }
         let raw: Vec<Rational> = self.plan.traffic.networks.iter().map(|(_, r)| r.raw_sensor).collect();
@@ -1513,7 +1592,14 @@ impl Converted {
         let mut traffic = crate::traffic::with_summaries(traffic, &self.plan, &sent, 1, supply, rate_hz)?;
         traffic.networks.iter_mut().zip(raw).for_each(|((_, r), raw)| r.raw_sensor = raw);
         traffic.total.raw_sensor = raw_total;
-        let load = |r: &crate::plan::TrafficRow| r.interface.checked_add(r.summary).and_then(|b| b.checked_mul(Rational::from_int(8))).map_or(u64::MAX, |b| b.num().div_ceil(b.den()).min(u64::MAX as u128) as u64);
+        // what the sensors say goes to where the places are computed now, which a loss may have changed. (What one device
+        // alone would get of it is in the figure the plan has: it does not depend on the parts.)
+        let baseline: Vec<Rational> = traffic.networks.iter().map(|(_, r)| r).chain([&traffic.total]).map(|r| r.centralized_baseline).collect();
+        traffic.networks.iter_mut().map(|(_, r)| r).chain([&mut traffic.total]).for_each(|r| r.sensor_input = None);
+        let deliveries = crate::matching::Demand::from_graph(&self.coupling).deliveries;
+        traffic.deliver(&deliveries, &|u| Some(part_devices[self.model.part_of_place[u]]).filter(|&d| supply.devices[d].alive), supply)?;
+        traffic.networks.iter_mut().map(|(_, r)| r).chain([&mut traffic.total]).zip(baseline).for_each(|(r, b)| r.centralized_baseline = b);
+        let load = |r: &crate::plan::TrafficRow| r.load_bps().unwrap_or(u64::MAX);
         self.plan.networks = supply.networks.iter().zip(&traffic.networks).map(|(net, (_, r))| PlanNetwork { id: net.id.clone(), load_bps: load(r), capacity_bps: net.capacity_bps }).collect();
         self.plan.traffic = traffic;
         // the files
@@ -1564,6 +1650,11 @@ impl Converted {
         self.plan.guarantees.equivalence = "task_metric".to_string();
         self.plan.guarantees.equivalence_reference = None;
         self.plan.guarantees.equivalence_tolerance = None;
+        // the measure is of the neighbours it was made with, and holds again when they are back
+        self.equivalence.measured_at_revision = match &self.measured_with {
+            Some(m) => (m.neighbors != self.model.neighbors || m.degraded != self.degraded).then_some(m.revision),
+            None => self.equivalence.measured_at_revision,
+        };
         let e = &self.equivalence;
         self.plan.guarantees.task_metric = Some(crate::plan::TaskMetric {
             metric: e.metric.clone(),
@@ -1574,6 +1665,7 @@ impl Converted {
             batch: e.batch,
             steps: e.steps,
             groups: e.by_output.iter().map(|(name, v)| (name.clone(), format!("{v:?}"))).collect(),
+            measured_at_revision: e.measured_at_revision,
         });
         // the structure, the conditions and the kind
         let pairs: Vec<(usize, usize)> = self.plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
@@ -1608,7 +1700,12 @@ impl Converted {
     /// changes nothing, when the revision is the one the neighbours were decided for.
     ///
     /// The kind is about the structure, not about a passing state: it is computed again from the same four
-    /// conditions.
+    /// conditions, and a part that the global model does not reach at present is reported as `W_DEGRADED`.
+    ///
+    /// The measure against the original model was made with other neighbours. The plan says so
+    /// ([`crate::plan::TaskMetric::measured_at_revision`]) until the same neighbours are back or
+    /// [`Converted::measure_again`] is called. The bound that shows a model stable which reads its own output
+    /// ([`Settings::recurrent`]) needs no data, and is worked out again here.
     pub fn redecide(&mut self, resource: &Resource) -> SplitResult<bool> {
         let Some(decided) = neighbors::redecide(&self.decided, &self.graph, &self.model.part_of_place, &self.device_of_part, resource)? else {
             return Ok(false);
@@ -1620,8 +1717,44 @@ impl Converted {
         let halo = self.settings.halo;
         let rate = self.settings.rate_hz;
         self.plan.input.devices_sha256 = resource.sha256();
+        let said = &self.plan.guarantees.stability;
+        let allowed = said.evidence.iter().any(|(k, _)| k == stability::ALLOWED);
+        let mut record = if stability::synchronous_method(said) == stability::METHOD { stability::record(&stability::model_gain(&self.model)) } else { stability::synchronous(said) };
+        if stability::is_late(said) {
+            record = stability::late(&record, &self.model, allowed);
+        } else if allowed {
+            stability::allow(&mut record);
+        }
+        self.plan.guarantees.stability = record;
         self.rebuild(resource, &supply, halo, rate, false)?;
         Ok(true)
+    }
+
+    fn present(&self) -> MeasuredWith {
+        MeasuredWith { neighbors: self.model.neighbors.clone(), degraded: self.degraded.clone(), revision: self.decided.revision }
+    }
+
+    /// Measures the model with its present neighbours against `original`, on the data set aside of the conversion, and
+    /// records the value in the plan; returns it. For use after [`Converted::redecide`]. The weights stay, and a value
+    /// below the conversion's threshold is no error here: the devices have changed, and the value says what that costs.
+    /// Needs the settings of the conversion ([`Converted::settings`]), which a directory that was read back does not
+    /// have (`E_BAD_INPUT` when `original` or the data do not fit).
+    pub fn measure_again(&mut self, original: &Original) -> SplitResult<f64> {
+        if original.elements()? != (self.arrangement.elements_in, self.arrangement.elements_out) {
+            return Err(SplitError::bad_input("model", "not the model this was converted from: it has other numbers of inputs or outputs"));
+        }
+        let samples = arranged_samples(&self.settings.data, &self.arrangement)?;
+        if samples.sha256 != self.equivalence.data_sha256 {
+            return Err(SplitError::bad_input("data", "not the data of the conversion"));
+        }
+        let groups = output_groups(&self.settings.outputs, &self.arrangement, samples.train_answers.as_deref().unwrap_or(&[]))?;
+        let (metric, value, by_output) = measure(original, &self.arrangement, &|x| self.run(x), &samples, &groups)?;
+        (self.equivalence.metric, self.equivalence.value, self.equivalence.by_output) = (metric, value, by_output);
+        self.measured_with = Some(self.present());
+        let resource = Resource::parse(&self.resource_yaml)?;
+        let supply = crate::matching::Supply::from_device_graph(&resource.graph());
+        self.rebuild(&resource, &supply, self.settings.halo, self.settings.rate_hz, false)?;
+        Ok(value)
     }
 
     /// Puts a classical solver in place of the small model of part `part`, and gives the new converted model;
@@ -1640,13 +1773,15 @@ impl Converted {
     /// conversion's threshold. For a [`Settings::recurrent`] model the stability is examined again
     /// (`E_STABILITY_UNVERIFIED`). The part's load in the plan stays the one it was split with.
     pub fn replace_solver(&self, part: usize, solver: &LinearModel, original: &Original) -> SplitResult<Converted> {
+        self.replace_solver_by(part, &Original::Linear(solver.clone()), original)
+    }
+
+    /// [`Converted::replace_solver`] by one step of any solver: a linear equation's or airflow's.
+    pub fn replace_solver_by(&self, part: usize, solver: &Original, original: &Original) -> SplitResult<Converted> {
         let model = &self.model;
         let (n, ci, co) = (model.len(), model.values_in, model.values_out);
         if part >= model.parts {
             return Err(SplitError::bad_input("part", format!("part {part}; there are {} parts", model.parts)));
-        }
-        if solver.constant.len() != solver.rows.len() {
-            return Err(SplitError::bad_input("solver", "one constant per output is needed"));
         }
         if !self.arrangement.is_even() {
             return Err(SplitError::mode_unsupported("structure-native", "a part is not replaced by a classical solver in a model whose places hold different numbers of elements"));
@@ -1655,14 +1790,22 @@ impl Converted {
             return Err(SplitError::bad_input("model", "not the model this was converted from: it has other numbers of inputs or outputs"));
         }
         let form = |inputs: usize, outputs: usize, format: Format| Json::object([("inputs", Json::from(inputs as u64)), ("outputs", Json::from(outputs as u64)), ("format", Json::from(format.name()))]);
-        if (solver.inputs, solver.rows.len(), solver.format) != (n * ci, n * co, model.format) {
-            return Err(SplitError::interface_mismatch(form(n * ci, n * co, model.format), form(solver.inputs, solver.rows.len(), solver.format)));
+        if !matches!(solver, Original::Linear(_) | Original::Air(_)) {
+            return Err(SplitError::bad_input("solver", "one step of a solver, not a network"));
+        }
+        let (inputs, outputs) = solver.elements()?;
+        if (inputs, outputs, solver.format()) != (n * ci, n * co, model.format) {
+            return Err(SplitError::interface_mismatch(form(n * ci, n * co, model.format), form(inputs, outputs, solver.format())));
         }
         let kept = PlaceGraph { adj: model.neighbors.clone() };
         let mut out = self.clone();
         for i in model.places_of(part) {
-            for &(j, _) in solver.rows[i * co..(i + 1) * co].iter().flatten() {
-                let from = j / ci;
+            let reads: Vec<usize> = match solver {
+                Original::Linear(s) => s.rows[i * co..(i + 1) * co].iter().flatten().map(|&(j, _)| j / ci).collect(),
+                Original::Air(s) => s.reads(i).collect(),
+                _ => Vec::new(),
+            };
+            for from in reads {
                 if from != i && kept.adj[i].binary_search(&from).is_err() {
                     return Err(SplitError::interface_mismatch(
                         Json::object([("place", Json::from(i as u64)), ("reads", Json::uints(kept.adj[i].iter().map(|&k| k as u64)))]),
@@ -1670,6 +1813,14 @@ impl Converted {
                     ));
                 }
             }
+            let solver = match solver {
+                Original::Linear(s) => s,
+                Original::Air(s) => {
+                    out.model.classical.insert(i, s.weights(i));
+                    continue;
+                }
+                _ => continue,
+            };
             let weights = direct::of_place(solver, &model.places, &kept, i, ci, co)
                 .ok_or_else(|| SplitError::bad_input("places", format!("two neighbours of place {i} lie in the same direction at the same distance, so their coefficients cannot be told apart")))?;
             out.model.classical.insert(i, Weights::Linear(weights));
@@ -1680,7 +1831,7 @@ impl Converted {
         out.plan.parts[part].solver = "classical".to_string();
         let samples = arranged_samples(&self.settings.data, &self.arrangement)?;
         let groups = output_groups(&self.settings.outputs, &self.arrangement, samples.train_answers.as_deref().unwrap_or(&[]))?;
-        let (metric, value, by_output) = measure(original, &self.arrangement, &out.model, &samples, &groups)?;
+        let (metric, value, by_output) = measure(original, &self.arrangement, &|x| out.run(x), &samples, &groups)?;
         if let Some(wanted) = self.settings.metric_threshold {
             if value.is_nan() || value < wanted.to_f64() {
                 return Err(task_metric_error(&metric, value, wanted, self.equivalence.steps));
@@ -1689,17 +1840,23 @@ impl Converted {
         out.equivalence.metric = metric;
         out.equivalence.value = value;
         out.equivalence.by_output = by_output;
-        if self.settings.recurrent {
-            let record = stability::record(&stability::model_gain(&out.model));
-            stability::require(&record, self.settings.allow_unverified)?;
-            out.plan.guarantees.stability = record;
+        out.measured_with = Some(out.present());
+        let realtime = stability::is_late(&self.plan.guarantees.stability);
+        let allowed = self.settings.allow_unverified;
+        // (without `recurrent`: what was known of the model before says nothing about this one)
+        let mut record = if self.settings.recurrent { stability::record(&stability::model_gain(&out.model)) } else { crate::plan::Stability::of_network("infer") };
+        if realtime {
+            record = stability::late(&record, &out.model, allowed);
+            stability::require_late(&record, allowed)?;
         } else {
-            // what was known of the model before says nothing about this one
-            out.plan.guarantees.stability = crate::plan::Stability::of_network("infer");
+            if self.settings.recurrent {
+                stability::require(&record, allowed)?;
+            }
+            if allowed {
+                stability::allow(&mut record);
+            }
         }
-        if self.settings.allow_unverified {
-            stability::allow(&mut out.plan.guarantees.stability);
-        }
+        out.plan.guarantees.stability = record;
         let resource = Resource::parse(&self.resource_yaml)?;
         let supply = crate::matching::Supply::from_device_graph(&resource.graph());
         out.rebuild(&resource, &supply, self.settings.halo, self.settings.rate_hz, false)?;
@@ -1772,6 +1929,7 @@ impl Converted {
             settings: settings.clone(),
             arrangement: Arrangement::new(None, places.len(), places.len() * values.0, places.len() * values.1, false)?,
             deployed_from_places: Some(self.deployed_from_places.unwrap_or(self.model.len())),
+            measured_with: None,
         };
         // a gain belongs to one domain: more places have more neighbours. What was shown for the first domain is not
         // carried over; for a model that runs on its own output it is worked out again, on this one
@@ -1784,6 +1942,7 @@ impl Converted {
             stability::allow(&mut out.plan.guarantees.stability);
         }
         out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
+        out.measured_with = Some(out.present());
         Ok(out)
     }
 

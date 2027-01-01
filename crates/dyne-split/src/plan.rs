@@ -154,6 +154,21 @@ pub struct PlanPart {
     /// For a part that is a module of its own (a microcontroller's): what `memory_bytes` is made of. Written only
     /// then.
     pub module: Option<PartModuleMemory>,
+    /// For a part of a model with kept weights whose outputs a solver gives: what it still computes of the network, for the
+    /// other parts ([`crate::sn::strip`]). Written only then.
+    pub strip: Option<PartStrip>,
+}
+
+/// The rest of the network in a part whose outputs a solver gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartStrip {
+    /// The rounds of message passing: the strip is that many edges deep.
+    pub rounds: u64,
+    /// The part's vertices that are computed in at least one round.
+    pub vertices: u64,
+    /// The operations of the network in one use, and what they were without the solver (whose own are not in them).
+    pub work: u64,
+    pub work_before: u64,
 }
 
 /// What a part's module asks of its device, in bytes; the sum is the part's `memory_bytes`, without saved states. The first four fill the
@@ -334,7 +349,8 @@ pub struct PlanNetwork {
 /// The global component (REQ-GL-1): where it runs, how large the summary is, and how often it exchanges.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanGlobal {
-    /// `coarse_space` for a classical solver.
+    /// `coarse_space` for a classical solver, `global_model` for a converted model, [`crate::balance::KIND`] for one that
+    /// balances what solvers exchange, [`REDUCTION`] for one that a graph names besides its units.
     pub kind: String,
     pub device: String,
     /// The fields it serves (field numbers).
@@ -607,6 +623,10 @@ pub struct TaskMetric {
     /// For a model with several outputs, whose units differ: the measure of each, by its name. `value` is then the measure
     /// of all with every output divided by its standard deviation over the data. Written only when there are any.
     pub groups: Vec<(String, String)>,
+    /// `Some(r)`: **the value does not hold for this plan.** It was measured with the neighbours of revision `r` of
+    /// `resource.yaml`; the neighbours, or the parts that the global model reaches, have changed since, and nothing was
+    /// measured with the present ones. Written only then.
+    pub measured_at_revision: Option<u64>,
 }
 
 /// The reasons of one decision (REQ-SP-8).
@@ -754,9 +774,28 @@ pub struct TrafficRow {
     pub interface: Ratio,
     /// Summaries to the global component and corrections back, one of each per step counted.
     pub summary: Ratio,
+    /// What a device makes of its own sensor's readings and sends to the device that computes the place the sensor
+    /// sees ([`crate::coupling::Delivery`]). `None`, and not written, when the input says nothing of such data: no
+    /// traffic of this kind is known then.
+    pub sensor_input: Option<Ratio>,
     /// What one device doing the same work alone would need: every sensor's raw data sent to the fastest device
-    /// over the path of the smallest transfer time.
+    /// over the path of the smallest transfer time, and the data of `sensor_input` likewise.
     pub centralized_baseline: Ratio,
+}
+
+impl TrafficRow {
+    pub(crate) const ZERO: TrafficRow = TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, sensor_input: None, centralized_baseline: Ratio::ZERO };
+
+    /// What the parts of the plan send, in bits per second: the load of a network. `None` if it leaves exact 128-bit
+    /// fractions. (Raw sensor data never leave a device of a plan.)
+    pub(crate) fn load(&self) -> Option<Ratio> {
+        self.interface.checked_add(self.summary)?.checked_add(self.sensor_input.unwrap_or(Ratio::ZERO))?.checked_mul(Ratio::from_int(8))
+    }
+
+    /// [`TrafficRow::load`] as the plan states it, rounded up.
+    pub(crate) fn load_bps(&self) -> Option<u64> {
+        self.load().map(|bits| bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64)
+    }
 }
 
 /// The plan's traffic per network (by identifier, in the device map's order) and in total. A value that passes
@@ -818,6 +857,8 @@ pub struct PlanOptions {
     pub field_ids: Option<Vec<u64>>,
     /// Whether a global component may be placed (REQ-SP-4).
     pub allow_global: bool,
+    /// A global model that gathers numbers from the parts, where no field needs a component of its own.
+    pub gathering: Option<Gathering>,
     /// Convergence of an iteratively solved field: relative tolerance and the most exchanges per step.
     pub tolerance: Ratio,
     pub max_exchanges: u64,
@@ -865,10 +906,10 @@ pub struct PlanOptions {
     /// Take the largest number of rounds of such a solve from [`PlanOptions::condition_bound`] and the tolerance where that
     /// is more than [`PlanOptions::max_exchanges`] ([`rounds_allowed`]): for a user who has set no number.
     pub rounds_from_condition: bool,
-    /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
-    /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
-    /// mode. The plan of a realtime split says so.
-    pub weighted_mean: bool,
+    /// The largest sum of the neighbours' weights, for a problem whose every new value is a weighted mean of the unit's own
+    /// value and its neighbours' ([`neighbour_weights`]; [`partition_instance`] sets it). With values exchanged none of them can
+    /// then leave the range of the first ones, also in realtime mode, and a realtime split is verified ([`late_values`]).
+    pub neighbour_weights: Option<crate::rational::Rational>,
     /// For a field solved by iteration: the rounds of one step that the load, the deadline, the power and the traffic are
     /// counted for. `None`: one.
     pub solve_rounds: Option<u64>,
@@ -900,6 +941,90 @@ pub struct PlanOptions {
     pub allow_unverified: bool,
 }
 
+/// A global model beside parts that reach only their neighbours: every part sends it some numbers every so many steps, and
+/// it sends some back to each. What the numbers are and what it does with them is its kind's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gathering {
+    /// The steps between two summaries, at least 1.
+    pub every: u64,
+    /// The numbers a part sends: so many, and so many more for each of its neighbours.
+    pub up: u64,
+    pub up_per_neighbour: u64,
+    /// The numbers every part gets back.
+    pub down: u64,
+    /// Bytes of one number.
+    pub number_bytes: u64,
+    pub kind: GatheringKind,
+}
+
+/// What a [`Gathering`] is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GatheringKind {
+    /// It balances what the parts exchange ([`crate::balance`]), for a problem computed by classical solvers only.
+    FluxBalance {
+        /// What it balances, in words.
+        quantity: String,
+        /// Whether late values can make the run grow without bound: balancing does not prevent that.
+        can_grow: bool,
+    },
+    /// What the graph says of it ([`crate::coupling::Reduction`]): the numbers are known, and what is computed from them is
+    /// up to the program that runs the plan.
+    Reduction,
+}
+
+/// `plan.global.kind` of [`GatheringKind::Reduction`].
+pub const REDUCTION: &str = "reduction";
+
+impl Gathering {
+    /// The global model that a graph names besides its units.
+    pub fn reduction(r: crate::coupling::Reduction) -> Gathering {
+        Gathering { every: r.every, up: r.up, up_per_neighbour: 0, down: r.down, number_bytes: r.bytes, kind: GatheringKind::Reduction }
+    }
+
+    /// The global model that balances `quantity`.
+    pub fn flux_balance(every: u64, quantity: &str, can_grow: bool) -> Gathering {
+        let (up_per_neighbour, up) = (1, crate::balance::WATCHED);
+        Gathering { every, up, up_per_neighbour, down: 1, number_bytes: 8, kind: GatheringKind::FluxBalance { quantity: quantity.to_string(), can_grow } }
+    }
+
+    /// The numbers of a part with so many neighbours: sent, and got back.
+    pub fn numbers(&self, neighbours: u64) -> (u64, u64) {
+        (self.up + self.up_per_neighbour * neighbours, self.down)
+    }
+
+    /// `plan.global.kind`.
+    fn kind_name(&self) -> &'static str {
+        match self.kind {
+            GatheringKind::FluxBalance { .. } => crate::balance::KIND,
+            GatheringKind::Reduction => REDUCTION,
+        }
+    }
+
+    fn evidence(&self, device: &str) -> Vec<(String, String)> {
+        let quantity = match &self.kind {
+            GatheringKind::FluxBalance { quantity, .. } => quantity,
+            GatheringKind::Reduction => "not known here",
+        };
+        [("kind", self.kind_name()), ("device", device), ("period_steps", &self.every.to_string()), ("quantity", quantity)].map(|(k, v)| (k.to_string(), v.to_string())).to_vec()
+    }
+
+    fn text(&self, device: &str, realtime: bool) -> String {
+        let GatheringKind::FluxBalance { quantity, can_grow } = &self.kind else {
+            return format!("A global model on {device} gathers from all parts: every {} steps each part sends it {} numbers and gets {} back, {} bytes each. What it computes from them is up to the program that runs this plan.", self.every, self.up, self.down, self.number_bytes);
+        };
+        let mut text = format!("A global model on {device} balances what neighbouring parts exchange ({}): every {} steps each part sends the sums of what flowed over its borders as it reckoned them, and gets back half of what does not agree with its neighbours' sums.", quantity, self.every);
+        text += if realtime {
+            " It repairs totals that late and lost messages change, not the values' distribution, and it does not make the real-time mode stable."
+        } else {
+            " In the synchronous mode the sums agree to the bit and nothing is given back: the result is that of one device."
+        };
+        if realtime && *can_grow {
+            text += " This equation can grow without bound when messages are late, with this global model and without.";
+        }
+        text
+    }
+}
+
 impl Default for PlanOptions {
     fn default() -> Self {
         PlanOptions {
@@ -909,6 +1034,7 @@ impl Default for PlanOptions {
             solver: "classical".to_string(),
             field_ids: None,
             allow_global: true,
+            gathering: None,
             tolerance: ratio(1, 1_000_000),
             max_exchanges: 10_000,
             summary_value_bytes: 8,
@@ -926,7 +1052,7 @@ impl Default for PlanOptions {
             single_tolerance: ratio(1, 10_000),
             condition_bound: None,
             rounds_from_condition: false,
-            weighted_mean: false,
+            neighbour_weights: None,
             solve_rounds: None,
             next_to: Vec::new(),
             modules: None,
@@ -1193,56 +1319,11 @@ pub fn build_plan_with_means(
         // (4 bytes per number when the parts and the component's device compute in 32 bits)
         let single = m.parts.iter().all(|p| options.computes_single(supply, p.device));
         let bytes_on = |d: usize| crate::matching::sent_bytes(options.summary_value_bytes, single && options.computes_single(supply, d));
-        let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
-        // the least that is needed on a device that reaches every part and has no room, with what it may use
-        let mut no_room: Option<(u64, u64)> = None;
-        let named = supply.named_global(&m.parts.iter().map(|p| p.device).collect::<Vec<_>>())?;
-        for (d, dev) in supply.devices.iter().enumerate() {
-            if !supply.may_hold_global(d, named) {
-                continue;
-            }
-            let bytes = bytes_on(d);
-            let memory = coarse_memory(m.parts.len() as u64, 2, bytes);
-            let mut worst = 0u128;
-            let mut ok = true;
-            for p in &m.parts {
-                if p.device == d {
-                    continue;
-                }
-                match &supply.paths[p.device][d] {
-                    None => ok = false,
-                    Some(path) => {
-                        let cost: u128 = path
-                            .networks
-                            .iter()
-                            .map(|&n| {
-                                let net = &supply.networks[n];
-                                (bytes as u128 * 8 * 1_000_000_000_000_000_000) / net.capacity_bps.max(1) as u128 + net.latency_ns as u128 * 1_000_000_000
-                            })
-                            .sum();
-                        worst = worst.max(cost);
-                    }
-                }
-            }
-            // the component's memory next to the part the device has (REQ-SP-5)
-            let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
-            let needed = m.parts.iter().filter(|p| p.device == d).fold(memory, |x, p| x.saturating_add(p.memory_bytes));
-            if ok && needed > limit {
-                if no_room.is_none_or(|(n, l)| needed.saturating_sub(limit) < n.saturating_sub(l)) {
-                    no_room = Some((needed, limit));
-                }
-            } else if ok {
-                let key = (worst, core::cmp::Reverse(dev.flops), d);
-                if best.is_none_or(|b| key < b) {
-                    best = Some(key);
-                }
-            }
-        }
-        let Some((_, _, d)) = best else {
-            return Err(match no_room {
-                Some((needed, limit)) => on_named(supply, SplitError::infeasible_memory(needed, limit)),
-                None => SplitError::global_without_coarse(name(m.global_fields[0])),
-            });
+        let chosen = device_of_global(supply, settings, m, &bytes_on, &|d| coarse_memory(m.parts.len() as u64, 2, bytes_on(d)))?;
+        let d = match chosen {
+            Ok(d) => d,
+            Err(Some((needed, limit))) => return Err(on_named(supply, SplitError::infeasible_memory(needed, limit))),
+            Err(None) => return Err(SplitError::global_without_coarse(name(m.global_fields[0]))),
         };
         let bytes = bytes_on(d);
         let mut links = Vec::new();
@@ -1282,6 +1363,51 @@ pub fn build_plan_with_means(
             pieces: Vec::new(),
         })
     };
+    // without one, where the structure is to have a global model all the same
+    let mut gathers = None;
+    if let (None, Some(b)) = (&global, options.gathering.as_ref().filter(|_| demand.fields.iter().all(|f| !f.iterative))) {
+        let numbers = |p: usize| b.numbers(m.interfaces.iter().filter(|i| i.a == p || i.b == p).count() as u64);
+        let both = |p: usize| numbers(p).0 + numbers(p).1;
+        let most = (0..m.parts.len()).map(both).max().unwrap_or(0);
+        // it holds the newest summaries of all parts and what it answers them
+        let memory = b.number_bytes * (0..m.parts.len()).map(both).sum::<u64>();
+        let d = match device_of_global(supply, settings, m, &|_| b.number_bytes * most, &|_| memory)? {
+            Ok(d) => d,
+            Err(Some((needed, limit))) => return Err(on_named(supply, SplitError::infeasible_memory(needed, limit))),
+            Err(None) => return Err(SplitError::global_without_coarse(b.kind_name().to_string())),
+        };
+        let mut links = Vec::new();
+        for (p, at) in m.parts.iter().enumerate() {
+            let path = supply.paths[at.device][d].as_ref().filter(|_| at.device != d);
+            links.push(path.map_or(vec![dev_id(d)], |path| path.devices.iter().map(|&x| dev_id(x)).collect()));
+            let Some(path) = path else { continue };
+            let per_second = ratio((b.number_bytes * both(p)) as u128 * step.num(), step.den() * b.every.max(1) as u128);
+            summary_total = summary_total.checked_add(per_second).unwrap_or(summary_total);
+            for &n in &path.networks {
+                summary_net[n] = summary_net[n].checked_add(per_second).unwrap_or(summary_net[n]);
+                net_bits[n] = per_second.checked_mul(Ratio::from_int(8)).and_then(|x| net_bits[n].checked_add(x)).unwrap_or(net_bits[n]);
+            }
+        }
+        gathers = Some(PlanGlobal {
+            kind: b.kind_name().to_string(),
+            device: dev_id(d),
+            fields: (0..demand.fields.len()).map(field_id).collect(),
+            summary_per_part: (0..m.parts.len()).map(|p| numbers(p).0).max().unwrap_or(0),
+            summary_dimension: m.parts.len() as u64,
+            correction_per_part: b.down,
+            period_steps: b.every,
+            per_step: "each_period".to_string(),
+            bytes_per_part: b.number_bytes * most,
+            links,
+            units: Vec::new(),
+            artifact: None,
+            artifact_sha256: None,
+            form: None,
+            representative: None,
+            replica: None,
+            pieces: Vec::new(),
+        });
+    }
     let networks: Vec<PlanNetwork> = supply
         .networks
         .iter()
@@ -1317,12 +1443,13 @@ pub fn build_plan_with_means(
                     PartModuleMemory { state, buffers, stack: MODULE_STACK, static_data: linear.saturating_sub(state + buffers + MODULE_STACK), code }
                 })
             },
+            strip: None,
         })
         .collect();
     let mut artifacts = Vec::with_capacity(parts.len());
     for p in parts.iter_mut() {
         if let Some(path) = p.artifact.clone() {
-            let text = part_artifact(p, &interfaces, &sent, global.as_ref());
+            let text = part_artifact(p, &interfaces, &sent, global.as_ref().or(gathers.as_ref()));
             p.artifact_sha256 = Some(sha256_hex(text.as_bytes()));
             artifacts.push((path, text));
         }
@@ -1341,6 +1468,11 @@ pub fn build_plan_with_means(
         }
     }
     conservation.sort_by(|a, b| a.quantity.cmp(&b.quantity));
+    // late values do no harm if each side computes with values (not the other's flux), in floating point, and nothing else acts on the field
+    let mean_of_earlier = options.neighbour_weights.filter(|_| {
+        let values = interfaces.iter().all(|i| i.exchange.form == Form::Values);
+        values && global.is_none() && gathers.is_none() && options.next_to.is_empty() && !m.parts.iter().any(|p| in_fixed_point(supply, p.device, options))
+    });
     let guarantees = Guarantees {
         equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| TWO_LEVEL.to_string()) },
@@ -1357,7 +1489,7 @@ pub fn build_plan_with_means(
         sums: None,
         backend: None,
         conservation,
-        stability: if realtime && (!interfaces.is_empty() || global.is_some()) { with_late_values(&options.stability) } else { options.stability.clone() },
+        stability: if realtime && (!interfaces.is_empty() || global.is_some()) { late_values(&options.stability, mean_of_earlier) } else { options.stability.clone() },
         recovery: None,
         training: if options.task == "train" { Some(options.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string())) } else { None },
         fixed_point: options.fixed_point_run.and_then(|(steps, operations, magnitude)| {
@@ -1381,7 +1513,17 @@ pub fn build_plan_with_means(
             })
         }),
     };
-    let decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means);
+    let mut decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means, &guarantees.stability);
+    if let (Some(g), Some(b)) = (&gathers, &options.gathering) {
+        decisions.push(Decision {
+            interface: None,
+            rule: "REQ-SP-4".to_string(),
+            source: vec!["user".to_string(), if b.kind == GatheringKind::Reduction { "model" } else { "equation" }.to_string()],
+            evidence: b.evidence(&g.device),
+            alternatives: Vec::new(),
+            text: b.text(&g.device, realtime),
+        });
+    }
     let mut analysis = options.analysis.clone();
     analysis.notes.push(format!("the chosen split was found by: {}", m.label));
     if let (true, Some(format)) = (options.values_in_device_format, options.model_dtype) {
@@ -1426,8 +1568,7 @@ pub fn build_plan_with_means(
     // they exchange along the model's own couplings, and two parts are neighbours only when their devices talk
     // directly (REQ-SN-2): over one network, with no third device between them
     let neighbor_only = interfaces.iter().all(|i| i.networks.len() <= 1);
-    let structure_native = StructureNative { device_mapping: true, matching: true, neighbor_only, global_model: global.is_some() };
-    let zero_row = || TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, centralized_baseline: Ratio::ZERO };
+    let structure_native = StructureNative { device_mapping: true, matching: true, neighbor_only, global_model: global.is_some() || gathers.is_some() };
     let mut plan = PartitionPlan {
         version: PLAN_VERSION,
         input: options.input.clone(),
@@ -1435,7 +1576,7 @@ pub fn build_plan_with_means(
         kind: structure_native.kind(!realtime).to_string(),
         structure_native,
         task: options.task.clone(),
-        traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), zero_row())).collect(), total: zero_row(), per_inference: None },
+        traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), TrafficRow::ZERO)).collect(), total: TrafficRow::ZERO, per_inference: None },
         analysis,
         parts,
         interfaces,
@@ -1446,7 +1587,7 @@ pub fn build_plan_with_means(
         round_exchange: None,
         substeps: options.substeps.max(1),
         solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance, max_rounds: max_exchanges, counted_rounds: options.solve_rounds }),
-        global,
+        global: global.or(gathers),
         guarantees,
         fallbacks: Vec::new(),
         single_points: Vec::new(),
@@ -1480,12 +1621,7 @@ pub fn build_plan_with_means(
         plan.traffic.networks[n].1.summary = x;
     }
     // every raw edge's data, from the device of its sensor to the fastest device
-    let mut fastest: Option<usize> = None;
-    for (d, dev) in supply.devices.iter().enumerate() {
-        if dev.alive && fastest.is_none_or(|f| dev.flops > supply.devices[f].flops) {
-            fastest = Some(d);
-        }
-    }
+    let fastest = supply.fastest();
     for e in demand.edges.iter().filter(|e| e.raw) {
         let (Some(to), from) = (fastest, m.device[e.src]) else { continue };
         let rate = demand.units[e.src].rate_hz;
@@ -1501,6 +1637,12 @@ pub fn build_plan_with_means(
                     plus(&mut plan.traffic.networks[n].1.centralized_baseline, per_second);
                 }
             }
+        }
+    }
+    plan.traffic.deliver(&demand.deliveries, &|u| Some(m.device[u]), supply)?;
+    if !demand.deliveries.is_empty() {
+        for (net, (_, row)) in plan.networks.iter_mut().zip(&plan.traffic.networks) {
+            net.load_bps = row.load_bps().unwrap_or(net.load_bps);
         }
     }
     // (without the couplings one by one the caller counts the traffic, and holds it against the interfaces)
@@ -1520,9 +1662,52 @@ pub(crate) fn traffic_disagrees(plan: &PartitionPlan, m: &Matching) -> Option<St
         return Some(format!("the interfaces carry {} bytes per second and the traffic says {}", total.text(), plan.traffic.total.interface.text()));
     }
     plan.networks.iter().zip(&plan.traffic.networks).find_map(|(net, (_, row))| {
-        let bits = row.interface.checked_add(row.summary)?.checked_mul(Ratio::from_int(8))?;
+        let bits = row.load()?;
         (bits.num().div_ceil(bits.den()) != net.load_bps as u128).then(|| format!("network {} has a load of {} bits per second and a traffic of {}", net.id, net.load_bps, bits.text()))
     })
+}
+
+/// The device of a global component: of those that reach every part and have room, the one with the smallest worst path
+/// (`bytes(device)` sent and the latency), then the fastest, then the first. `memory(device)`: what the component holds
+/// there, next to the part the device has (REQ-SP-5). `Err` inside: none reaches every part, or none of those has room:
+/// then the least that is missing, as what is needed and what there is.
+#[allow(clippy::type_complexity)]
+fn device_of_global(supply: &Supply, settings: &Settings, m: &Matching, bytes: &dyn Fn(usize) -> u64, memory: &dyn Fn(usize) -> u64) -> Result<Result<usize, Option<(u64, u64)>>, SplitError> {
+    let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
+    let mut no_room: Option<(u64, u64)> = None;
+    let named = supply.named_global(&m.parts.iter().map(|p| p.device).collect::<Vec<_>>())?;
+    for (d, dev) in supply.devices.iter().enumerate() {
+        if !supply.may_hold_global(d, named) {
+            continue;
+        }
+        let mut worst = 0u128;
+        let mut ok = true;
+        for p in m.parts.iter().filter(|p| p.device != d) {
+            match &supply.paths[p.device][d] {
+                None => ok = false,
+                Some(path) => {
+                    let time = |n: usize| {
+                        let net = &supply.networks[n];
+                        (bytes(d) as u128 * 8 * 1_000_000_000_000_000_000) / net.capacity_bps.max(1) as u128 + net.latency_ns as u128 * 1_000_000_000
+                    };
+                    worst = worst.max(path.networks.iter().map(|&n| time(n)).sum());
+                }
+            }
+        }
+        let limit = (dev.memory_bytes as u128 * settings.memory_share.0 as u128 / settings.memory_share.1.max(1) as u128) as u64;
+        let needed = m.parts.iter().filter(|p| p.device == d).fold(memory(d), |x, p| x.saturating_add(p.memory_bytes));
+        if ok && needed > limit {
+            if no_room.is_none_or(|(n, l)| needed.saturating_sub(limit) < n.saturating_sub(l)) {
+                no_room = Some((needed, limit));
+            }
+        } else if ok {
+            let key = (worst, core::cmp::Reverse(dev.flops), d);
+            if best.is_none_or(|b| key < b) {
+                best = Some(key);
+            }
+        }
+    }
+    Ok(best.map(|b| b.2).ok_or(no_room))
 }
 
 /// The bytes a coarse component of `parts` parts holds: the coarse problem's matrix and right-hand side, and the
@@ -1582,6 +1767,9 @@ fn traffic_row(id: Option<&String>, r: &TrafficRow) -> J {
     o.push(("raw_sensor", J::s(r.raw_sensor.text())));
     o.push(("interface", J::s(r.interface.text())));
     o.push(("summary", J::s(r.summary.text())));
+    if let Some(x) = r.sensor_input {
+        o.push(("sensor_input", J::s(x.text())));
+    }
     o.push(("centralized_baseline", J::s(r.centralized_baseline.text())));
     J::Obj(o)
 }
@@ -1647,6 +1835,7 @@ fn decisions(
     global: Option<&PlanGlobal>,
     options: &PlanOptions,
     edge_means: Option<(u128, Option<u128>)>,
+    stability: &Stability,
 ) -> Vec<Decision> {
     let fx = |r: Ratio| -> u128 {
         let whole = r.num() / r.den();
@@ -1740,7 +1929,10 @@ fn decisions(
         // of them, the units themselves are too coarse for the shares
         let bound = demand.units.iter().any(|u| u.pin.is_some() || u.sensor.is_some() || u.group.is_some());
         let memory = m.capacity_dependent == Some(true);
-        let (source, why) = if memory || bound {
+        let (source, why) = if crate::matching::bandwidth_in_the_way(demand, supply, settings, &m.device) {
+            // (the bandwidth is a mandatory rule in the real-time mode, and comes before the balance)
+            (vec!["capacity".to_string()], "No split was found that the networks carry (their bandwidth is a limit in the real-time mode) and that leaves")
+        } else if memory || bound {
             let mut source = Vec::new();
             if bound {
                 source.push("equation".to_string());
@@ -1976,16 +2168,23 @@ fn decisions(
             });
         }
     }
-    if settings.mode == crate::matching::Mode::Realtime && options.stability.status == "verified" && (!interfaces.is_empty() || global.is_some()) {
+    if stability.method == WEIGHTED_MEAN {
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-ST-3".to_string(),
+            source: vec!["equation".to_string()],
+            evidence: vec![("method".to_string(), stability.method.clone())],
+            alternatives: Vec::new(),
+            text: "The realtime run cannot grow without bound: the parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive and whichever are lost, so the values stay within the initial ones (and 0 at a fixed edge), apart from rounding. How far the run is from that of the synchronous mode (`exact`) is not bounded by that.".to_string(),
+        });
+    } else if settings.mode == crate::matching::Mode::Realtime && options.stability.status == "verified" && (!interfaces.is_empty() || global.is_some()) {
         out.push(Decision {
             interface: None,
             rule: "W_STABILITY_UNVERIFIED".to_string(),
             source: vec!["equation".to_string()],
             evidence: vec![("method".to_string(), options.stability.method.clone())],
             alternatives: Vec::new(),
-            text: if options.weighted_mean && interfaces.iter().all(|i| i.exchange.form == Form::Values) {
-                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive: the values stay within the initial ones (and 0 at a fixed edge). How far the run is from that of the synchronous mode (`exact`) is not bounded by that.")
-            } else if !interfaces.is_empty() && interfaces.iter().all(|i| matches!(i.exchange.per_step, PerStep::UntilConverged { .. })) {
+            text: if !interfaces.is_empty() && interfaces.iter().all(|i| matches!(i.exchange.per_step, PerStep::UntilConverged { .. })) {
                 format!("The stability of the realtime run is not verified: {LATE_VALUES}. The field is solved by iteration: sweeps with older values converge to the same solution in more rounds, and the run says at its end whether the residual is within the tolerance.")
             } else {
                 format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from that of the synchronous mode (`exact`) without bound.")
@@ -2094,6 +2293,10 @@ impl PartitionPlan {
                 }
                 if !p.checkpoint_on.is_empty() {
                     keys.push(("checkpoint_on", J::Arr(p.checkpoint_on.iter().map(|d| J::s(d.clone())).collect())));
+                }
+                if let Some(s) = &p.strip {
+                    let n = |v: u64| J::Num(v as u128);
+                    keys.push(("strip", J::Obj(vec![("rounds", n(s.rounds)), ("vertices", n(s.vertices)), ("work", n(s.work)), ("work_before", n(s.work_before))])));
                 }
                 J::Obj(keys)
             })
@@ -2221,6 +2424,7 @@ impl PartitionPlan {
                             ("steps", J::Num(u128::from(m.steps))),
                         ];
                         members.extend(m.batch.map(|b| ("batch", J::Num(u128::from(b)))));
+                        members.extend(m.measured_at_revision.map(|r| ("measured_at_revision", J::Num(u128::from(r)))));
                         if !m.groups.is_empty() {
                             members.push(("groups", J::Arr(m.groups.iter().map(|(output, value)| J::Obj(vec![("output", J::s(output.clone())), ("value", J::s(value.clone()))])).collect())));
                         }
@@ -2871,6 +3075,9 @@ fn partition_or_describe(
         options.analysis.notes.push(format!("left out, because no module fits: {}", too_small.join("; ")));
     }
     options.field_ids = Some(graph.fields().iter().map(|f| f.id as u64).collect());
+    if let Some(r) = graph.reduction() {
+        options.gathering = Some(Gathering::reduction(r));
+    }
     if provenance.stability != Stability::default() {
         options.stability = provenance.stability.clone();
     }
@@ -2913,7 +3120,8 @@ fn partition_with_global_units(
 ) -> Result<Partitioned, SplitError> {
     let leave: Vec<crate::heal::Suspended> = global_units.iter().map(|&u| crate::heal::Suspended { unit: u, reason: "global".to_string(), text: String::new() }).collect();
     let (rest, old) = crate::suspend::without(graph, &leave)?;
-    let mut out = partition_graph(&rest, devices, settings, provenance, options)?;
+    // (an error names the units by their numbers in the graph that was given)
+    let mut out = partition_graph(&rest, devices, settings, provenance, options).map_err(|e| crate::suspend::numbered(e, graph, &old))?;
     crate::suspend::lift_plan(&mut out.plan, &old, &[], graph);
     let supply = &out.supply;
     let nparts = out.plan.parts.len();
@@ -3095,6 +3303,15 @@ fn partition_with_global_units(
             out.plan.networks[n].load_bps = out.plan.networks[n].load_bps.saturating_add(bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64);
         }
     }
+    // what sensors say about the global units (the other units' is counted with their parts)
+    let mut deliveries = Demand::from_graph(graph).deliveries;
+    deliveries.retain(|x| is_global(x.unit as u64));
+    out.plan.traffic.deliver(&deliveries, &|_| Some(d), supply)?;
+    if !deliveries.is_empty() {
+        for (net, (_, row)) in out.plan.networks.iter_mut().zip(&out.plan.traffic.networks) {
+            net.load_bps = row.load_bps().unwrap_or(net.load_bps);
+        }
+    }
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     for &u in global_units {
         match ranges.last_mut() {
@@ -3199,12 +3416,56 @@ pub(crate) fn exchange_values(demand: &mut Demand) {
     }
 }
 
+/// For an equation whose new value is `(1 - w) u + sum of w_j × (a neighbour's value)` with `w = sum of w_j` and every `w_j >= 0`: an
+/// upper bound of the largest `w` of any unit, if it is at most 1. Heat conduction has two neighbours per axis, each
+/// with at most the largest `alpha dt / dx²` (a face between two places has the harmonic mean of theirs, which is no
+/// larger than the larger one); transport by a flow has one per axis, with `u_a dt / dx`. `None` for every other
+/// equation (the wave equation's new value takes the unit's own with the weight 2 and the one before with -1), and for a
+/// problem some places of which take small steps of their own.
+pub(crate) fn neighbour_weights(template: &crate::template::Template, instance: &crate::template::ProblemInstance) -> Option<crate::rational::Rational> {
+    use crate::template::equations;
+    let sha = template.sha256_hex();
+    let per_axis = if sha == equations::heat().sha256_hex() { 2 * instance.grid.len() as u64 } else if sha == equations::advection_upwind().sha256_hex() { 1 } else { return None };
+    let check = crate::template::check_stability(template, instance, true).ok()?;
+    if check.max_substeps > 1 {
+        return None;
+    }
+    let mut sum = crate::rational::Rational::from_int(0);
+    for e in &check.evidence {
+        sum = sum.checked_add(e.value)?;
+    }
+    sum.checked_mul(crate::rational::Rational::from_int(per_axis)).filter(|w| *w <= crate::rational::Rational::from_int(1))
+}
+
+/// The method of a realtime split's stability record that is verified.
+pub(crate) const WEIGHTED_MEAN: &str = "weighted_mean_of_earlier_values";
+
 /// The stability record of a split that runs in realtime mode (REQ-ST-3): the condition was checked for a step that
 /// uses its neighbours' newest values. Here they can arrive late, and with that the same step can grow without bound
 /// (the wave equation does), so nothing is verified.
-pub(crate) fn with_late_values(exact: &Stability) -> Stability {
+///
+/// The exception is `weights`, the largest sum of the neighbours' weights ([`neighbour_weights`]) of a split that exchanges values: with at
+/// most 1, every new value is a weighted mean of values that were there before, whichever they are, so none
+/// leaves their range. That holds for every delay and for lost messages, in exact arithmetic; each step's rounding can add its own
+/// error. It bounds the values, not their difference from the run on one device. The argument and its sources are in
+/// `docs/research/2027-01-01-late-values-stability.md`.
+pub(crate) fn late_values(exact: &Stability, weights: Option<crate::rational::Rational>) -> Stability {
     let mut s = exact.clone();
-    if s.status == "verified" {
+    if s.status != "verified" {
+        return s;
+    }
+    if let Some(w) = weights {
+        s.method = WEIGHTED_MEAN.to_string();
+        for (k, v) in [
+            ("realtime: largest sum of a unit's neighbours' weights", w.text()),
+            ("realtime: limit (must not exceed)", "1".to_string()),
+            ("realtime: longest delay", "any; messages may also be lost".to_string()),
+            ("realtime: what holds", "no value leaves the range of the first ones (and 0 at a fixed edge), apart from rounding".to_string()),
+            ("realtime: not shown", "how far the run is from that of one device".to_string()),
+        ] {
+            s.evidence.push((k.to_string(), v));
+        }
+    } else {
         s.status = "unverified".to_string();
         s.evidence.push(("realtime".to_string(), LATE_VALUES.to_string()));
     }
@@ -3281,6 +3542,7 @@ pub fn partition_instance(
     let mut options = options.clone();
     options.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
     options.values_in_device_format = true;
+    options.neighbour_weights = neighbour_weights(template, instance);
     options.substeps = substeps;
     if substeps > 1 {
         options.unit_substeps = made.substeps.clone();
@@ -3423,6 +3685,13 @@ impl PartitionPlan {
                     Some(x) => {
                         let n = |key: &'static str| num(x, "parts[].memory", key);
                         Some(PartModuleMemory { state: n("state")?, buffers: n("buffers")?, stack: n("stack")?, static_data: n("static_data")?, code: n("code")? })
+                    }
+                },
+                strip: match p.get("strip") {
+                    None => None,
+                    Some(x) => {
+                        let n = |key: &'static str| num(x, "parts[].strip", key);
+                        Some(PartStrip { rounds: n("rounds")?, vertices: n("vertices")?, work: n("work")?, work_before: n("work_before")? })
                     }
                 },
             });
@@ -3624,6 +3893,10 @@ impl PartitionPlan {
                         None => Vec::new(),
                         Some(_) => list(eq, "guarantees.equivalence", "groups")?.iter().map(|g| Ok((text_of(g, "guarantees.equivalence.groups[]", "output")?, text_of(g, "guarantees.equivalence.groups[]", "value")?))).collect::<Result<_, SplitError>>()?,
                     },
+                    measured_at_revision: match eq.get("measured_at_revision") {
+                        None => None,
+                        Some(_) => Some(num(eq, "guarantees.equivalence", "measured_at_revision")?),
+                    },
                 }),
             },
             conservation,
@@ -3720,7 +3993,7 @@ impl PartitionPlan {
         let tr = get(&root, "", "traffic")?;
         let row = |v: &Value, place: &str| -> Result<TrafficRow, SplitError> {
             let one = |key: &'static str| -> Result<Ratio, SplitError> { Ratio::parse(&text_of(v, place, key)?).ok_or_else(|| bad(place, "bytes per second as an exact number in text")) };
-            Ok(TrafficRow { raw_sensor: one("raw_sensor")?, interface: one("interface")?, summary: one("summary")?, centralized_baseline: one("centralized_baseline")? })
+            Ok(TrafficRow { raw_sensor: one("raw_sensor")?, interface: one("interface")?, summary: one("summary")?, sensor_input: v.get("sensor_input").map(|_| one("sensor_input")).transpose()?, centralized_baseline: one("centralized_baseline")? })
         };
         let mut traffic = Traffic { networks: Vec::new(), total: row(get(tr, "traffic", "total")?, "traffic.total")?, per_inference: None };
         if let Some(t) = tr.get("per_inference") {
@@ -3852,8 +4125,7 @@ impl PartitionPlan {
         }
         for net in &mut self.networks {
             let Some((_, row)) = self.traffic.networks.iter().find(|(id, _)| *id == net.id) else { continue };
-            let bits = row.interface.checked_add(row.summary).and_then(|x| x.checked_mul(Ratio::from_int(8))).ok_or_else(wide)?;
-            net.load_bps = bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64;
+            net.load_bps = row.load_bps().ok_or_else(wide)?;
         }
         Ok(())
     }

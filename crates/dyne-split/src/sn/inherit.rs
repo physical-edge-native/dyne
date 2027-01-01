@@ -28,7 +28,7 @@ use std::prelude::v1::*;
 use std::{format, vec};
 
 use crate::commands::{RunReport, RunSettings};
-use crate::coupling::{Coupling, CouplingGraph, Field, Kind, Reach, SharedWeights, Timescale, Unit};
+use crate::coupling::{Coupling, CouplingGraph, Delivery, Field, Kind, Reach, SharedWeights, Timescale, Unit};
 use crate::device_map::DeviceMapInput;
 use crate::error::{SplitError, SplitResult};
 use crate::json::Value;
@@ -40,7 +40,7 @@ use crate::sha256::sha256_hex;
 use crate::sn::neighbors::{self, Decided};
 use crate::sn::places::{PlaceGraph, Places};
 use crate::sn::rows::{self, Block, Division, Options, Program, Rows, Sending, Sent, Share};
-use crate::sn::{ranges, Conditions, GlobalSetting, PlanKind};
+use crate::sn::{ranges, strip, Conditions, GlobalSetting, PlanKind};
 
 /// The file that says what every worker computes; it marks a directory as the output of this conversion.
 pub const FILE: &str = "inherit.json";
@@ -62,12 +62,16 @@ pub struct Settings {
     /// What is sent in the rounds on the mesh. Less than everything (not the default) gives another result than the
     /// original's.
     pub sending: Sending,
+    /// What devices' sensors say about the vertices ([`Places::reads`]): traffic, when another device computes the vertex.
+    pub reads: Vec<Delivery>,
+    /// The parts whose outputs a solver gives ([`crate::sn::strip`]). A conversion has none at first.
+    pub replaced: Vec<strip::Replacement>,
     pub matcher: crate::matching::Settings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { representatives: 0, representative_limit: Rational::new(1, 10).expect("a number"), rate_hz: Rational::new(1, 3600).expect("a number"), global: GlobalSetting::Required, sending: Sending::default(), matcher: crate::matching::Settings::default() }
+        Settings { representatives: 0, representative_limit: Rational::new(1, 10).expect("a number"), rate_hz: Rational::new(1, 3600).expect("a number"), global: GlobalSetting::Required, sending: Sending::default(), reads: Vec::new(), replaced: Vec::new(), matcher: crate::matching::Settings::default() }
     }
 }
 
@@ -251,7 +255,7 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
     if settings.sending.neighbors == 0 || settings.sending.global == 0 {
         return Err(SplitError::bad_input("sending", "an exchange every so many rounds: at least 1"));
     }
-    let ground = Ground::of(&program, positions, settings.representatives, settings.rate_hz)?;
+    let ground = Ground::of(&program, positions, settings)?;
     Ok(search(&program, &ground, devices, settings)?.with(program))
 }
 
@@ -302,10 +306,12 @@ struct Ground {
     mesh_adj: Vec<BTreeMap<usize, u64>>,
     compute: Vec<u64>,
     memory: Vec<u64>,
+    reads: Vec<Delivery>,
 }
 
 impl Ground {
-    fn of(p: &Program, positions: &[[f64; 3]], representatives: usize, rate_hz: Rational) -> SplitResult<Ground> {
+    fn of(p: &Program, positions: &[[f64; 3]], settings: &Settings) -> SplitResult<Ground> {
+        let (representatives, rate_hz) = (settings.representatives, settings.rate_hz);
         let first = first_places(p);
         let n: usize = p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).sum();
         // the sets with edges inside are the ones to divide
@@ -385,7 +391,7 @@ impl Ground {
                 u
             })
             .collect();
-        Ok(Ground { first, of_mesh, with, coarse, units, between, place_adj, mesh_adj, compute, memory })
+        Ok(Ground { first, of_mesh, with, coarse, units, between, place_adj, mesh_adj, compute, memory, reads: settings.reads.clone() })
     }
 
     /// The coupling graph with the edges of `between`.
@@ -393,7 +399,7 @@ impl Ground {
         let mut field = Field::new(0, Reach::Finite { hops: 1 });
         field.label = "vertices".to_string();
         let couplings = between.iter().map(|(&(from, to), &bytes)| Coupling::new(from as u64, to as u64, Rational::ONE, Timescale::Inf, Kind::Info, bytes)).collect();
-        Ok(CouplingGraph::new(vec![field], self.units.clone(), couplings)?.with_shared(vec![SharedWeights { bytes: 4 * p.shared_numbers() as u64, units: vec![(0, self.units.len() as u64 - 1)] }])?)
+        Ok(CouplingGraph::new(vec![field], self.units.clone(), couplings)?.with_shared(vec![SharedWeights { bytes: 4 * p.shared_numbers() as u64, units: vec![(0, self.units.len() as u64 - 1)] }])?.with_deliveries(self.reads.clone())?)
     }
 }
 
@@ -436,7 +442,7 @@ fn finish(p: &Program, ground: &Ground, part_of_place: &[usize], device_of_part:
     }
     let parts = device_of_part.len();
     let empty = || Share { rows: vec![Vec::new(); p.spaces.len()] };
-    let mut division = Division { parts: vec![empty(); parts], global: None, sending: settings.sending };
+    let mut division = Division { parts: vec![empty(); parts], global: None, sending: settings.sending, solved: Vec::new() };
     let mut global = empty();
     for (&s, &f) in &ground.first {
         for r in 0..p.spaces[s].rows {
@@ -462,6 +468,11 @@ fn finish(p: &Program, ground: &Ground, part_of_place: &[usize], device_of_part:
         }
         (GlobalSetting::Required, _) => division.global = Some(global),
     }
+    let positions: Vec<[f64; 3]> = ground.units.iter().filter_map(|u| u.pos).collect();
+    for r in &settings.replaced {
+        let made = strip::solved(p, &division, &positions, r, &|a, b| decided.parts.iter().any(|x| (x.a, x.b) == (a, b)))?;
+        division.solved.push(made);
+    }
     let planned = rows::planned(p, &division)?;
     let supply = part.supply.clone();
     let mut out = Made {
@@ -479,12 +490,57 @@ fn finish(p: &Program, ground: &Ground, part_of_place: &[usize], device_of_part:
         division,
         part,
     };
-    out.fill_plan(p, &resource, &supply, device_of_part, global_edges, settings.rate_hz)?;
+    out.fill_plan(p, &resource, &supply, device_of_part, global_edges, settings)?;
     Ok(out)
 }
 
-/// The model in an output directory, its graph, and what the conversion was made with.
-fn made_with(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings) -> SplitResult<(Program, CouplingGraph, Ground, Settings)> {
+/// The plan the files of an output directory lead to, with the division of `plan`: made again from the model, the
+/// positions in `graph.dcg` and `device.yaml`, without searching for a division. `E_PLAN_INVALID` when a file
+/// besides the plan is not the one that belongs to it.
+pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings) -> SplitResult<PartitionPlan> {
+    match super::roles::form_of(dir).as_deref() {
+        Some("attention") => return super::tokens::expected(dir, plan, matcher),
+        Some("roles") => return super::roles::expected(dir, plan, matcher),
+        Some("limbs") => return super::limbs::expected(dir, plan, matcher),
+        _ => {}
+    }
+    let mut made = remade(dir, plan, matcher, &strip::read(dir)?)?;
+    super::expected::same_files(dir, &made.artifacts)?;
+    // the data are not in the directory: the measure is what the command found
+    if made.plan.guarantees.conversion.is_none() {
+        // (but which outputs it is given for follows from the model)
+        let outputs = output_names(&made.program);
+        if plan.guarantees.task_metric.as_ref().is_none_or(|m| m.groups.iter().map(|g| &g.0).ne(&outputs)) {
+            return Err(SplitError::plan_invalid("REQ-SN-1", "guarantees.equivalence.groups", format!("the measure is given for every output of the model, in its order: {outputs:?}")));
+        }
+        made.plan.guarantees.task_metric.clone_from(&plan.guarantees.task_metric);
+    }
+    Ok(made.plan)
+}
+
+/// Whether the directory holds another conversion with kept weights than a message-passing model's.
+pub(crate) fn other_form(dir: &Path) -> bool {
+    super::roles::form_of(dir).is_some()
+}
+
+/// The conversion in `dir` with the solvers of `list` in place of parts. `E_PLAN_INVALID` when the directory is not what its
+/// files give.
+pub(crate) fn again(dir: &Path, list: &[strip::Replacement]) -> SplitResult<Inherited> {
+    let path = dir.join("plan.json");
+    let plan = PartitionPlan::from_json(&std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))?)?;
+    let expected = super::expected::expected_plan(dir, &plan)?;
+    if expected.to_json() != plan.to_json() {
+        return Err(SplitError::plan_invalid("REQ-PLAN-1", "plan.json", "the plan is not the one its files give (`dyne verify` says where): convert the model again into a new directory, and replace the part there"));
+    }
+    let mut made = remade(dir, &plan, super::expected::settings(dir, &plan)?.matcher, list)?;
+    // (what the search said stays true: the division is the same, and only the interfaces' bytes change)
+    made.plan.decisions = crate::plan::follow_interfaces(&plan.decisions, &plan.interfaces, &made.plan.interfaces, made.division.sending.number_bytes());
+    made.plan.analysis.notes.clone_from(&plan.analysis.notes);
+    Ok(made)
+}
+
+/// The model in an output directory, its graph, and what the conversion was made with, with the solvers of `list` in place of parts.
+fn made_with(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings, list: &[strip::Replacement]) -> SplitResult<(Program, CouplingGraph, Ground, Settings)> {
     let program = Program::from_onnx(&dir.join("model.onnx"))?;
     let coupling = crate::dcg::read_file(&dir.join("graph.dcg"))?;
     let n = coupling.len();
@@ -499,43 +555,27 @@ fn made_with(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Setting
         rate_hz,
         global: if plan.global.is_some() { GlobalSetting::Required } else { GlobalSetting::Forbid },
         sending: sending_of(&v)?,
+        reads: coupling.deliveries().to_vec(),
+        replaced: list.to_vec(),
         matcher,
     };
-    let ground = Ground::of(&program, &positions, settings.representatives, rate_hz)?;
+    let ground = Ground::of(&program, &positions, &settings)?;
     if ground.units.len() != n {
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "graph.dcg", format!("{n} units; the model has {} vertices", ground.units.len())));
     }
     Ok((program, coupling, ground, settings))
 }
 
-/// The plan the files of an output directory lead to, with the division of `plan`: made again from the model, the
-/// positions in `graph.dcg` and `device.yaml`, without searching for a division. `E_PLAN_INVALID` when a file
-/// besides the plan is not the one that belongs to it.
-pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings) -> SplitResult<PartitionPlan> {
-    match super::roles::form_of(dir).as_deref() {
-        Some("attention") => return super::tokens::expected(dir, plan, matcher),
-        Some("roles") => return super::roles::expected(dir, plan, matcher),
-        Some("limbs") => return super::limbs::expected(dir, plan, matcher),
-        _ => {}
-    }
-    let (program, coupling, ground, settings) = made_with(dir, plan, matcher)?;
+/// The conversion made again from the files of `dir` and the division of `plan`, with the solvers of `list`.
+fn remade(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings, list: &[strip::Replacement]) -> SplitResult<Inherited> {
+    let (program, coupling, ground, settings) = made_with(dir, plan, matcher, list)?;
     let n = coupling.len();
     let device_of_part: Vec<String> = plan.parts.iter().map(|p| p.device.clone()).collect();
-    let mut made = finish(&program, &ground, &plan.part_of_units(n)?, &device_of_part, &super::expected::devices(dir, plan)?, &settings)?;
-    super::expected::same_files(dir, &made.artifacts)?;
+    let made = finish(&program, &ground, &plan.part_of_units(n)?, &device_of_part, &super::expected::devices(dir, plan)?, &settings)?;
     if made.coupling != coupling {
         return Err(SplitError::plan_invalid("REQ-SN-5", "graph.dcg", "it is not the graph of the model with this division"));
     }
-    if !settings.sending.is_full() {
-        // the data are not in the directory: the measure is what the conversion found
-        // (but which outputs it is given for follows from the model)
-        let outputs = output_names(&program);
-        if plan.guarantees.task_metric.as_ref().is_none_or(|m| m.groups.iter().map(|g| &g.0).ne(&outputs)) {
-            return Err(SplitError::plan_invalid("REQ-SN-1", "guarantees.equivalence.groups", format!("the measure is given for every output of the model, in its order: {outputs:?}")));
-        }
-        made.plan.guarantees.task_metric.clone_from(&plan.guarantees.task_metric);
-    }
-    Ok(made.plan)
+    Ok(made.with(program))
 }
 
 /// What is sent, as [`FILE`] says it; nothing there means everything.
@@ -559,7 +599,7 @@ fn output_names(p: &Program) -> Vec<String> {
 
 /// The measure of a conversion that sends less than everything, over all samples of the data: `one_minus_relative_l2`
 /// against the answers in the data, or against the original where there are none.
-fn measure(c: &Inherited, data: &Path) -> SplitResult<crate::plan::TaskMetric> {
+pub(crate) fn measure(c: &Inherited, data: &Path) -> SplitResult<crate::plan::TaskMetric> {
     let p = &c.program;
     let dims = |v: usize| {
         let (space, row) = p.shape_of(v);
@@ -590,7 +630,7 @@ fn measure(c: &Inherited, data: &Path) -> SplitResult<crate::plan::TaskMetric> {
     }
     let (value, each) = crate::sn::data::by_group(&got, &want, &crate::sn::data::groups(&ports, &want));
     let groups = if ports.len() > 1 { each.into_iter().map(|(name, v)| (name, format!("{v:?}"))).collect() } else { Vec::new() };
-    Ok(crate::plan::TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups })
+    Ok(crate::plan::TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups, measured_at_revision: None })
 }
 
 /// The global model's edges, each counted once however many rounds have rows of their own for it.
@@ -905,6 +945,9 @@ pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply,
     for ((_, row), (interface, summary)) in plan.traffic.networks.iter_mut().zip(&rows) {
         (row.interface, row.summary) = (*interface, *summary);
     }
+    for (net, (_, row)) in plan.networks.iter_mut().zip(&plan.traffic.networks).filter(|(_, (_, row))| row.sensor_input.is_some()) {
+        net.load_bps = row.load_bps().unwrap_or(net.load_bps);
+    }
     let between = bytes_of * facts.planned.between.values().sum::<u64>();
     (plan.traffic.total.interface, plan.traffic.total.summary) = (per_second(between), per_second(up_sent + down_sent));
     plan.traffic.per_inference = Some(PerInference { interface: between, summary: up_sent, correction: down_sent });
@@ -951,7 +994,7 @@ pub(crate) fn conditions(plan: &mut PartitionPlan, resource: &Resource, device_o
 }
 
 impl Made {
-    fn fill_plan(&mut self, program: &Program, resource: &Resource, supply: &Supply, device_of_part: &[String], global_edges: u64, rate_hz: Rational) -> SplitResult<()> {
+    fn fill_plan(&mut self, program: &Program, resource: &Resource, supply: &Supply, device_of_part: &[String], global_edges: u64, settings: &Settings) -> SplitResult<()> {
         let plan = &mut self.plan;
         let facts = Facts {
             decided: &self.decided,
@@ -962,10 +1005,14 @@ impl Made {
             representative: Some(Representative { vertices: self.representatives.len() as u64, edges: global_edges }),
             number_bytes: self.division.sending.number_bytes(),
         };
-        let covered = fill(plan, &facts, supply, device_of_part, rate_hz)?;
+        let covered = fill(plan, &facts, supply, device_of_part, settings.rate_hz)?;
         plan.guarantees.equivalence_reference = None;
         let sending = self.division.sending;
-        if sending.is_full() {
+        for s in &self.division.solved {
+            plan.parts[s.part].solver = "hybrid".to_string();
+            plan.parts[s.part].strip = Some(strip::of_plan(program, &self.division, s)?);
+        }
+        if sending.is_full() && self.division.solved.is_empty() {
             plan.guarantees.equivalence = "tolerance".to_string();
             plan.guarantees.equivalence_tolerance = Rational::parse("0.0001");
             plan.guarantees.conversion = Some("inherit".to_string());
@@ -974,8 +1021,9 @@ impl Made {
             // another result than the original's: how far, is measured on data ([`convert_file`])
             plan.guarantees.equivalence = "task_metric".to_string();
             plan.guarantees.equivalence_tolerance = None;
-            plan.round_exchange = Some(crate::plan::RoundExchange { neighbors_every: sending.neighbors, global_every: sending.global, numbers: if sending.half { "f16" } else { "f32" }.to_string() });
+            plan.round_exchange = (!sending.is_full()).then(|| crate::plan::RoundExchange { neighbors_every: sending.neighbors, global_every: sending.global, numbers: if sending.half { "f16" } else { "f32" }.to_string() });
         }
+        self.artifacts.extend(strip::artifacts(&settings.replaced));
         // the files
         let list = |r: &[u32]| ranges(&r.iter().map(|&e| e as usize).collect::<Vec<_>>());
         let edges = |share: &Share| J::Arr(program.edge_spaces().iter().map(|&s| list(&share.rows[s])).collect());
@@ -997,7 +1045,7 @@ impl Made {
         }
         self.artifacts.push((FILE.to_string(), text));
         for (part, share) in plan.parts.iter_mut().zip(&self.division.parts) {
-            let mut text = J::Obj(vec![
+            let mut members = vec![
                 ("part", J::Num(part.id as u128)),
                 ("device", J::Str(part.device.clone())),
                 ("solver", J::Str(part.solver.clone())),
@@ -1005,8 +1053,12 @@ impl Made {
                 ("vertices", J::Arr(program.vertex_spaces().iter().map(|&s| list(&share.rows[s])).collect())),
                 ("edges", J::Arr(program.edge_spaces().iter().map(|&s| J::Num(share.rows[s].len() as u128)).collect())),
                 ("model", J::Str("model.onnx".to_string())),
-            ])
-            .text();
+            ];
+            if let Some(r) = settings.replaced.iter().find(|r| r.part == part.id) {
+                members.push(("step_sha256", J::Str(sha256_hex(r.problem.as_bytes()))));
+                members.push(("values_sha256", J::Str(sha256_hex(r.values.as_bytes()))));
+            }
+            let mut text = J::Obj(members).text();
             text.push('\n');
             let path = format!("parts/part-{:04}.json", part.id);
             part.artifact = Some(path.clone());
@@ -1057,6 +1109,7 @@ pub fn convert_file(path: &Path, positions: Option<&Places>, devices: &DeviceMap
         (false, None) => return Err(SplitError::bad_input("--data", "with fewer exchanges or 16-bit numbers the result is an approximation, and its measure goes into the plan: give samples of the input (with the right outputs, or without: then the original's are taken)")),
         _ => {}
     }
+    let settings = &Settings { reads: positions.map_or(Vec::new(), |p| p.reads.clone()), ..settings.clone() };
     let mut c = convert(program, positions.map_or(&[], |p| &p.pos), devices, settings)?;
     if let Some(data) = data {
         c.plan.guarantees.task_metric = Some(measure(&c, data)?);
@@ -1115,6 +1168,7 @@ pub fn summary(dir: &Path, c: &Inherited) -> String {
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per inference: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);
     }
+    text += &c.plan.traffic.sensor_input_line();
     for p in &c.plan.parts {
         let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
         text += &format!("part {} on {}: {units} places\n", p.id, p.device);
@@ -1143,7 +1197,7 @@ pub fn read_dir(dir: &Path) -> SplitResult<(PartitionPlan, Program, Division)> {
     let n = p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).sum();
     let part_of_place = plan.part_of_units(n)?;
     let empty = || Share { rows: vec![Vec::new(); p.spaces.len()] };
-    let mut division = Division { parts: vec![empty(); plan.parts.len()], global: None, sending: sending_of(&v)? };
+    let mut division = Division { parts: vec![empty(); plan.parts.len()], global: None, sending: sending_of(&v)?, solved: Vec::new() };
     let bad = || SplitError::bad_input(FILE, "\"global_edges\" does not fit the model");
     let global = v.get("global_edges").ok_or_else(bad)?;
     if let Some(sets) = global.as_arr() {
@@ -1187,6 +1241,24 @@ pub fn read_dir(dir: &Path) -> SplitResult<(PartitionPlan, Program, Division)> {
     if let Some(what) = wiring(&p, &division, &part_of_place, &pairs, &representatives) {
         return Err(SplitError::plan_invalid("REQ-SN-1", FILE, what));
     }
+    let replaced = strip::read(dir)?;
+    if !replaced.is_empty() {
+        let positions: Vec<[f64; 3]> = crate::dcg::read_file(&dir.join("graph.dcg"))?.units().iter().filter_map(|u| u.pos).collect();
+        for r in &replaced {
+            let hash = plan.parts.get(r.part).and_then(|p| p.artifact_sha256.clone());
+            let text = read(&format!("parts/part-{:04}.json", r.part))?;
+            let own = crate::json::parse(&text).ok();
+            let says = |key: &str, of: &str| own.as_ref().and_then(|v| v.get(key)).and_then(Value::as_str) == Some(sha256_hex(of.as_bytes()).as_str());
+            if hash != Some(sha256_hex(text.as_bytes())) || !says("step_sha256", &r.problem) || !says("values_sha256", &r.values) {
+                return Err(SplitError::plan_invalid("REQ-HY-1", strip::FILE, format!("the solver of part {} is not the one the plan was written with", r.part)));
+            }
+            let made = strip::solved(&p, &division, &positions, r, &|a, b| pairs.contains(&(a, b)))?;
+            division.solved.push(made);
+        }
+    }
+    if plan.parts.iter().filter(|p| p.strip.is_some()).count() != division.solved.len() {
+        return Err(SplitError::plan_invalid("REQ-HY-1", strip::FILE, "the plan names other parts with a solver"));
+    }
     Ok((plan, p, division))
 }
 
@@ -1203,7 +1275,7 @@ pub(crate) struct Moving {
 impl Moving {
     pub fn from_dir(dir: &Path, matcher: crate::matching::Settings) -> SplitResult<Moving> {
         let plan = PartitionPlan::from_json(&std::fs::read_to_string(dir.join("plan.json")).map_err(|e| SplitError::io(&dir.join("plan.json"), &e))?)?;
-        let (program, _, ground, settings) = made_with(dir, &plan, matcher)?;
+        let (program, _, ground, settings) = made_with(dir, &plan, matcher, &[])?;
         Ok(Moving { program, rate_hz: settings.rate_hz, ground, settings, plan })
     }
 
@@ -1286,6 +1358,9 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     let mut values: Vec<f64> = Vec::new();
     let mut sent = Sent::default();
     let (mut worst, mut clipped) = (0.0f64, 0);
+    // with solvers in place of parts: whether the other parts give what they give without them
+    let network = Division { solved: Vec::new(), ..division.clone() };
+    let mut others_same = true;
     for (name, inputs) in &sets {
         let (outputs, counted) = rows::run(&p, &division, inputs, Options::default())?;
         clipped += counted.clipped;
@@ -1298,6 +1373,14 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
         }
         if settings.verify_single {
             worst = worst.max(worst_difference(&outputs, &rows::run(&p, &Division::single(&p), inputs, Options::default())?.0));
+            if let Some(first) = division.solved.first() {
+                let without = rows::run(&p, &network, inputs, Options::default())?.0;
+                let solved: BTreeSet<u32> = division.solved.iter().flat_map(|s| division.parts[s.part].rows[first.space].iter().copied()).collect();
+                for (a, b) in outputs.iter().zip(&without) {
+                    let width = a.data.len() / a.dims[0].max(1);
+                    others_same &= (0..a.dims[0]).filter(|&r| !solved.contains(&(r as u32))).all(|r| (r * width..(r + 1) * width).all(|k| a.data[k].to_bits() == b.data[k].to_bits()));
+                }
+            }
         }
         values.extend(outputs.iter().flat_map(|o| o.data.iter().map(|&v| f64::from(v))));
     }
@@ -1324,7 +1407,11 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     let mut equal = None;
     if settings.verify_single {
         text += &format!("against the original model on one device: largest |got - expected| / (1 + |expected|) = {worst:e}");
-        text += &if division.sending.is_full() {
+        text += &if !division.solved.is_empty() {
+            equal = Some(others_same);
+            let parts: Vec<String> = division.solved.iter().map(|s| s.part.to_string()).collect();
+            format!(" (an approximation: a solver gives the outputs of part {})\nthe other parts bit for bit as without the solver: {}\n", parts.join(", "), if others_same { "yes" } else { "no" })
+        } else if division.sending.is_full() {
             equal = Some(worst <= TOLERANCE);
             format!(", within {TOLERANCE:e}: {}\n", if worst <= TOLERANCE { "yes" } else { "no" })
         } else {

@@ -115,10 +115,32 @@ and edges are in tables of neighbours and coefficients, so the kernel is the sam
 
 Next candidates: the lattice Boltzmann method, then Poisson problems.
 
+## In `dyne run` (third step, #600)
+
+The runner for parts in turns (#570) takes an **engine** per device (`dyne_split::engine`). It hands over the operators that
+a device computes without waiting for another one, and keeps the order, the values and the messages to itself. There is no
+second runner.
+
+- **The program is `dyne-gpu`**, which has every command of `dyne` and `run --engine auto|cuda|directml|cpu`.
+  *Alternative:* the option in `dyne` itself. The engines are in the crate `dyne-gpu`, which needs `dyne-split`, so `dyne`
+  cannot contain them; it says so when it is asked for one.
+- **The devices of the class `gpu` get the engine**, the others compute with Dyne's own arithmetic. A plan without such a
+  device is refused with the option. Without the option nothing changes, and a plan with a `gpu` runs on the CPU as before.
+- **The report states the tolerance**, and `--verify-single` compares within it. A saved run goes on with the same engines
+  only, so that a result never loses that statement.
+- **For models and physics problems split with `--parts` only.** A part whose weights are read in pieces is refused.
+- **Heat, wave and vibration go to the kernel** (`--engine auto|cuda`; `cpu` is the kernel compiled by a C compiler). The
+  slab that is loaded goes to the GPU with its border, all steps of the load are computed there, and the slab comes back.
+  This form of the kernel works out the neighbours from the grid's shape: tables of them take about four times the memory
+  of the values, and problems are computed in turns because memory is short.
+
+Limits: the memory in the plan is counted for Dyne's own arithmetic, and ONNX Runtime may take more. The estimated time does
+not know how long it takes to write a part as an ONNX file and to start it, which for small models is most of the time.
+
 ## Not in these steps
 
 - training on a GPU;
-- `dyne run` choosing the GPU from the device map; the parts take turns on one GPU only in the check command;
+- the lattice Boltzmann method, Poisson problems and transport on a GPU;
 - any statement about speed: nothing has been measured on a GPU yet.
 
 [ort-cuda]: https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html

@@ -437,6 +437,9 @@
 #      101 steps (WJ-H0b). One line (L31 | F3 | L31, r = 0.55, 2000 steps) is recomputed and must equal
 #      theory/guarantee/warm_jacobian_line.txt, and the pinned result must stay: the frozen-history radius is not below 1 at r = 0.50 for every chain
 #      (WJ-H1 refuted) and its crossing does not predict the limits (WJ-H2 refuted).
+# 150. the parts of a plan on several computers (issue #625), here as processes on 127.0.0.1: scripts/two_computers.py
+#      --practice, and another process's device with ONNX Runtime and with the kernel of the physics solvers. Broken
+#      connections, lost computers and what is refused are in step 1 (crates/dyne-split/tests/computers.rs)
 set -euo pipefail
 
 EXE=""
@@ -2129,7 +2132,7 @@ fi
 echo "== [103] the parts of a model computed by ONNX Runtime, the route to a GPU, without a GPU (issue #569) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy, onnxruntime" > /dev/null 2>&1; then
   if GP_GOT=$("$PY" crates/dyne-gpu/tests/test_ort_worker.py 2>&1) \
-     && GP_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime --test ort --test agreement --test engine 2>&1) \
+     && GP_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime --test ort --test agreement --test engine --test turns 2>&1) \
      && GP_GOT=$(DYNE_PYTHON="$PY" cargo run -q -p dyne-gpu --features onnxruntime --bin dyne-gpu-check -- --provider cpu --small --repeat 1 2>&1); then
     echo "gpu-route        PASS (within the tolerance of Dyne's own arithmetic; a GPU that is asked for and missing is an error)"
   else
@@ -2144,7 +2147,7 @@ fi
 echo "== [104] the kernel of the physics solvers for a GPU, without a GPU (issue #585) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
   if KN_GOT=$("$PY" crates/dyne-gpu/tests/test_kernel_worker.py 2>&1) \
-     && KN_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features cuda --test kernels 2>&1) \
+     && KN_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features cuda --test kernels --test grid 2>&1) \
      && KN_GOT=$(DYNE_PYTHON="$PY" cargo run -q -p dyne-gpu --features cuda --bin dyne-gpu-check-physics -- --target c --small 2>&1); then
     echo "gpu-kernel       PASS (compiled by a C compiler: the bits of the solver on one CPU; a missing GPU is an error)"
   else
@@ -2227,6 +2230,30 @@ else
   cat "$GO_TMP/split.txt" "$GO_TMP/run.txt" "$GO_TMP/err.txt" 2>/dev/null || true; echo "going-on         FAIL (issue #621)"; fail=1
 fi
 rm -rf "$GO_TMP"
+
+echo "== [150] the parts of a plan on several computers, here as processes (issue #625) =="
+# (broken connections, lost computers and refusals are in crates/dyne-split/tests/computers.rs, which cargo test ran)
+cargo build -q --release -p dyne-split --bin dyne
+if [ -n "$PY" ]; then
+  if SC_GOT=$("$PY" scripts/two_computers.py --practice --small 2>&1); then
+    echo "computers       PASS (heat and a dense ONNX model on two processes: the bits of one device)"
+  else
+    printf '%s\n' "$SC_GOT"; echo "computers       FAIL (issue #625)"; fail=1
+  fi
+else
+  echo "computers       SKIP (no Python)"
+fi
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnxruntime" > /dev/null 2>&1; then
+  if SC_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime,cuda --test computers 2>&1); then
+    echo "computers-eng   PASS (another computer's device computes with ONNX Runtime, and with the kernel: within the tolerance)"
+  else
+    printf '%s\n' "$SC_GOT"; echo "computers-eng   FAIL (issue #625)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "computers-eng   FAIL (needs: pip install numpy onnxruntime)"; fail=1
+else
+  echo "computers-eng   SKIP (numpy or onnxruntime not installed)"
+fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"

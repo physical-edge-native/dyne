@@ -111,9 +111,12 @@ class DyneFromPython(unittest.TestCase):
         with self.assertRaises(dyne.DyneError) as e:
             dyne.partition(self.heat, None, missing)
         self.assertEqual((e.exception.code, e.exception.details), ("E_NO_DEVICE_MAP", {}))
+        # late values in a model that reads its own output: for a wave nothing shows that this is stable
+        wave = os.path.join(self.dir, "wave.toml")
+        with open(wave, "w", encoding="utf-8") as f:
+            f.write(HEAT.replace('"heat"', '"wave"').replace("alpha = 0.5", "c = 10"))
         with self.assertRaises(dyne.DyneError) as e:
-            # late values in a model that reads its own output: nothing shows that this is stable
-            dyne.partition(self.heat, self.map, missing, mode="realtime", ai_mode="structure-native")
+            dyne.partition(wave, self.map, missing, mode="realtime", ai_mode="structure-native")
         self.assertEqual(e.exception.code, "E_STABILITY_UNVERIFIED")
         self.assertIn("--allow-unverified", e.exception.details["reason"])
         with self.assertRaises(dyne.DyneError) as e:

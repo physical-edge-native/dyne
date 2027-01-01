@@ -36,6 +36,7 @@ extern crate std;
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub mod balance;
 #[cfg(feature = "std")]
 pub mod board;
 #[cfg(feature = "std")]
@@ -48,6 +49,8 @@ pub mod central;
 pub mod clock;
 #[cfg(feature = "std")]
 pub mod commands;
+#[cfg(feature = "std")]
+pub mod computers;
 pub mod device_graph;
 pub mod device_map;
 pub mod pair_list;
@@ -131,6 +134,16 @@ pub mod resource;
 pub mod sha256;
 #[cfg(feature = "std")]
 pub mod sn;
+#[cfg(feature = "std")]
+pub mod schedule;
+#[cfg(feature = "std")]
+pub mod saves;
+#[cfg(feature = "std")]
+pub mod grid_schedule;
+#[cfg(feature = "std")]
+pub mod grid_turns;
+#[cfg(feature = "std")]
+pub mod speed;
 pub mod solver_choice;
 pub mod solvers;
 pub(crate) mod yaml;

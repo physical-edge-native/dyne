@@ -223,8 +223,12 @@ fn failures_are_structured_and_leave_nothing() {
     // no device map: nothing is split, whatever else is given
     fails(&["partition", s(&heat), "-o", s(&out)], "E_NO_DEVICE_MAP");
     fails(&["resource", "-o", s(&out)], "E_NO_DEVICE_MAP");
-    // a conversion that goes on from its own output is not stable for sure when messages are late: that has to be allowed
-    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_STABILITY_UNVERIFIED").contains("--allow-unverified"));
+    // a conversion that goes on from its own output is not stable for sure when messages are late: where nothing shows that it is, as for
+    // a wave, that has to be allowed
+    let wave = dir.join("wave.toml");
+    std::fs::write(&wave, HEAT.replace("\"heat\"", "\"wave\"").replace("alpha = 0.5", "c = 10")).unwrap();
+    assert!(fails(&["partition", s(&wave), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_STABILITY_UNVERIFIED").contains("--allow-unverified"));
+    std::fs::remove_file(&wave).unwrap();
     // a record that is not there
     fails(&["replay", "record.bin"], "E_BAD_INPUT");
     // wrong command lines and inputs

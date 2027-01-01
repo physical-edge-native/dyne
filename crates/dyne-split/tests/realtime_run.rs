@@ -438,3 +438,59 @@ fn late_values_of_heat_never_grow() {
     let total = |x: &[f64]| x.iter().sum::<f64>();
     assert!((total(run.states.last().unwrap()) - total(&uneven)).abs() > 1e-6);
 }
+
+/// Both sides of what a realtime plan calls verified (issue #642). Heat at the limit of the stable step: the plan's sum of the
+/// neighbours' weights is exactly 1, and the values stay in their range for long delays, for ways that never deliver, and in
+/// 32 bits. A step a hundredth longer is refused, and rightly: it grows. Waves are stable when values are in time and grow
+/// with one step of delay, so their plan is not verified.
+#[test]
+fn what_is_verified_about_late_values_and_what_is_not() {
+    use dyne_split::builtin_run::Arithmetic;
+    use dyne_split::realtime_run::run_builtin_realtime_in;
+    let heat = |dt: Rational| ProblemInstance::new(&[6, 6], r(1, 1), dt).with("alpha", r(1, 1));
+    let map = DeviceMapInput::from_yaml("networks:\n  - {id: lan, kind: wired, latency_s: 0.0001, devices: [a, b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n  - {id: c, class: cpu}\n").unwrap();
+    let mut settings = Settings::default();
+    settings.set("mode", "realtime").unwrap();
+    settings.set("deadline_s", "1").unwrap();
+    let split = |kind: &str, inst: &ProblemInstance| partition_instance(&builtin_template(kind).unwrap(), inst, &map, &settings, &PlanOptions::default());
+    let limit = heat(r(1, 4));
+    let made = split("heat", &limit).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let stability = &made.plan.guarantees.stability;
+    assert_eq!(stability.status, "verified");
+    assert!(stability.evidence.iter().any(|(k, v)| k.contains("sum of a unit's neighbours' weights") && v == "1/1"), "{stability:?}");
+    let table = made.plan.exchange_table(&made.demand).unwrap();
+    let start: Vec<f64> = (0..36).map(|i| if (i % 6 + i / 6) % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let ways: [(&str, fn(usize, u64) -> Option<u64>); 4] = [
+        ("one step late", |_, s| Some(s + 1)),
+        ("fifty steps late", |_, s| Some(s + 50)),
+        ("one way never delivers", |i, s| (i != 0).then_some(s + 2)),
+        ("changing delays and losses", |i, s| ((s * 7 + i as u64) % 4 != 0).then_some(s + (s * 13 + 5 * i as u64) % 17)),
+    ];
+    for (name, arrival) in ways {
+        for arithmetic in [Arithmetic::F64, Arithmetic::F32] {
+            let run = run_builtin_realtime_in(&vec![arithmetic; table.parts], "heat", &limit, &start, &table, 1000, &RealtimeOptions { tolerance: TOLERANCE, arrival: &arrival }).unwrap();
+            assert!(run.states.iter().flatten().all(|x| x.abs() <= 1.0 + 1e-4), "{name} {arithmetic:?}");
+        }
+    }
+
+    // beyond the limit: refused, and the same step written out by hand grows
+    assert_eq!(split("heat", &heat(r(101, 400))).unwrap_err().code.as_str(), "E_UNSTABLE");
+    let grown = |k: f64| {
+        let mut u: Vec<f64> = (0..8).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        for _ in 0..1000 {
+            u = (0..8).map(|i| u[i] + k * (u[(i + 1) % 8] - u[i]) + k * (u[(i + 7) % 8] - u[i])).collect();
+        }
+        u.iter().fold(0.0f64, |m, x| m.max(x.abs()))
+    };
+    assert!(grown(0.5) <= 1.0 && grown(0.505) > 1e6);
+
+    let wave = ProblemInstance::new(&[6, 6], r(1, 1), r(1, 2)).with("c", r(1, 1));
+    let made = split("wave", &wave).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!(made.plan.guarantees.stability.status, "unverified");
+    let table = made.plan.exchange_table(&made.demand).unwrap();
+    let largest = |late: u64| {
+        let run = run_builtin_realtime("wave", &wave, &start, &table, 1000, &RealtimeOptions { tolerance: TOLERANCE, arrival: &|_, s| Some(s + late) }).unwrap();
+        run.states.last().unwrap().iter().fold(0.0f64, |m, x| m.max(x.abs()))
+    };
+    assert!(largest(0) < 10.0 && largest(1) > 1e6, "{} {}", largest(0), largest(1));
+}
