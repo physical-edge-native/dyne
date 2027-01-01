@@ -419,7 +419,7 @@
 #      global model and one small model on a computer that takes part over the same messages; and a Poisson problem with its
 #      global component there (issue #575). Linux and macOS
 # 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
-#      boards over MQTT that run the firmware's C code of step 100: its six cases pass, and a wrong checksum, a board
+#      boards over MQTT that run the firmware's C code of step 100: its seven cases pass, and a wrong checksum, a board
 #      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
 #      parts' files without the C code
 set -euo pipefail

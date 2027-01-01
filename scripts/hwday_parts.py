@@ -8,16 +8,17 @@
 
 For every case it splits a small problem over the boards (`dyne partition`), writes their messages and expected checksums
 (`dyne-split-boards`), sends every board its file (`dyne_ota.py actor`), sends the messages, starts, waits, and compares
-every board's checksum with the run on one device. For `model` and `poisson` this PC takes part as the global model or
+every board's checksum with the run on one device. For `model`, `demo` and `poisson` this PC takes part as the global model or
 component. One case failing does not stop the next.
 
   heat     heat conduction                      wave     the wave equation
   loss     heat, each board drops 30 % of what it receives
   room     airflow in three dimensions (lattice Boltzmann)
+  demo     small models of the size of the demo's first one (width 8, 21 places per board on 3 boards), untrained weights
   model    small models of a converted model    poisson  a Poisson problem
 
 It writes hwday_out/<time>_parts/results.md, the text to paste into the issue, and results.json. The times are means the
-boards report: `compute` is dyne_step alone, `exchange` the rest of a call (send, wait, receive). For `model` the time of
+boards report: `compute` is dyne_step alone, `exchange` the rest of a call (send, wait, receive). For `model` and `demo` the time of
 one use of the model is stated too.
 
 Build the two programs first: cargo build --release -p dyne-split
@@ -52,6 +53,7 @@ CASES = {
                          '[coefficients]\ntau = 0.8\n'),
     "model": dict(problem='[problem]\nkind = "heat"\ngrid = [6, 2]\nspacing = 0.05\ndt = 0.001\nsteps = 50\n'
                           '[coefficients]\nalpha = 0.5\n', options=TRAINED, calls=2),
+    "demo": dict(untrained="9x7,3,8", uses=50, calls=2),
     "poisson": dict(problem='[problem]\nkind = "poisson"\ngrid = [6, 5]\nspacing = 0.1\ndt = 1\nsteps = 1\n'
                             '[boundary]\nkind = "fixed"\n', options=["--set", "solve_tolerance=1/100"], calls=3),
 }
@@ -99,8 +101,9 @@ def prepare(a, obs, name, case, run):
     """The case's plan, files and messages: a list of boards, one entry per part."""
     log = os.path.join(run, "pc.log")
     out, messages = os.path.join(run, "out"), os.path.join(run, "messages")
-    with open(os.path.join(run, "problem.toml"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(case["problem"])
+    if "problem" in case:
+        with open(os.path.join(run, "problem.toml"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(case["problem"])
     ids = [f"m{n}" for n in a.nodes]
     with open(os.path.join(run, "device.yaml"), "w", encoding="utf-8", newline="\n") as f:
         f.write(f"networks:\n  - {{id: radio, kind: wireless, devices: [{', '.join(ids)}]}}\ndevices:\n")
@@ -110,9 +113,14 @@ def prepare(a, obs, name, case, run):
             o = obs.online[n]
             f.write(f"m{n} {o['ip']}:{o.get('udp_port', a.udp_port)}\n")
         f.write(f"global {a.pc_ip}:{a.pc_port}\n")
-    call([program(a, "dyne"), "partition", os.path.join(run, "problem.toml"), "--devices",
-          os.path.join(run, "device.yaml"), "-o", out] + case.get("options", []), log, "dyne partition")
-    call([program(a, "dyne-split-boards"), out, "--addresses", os.path.join(run, "boards.txt"), "-o", messages],
+    if "untrained" in case:
+        call([program(a, "dyne-split-boards"), "--untrained", case["untrained"], os.path.join(run, "device.yaml"), out],
+             log, "dyne-split-boards --untrained")
+    else:
+        call([program(a, "dyne"), "partition", os.path.join(run, "problem.toml"), "--devices",
+              os.path.join(run, "device.yaml"), "-o", out] + case.get("options", []), log, "dyne partition")
+    call([program(a, "dyne-split-boards"), out, "--addresses", os.path.join(run, "boards.txt"), "-o", messages]
+         + (["--steps", str(case["uses"])] if "uses" in case else []),
          log, "dyne-split-boards")
     boards = []
     for e in json.load(open(os.path.join(messages, "expected.json"), encoding="utf-8")):
@@ -153,9 +161,10 @@ def run_case(a, obs, name, case, run):
         if not ack.get("ok"):
             raise Stop(f"board {b['node']} refused its configuration: {ack.get('err')}")
     joined = None
-    if name in ("model", "poisson"):
+    if name in ("model", "demo", "poisson"):
         cmd = [program(a, "dyne-split-boards"), os.path.join(run, "out"), "--addresses",
                os.path.join(run, "boards.txt"), "--join", "global"]
+        cmd += ["--steps", str(case["uses"])] if "uses" in case else []
         joined = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         # the boards start when this PC is ready, or the times would contain their wait for it
         line = joined.stdout.readline()
@@ -231,7 +240,7 @@ def markdown(a, results, commit):
         if r.get("error"):
             lines.append(f"- **{r['case']}**: {r['error']}")
         elif r.get("use_ms") is not None:
-            what = "use of the model" if r["case"] == "model" else "iteration"
+            what = "use of the model" if r["case"] in ("model", "demo") else "iteration"
             lines.append(f"- **{r['case']}**: one {what} took {r['use_ms']} ms on the slowest board "
                          f"({r['calls_per_use']} calls), {r['use_compute_ms']} ms of it computation.")
     lines += ["", "The times are means over the run without its first tenth, as the boards report them. Written by scripts/hwday_parts.py.", ""]
@@ -250,7 +259,7 @@ def main():
     ap.add_argument("--mqtt-port", type=int, default=1883)
     ap.add_argument("--udp-port", type=int, default=7777, help="the boards' data port (menuconfig)")
     ap.add_argument("--pc-ip", help="this PC's address as the boards see it (default: found from the broker's)")
-    ap.add_argument("--pc-port", type=int, default=42100, help="this PC's UDP port for model and poisson")
+    ap.add_argument("--pc-port", type=int, default=42100, help="this PC's UDP port for model, demo and poisson")
     ap.add_argument("--http-port", type=int, default=8070, help="the first of one port per board")
     ap.add_argument("--programs", default=os.path.join(ROOT, "target", "release"), help="where dyne is")
     ap.add_argument("--out", help="directory of the results (default hwday_out/<time>_parts)")

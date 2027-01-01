@@ -5,6 +5,7 @@
 //!     dyne-split-boards out/ --addresses boards.txt [--steps N] [--input-seed S | --inputs FOLDER] --join global|DEVICE
 //!
 //!     dyne-split-boards --as-board part.wasm message.json PORT
+//!     dyne-split-boards --untrained NXxNY,VALUES,WIDTH device.yaml out/
 //!
 //! `out/` is a directory of `dyne partition`; `boards.txt` has a line per device of the map: its name and `ip:port`.
 //!
@@ -21,6 +22,9 @@
 //! input is the problem's.
 //!
 //! **`--as-board`** runs one part's file here as a board would, for practising without boards, and prints the checksum.
+//!
+//! **`--untrained`** writes the directory of a converted model of a given size whose weights mean nothing, to measure what such a
+//! model costs on boards: NX by NY places, VALUES numbers in and out of each, small models of width WIDTH.
 //!
 //! The values behind the CRC-32 are those of the run on one device.
 //!
@@ -45,6 +49,16 @@ fn run(args: &[String]) -> Result<String, SplitError> {
             let message = String::from_utf8(read(message)?).map_err(|_| bad("message", "not UTF-8 text"))?;
             let done = run_as_board(&read(file)?, &message, port.parse().map_err(|_| bad(port, "not a port"))?, &Waits::default())?;
             return Ok(format!("{{\"crc32\":\"0x{:08X}\",\"sent\":{},\"resend\":{}}}\n", crc32(&done.values), done.traffic.sent, done.traffic.resent));
+        }
+    }
+    if let [first, size, devices, out] = args {
+        if first == "--untrained" {
+            let numbers: Option<Vec<usize>> = size.split(['x', ',']).map(|n| n.parse().ok()).collect();
+            let Some([nx, ny, values, width]) = numbers.as_deref() else { return Err(bad(size, "expected NXxNY,VALUES,WIDTH")) };
+            let path = std::path::Path::new(devices);
+            let map = dyne_split::device_map::DeviceMapInput::from_yaml(&std::fs::read_to_string(path).map_err(|e| SplitError::io(path, &e))?)?;
+            dyne_split::sn::command::write_files(std::path::Path::new(out), &map, &dyne_split::sn::boards::untrained([*nx, *ny], *values, *width, &map)?, &[])?;
+            return Ok(format!("a model of {nx} x {ny} places with untrained weights: for measuring, its outputs mean nothing\n"));
         }
     }
     let (mut dir, mut addresses, mut out, mut who, mut generation) = (None, None, None, None, 1u32);
