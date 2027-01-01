@@ -13,7 +13,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use dyne_wire::abi::motion::*;
-use dyne_wire::abi::split::{CFG_CLEAR, CFG_SUBSTEPS};
+use dyne_wire::abi::split::CFG_CLEAR;
 
 use crate::board::{crc32, BoardConfig};
 use crate::error::SplitError;
@@ -46,7 +46,7 @@ fn beside(areas: &[[usize; 4]], p: usize) -> Vec<(u32, usize)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clock {
     pub period_ms: u32,
-    /// How long a board waits for its neighbours' messages, twice in a step.
+    /// How long a board waits for its neighbours' messages.
     pub wait_ms: u32,
     /// When step 0 begins: microseconds of the boards' synchronised time.
     pub t0_us: u64,
@@ -78,7 +78,7 @@ pub fn trial(devices: &[String], addresses: &BTreeMap<String, String>, trial: Tr
     if n == 0 || n > MOST_BOARDS {
         return Err(SplitError::bad_input("devices", format!("{n} boards: this trial takes 1 to {MOST_BOARDS}")));
     }
-    if trial.steps == 0 || trial.steps > u64::from(u32::MAX / 2) || trial.limit == Some(0) {
+    if trial.steps == 0 || trial.steps > u64::from(u32::MAX) || trial.limit == Some(0) {
         return Err(SplitError::bad_input("steps, limit", "both are at least 1"));
     }
     let address = |p: usize| addresses.get(&devices[p]).ok_or_else(|| SplitError::bad_input("addresses", format!("the device {} has none", devices[p])));
@@ -87,7 +87,7 @@ pub fn trial(devices: &[String], addresses: &BTreeMap<String, String>, trial: Tr
     for p in 0..n {
         let links = beside(&areas, p);
         let mut cfg: Vec<(u32, usize)> = Vec::from([
-            (CFG_CLEAR, 0), (CFG_SUBSTEPS, 2), (CFG_ROOM_W, width), (CFG_ROOM_H, height), (CFG_BACK, 5), (CFG_STEP_MS, 100),
+            (CFG_CLEAR, 0), (CFG_ROOM_W, width), (CFG_ROOM_H, height), (CFG_BACK, 5), (CFG_STEP_MS, 100),
             (CFG_OLDEST, 10), (CFG_OLDEST_SHIFT, 3), (CFG_LIMIT, trial.limit.unwrap_or(0) as usize), (CFG_FULL, trial.limit.is_none().into()), (CFG_TEST_PICTURE, 1),
         ]);
         for q in std::iter::once(p).chain(links.iter().map(|l| l.1)) {
@@ -123,10 +123,10 @@ pub fn trial(devices: &[String], addresses: &BTreeMap<String, String>, trial: Tr
     Ok(Made { modules, boards, instructions })
 }
 
-/// Runs the files here, all calls in step: every board's values at the end, and its instructions per step.
+/// Runs the files here, all in step: every board's values at the end, and its instructions per step.
 fn run(modules: &[PartModule], areas: &[[usize; 4]], steps: u64) -> Result<(Vec<Vec<f64>>, Vec<u64>), SplitError> {
     let mut nodes = modules.iter().map(|m| PartNode::new(&m.bytes)).collect::<Result<Vec<_>, _>>()?;
-    for _ in 0..2 * steps {
+    for _ in 0..steps {
         let sent = nodes.iter_mut().map(Node::outbox).collect::<Result<Vec<_>, _>>()?;
         for (from, messages) in sent.iter().enumerate() {
             for (link, m) in messages {
@@ -149,9 +149,8 @@ pub struct Record {
     pub step: u32,
     /// The first step since the board started.
     pub first: bool,
-    /// The messages the solver got, in order, as `(link, call)`: before the step, before its first call was computed, and
-    /// before its second.
-    pub took: [Vec<(u32, u32)>; 3],
+    /// The messages the solver got, in order, as `(link, step)`: before the step began, and before it was computed.
+    pub took: [Vec<(u32, u32)>; 2],
     pub crc32: u32,
 }
 
@@ -210,20 +209,16 @@ pub fn replay(modules: &[PartModule], records: &[Vec<Record>]) -> Result<Replaye
                     node.inbox(link, m)?;
                 }
                 if phase == 0 {
-                    node.set_step(2 * u64::from(r.step))?;
+                    node.set_step(u64::from(r.step))?;
+                    for (link, m) in node.outbox()? {
+                        sent.insert((p, link, r.step), m);
+                    }
+                    at[p].1 = 1;
                 } else {
                     node.step()?;
-                }
-                if phase == 2 {
                     let same = crc32(&node.values()?) == r.crc32;
                     (out.equal, out.different) = (out.equal + u64::from(same), out.different + u64::from(!same));
                     at[p] = (at[p].0 + 1, 0);
-                } else {
-                    let call = 2 * r.step + phase as u32;
-                    for (link, m) in node.outbox()? {
-                        sent.insert((p, link, call), m);
-                    }
-                    at[p].1 += 1;
                 }
             }
         }
@@ -249,7 +244,7 @@ mod tests {
         assert_eq!(results(&full), results(&short));
         assert_ne!(results(&full), results(&limited), "the limit is reached");
         std::println!("instructions per step: in full {:?}, at most 700 rows {:?}", full.instructions, limited.instructions);
-        assert!(limited.instructions.iter().all(|&n| n < 220_000) && full.instructions.iter().all(|&n| n > 4_000_000));
+        assert!(limited.instructions.iter().all(|&n| n < 150_000) && full.instructions.iter().all(|&n| n > 4_000_000));
         assert!(trial(&devices[..1], &addresses, Trial { steps: 2, limit: Some(0), clock: None }, 1).is_err());
         assert!(trial(&devices, &BTreeMap::new(), Trial { steps: 1, limit: Some(9), clock: None }, 1).is_err(), "no addresses");
     }

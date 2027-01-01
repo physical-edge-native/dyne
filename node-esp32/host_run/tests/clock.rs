@@ -167,7 +167,7 @@ fn six_boards_step_by_the_clock_with_messages_lost_and_late_and_a_corner_switche
             assert!(p == 5 || steps > STEPS * 3 / 4, "{status}");
         }
         // some messages came one step or more after they were sent, some never
-        let late = records[0].iter().flat_map(|r| r.took.iter().flatten().map(move |m| r.step.saturating_sub(m.1 / 2))).filter(|&a| a > 0).count();
+        let late = records[0].iter().flat_map(|r| r.took.iter().flatten().map(move |m| r.step.saturating_sub(m.1))).filter(|&a| a > 0).count();
         println!("{passed} messages passed on, {gone} lost; board 0 took {late} from an earlier step");
         assert!(gone > 100 && late > 20);
         let r = replay(&made.modules, &records).unwrap();
@@ -178,7 +178,6 @@ fn six_boards_step_by_the_clock_with_messages_lost_and_late_and_a_corner_switche
         // a record that says something else is found
         records[1][10].took[0].clear();
         records[1][10].took[1].clear();
-        records[1][10].took[2].clear();
         assert!(replay(&made.modules, &records).unwrap().different > 0);
     });
     std::fs::remove_dir_all(dir).unwrap();

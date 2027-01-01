@@ -83,17 +83,17 @@ impl Six {
     }
 
     /// One exchange: every board's message to every neighbour for which `arrives` is true.
-    fn exchange(&mut self, step: u32, shifts: bool, arrives: &mut impl FnMut(usize, usize) -> bool) {
+    fn exchange(&mut self, step: u32, arrives: &mut impl FnMut(usize, usize) -> bool) {
         for from in 0..6 {
             for to in self.links[from].clone() {
                 let link = self.links[from].iter().position(|&j| j == to).unwrap();
                 let mut m = [0u8; MAX_CELLS];
                 let b = &self.boards[from];
-                let n = if shifts { b.shifts_for(link, &mut m) } else { b.cells_for(link, &mut m) };
+                let n = b.cells_for(link, &mut m);
                 if arrives(from, to) {
                     let link = self.links[to].iter().position(|&j| j == from).unwrap();
                     let b = &mut self.boards[to];
-                    assert!(if shifts { b.take_shifts(link, step, &m[..n]) } else { b.take_cells(link, step, &m[..n]) });
+                    assert!(b.take_cells(link, step, &m[..n]));
                 }
             }
         }
@@ -104,22 +104,14 @@ impl Six {
         for i in (0..6).filter(|&i| on[i]) {
             assert!(self.boards[i].begin(step, &cut(cells, self.areas[i])));
         }
-        self.exchange(step, false, &mut |a, b| on[a] && on[b] && arrives(a, b));
-        let work = (0..6).map(|i| if on[i] { self.boards[i].search(limit) } else { (0, 0) }).collect();
-        self.exchange(step, true, &mut |a, b| on[a] && on[b] && arrives(a, b));
-        work
+        self.exchange(step, &mut |a, b| on[a] && on[b] && arrives(a, b));
+        (0..6).map(|i| if on[i] { self.boards[i].search(limit) } else { (0, 0) }).collect()
     }
 
+    /// All boards' predictions in one picture, as the computer does that puts them together.
     fn predict(&self, ahead: i32) -> Vec<u8> {
         let mut all = vec![0u8; W * H];
-        for (b, &a) in self.boards.iter().zip(&self.areas) {
-            let mut out = vec![0u8; b.own_cells()];
-            b.predict(ahead, &mut out);
-            for (y, row) in out.chunks_exact(a.w * 3).enumerate() {
-                let i = (a.y * 3 + y) * W + a.x * 3;
-                all[i..i + row.len()].copy_from_slice(row);
-            }
-        }
+        self.boards.iter().for_each(|b| b.predict(ahead, &mut all));
         all
     }
 }
@@ -232,32 +224,42 @@ fn the_limit_holds_and_no_patch_waits_for_ever() {
 }
 
 #[test]
-fn a_late_value_is_moved_on_by_its_age() {
-    // something five cells across moves one cell per step to the right, from area 0 into area 1; the values are two steps late
-    let (left, right) = (areas()[0], areas()[1]);
+fn nothing_vanishes_at_a_border_when_cells_come_a_step_late() {
+    // something of 4 by 4 cells goes through the upper three areas at half a cell per step; all messages come one step late
     let picture = |step: u32| -> Vec<u8> {
-        (0..W * H).map(|i| if (i % W).wrapping_sub(step as usize) < 5 && (9..14).contains(&(i / W)) { 255 } else { 0 }).collect()
+        let x0 = step as usize / 2;
+        (0..W * H).map(|i| if (x0..x0 + 4).contains(&(i % W)) && (6..10).contains(&(i / W)) { 230 } else { 0 }).collect()
     };
-    let (mut a, mut b) = (board(left, &[right]), board(right, &[left]));
-    let mut sent = Vec::new();
-    for step in 0..9u32 {
-        assert!(a.begin(step, &cut(&picture(step), left)) && b.begin(step, &cut(&picture(step), right)));
-        let mut m = ([0u8; MAX_CELLS], [0u8; MAX_CELLS]);
-        let n = a.cells_for(0, &mut m.0);
-        a.search(NO_LIMIT);
-        sent.push((m.0[..n].to_vec(), { let k = a.shifts_for(0, &mut m.1); m.1[..k].to_vec() }));
-        if let Some((cells, shifts)) = (step as usize).checked_sub(2).map(|s| &sent[s]) {
-            assert!(b.take_cells(0, step - 2, cells) && b.take_shifts(0, step - 2, shifts));
-            assert!(!b.take_cells(0, step - 2, cells), "the same message again is not used");
-            assert_eq!(b.age(0), Some(2));
+    let (mut six, mut late) = (Six::new(), Vec::new());
+    for step in 0..50u32 {
+        let cells = picture(step);
+        for (b, &a) in six.boards.iter_mut().zip(&six.areas) {
+            assert!(b.begin(step, &cut(&cells, a)));
         }
-        b.search(NO_LIMIT);
+        for (to, link, from, m) in std::mem::take(&mut late) {
+            let (to, link, from, m): (usize, usize, u32, Vec<u8>) = (to, link, from, m);
+            assert!(six.boards[to].take_cells(link, from, &m) && !six.boards[to].take_cells(link, from, &m), "a second copy is not used");
+            assert_eq!(six.boards[to].age(link), Some(1));
+        }
+        for from in 0..6 {
+            for (l, &to) in six.links[from].iter().enumerate() {
+                let mut m = [0u8; MAX_CELLS];
+                let n = six.boards[from].cells_for(l, &mut m);
+                late.push((to, six.links[to].iter().position(|&j| j == from).unwrap(), step, m[..n].to_vec()));
+            }
+        }
+        six.boards.iter_mut().for_each(|b| { b.search(NO_LIMIT); });
+        if step < 8 {
+            continue;
+        }
+        for ahead in AHEAD {
+            // where it will be, give or take the rounding of half a cell in five steps
+            let want = (step as i32 + ahead / 100) / 2;
+            let found: Vec<i32> = six.predict(ahead).iter().enumerate().filter(|(_, &v)| v == 230).map(|(i, _)| (i % W) as i32).collect();
+            assert!(found.len() >= 12 || want + 4 > W as i32, "step {step}, {ahead} ms: {} cells", found.len());
+            assert!(found.iter().all(|x| (want - 4..want + 8).contains(x)), "step {step}, {ahead} ms: {found:?}, expected from {want}");
+        }
     }
-    // at step 8 it covers columns 8 to 12, and 1 s later 18 to 22: the own area begins at column 15
-    let mut out = vec![0u8; b.own_cells()];
-    b.predict(1000, &mut out);
-    let row: Vec<usize> = (0..12).filter(|&x| out[10 * 12 + x] == 255).map(|x| x + 15).collect();
-    assert_eq!(row, [18, 19, 20, 21, 22]);
 }
 
 #[test]
@@ -277,9 +279,11 @@ fn a_neighbour_that_is_off_counts_as_unknown_and_the_others_go_on() {
         }
     }
     // areas 0 and 3 do not touch area 5: the same bits as with all boards on
-    let (a, b) = (six.predict(2000), all.predict(2000));
     for i in [0, 3] {
-        assert!(cut(&a, areas()[i]) == cut(&b, areas()[i]), "area {i}");
+        let (mut a, mut b) = (vec![0; W * H], vec![0; W * H]);
+        six.boards[i].predict(2000, &mut a);
+        all.boards[i].predict(2000, &mut b);
+        assert!(a == b, "area {i}");
     }
     // it comes back, with a new run of its own that begins at the others' step
     let links: Vec<Area> = six.links[5].iter().map(|&j| areas()[j]).collect();
@@ -301,5 +305,5 @@ fn what_does_not_fit_is_refused() {
     assert!(!b.start(SET, Area { x: 10, ..own }, &[], 0));
     assert!(b.start(SET, own, &[areas()[1]], 0));
     assert!(!b.begin(0, &[0; 10]) && b.begin(0, &[0; 225]));
-    assert!(!b.take_cells(0, 0, &[0; 3]) && !b.take_shifts(0, 0, &[200; 20]));
+    assert!(!b.take_cells(0, 0, &[0; 3]));
 }

@@ -505,8 +505,8 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
             s_c.clock_wait_ms = num_i(ck, "wait_ms", 10);
             s_c.clock_t0 = (int64_t)num_d(ck, "t0_us", 0.0);
             s_c.clock_log = cJSON_IsTrue(cJSON_GetObjectItem(ck, "log"));
-            if (s_c.clock_ms < 1 || s_c.clock_wait_ms < 0 || 2 * s_c.clock_wait_ms >= s_c.clock_ms || s_c.clock_t0 <= 0) {
-                snprintf(err, errlen, "clock: period_ms > 2 * wait_ms >= 0, t0_us > 0");
+            if (s_c.clock_ms < 1 || s_c.clock_wait_ms < 0 || (int64_t)s_c.clock_wait_ms * s_c.part.substeps >= s_c.clock_ms || s_c.clock_t0 <= 0) {
+                snprintf(err, errlen, "clock: period_ms > wait_ms * calls >= 0, t0_us > 0");
                 break;
             }
             if (!pt || !f_by_clock || !f_set_step) {

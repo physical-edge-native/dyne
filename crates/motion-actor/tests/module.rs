@@ -181,7 +181,7 @@ fn six_solvers_give_the_bits_of_one_board_with_the_whole_room() {
             let (w, c) = (a[2] as usize * 3, cells(Area { x: a[0] as usize, y: a[1] as usize, w: a[2] as usize, h: a[3] as usize }));
             s.input(&(0..c.len()).map(|k| c[(k / 9 / (w / 3) * 3 + k % 9 / 3) * w + k / 9 % (w / 3) * 3 + k % 3]).collect::<Vec<_>>());
         }
-        for _ in 0..2 {
+        {
             let messages = exchange(&mut six);
             for (s, m) in six.iter_mut().zip(&messages) {
                 assert_eq!(Calls::step(s), field2d::STEP_MISSING_GHOST, "before the messages");
@@ -190,17 +190,23 @@ fn six_solvers_give_the_bits_of_one_board_with_the_whole_room() {
                 assert_eq!(Calls::step(s), field2d::STEP_OK);
             }
         }
+        // the numbers the interface gives, put into one picture
         for (k, &ahead) in AHEAD_MS.iter().enumerate() {
-            let mut want = vec![0; 14 * 9 * 9];
+            let (mut want, mut got) = (vec![0; 14 * 9 * 9], vec![0; 14 * 9 * 9]);
             one.predict(ahead, &mut want);
-            for (s, [x, y, w, h]) in six.iter_mut().zip(AREAS) {
-                let got = s.values();
-                for i in 0..(w * h * 9) as usize {
-                    let (p, c) = (i / 9, i % 9);
-                    let (cx, cy) = ((x as usize + p % w as usize) * 3 + c % 3, (y as usize + p / w as usize) * 3 + c / 3);
-                    assert_eq!(got[p * 36 + k * 9 + c], f64::from(want[cy * 42 + cx]), "step {step}, {ahead} ms, cell {cx}, {cy}");
+            for (s, [x, y, w, _]) in six.iter_mut().zip(AREAS) {
+                for (q, v) in s.values().chunks(PER_PATCH).enumerate() {
+                    let (x, y) = ((x as usize + q % w as usize) * 3, (y as usize + q / w as usize) * 3);
+                    for c in 0..9 {
+                        let (cx, cy) = ((x + c % 3) as f64 + v[9 + 2 * k], (y + c / 3) as f64 + v[10 + 2 * k]);
+                        if (0.0..42.0).contains(&cx) && (0.0..27.0).contains(&cy) {
+                            let to: &mut u8 = &mut got[cy as usize * 42 + cx as usize];
+                            *to = (*to).max(v[c] as u8);
+                        }
+                    }
                 }
             }
+            assert!(got == want, "step {step}, {ahead} ms");
         }
     }
 }
@@ -219,7 +225,7 @@ fn by_the_clock_a_step_takes_what_there_is() {
             }
             Calls::face(s, 0, 7);
             assert_eq!(Calls::init(s), 0);
-            assert!(s.by_clock() && s.set_step(3) == -1);
+            assert!(s.by_clock());
         }
         s
     };
@@ -227,13 +233,11 @@ fn by_the_clock_a_step_takes_what_there_is() {
     let (mut s, mut alone) = (both(), both());
     let mut differs = 0;
     for step in [0u64, 1, 2, 5, 6, 16, 17] {
-        assert_eq!((s[1].set_step(2 * step), alone[1].set_step(2 * step)), (0, 0));
-        for phase in 0..2 {
+        assert_eq!((s[1].set_step(step), alone[1].set_step(step)), (0, 0));
+        {
             let _ = (Calls::outbox(&mut s[1]), Calls::outbox(&mut alone[1]));
             if step < 3 {
-                if phase == 0 {
-                    assert_eq!(s[0].set_step(2 * step), 0);
-                }
+                assert_eq!(s[0].set_step(step), 0);
                 let m = Calls::outbox(&mut s[0]);
                 assert_eq!(Calls::step(&mut s[0]), 0);
                 assert_eq!((Calls::inbox(&mut s[1], &m), Calls::inbox(&mut s[1], &m)), (0, 0), "a second copy is no fault");
@@ -248,7 +252,8 @@ fn by_the_clock_a_step_takes_what_there_is() {
             differs += u32::from(with != without);
         }
     }
-    assert!(differs >= 3, "the neighbour's values change the prediction: {differs}");
+    // (only patches near the border are compared with its cells)
+    assert!(differs >= 1, "the neighbour's values change the prediction: {differs}");
     assert_eq!(s[1].set_step(10), -1, "not back");
     assert_eq!(s[1].rejected, 0);
 }
@@ -269,7 +274,7 @@ fn the_module_has_the_bits_of_the_native_code() {
         let (mut most, mut each) = (0, String::new());
         for step in 0..steps {
             built.used.clear();
-            for _ in 0..2 {
+            {
                 let messages = exchange(&mut native);
                 assert!(Calls::outbox(&mut built) == Calls::outbox(&mut native[1]), "{name}, step {step}: the messages");
                 assert_eq!(built.inbox(&messages[1]), field2d::INBOX_OK);
@@ -285,7 +290,7 @@ fn the_module_has_the_bits_of_the_native_code() {
             assert!(built.values() == native[1].values(), "{name}, step {step}");
         }
         println!("{name}: at most {most} instructions a step; {each}");
-        assert!(limit != 700 || most < 215_000, "{most}");
+        assert!(limit != 700 || most < 150_000, "{most}");
         ends.push(native[1].values());
     }
     assert!(ends[2] == ends[3], "the short search finds the shifts of the full one");

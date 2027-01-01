@@ -584,12 +584,11 @@ pub mod split {
     pub const INIT_BAD_PLAN: i32 = -3;
 }
 
-/// Keys of `dyne_cfg` for `crates/motion-actor`, constant-velocity prediction of one area of a room (issue #656). A step of
-/// the problem has two calls of `dyne_step` ([`split::CFG_SUBSTEPS`] = 2): in the first the neighbours exchange cells and
-/// every board looks for shifts, in the second they exchange shifts and every board predicts. Values are whole numbers.
+/// Keys of `dyne_cfg` for `crates/motion-actor`, constant-velocity prediction of one area of a room (issue #656). In a step the
+/// neighbours exchange cells, and every board finds where its own patches go. Values are whole numbers.
 ///
 /// Steps by the clock: after `dyne_init2d` the optional `dyne_by_clock()` (0 = yes) makes `dyne_inbox_write` take messages of any
-/// call, and `dyne_step` compute with the newest there are; `dyne_set_step(call)` says which call is next.
+/// step, and `dyne_step` compute with the newest there are; `dyne_set_step(call)` says which call is next.
 pub mod motion {
     /// Width of the room in patches of 3 by 3 cells.
     pub const CFG_ROOM_W: u32 = 40;
@@ -612,9 +611,11 @@ pub mod motion {
     /// Four values per area, in patches: first column, first row, width, height. The own area first, then that of every
     /// link in the order of the faces.
     pub const CFG_AREA: u32 = 49;
-    /// Times ahead that are predicted (ms); `dyne_get` gives for every own patch its nine cells at each of them
-    /// in turn, 0 to 255, and `dyne_input` takes the nine cells of every own patch.
+    /// Times ahead that are predicted (ms).
     pub const AHEAD_MS: [i32; 4] = [500, 1000, 1500, 2000];
+    /// Numbers `dyne_get` gives per own patch: its nine present cells, 0 to 255, then how many cells to the right and down it will
+    /// have gone at each of [`AHEAD_MS`]. `dyne_input` takes the nine cells of every own patch.
+    pub const PER_PATCH: usize = 9 + 2 * AHEAD_MS.len();
     /// Bytes in one value of a message: the value is the whole number with these as its lowest bytes, the first byte lowest.
     pub const BYTES_PER_VALUE: usize = 6;
 }

@@ -59,8 +59,8 @@ CASES = {
     "demo": dict(untrained="9x7,3,8", uses=50, calls=2),
     "poisson": dict(problem='[problem]\nkind = "poisson"\ngrid = [6, 5]\nspacing = 0.1\ndt = 1\nsteps = 1\n'
                             '[boundary]\nkind = "fixed"\n', options=["--set", "solve_tolerance=1/100"], calls=3),
-    "motion": dict(motion="50,700", calls=2),
-    "motionfull": dict(motion="10,full", calls=2),
+    "motion": dict(motion="50,700", calls=1),
+    "motionfull": dict(motion="10,full", calls=1),
 }
 
 
