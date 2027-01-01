@@ -99,9 +99,25 @@ Choices made on the way:
   from Dyne's own arithmetic by at most 4.2e-6 in 32 bits and 5.0e-15 in 64 bits, in the measure above (without the
   64-bit convolution, which that provider lacks).
 
-## Not in this step
+## The physics kernels (second step, #585)
 
-- physics simulation on a GPU, and training on a GPU;
+One kernel, `crates/dyne-gpu/src/flux_step.cu`, computes the flux form of heat, wave and vibration. The grid's shape, walls
+and edges are in tables of neighbours and coefficients, so the kernel is the same for 1, 2 and 3 dimensions.
+
+- **Tested without a GPU by compiling the same source with a C compiler.** It then gives the bits of the solver on one CPU,
+  in 32 and 64 bits, whole and in parts. *Alternative:* a second version of the arithmetic in NumPy. Rejected: it would
+  test the copy and not the kernel.
+- **CuPy compiles and starts it** (`RawModule`, with `--fmad=false`), from a Python process like ONNX Runtime's.
+  *Alternative:* `cudarc` from Rust, which needs the CUDA libraries found at run time by other means.
+- **The parts exchange values, not fluxes.** Both sides of a cut face compute the same flux from the same two numbers.
+- Since no multiplication is joined with an addition, a GPU may well give the CPU's bits here. The check command reports
+  whether a run did; the promise stays the tolerance.
+
+Next candidates: the lattice Boltzmann method, then Poisson problems.
+
+## Not in these steps
+
+- training on a GPU;
 - `dyne run` choosing the GPU from the device map; the parts take turns on one GPU only in the check command;
 - any statement about speed: nothing has been measured on a GPU yet.
 

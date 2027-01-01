@@ -272,6 +272,9 @@ MTGで見せることを最優先とし、既存の残課題は「後で取り�
 - できたもの: crates/dyne-gpu(分割したモデルの部分を ONNX のファイルに書き出し、ONNX Runtime で計算する。Cargo の機能
   `onnxruntime` は既定で切)。書き出したファイルは、Dyne の CPU の計算で、分けないモデルとビット一致する。ONNX Runtime の結果は
   許容誤差の中で一致し、ビット一致は約束しない(計画の `guarantees.equivalence` に書く)。
+- 物理シミュレーションの第2段階(#585): 熱・波動・振動の CUDA のカーネル(crates/dyne-gpu/src/flux_step.cu、機能 `cuda`)。同じソースを
+  C のコンパイラで動かすと、1台の CPU の解とビット一致する。GPU では許容誤差の中の一致だけを約束する。確かめるコマンドは
+  `python scripts/gpu_check.py --physics`。
 - **まだ実際の GPU では動かしていない**。確かめるのは ONNX Runtime の CPU 版までで、GPU は手元の PC で
   `python scripts/gpu_check.py` を実行して確かめる(hands-on)。`dyne run` からはまだ使えない。
 
