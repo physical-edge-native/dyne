@@ -780,5 +780,7 @@ fn a_lost_device_changes_the_division_and_not_the_answers() {
     for (runtime, more) in [("step_s: 0.1\n", &["--record", "r"][..]), ("on_loss: go_on\n", &[][..])] {
         assert_eq!(run(runtime, more).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED", "{runtime} {more:?}");
     }
+    std::fs::write(out.join("replaced.json"), "{}\n").unwrap();
+    assert!(run("step_s: 0.1\n", &[]).unwrap_err().message.contains("solver"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

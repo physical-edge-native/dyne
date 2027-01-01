@@ -1686,6 +1686,10 @@ fn rows_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resul
     if let Some(form) = crate::sn::roles::form_of(dir) {
         return refuse(&std::format!("a conversion of the form {form:?} (only one of a message-passing model)"));
     }
+    // (what replaces a part of the model belongs to the division it was made for)
+    if dir.join("replaced.json").exists() {
+        return refuse("a model of which a solver replaces a part");
+    }
     if plan.mode != "exact" {
         return refuse("the realtime mode");
     }
