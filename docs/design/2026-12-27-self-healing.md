@@ -321,6 +321,7 @@ messages were only counted. Such a run reports the right events and cannot show 
 | going back to a save, or to the start; making up a part (heat, wave, vibration, airflow) | yes: without it the values are not a number, or differ |
 | the same for converted models that read their own outputs, and for training | yes |
 | sending lost messages again (heat, wave, vibration, airflow, `poisson`) | yes: without the message the step cannot be computed |
+| a part computes a synchronous step of a problem file from its own memory | no: the run keeps one array of all values, and checks that the table of messages that arrived brings every value a part reads |
 | sending lost messages again in an inference and in the forward and backward pass of training, for a model of operators (since #663) | yes: every device computes by itself, and without the message it stops with an error |
 | the same for the update of training, which is made in one place and sends nothing in the simulation | no |
 | the same for a dense network (`.dynm`) and for a coupling graph given directly | no: the sends are counted, and the computation does not use them |
