@@ -754,9 +754,28 @@ pub struct TrafficRow {
     pub interface: Ratio,
     /// Summaries to the global component and corrections back, one of each per step counted.
     pub summary: Ratio,
+    /// What a device makes of its own sensor's readings and sends to the device that computes the place the sensor
+    /// sees ([`crate::coupling::Delivery`]). `None`, and not written, when the input says nothing of such data: no
+    /// traffic of this kind is known then.
+    pub sensor_input: Option<Ratio>,
     /// What one device doing the same work alone would need: every sensor's raw data sent to the fastest device
-    /// over the path of the smallest transfer time.
+    /// over the path of the smallest transfer time, and the data of `sensor_input` likewise.
     pub centralized_baseline: Ratio,
+}
+
+impl TrafficRow {
+    pub(crate) const ZERO: TrafficRow = TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, sensor_input: None, centralized_baseline: Ratio::ZERO };
+
+    /// What the parts of the plan send, in bits per second: the load of a network. `None` if it leaves exact 128-bit
+    /// fractions. (Raw sensor data never leave a device of a plan.)
+    pub(crate) fn load(&self) -> Option<Ratio> {
+        self.interface.checked_add(self.summary)?.checked_add(self.sensor_input.unwrap_or(Ratio::ZERO))?.checked_mul(Ratio::from_int(8))
+    }
+
+    /// [`TrafficRow::load`] as the plan states it, rounded up.
+    pub(crate) fn load_bps(&self) -> Option<u64> {
+        self.load().map(|bits| bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64)
+    }
 }
 
 /// The plan's traffic per network (by identifier, in the device map's order) and in total. A value that passes
@@ -1427,7 +1446,6 @@ pub fn build_plan_with_means(
     // directly (REQ-SN-2): over one network, with no third device between them
     let neighbor_only = interfaces.iter().all(|i| i.networks.len() <= 1);
     let structure_native = StructureNative { device_mapping: true, matching: true, neighbor_only, global_model: global.is_some() };
-    let zero_row = || TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, centralized_baseline: Ratio::ZERO };
     let mut plan = PartitionPlan {
         version: PLAN_VERSION,
         input: options.input.clone(),
@@ -1435,7 +1453,7 @@ pub fn build_plan_with_means(
         kind: structure_native.kind(!realtime).to_string(),
         structure_native,
         task: options.task.clone(),
-        traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), zero_row())).collect(), total: zero_row(), per_inference: None },
+        traffic: Traffic { networks: supply.networks.iter().map(|n| (n.id.clone(), TrafficRow::ZERO)).collect(), total: TrafficRow::ZERO, per_inference: None },
         analysis,
         parts,
         interfaces,
@@ -1480,12 +1498,7 @@ pub fn build_plan_with_means(
         plan.traffic.networks[n].1.summary = x;
     }
     // every raw edge's data, from the device of its sensor to the fastest device
-    let mut fastest: Option<usize> = None;
-    for (d, dev) in supply.devices.iter().enumerate() {
-        if dev.alive && fastest.is_none_or(|f| dev.flops > supply.devices[f].flops) {
-            fastest = Some(d);
-        }
-    }
+    let fastest = supply.fastest();
     for e in demand.edges.iter().filter(|e| e.raw) {
         let (Some(to), from) = (fastest, m.device[e.src]) else { continue };
         let rate = demand.units[e.src].rate_hz;
@@ -1501,6 +1514,12 @@ pub fn build_plan_with_means(
                     plus(&mut plan.traffic.networks[n].1.centralized_baseline, per_second);
                 }
             }
+        }
+    }
+    plan.traffic.deliver(&demand.deliveries, &|u| Some(m.device[u]), supply)?;
+    if !demand.deliveries.is_empty() {
+        for (net, (_, row)) in plan.networks.iter_mut().zip(&plan.traffic.networks) {
+            net.load_bps = row.load_bps().unwrap_or(net.load_bps);
         }
     }
     // (without the couplings one by one the caller counts the traffic, and holds it against the interfaces)
@@ -1520,7 +1539,7 @@ pub(crate) fn traffic_disagrees(plan: &PartitionPlan, m: &Matching) -> Option<St
         return Some(format!("the interfaces carry {} bytes per second and the traffic says {}", total.text(), plan.traffic.total.interface.text()));
     }
     plan.networks.iter().zip(&plan.traffic.networks).find_map(|(net, (_, row))| {
-        let bits = row.interface.checked_add(row.summary)?.checked_mul(Ratio::from_int(8))?;
+        let bits = row.load()?;
         (bits.num().div_ceil(bits.den()) != net.load_bps as u128).then(|| format!("network {} has a load of {} bits per second and a traffic of {}", net.id, net.load_bps, bits.text()))
     })
 }
@@ -1582,6 +1601,9 @@ fn traffic_row(id: Option<&String>, r: &TrafficRow) -> J {
     o.push(("raw_sensor", J::s(r.raw_sensor.text())));
     o.push(("interface", J::s(r.interface.text())));
     o.push(("summary", J::s(r.summary.text())));
+    if let Some(x) = r.sensor_input {
+        o.push(("sensor_input", J::s(x.text())));
+    }
     o.push(("centralized_baseline", J::s(r.centralized_baseline.text())));
     J::Obj(o)
 }
@@ -3095,6 +3117,15 @@ fn partition_with_global_units(
             out.plan.networks[n].load_bps = out.plan.networks[n].load_bps.saturating_add(bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64);
         }
     }
+    // what sensors say about the global units (the other units' is counted with their parts)
+    let mut deliveries = Demand::from_graph(graph).deliveries;
+    deliveries.retain(|x| is_global(x.unit as u64));
+    out.plan.traffic.deliver(&deliveries, &|_| Some(d), supply)?;
+    if !deliveries.is_empty() {
+        for (net, (_, row)) in out.plan.networks.iter_mut().zip(&out.plan.traffic.networks) {
+            net.load_bps = row.load_bps().unwrap_or(net.load_bps);
+        }
+    }
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     for &u in global_units {
         match ranges.last_mut() {
@@ -3720,7 +3751,7 @@ impl PartitionPlan {
         let tr = get(&root, "", "traffic")?;
         let row = |v: &Value, place: &str| -> Result<TrafficRow, SplitError> {
             let one = |key: &'static str| -> Result<Ratio, SplitError> { Ratio::parse(&text_of(v, place, key)?).ok_or_else(|| bad(place, "bytes per second as an exact number in text")) };
-            Ok(TrafficRow { raw_sensor: one("raw_sensor")?, interface: one("interface")?, summary: one("summary")?, centralized_baseline: one("centralized_baseline")? })
+            Ok(TrafficRow { raw_sensor: one("raw_sensor")?, interface: one("interface")?, summary: one("summary")?, sensor_input: v.get("sensor_input").map(|_| one("sensor_input")).transpose()?, centralized_baseline: one("centralized_baseline")? })
         };
         let mut traffic = Traffic { networks: Vec::new(), total: row(get(tr, "traffic", "total")?, "traffic.total")?, per_inference: None };
         if let Some(t) = tr.get("per_inference") {
@@ -3852,8 +3883,7 @@ impl PartitionPlan {
         }
         for net in &mut self.networks {
             let Some((_, row)) = self.traffic.networks.iter().find(|(id, _)| *id == net.id) else { continue };
-            let bits = row.interface.checked_add(row.summary).and_then(|x| x.checked_mul(Ratio::from_int(8))).ok_or_else(wide)?;
-            net.load_bps = bits.num().div_ceil(bits.den()).min(u64::MAX as u128) as u64;
+            net.load_bps = row.load_bps().ok_or_else(wide)?;
         }
         Ok(())
     }

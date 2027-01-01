@@ -768,7 +768,7 @@ fn place_coupling_graph(places: &Places, graph: &PlaceGraph, format: Format, hid
             couplings.push(Coupling::new(j as u64, i as u64, Rational::ONE, Timescale::Inf, Kind::Info, format.bytes() * ci as u64));
         }
     }
-    Ok(CouplingGraph::new(vec![field], units, couplings)?)
+    Ok(CouplingGraph::new(vec![field], units, couplings)?.with_deliveries(places.reads.clone())?)
 }
 
 /// Whether the device that the map names for the global model, if it names one, can be reached from every part.
@@ -1503,7 +1503,7 @@ impl Converted {
             None => Vec::new(),
         };
         if self.plan.traffic.networks.len() != supply.networks.len() {
-            let none = crate::plan::TrafficRow { raw_sensor: Rational::ZERO, interface: Rational::ZERO, summary: Rational::ZERO, centralized_baseline: Rational::ZERO };
+            let none = crate::plan::TrafficRow::ZERO;
             self.plan.traffic.networks = supply.networks.iter().map(|n| (n.id.clone(), none.clone())).collect();
         }
         let raw: Vec<Rational> = self.plan.traffic.networks.iter().map(|(_, r)| r.raw_sensor).collect();
@@ -1513,7 +1513,14 @@ impl Converted {
         let mut traffic = crate::traffic::with_summaries(traffic, &self.plan, &sent, 1, supply, rate_hz)?;
         traffic.networks.iter_mut().zip(raw).for_each(|((_, r), raw)| r.raw_sensor = raw);
         traffic.total.raw_sensor = raw_total;
-        let load = |r: &crate::plan::TrafficRow| r.interface.checked_add(r.summary).and_then(|b| b.checked_mul(Rational::from_int(8))).map_or(u64::MAX, |b| b.num().div_ceil(b.den()).min(u64::MAX as u128) as u64);
+        // what the sensors say goes to where the places are computed now, which a loss may have changed. (What one device
+        // alone would get of it is in the figure the plan has: it does not depend on the parts.)
+        let baseline: Vec<Rational> = traffic.networks.iter().map(|(_, r)| r).chain([&traffic.total]).map(|r| r.centralized_baseline).collect();
+        traffic.networks.iter_mut().map(|(_, r)| r).chain([&mut traffic.total]).for_each(|r| r.sensor_input = None);
+        let deliveries = crate::matching::Demand::from_graph(&self.coupling).deliveries;
+        traffic.deliver(&deliveries, &|u| Some(part_devices[self.model.part_of_place[u]]).filter(|&d| supply.devices[d].alive), supply)?;
+        traffic.networks.iter_mut().map(|(_, r)| r).chain([&mut traffic.total]).zip(baseline).for_each(|(r, b)| r.centralized_baseline = b);
+        let load = |r: &crate::plan::TrafficRow| r.load_bps().unwrap_or(u64::MAX);
         self.plan.networks = supply.networks.iter().zip(&traffic.networks).map(|(net, (_, r))| PlanNetwork { id: net.id.clone(), load_bps: load(r), capacity_bps: net.capacity_bps }).collect();
         self.plan.traffic = traffic;
         // the files
