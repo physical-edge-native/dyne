@@ -23,6 +23,7 @@ use crate::products::{add_products, Real};
 
 /// Operations per second of products of `128 x 768` with `768 x 1024` numbers: the best of several, which other work on
 /// the computer disturbs least.
+#[cold]
 pub fn products_per_second(format: Format) -> f64 {
     fn of<T: Real>(number: impl Fn(usize) -> T) -> f64 {
         let (rows, inner, cols) = (128usize, 768usize, 1024usize);
@@ -44,6 +45,7 @@ pub fn products_per_second(format: Format) -> f64 {
 }
 
 /// Bytes per second from `path`, and whether they came from the disk for certain. Reads up to 2 GiB.
+#[cold]
 pub fn reading(path: &Path) -> SplitResult<(f64, bool)> {
     const PIECE: usize = 1 << 20;
     let io = |e: std::io::Error| SplitError::io(path, &e);
@@ -85,6 +87,7 @@ fn open_past_memory(_path: &Path) -> Option<std::fs::File> {
 }
 
 /// What `dyne measure [FILE]` prints: lines for the device's entry in `device.yaml`.
+#[cold]
 pub fn text(file: Option<&Path>, format: Format) -> SplitResult<String> {
     let three = |x: f64| -> String {
         // three digits say what is known

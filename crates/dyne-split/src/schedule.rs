@@ -453,7 +453,7 @@ impl<'g> Profile<'g> {
 
 /// The devices of a map as the estimate sees them, and the seconds of a message between two of them.
 #[cold]
-fn machines(devices: &DeviceMapInput, share: (u64, u64)) -> SplitResult<(Vec<Machine>, Supply)> {
+pub(crate) fn machines(devices: &DeviceMapInput, share: (u64, u64)) -> SplitResult<(Vec<Machine>, Supply)> {
     let resource = devices.resource()?;
     let supply = Supply::from_device_graph(&resource.graph());
     let machines = supply
@@ -468,7 +468,7 @@ fn machines(devices: &DeviceMapInput, share: (u64, u64)) -> SplitResult<(Vec<Mac
 }
 
 #[cold]
-fn message_seconds(supply: &Supply, a: usize, b: usize, bytes: u64) -> f64 {
+pub(crate) fn message_seconds(supply: &Supply, a: usize, b: usize, bytes: u64) -> f64 {
     supply.paths[a][b].as_ref().map_or(f64::INFINITY, |p| p.networks.iter().map(|&n| supply.networks[n].latency_ns as f64 * 1e-9 + bytes as f64 * 8.0 / supply.networks[n].capacity_bps.max(1) as f64).sum())
 }
 
@@ -660,7 +660,7 @@ fn model_of(input: &Input, settings: &PartitionSettings) -> SplitResult<Input> {
         // a chain of dense layers is read as operators too
         Input::Onnx { path, .. } => Input::read_onnx(path, &[])?,
         Input::Operators { .. } => input.clone(),
-        _ => return no("parts are computed in turns for an ONNX model"),
+        _ => return no("parts are computed in turns for an ONNX model or a problem file"),
     };
     let Input::Operators { graph, .. } = &input else { unreachable!("made above") };
     if !graph.fallback.is_empty() {
@@ -987,9 +987,20 @@ fn checked(dir: &Path) -> SplitResult<Checked> {
     Ok(Checked { schedule, g, traced })
 }
 
+/// The text of a directory's schedule if it is one of a physics problem ([`crate::grid_schedule`]).
+fn of_grid(dir: &Path) -> SplitResult<Option<Value>> {
+    let path = dir.join(FILE);
+    let text = std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))?;
+    let v = crate::json::parse(&text).map_err(|_| SplitError::bad_input(FILE, "it is not the JSON text that `dyne partition` writes"))?;
+    Ok(Some(v).filter(|v| v.get("kind").and_then(Value::as_str) == Some("grid")))
+}
+
 /// `dyne verify` of a directory with a schedule.
 #[cold]
 pub fn verify(dir: &Path) -> SplitResult<String> {
+    if let Some(v) = of_grid(dir)? {
+        return crate::grid_schedule::verify(dir, &v);
+    }
     let c = checked(dir)?;
     Ok(format!("{}: the schedule is valid: {} parts, {}\n", dir.display(), c.schedule.parts(), c.schedule.form()))
 }
@@ -997,6 +1008,9 @@ pub fn verify(dir: &Path) -> SplitResult<String> {
 /// `dyne run` of a directory with a schedule. `said` gets the estimate before anything is computed.
 #[cold]
 pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> SplitResult<RunReport> {
+    if let Some(v) = of_grid(dir)? {
+        return crate::grid_schedule::run(dir, &v, settings, said);
+    }
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a model runs one inference: 1 step"));
     }
@@ -1086,6 +1100,16 @@ pub fn proposal(e: &SplitError, input: &Input, devices: &DeviceMapInput, setting
     if e.code != ErrorCode::InfeasibleMemory {
         return None;
     }
-    let (s, _, _) = plan(input, devices, settings, &Wish { inferences: 1, ..Wish::default() }).ok()?;
-    Some(format!("; computed one part after another ({}) it would take an estimated {}: give --parts auto", s.form(), seconds(s.estimate.total)))
+    let wish = Wish { inferences: 1, ..Wish::default() };
+    let (form, total) = match input {
+        Input::Problem { file, .. } if settings.mode == "exact" && settings.task == "infer" => {
+            let (s, _) = crate::grid_schedule::plan(file, devices, settings.matcher.memory_share, settings.compute_format, &wish).ok()?;
+            (s.form(), s.estimate.total)
+        }
+        _ => {
+            let (s, _, _) = plan(input, devices, settings, &wish).ok()?;
+            (s.form(), s.estimate.total)
+        }
+    };
+    Some(format!("; computed one part after another ({form}) it would take an estimated {}: give --parts auto", seconds(total)))
 }

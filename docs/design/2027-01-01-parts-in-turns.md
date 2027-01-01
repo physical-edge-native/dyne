@@ -36,10 +36,13 @@ Sharing every operator sends more and lets all devices compute at the same time.
 
 ### Physics
 
-The grid is cut into regions. A turn loads a region with a border of `k` points, computes `k` steps, and stores the region
-without the border; after the first step one layer of the border is no longer right, after `k` steps all of it. The values
-are those of `k` single steps, and the border is computed twice. `k` is chosen by the estimate. `dyne-native-flow3d` already
-does this for the airflow (#487); here it is for the built-in solvers that `dyne` runs.
+The grid is cut along its last axis into slabs. The state is in two files; a round of `k` steps reads one and writes the
+other. A turn loads a slab with a border of `k` layers, computes `k` steps, and stores the slab without the border; after the
+first step one layer of the border is no longer right, after `k` steps all of it. The values are those of `k` single steps,
+and the border is computed twice. `k` is chosen by the estimate. `dyne-native-flow3d` already does this for the airflow with
+boxes (#487); here it is for the built-in solvers that `dyne` runs (heat, wave, vibration, lattice Boltzmann). Slabs were
+taken over boxes because their borders lie together in the file; the price is that a slab holds whole layers, so a device
+needs memory for a few of them.
 
 ### The estimate and the proposal
 

@@ -1232,22 +1232,7 @@ fn write_split_into(staged: &StagedDir, input: &Input, devices: &DeviceMapInput,
     staged.write("device.yaml", devices.yaml.as_bytes())?;
     staged.write_pieces("graph.dcg", |out| crate::dcg::text_in_pieces(graph, out))?;
     match input {
-        Input::Problem { text, file } => {
-            staged.write("problem.toml", text.as_bytes())?;
-            // a file of initial values goes with the problem, under the name the problem gives it, so that `run`
-            // reads the same start (its SHA-256 is checked again there)
-            if let (Some(named), Some(values)) = (&file.initial_file, &file.initial_values) {
-                below(&named.file)?;
-                staged.write(&named.file, &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-            }
-            // and so does the shape (one named by a whole path is found there)
-            if let (Some(named), Some(cells)) = (&file.voxel, &file.voxel_bytes) {
-                if !Path::new(&named.file).is_absolute() {
-                    below(&named.file).map_err(|_| SplitError::bad_input("[geometry] file", format!("{:?}: a voxel file is named by a whole path, or by one below the problem file's directory", named.file)))?;
-                    staged.write(&named.file, cells)?;
-                }
-            }
-        }
+        Input::Problem { text, file } => write_problem_into(staged, text, file)?,
         Input::Network { bytes } => staged.write("model.dynm", bytes)?,
         Input::Body { xml } => staged.write("body.xml", xml.as_bytes())?,
         Input::Graph { .. } => {}
@@ -1256,6 +1241,25 @@ fn write_split_into(staged: &StagedDir, input: &Input, devices: &DeviceMapInput,
                 staged.write(crate::opgrain::UNITS_FILE, crate::opgrain::units_text(units).as_bytes())?;
             }
             write_onnx_into(staged, input)?;
+        }
+    }
+    Ok(())
+}
+
+/// A problem file and the files it names.
+pub(crate) fn write_problem_into(staged: &StagedDir, text: &str, file: &ProblemFile) -> Result<(), SplitError> {
+    staged.write("problem.toml", text.as_bytes())?;
+    // a file of initial values goes with the problem, under the name the problem gives it, so that `run`
+    // reads the same start (its SHA-256 is checked again there)
+    if let (Some(named), Some(values)) = (&file.initial_file, &file.initial_values) {
+        below(&named.file)?;
+        staged.write(&named.file, &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+    }
+    // and so does the shape (one named by a whole path is found there)
+    if let (Some(named), Some(cells)) = (&file.voxel, &file.voxel_bytes) {
+        if !Path::new(&named.file).is_absolute() {
+            below(&named.file).map_err(|_| SplitError::bad_input("[geometry] file", format!("{:?}: a voxel file is named by a whole path, or by one below the problem file's directory", named.file)))?;
+            staged.write(&named.file, cells)?;
         }
     }
     Ok(())
@@ -3717,6 +3721,19 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             if let Some(wish) = &wish {
                 if let Some(other) = ["--recovery", "--fallback-plans", "--checkpoint-interval", "--replicas", "--actor"].into_iter().find(|n| option(n).is_some()).or(["--allow-no-fallback", "--global-replica"].into_iter().find(|n| set.contains(n))) {
                     return Err(SplitError::mode_unsupported("parts in turns", format!("{other} is for a split that gives every device one part, without --parts")));
+                }
+                if let Input::Problem { file, text } = &input {
+                    if settings.task != "infer" || settings.mode != "exact" || settings.matcher.mode != crate::matching::Mode::Exact {
+                        return Err(SplitError::mode_unsupported("parts in turns", "a problem is computed in turns in the synchronous mode (`exact`)"));
+                    }
+                    let (schedule, compared) = crate::grid_schedule::plan(file, &devices, settings.matcher.memory_share, settings.compute_format, wish)?;
+                    let staged = StagedDir::begin(&out)?;
+                    write_problem_into(&staged, text, file)?;
+                    staged.write("device.yaml", devices.yaml.as_bytes())?;
+                    staged.write("resource.yaml", devices.resource()?.to_yaml().as_bytes())?;
+                    staged.write(crate::schedule::FILE, schedule.to_json(&compared, &sha256_hex(text.as_bytes()), wish.time_limit_s).as_bytes())?;
+                    staged.commit_output()?;
+                    return Ok(schedule.text(&out, &compared));
                 }
                 let (schedule, compared, input) = crate::schedule::plan(&input, &devices, &settings, wish)?;
                 crate::schedule::write(&out, &input, &devices, &schedule, &compared, wish)?;
