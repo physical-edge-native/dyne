@@ -66,6 +66,13 @@ pub struct LiveRun<C: Clock> {
     /// Devices that stopped while they had a part whose values the next step needs. Up again, such a device has nothing to
     /// go on with: it sends no heartbeat, and computes nothing, until the others have noticed that it was gone.
     emptied: BTreeSet<String>,
+    /// Nobody takes over a lost device's part ([`HealSettings::go_on`]).
+    go_on: bool,
+    /// Then: the global model's device is gone.
+    without_global: bool,
+    /// And: the state before the last step, which is what the parts sent for it; and, per part whose device stopped, that state at the time.
+    last_sent: Vec<f64>,
+    heard: BTreeMap<usize, Vec<f64>>,
     /// No device is left: the run waits, and goes back for what they all had once one is there.
     all_gone: bool,
     beat_ns: BTreeMap<String, u64>,
@@ -98,12 +105,13 @@ impl<C: Clock> LiveRun<C> {
         if n == out {
             live.set_state(first.clone())?;
         }
-        let interval_ns = heal.heartbeat_interval_ns;
+        let (interval_ns, go_on) = (heal.heartbeat_interval_ns, heal.go_on);
         let keeper = ResourceKeeper::new(devices, heal, clock)?;
         let resource = keeper.resource().clone();
         let up = resource.devices.iter().map(|d| (d.id.clone(), d.observed.alive)).collect();
         let placed = live.plan().parts.iter().map(|p| Some(p.device.clone())).collect();
         let written = live.plan().clone();
+        let first_sent = first.clone();
         Ok(LiveRun {
             live,
             keeper,
@@ -119,6 +127,10 @@ impl<C: Clock> LiveRun<C> {
             up,
             held: BTreeMap::new(),
             emptied: BTreeSet::new(),
+            go_on,
+            without_global: false,
+            last_sent: first_sent,
+            heard: BTreeMap::new(),
             all_gone: false,
             beat_ns: BTreeMap::new(),
             queued: Vec::new(),
@@ -230,6 +242,9 @@ impl<C: Clock> LiveRun<C> {
         self.saved.2.iter_mut().for_each(|on| on.retain(|d| d != device));
         if self.recurrent && self.placed.iter().flatten().any(|d| d == device) {
             self.emptied.insert(device.to_string());
+            if let Some(p) = self.placed.iter().position(|d| d.as_deref() == Some(device)).filter(|_| self.go_on) {
+                self.heard.entry(p).or_insert_with(|| self.last_sent.clone());
+            }
         }
     }
 
@@ -291,6 +306,9 @@ impl<C: Clock> LiveRun<C> {
             self.all_gone = true;
             return Ok(());
         }
+        if self.go_on {
+            return self.go_on_without(&resource);
+        }
         // (a model with a format of its own computes in it on every device: any free one can take a part)
         let mut seen = resource.clone();
         let c = self.live.converted();
@@ -341,6 +359,41 @@ impl<C: Clock> LiveRun<C> {
         self.note("suspended", (n > 0).then_some(stopped), |s| std::format!("running with reduced accuracy from step {s}: {n} parts have no device and wait; their neighbours use their last values"));
         let unreached = revised.degraded.iter().filter(|p| !revised.stopped.contains(p)).count();
         self.note("no_global", (unreached > 0).then(Vec::new), |s| std::format!("running with reduced accuracy from step {s}: the global model does not reach {unreached} parts"));
+        Ok(())
+    }
+
+    /// Nobody takes over: the parts of the devices that are gone compute nothing until these are back.
+    fn go_on_without(&mut self, resource: &Resource) -> Result<(), SplitError> {
+        self.all_gone = false;
+        let there = |id: &String| resource.devices.iter().any(|d| &d.id == id && d.observed.alive);
+        let home: Vec<String> = self.live.plan().parts.iter().map(|p| p.device.clone()).collect();
+        let global = self.live.plan().global.as_ref().is_none_or(|g| there(&g.device));
+        for (p, id) in home.iter().enumerate() {
+            match (there(id), self.placed[p].is_some()) {
+                (false, true) => {
+                    self.placed[p] = None;
+                    if self.recurrent {
+                        let sent = self.heard.get(&p).unwrap_or(&self.last_sent).clone();
+                        self.live.put(p, &sent);
+                    }
+                }
+                (true, false) => {
+                    self.placed[p] = Some(id.clone());
+                    // (one that was only out of reach has its values, and goes on from those the others know)
+                    if self.heard.remove(&p).is_some() && self.recurrent {
+                        self.live.make_up(p, &self.first);
+                        self.stats.reconstructed.push(crate::heal::Reconstructed { part: p, step: self.step });
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.live.stand(self.placed.iter().map(Option::is_none).collect(), global);
+        self.without_global = !global;
+        let units: Vec<u64> = self.live.stopped().iter().flat_map(|&p| self.live.plan().parts[p].units.iter().flat_map(|&(a, b)| a..=b)).collect();
+        let said = crate::heal::stretches(&units);
+        self.note(crate::heal_run::NOT_TAKEN_OVER, (!units.is_empty()).then_some(units), |s| std::format!("running with reduced accuracy from step {s}: {said} are not computed and nobody takes them over; their neighbours use their last values"));
+        self.note("no_global", (!global).then(Vec::new), |s| std::format!("running with reduced accuracy from step {s}: the global model's device is gone and nobody takes it over"));
         Ok(())
     }
 
@@ -421,7 +474,7 @@ impl<C: Clock> LiveRun<C> {
             return Ok(Progress::Switched(self.step));
         }
         // every device in use must be there; that one is gone is known only when its heartbeats stay out
-        let global = self.live.plan().global.as_ref().filter(|g| g.links.iter().any(|l| !l.is_empty())).map(|g| &g.device);
+        let global = self.live.plan().global.as_ref().filter(|g| !self.without_global && g.links.iter().any(|l| !l.is_empty())).map(|g| &g.device);
         if self.all_gone || self.placed.iter().flatten().chain(global).any(|d| !self.is_up(d) || self.emptied.contains(d)) {
             return Ok(Progress::Waiting);
         }
@@ -440,6 +493,9 @@ impl<C: Clock> LiveRun<C> {
         let same = |single: &[f64], out: &[f64]| single.len() == out.len() && single.iter().zip(out).all(|(a, b)| a.to_bits() == b.to_bits());
         let (out, equal) = if self.recurrent {
             let from = self.live.state().expect("given at the start").to_vec();
+            if self.go_on {
+                self.last_sent.clone_from(&from);
+            }
             let out = self.live.step()?;
             let equal = match self.compared {
                 // (from the state before the step: a waiting part's values are the same in both)

@@ -149,6 +149,10 @@ pub trait Stepper {
     fn replay_own(&self, _step: &StepRecord, _state: &[f64]) -> Option<Result<Vec<f64>, SplitError>> {
         None
     }
+    /// Whether the realtime mode sends fluxes that one side works out for both. Where that side is lost for good, the other has to do it.
+    fn sends_fluxes(&self) -> bool {
+        false
+    }
     /// Whether the plan's global component took part in step `step`, asked after it.
     fn corrected(&self, step: u64) -> bool {
         self.corrects(step)
@@ -532,6 +536,9 @@ impl Stepper for BuiltinStepper {
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
         Some(self.instance.dt)
     }
+    fn sends_fluxes(&self) -> bool {
+        self.leapfrog()
+    }
     fn step_realtime(&self, step: u64, state: &[f64], flight: Option<Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, Flight), SplitError>> {
         let flight = with_state(flight, self.unpack(step, state));
         let arrival = |flow: usize, _send: u64| arrivals.get(flow).copied().flatten();
@@ -679,6 +686,14 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     flight: Option<Flight>,
     /// Realtime mode: per flow of the table, the delay of the way between the two devices, in steps.
     delay: Vec<Way>,
+    /// With [`HealSettings::go_on`]: the lost devices of the plan whose parts nobody computes; the last values the others got
+    /// of a device that stopped (`(unit, values)`); and the state before the last step, which is what was sent for it.
+    without: std::collections::BTreeSet<String>,
+    heard: BTreeMap<String, Vec<(usize, Vec<f64>)>>,
+    last_sent: Vec<f64>,
+    /// The table to compute by while parts are missing that would work out fluxes for others ([`Stepper::sends_fluxes`]): theirs are the highest
+    /// numbers. With the number of every flow in the plan's table.
+    by: Option<(ExchangeTable, Vec<usize>)>,
     /// Realtime mode: seconds that every message takes besides its way's latency.
     message_delay_s: crate::rational::Rational,
     /// The record keeps the states' hashes and not what a step was computed from: it cannot be replayed.
@@ -713,6 +728,9 @@ fn alloc_format(e: &SplitError) -> String {
     std::format!("{}: {}", e.code.as_str(), e.message)
 }
 
+/// The reason of a stretch in which a lost device's parts are computed by nobody ([`HealSettings::go_on`]).
+pub(crate) const NOT_TAKEN_OVER: &str = "not_taken_over";
+
 /// The device of every unit; the empty name for a suspended unit. The units of a global component the graph
 /// names are on the global component's device.
 fn owners(plan: &PartitionPlan, n: usize) -> Result<Vec<String>, SplitError> {
@@ -745,7 +763,10 @@ pub type GraphSplitFn<'a> = Box<dyn Fn(&crate::coupling::CouplingGraph, &DeviceM
 impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// Starts `prepared` (made by [`prepare_with`] with `split` for `devices`) at step 0. `mode` is the plan's
     /// (`exact` or `realtime`).
-    pub fn new(prepared: Prepared, devices: DeviceMapInput, heal: HealSettings, stepper: S, clock: C, split: SplitFn<'a>) -> Result<HealRun<'a, C, S>, SplitError> {
+    pub fn new(mut prepared: Prepared, devices: DeviceMapInput, heal: HealSettings, stepper: S, clock: C, split: SplitFn<'a>) -> Result<HealRun<'a, C, S>, SplitError> {
+        if heal.go_on {
+            (prepared.fallbacks, prepared.single_points, prepared.recovery) = (Vec::new(), Vec::new(), Recovery::None);
+        }
         let plan = &prepared.partitioned.plan;
         stepper.accepts(plan)?;
         let n = stepper.units();
@@ -804,6 +825,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             matcher,
             flight: None,
             delay: Vec::new(),
+            without: Default::default(),
+            heard: BTreeMap::new(),
+            last_sent: Vec::new(),
+            by: None,
             message_delay_s: crate::rational::Rational::ZERO,
             hashes_only: false,
             summary_delay: Vec::new(),
@@ -921,6 +946,12 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
 
     /// The simulated device `device` stops: no heartbeats, no computing, its state is gone.
     pub fn lose(&mut self, device: &str) {
+        if self.heal.go_on && !self.stepper.stateless() && !self.without.contains(device) && !self.heard.contains_key(device) {
+            let of = if self.last_sent.is_empty() { &self.state } else { &self.last_sent };
+            let w = self.stepper.width();
+            let units = (0..self.owner.len()).filter(|&u| self.owner[u] == device).map(|u| (u, of[u * w..(u + 1) * w].to_vec())).collect();
+            self.heard.insert(device.to_string(), units);
+        }
         self.up.insert(device.to_string(), false);
         // (also what it held of the others' last save, whether or not anybody notices that it was gone)
         self.saved_on.iter_mut().for_each(|on| on.retain(|d| d != device));
@@ -1002,6 +1033,16 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// Whether nothing computes the plan's global component: its device is down, and no copy is there.
     fn global_down(&self) -> bool {
         self.plan().global.as_ref().is_some_and(|g| !self.up.get(&g.device).copied().unwrap_or(false)) && !self.replica_there()
+    }
+
+    /// With [`HealSettings::go_on`]: the lost devices whose parts nobody computes.
+    pub fn without(&self) -> &std::collections::BTreeSet<String> {
+        &self.without
+    }
+
+    /// Per unit: it is not computed at present.
+    pub fn standing_units(&self) -> &[bool] {
+        &self.frozen
     }
 
     /// Whether every device the running plan needs is there.
@@ -1153,6 +1194,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
 
     /// Makes up the values of `units` (the part `part` of the plan that is being left) at the current step.
     fn reconstruct(&mut self, units: &[usize], part: usize) {
+        self.make_up(units, part, true);
+    }
+
+    /// [`HealRun::reconstruct`]; `shifted`: to the last sum the part reported.
+    fn make_up(&mut self, units: &[usize], part: usize, shifted: bool) {
         let w = self.stepper.width();
         let lost: BTreeMap<usize, usize> = units.iter().enumerate().map(|(i, &u)| (u, i)).collect();
         // the values the neighbours hold: those of the units the lost part sent to other parts
@@ -1176,50 +1222,20 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         }
         let fixed: Vec<Vec<f64>> = units.iter().map(|&u| self.stepper.fixed_boundary(u)).collect();
+        // (where nobody holds a value of the part and nobody was told its sum, it starts again from the first values)
+        if !shifted && !known.contains(&true) {
+            let first = self.stepper.initial();
+            units.iter().for_each(|&u| self.state[u * w..(u + 1) * w].copy_from_slice(&first[u * w..(u + 1) * w]));
+        }
         for k in 0..w {
             let mut x: Vec<f64> = units.iter().map(|&u| self.state[u * w + k]).collect();
-            let any_known = known.iter().any(|&b| b) || fixed.iter().any(|f| !f.is_empty());
+            let any_known = known.iter().any(|&b| b) || (shifted && fixed.iter().any(|f| !f.is_empty()));
             if any_known {
-                let mean = {
-                    let (s, c) = known.iter().zip(&x).filter(|(k, _)| **k).fold((0.0, 0usize), |(s, c), (_, v)| (s + v, c + 1));
-                    if c > 0 {
-                        s / c as f64
-                    } else {
-                        0.0
-                    }
-                };
-                for i in 0..x.len() {
-                    if !known[i] {
-                        x[i] = mean;
-                    }
-                }
-                // Laplace's equation on the unknown units, by sweeps in the order of the units (Gauss-Seidel,
-                // forward then backward) until nothing moves by more than one part in 10^13
-                let scale = x.iter().fold(1.0f64, |m, v| m.max(v.abs()));
-                for _ in 0..200_000 {
-                    let mut change = 0.0f64;
-                    let order: Vec<usize> = (0..x.len()).chain((0..x.len()).rev()).collect();
-                    for i in order {
-                        if known[i] {
-                            continue;
-                        }
-                        let count = nb[i].len() + fixed[i].len();
-                        if count == 0 {
-                            continue;
-                        }
-                        let sum: f64 = nb[i].iter().map(|&j| x[j]).sum::<f64>() + fixed[i].iter().sum::<f64>();
-                        let v = sum / count as f64;
-                        change = change.max((v - x[i]).abs());
-                        x[i] = v;
-                    }
-                    if change <= 1e-13 * scale {
-                        break;
-                    }
-                }
+                crate::heal::fill(&mut x, &known, &nb, &fixed);
             }
             // shifted so that the sum is the last one the part reported
             let sum: f64 = x.iter().sum();
-            let shift = (self.sums[part][k] - sum) / x.len().max(1) as f64;
+            let shift = if shifted { (self.sums[part][k] - sum) / x.len().max(1) as f64 } else { 0.0 };
             for (i, &u) in units.iter().enumerate() {
                 self.state[u * w + k] = self.stepper.round(x[i] + shift);
             }
@@ -1291,6 +1307,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         // a device of the running plan has lost its state, which nobody noticed yet: it cannot hand it over. The plan is made
         // again when its loss is answered, for the devices as they are then
         if !self.emptied.is_empty() {
+            return Ok(());
+        }
+        if !self.without.is_empty() {
+            self.report("W_DEGRADED", std::format!("the plan stays after {}: it is not made again while {} is missing and nobody takes over", cause.name(), self.without.iter().cloned().collect::<Vec<_>>().join(", ")));
             return Ok(());
         }
         let next = match self.prepare_now() {
@@ -1409,6 +1429,86 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.saved_on = holders(self.plan());
     }
 
+    /// With [`HealSettings::go_on`]: the parts of the devices that are gone are computed by nobody, and those of the devices that are
+    /// back by them. The plan changes only for another reason than these, and only while none is missing.
+    fn go_on_without(&mut self, rewrites: &[Rewrite]) -> Result<(), SplitError> {
+        let plan = self.plan();
+        let used: std::collections::BTreeSet<String> = plan.parts.iter().map(|p| &p.device).chain(plan.global.iter().map(|g| &g.device)).cloned().collect();
+        let there: std::collections::BTreeSet<&String> = self.keeper.resource().devices.iter().filter(|d| d.observed.alive && !self.cut_off.contains(&d.id)).map(|d| &d.id).collect();
+        let gone: Vec<String> = used.iter().filter(|d| !there.contains(d) && !self.without.contains(*d)).cloned().collect();
+        let back: Vec<String> = self.without.iter().filter(|d| there.contains(d)).cloned().collect();
+        gone.iter().for_each(|d| self.leave(d));
+        back.iter().for_each(|d| self.rejoin(d));
+        let fluxes = self.stepper.sends_fluxes();
+        if !(gone.is_empty() && back.is_empty()) && (fluxes || self.stepper.goes_on_without_all()) && self.mode == "realtime" {
+            self.by = (fluxes && !self.without.is_empty()).then(|| self.lost_last());
+            // (every part knows the state now: what it holds of the lost ones is the last they sent. In a solve it had corrected that since)
+            self.flight = None;
+            let part = self.by.as_ref().map_or(&self.table.part, |b| &b.0.part).clone();
+            self.record.plan_changed(self.step, &part);
+        }
+        match rewrites.iter().find(|r| !matches!(r.cause, Cause::DeviceLost(_) | Cause::DeviceReturned(_))) {
+            Some(other) => self.rebuild(other.cause.clone(), other.at_ns),
+            None => Ok(()),
+        }
+    }
+
+    /// The plan's table with the parts that are not computed after all others.
+    fn lost_last(&self) -> (ExchangeTable, Vec<usize>) {
+        let stands = self.stands();
+        let order: Vec<usize> = (0..self.table.parts).filter(|&p| !stands[p]).chain((0..self.table.parts).filter(|&p| stands[p])).collect();
+        let number = |p: usize| order.iter().position(|&x| x == p).expect("every part");
+        let mut flows: Vec<(crate::exec::Flow, usize)> = self.table.flows.iter().enumerate().map(|(i, f)| (crate::exec::Flow { from: number(f.from), to: number(f.to), ..f.clone() }, i)).collect();
+        flows.sort_by_key(|(f, _)| (f.from, f.to));
+        let (flows, of) = flows.into_iter().unzip();
+        (ExchangeTable { part: self.table.part.iter().map(|&p| number(p)).collect(), flows, ..self.table.clone() }, of)
+    }
+
+    /// `device` is lost, and nobody takes over.
+    fn leave(&mut self, device: &str) {
+        self.without.insert(device.to_string());
+        let from = self.standing.remove(device).unwrap_or(self.step).min(self.step);
+        let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device).collect();
+        let w = self.stepper.width();
+        // the others know what it sent last, and not what it computed after that
+        let known = match self.heard.get(device) {
+            Some(known) => known.clone(),
+            None if self.stepper.stateless() || self.last_sent.is_empty() => Vec::new(),
+            None => units.iter().map(|&u| (u, self.last_sent[u * w..(u + 1) * w].to_vec())).collect(),
+        };
+        known.iter().for_each(|(u, v)| self.state[u * w..(u + 1) * w].copy_from_slice(v));
+        if !known.is_empty() {
+            self.record.made_up(self.step, known);
+        }
+        units.iter().for_each(|&u| self.frozen[u] = true);
+        if self.plan().global.as_ref().is_some_and(|g| g.device == device) && !self.replica_there() {
+            self.open_degraded("no_global", Vec::new());
+        }
+        if let Some(part) = self.plan().parts.iter().find(|p| p.device == device).map(|p| p.id) {
+            let units: Vec<u64> = units.iter().map(|&u| u as u64).collect();
+            self.report("W_DEGRADED", std::format!("running with reduced accuracy from step {from}: part {part} on {device} is not computed and nobody takes it over ({}); its neighbours use its last values", crate::heal::stretches(&units)));
+            self.stats.degraded.push(Degraded { from_step: from, until_step: None, reason: NOT_TAKEN_OVER.to_string(), units });
+        }
+    }
+
+    /// `device` is back and computes its parts again. What it had is gone if it stopped; then its values are made up from those the others still hold.
+    fn rejoin(&mut self, device: &str) {
+        self.without.remove(device);
+        let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device).collect();
+        let part = self.plan().parts.iter().position(|p| p.device == device);
+        if let (Some(_), Some(part)) = (self.heard.remove(device), part) {
+            self.make_up(&units, part, false);
+        }
+        units.iter().for_each(|&u| self.frozen[u] = false);
+        let (at, first) = (self.step, units.first().map(|&u| u as u64));
+        for d in self.stats.degraded.iter_mut().filter(|d| d.reason == NOT_TAKEN_OVER && d.until_step.is_none() && d.units.first().copied() == first) {
+            d.until_step = Some(at);
+        }
+        if self.plan().global.is_some() && !self.global_down() {
+            self.close_degraded("no_global", at);
+        }
+    }
+
     /// Handles what changed in one round. However much it was, one new plan is made for all of it.
     fn handle(&mut self, rewrites: &[Rewrite]) -> Result<(), SplitError> {
         let Some(first) = rewrites.first() else { return Ok(()) };
@@ -1425,6 +1525,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.copy_goes_on();
         let mut lost: Vec<String> = rewrites.iter().filter_map(|r| if let Cause::DeviceLost(d) = &r.cause { Some(d.clone()) } else { None }).collect();
         lost.extend(self.cut_off.iter().filter(|d| !lost.contains(d)).cloned().collect::<Vec<_>>());
+        if self.heal.go_on {
+            return self.go_on_without(rewrites);
+        }
         // what a lost device held of the last save is gone
         self.saved_on.iter_mut().for_each(|on| on.retain(|d| !lost.contains(d)));
         let plan = self.plan();
@@ -1535,7 +1638,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         // (a suspended unit has no device to wait for)
         let missing = self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty());
         let goes_on = self.stepper.goes_on_without_all();
-        if missing && self.mode != "realtime" && !goes_on {
+        // (nor is a device waited for that is known to be gone and that nobody replaces)
+        let waits = missing && self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty() && !self.without.contains(o));
+        if waits && self.mode != "realtime" && !goes_on {
             return Ok(Progress::Waiting);
         }
         let missing = missing || (goes_on && self.global_down());
@@ -1597,7 +1702,12 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 Some(arrives(ways[usize::from(way == crate::realtime_run::SummaryWay::Down)], sent))
             };
             let now = &self.prepared.partitioned;
-            realtime = self.stepper.step_realtime_plan(s, &before, self.flight.take(), &self.table, &arrivals, &now.plan, &now.demand, &summary).transpose()?;
+            let ordered: Option<Vec<Option<u64>>> = self.by.as_ref().map(|(_, of)| of.iter().map(|&i| arrivals[i]).collect());
+            let (table, arrivals) = match (&self.by, &ordered) {
+                (Some((table, _)), Some(ordered)) => (table, ordered),
+                _ => (&self.table, &arrivals),
+            };
+            realtime = self.stepper.step_realtime_plan(s, &before, self.flight.take(), table, arrivals, &now.plan, &now.demand, &summary).transpose()?;
         }
         self.count_late(s, &arrivals, own.as_ref().map(|o| &o.older[..]));
         if realtime.is_none() {
@@ -1632,7 +1742,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             };
         }
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
-        let mut now = StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()) };
+        let arrivals = match &self.by {
+            Some((_, of)) if !arrivals.is_empty() && has_own.is_none() => of.iter().map(|&i| arrivals[i]).collect(),
+            _ => arrivals,
+        };
+        let mut now = StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, self.by.as_ref().map_or(&self.table, |b| &b.0), w, self.keeper.clock().now_ns()) };
         if has_own.is_some() {
             // (its messages follow from the inputs and from which were used)
             now.messages.clear();
@@ -1641,6 +1755,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             (now.inputs, now.arrivals) = Default::default();
         }
         self.record.push(now);
+        if self.heal.go_on && !self.stepper.stateless() {
+            self.last_sent = before;
+        }
         self.state = after;
         let corrected = self.plan().global.is_some() && without_global.is_none() && has_own.unwrap_or_else(|| self.stepper.corrected(s));
         if goes_on {
@@ -1719,7 +1836,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let now = self.sent_under.last_mut().expect("there is always one");
         now.exchanges.resize(self.table.flows.len(), 0);
         for (n, f) in now.exchanges.iter_mut().zip(&self.table.flows) {
-            if s % f.period_steps.max(1) == f.phase_steps && sends.get(f.from).copied().unwrap_or(false) {
+            // (to a device that is known to be gone nothing is sent)
+            let heard = self.without.is_empty() || plan.parts.get(f.to).is_none_or(|p| !self.without.contains(&p.device));
+            if s % f.period_steps.max(1) == f.phase_steps && heard && sends.get(f.from).copied().unwrap_or(false) {
                 *n += match plan.interfaces.get(f.interface).map(|i| i.exchange.per_step) {
                     Some(crate::plan::PerStep::Times(k)) => u64::from(k),
                     _ => 1,

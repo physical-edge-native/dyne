@@ -205,3 +205,35 @@ of the lost device, and the plan has its hash, so `dyne verify --plan` works it 
 run rewrites `resource.yaml`). In memory a fallback plan no longer keeps the text or the matcher's table of ways.
 Heat on 100 x 100 places, 200 devices, one release build each: 849 MB of files and 3164 MB of memory before, 354 MB
 and 1398 MB after. What remains are the plans (301 MB) and the parts' descriptions; they grow with the square.
+
+## Going on without a takeover (2027-01-01, issue #621)
+
+**Decision (the maintainer's):** whether a lost device's parts are taken over is a setting, since with many
+microcontrollers in a room the others should be able to go on with no more work, memory or traffic than before. It is
+`on_loss: take_over` (the default, as above) or `go_on`, given at the split (`--on-loss go_on`, which then makes no
+fallback plans and saves nothing) or in `runtime.yaml`, which counts for that run.
+
+What `go_on` does was left to the implementation:
+
+- **The plan does not change**, neither at the loss nor at the return. The lost device's parts are not computed; their
+  neighbours use the last values they got, which are those of the step before it stopped. Nothing is sent to it any more.
+- **The synchronous mode** waits for the device until its heartbeats have been missing long enough, like with a
+  takeover, and then goes on without it. From then on the result is no longer that of one device, and
+  `--verify-single` says so. *Alternative:* not to wait at all. Rejected: one late heartbeat would change the result.
+- **The device of the global component or global model** is treated in the same way: no corrections until it is back.
+- **A solve by iteration** ends when the residual of the places that are computed is small, next to the last values of
+  the others, and the report says that.
+- **Heat, waves and airflow** see the missing part as places held at a fixed value. In the realtime mode a wave's fluxes are
+  worked out by one side for both; where that side is missing, the other works them out from the last value. A flux that
+  stays the same for ever would push the wave without end.
+- **A device that is back** computes its own parts again. Its state is made up as above (6), from the values its
+  neighbours still hold, but without the shift to the last sum, which would need the sums to be sent. Where nobody holds
+  a value it starts from the first ones. What happened is in the statistics (`reconstructed`, `degraded` with the reason `not_taken_over`).
+- **Not possible** for an inference of a divided model and for training: every result needs every part. Refused with
+  `E_MODE_UNSUPPORTED`. A converted model and a converted controller can go on.
+- While a device is missing, another reason for a new plan (a changed device map, a turned flow) waits, and that is reported:
+  a new plan would be a takeover.
+
+It was tried with 1,200 drawn runs of five equations in both modes, with devices stopping and coming back at random
+times: all ended, none grew, and every record replayed bit for bit. 384 runs without the setting were the same byte for byte
+as before. All of it is simulated on one computer; how the firmware for boards behaves is not part of this.

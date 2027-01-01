@@ -103,6 +103,9 @@ pub struct HealSettings {
     pub flow_turn_degrees: f64,
     /// The split is made again when the flow stayed turned for this many steps in a row. Default 100.
     pub flow_turn_steps: u64,
+    /// Nobody takes over what a lost device computed: its parts wait for it, their neighbours go on with the last values they
+    /// got, and the plan stays. No fallback plans are made and nothing is saved.
+    pub go_on: bool,
     /// A device without a fallback plan is recorded as a single point of failure in place of `E_NO_FALLBACK`.
     pub allow_no_fallback: bool,
     /// The first split may leave units suspended (no device can take them) in place of the usual error.
@@ -129,6 +132,7 @@ impl Default for HealSettings {
             undelivered_limit: 10,
             flow_turn_degrees: 45.0,
             flow_turn_steps: 100,
+            go_on: false,
             allow_no_fallback: false,
             allow_suspended: false,
             global_replica: false,
@@ -173,6 +177,9 @@ impl HealSettings {
 
     /// The way of restoring state in `mode` (`exact` or `realtime`).
     pub fn recovery_in(&self, mode: &str) -> Recovery {
+        if self.go_on {
+            return Recovery::None;
+        }
         self.recovery.unwrap_or_else(|| Recovery::default_of(mode))
     }
 }
@@ -586,6 +593,45 @@ pub struct Suspend<'a> {
     pub matcher: crate::matching::Settings,
     #[allow(clippy::type_complexity)]
     pub split: &'a dyn Fn(&crate::coupling::CouplingGraph, &DeviceMapInput) -> Result<Partitioned, SplitError>,
+}
+
+/// Makes up the values of the places of a lost part that nobody holds: Laplace's equation between the `known` ones, and between the values
+/// `fixed` outside the domain next to a place. `nb[i]`: the places next to place `i`.
+pub(crate) fn fill(x: &mut [f64], known: &[bool], nb: &[Vec<usize>], fixed: &[Vec<f64>]) {
+    let (s, c) = known.iter().zip(&*x).filter(|(k, _)| **k).fold((0.0, 0usize), |(s, c), (_, v)| (s + v, c + 1));
+    let mean = if c > 0 { s / c as f64 } else { 0.0 };
+    x.iter_mut().zip(known).filter(|(_, k)| !**k).for_each(|(x, _)| *x = mean);
+    // by sweeps in the order of the places (Gauss-Seidel, forward then backward) until nothing moves by more than one part in 10^13
+    let scale = x.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+    for _ in 0..200_000 {
+        let mut change = 0.0f64;
+        for i in (0..x.len()).chain((0..x.len()).rev()) {
+            let count = nb[i].len() + fixed[i].len();
+            if known[i] || count == 0 {
+                continue;
+            }
+            let sum: f64 = nb[i].iter().map(|&j| x[j]).sum::<f64>() + fixed[i].iter().sum::<f64>();
+            let v = sum / count as f64;
+            change = change.max((v - x[i]).abs());
+            x[i] = v;
+        }
+        if change <= 1e-13 * scale {
+            break;
+        }
+    }
+}
+
+/// Places in words: `place 4`, or `places 0 to 5, 9, 12 to 15`. `places`: in rising order.
+pub fn stretches(places: &[u64]) -> String {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &p in places {
+        match runs.last_mut() {
+            Some(r) if r.1 + 1 == p => r.1 = p,
+            _ => runs.push((p, p)),
+        }
+    }
+    let said: Vec<String> = runs.iter().map(|&(a, b)| if a == b { a.to_string() } else { alloc::format!("{a} to {b}") }).collect();
+    alloc::format!("{} {}", if places.len() == 1 { "place" } else { "places" }, said.join(", "))
 }
 
 /// Where the parts of a converted model go when some have lost their device. Such a part has weights of its own, so it
@@ -1089,7 +1135,8 @@ fn prepare(
     let checkpoint_on = kept.on.clone();
     let (mut fallbacks, mut plans) = (Vec::new(), Vec::new());
     let mut single_points = Vec::new();
-    let lost_ones: Vec<&crate::resource::ResourceDevice> = base.devices.iter().filter(|d| d.observed.alive).collect();
+    // (none is prepared for where nobody takes over)
+    let lost_ones: Vec<&crate::resource::ResourceDevice> = base.devices.iter().filter(|d| d.observed.alive && !heal.go_on).collect();
     let state_without = |id: &str| -> Result<Resource, SplitError> {
         let mut without = base.clone();
         without.set_alive(id, false)?;

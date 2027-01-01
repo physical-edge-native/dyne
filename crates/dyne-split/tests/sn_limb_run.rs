@@ -224,6 +224,12 @@ fn others_take_over_when_a_device_stops() {
     assert!(r.stats.contains(&format!("\"to\":\"{limb}\"")) && same(&r, 79), "{}", r.stats);
     // late messages and a loss together
     serve(&dir, &format!("sensors_from_other_devices: true\nmessage_delay_s: 0.04\ndrop_rate: 0.1\nevents:\n  - {{step: 20, stop_device: {global}}}\n"), &bytes);
+    // nobody takes over (`on_loss: go_on`): the outputs of the part stay the last ones, the others go on, and the part is back with its device
+    let r = serve(&dir, &format!("on_loss: go_on\nevents:\n  - {{step: 20, stop_device: {global}}}\n  - {{step: 60, start_device: {global}}}\n"), &bytes);
+    let own: Vec<usize> = (0..6).filter(|&e| PARTS[e] == of(&global)).collect();
+    assert!((21..=60).all(|k| own.iter().all(|&e| r.outputs[k][e] == r.outputs[20][e])) && !same(&r, 60) && same(&r, 79));
+    assert!(r.stats.contains("\"taken_over\":[]") && r.stats.contains("\"switches\":[]") && r.said.contains("not computed from step 21 to step 61, and not taken over"), "{}", r.said);
+    assert!(r.stats.contains("\"reason\":\"no_global\"") && !r.stats.contains("\"until_step\":null"));
     // without the assumption nobody can take over
     std::fs::write(dir.join("runtime.yaml"), format!("events:\n  - {{step: 20, stop_device: {limb}}}\n")).unwrap();
     let (ok, _, said) = dyne(&["run", s(&dir.join("live")), "--serve", "--runtime", s(&dir.join("runtime.yaml"))], &bytes);
