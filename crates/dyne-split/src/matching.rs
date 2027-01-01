@@ -3819,6 +3819,13 @@ fn improve(ctx: &Ctx, settings: &Settings, cands: &mut Vec<Candidate>) {
         }
     }
     sort_candidates(ctx, cands);
+    // single moves change whom the parts exchange with and where they lie: where the distance between units and devices
+    // decides among equals, another choice of device for the parts can now be the better one
+    if ctx.block_dist.is_some() {
+        swap_devices(ctx, cands);
+        sort_candidates(ctx, cands);
+        keep_best(ctx, cands, SHOWN);
+    }
 }
 
 /// [`search`] for a model whose memory is the difficulty: the devices are filled by memory ([`packing`]), and the
