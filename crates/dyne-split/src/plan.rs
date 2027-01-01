@@ -2258,6 +2258,9 @@ impl PartitionPlan {
         }
         if let Some(t) = &self.guarantees.training {
             guarantees.push(("training", J::s(t.clone())));
+            if let Some(tolerance) = crate::train::TrainGuarantee::from_name(t).and_then(|t| t.step_tolerance()) {
+                guarantees.push(("training_step_tolerance", J::s(tolerance)));
+            }
         }
         if let Some(f) = &self.guarantees.fixed_point {
             guarantees.push((
@@ -3635,7 +3638,15 @@ impl PartitionPlan {
             recovery: opt_key(gu, "guarantees", "recovery")?,
             training: match gu.get("training") {
                 None => None,
-                Some(_) => Some(text_of(gu, "guarantees", "training")?),
+                Some(_) => {
+                    let name = text_of(gu, "guarantees", "training")?;
+                    // (the bound goes with the guarantee; a plan from before it has none)
+                    let bound = crate::train::TrainGuarantee::from_name(&name).and_then(|t| t.step_tolerance());
+                    if gu.get("training_step_tolerance").is_some() && Some(text_of(gu, "guarantees", "training_step_tolerance")?.as_str()) != bound {
+                        return Err(SplitError::plan_invalid("REQ-TASK-3", "guarantees.training_step_tolerance", format!("it is not the bound of the guarantee `{name}`")));
+                    }
+                    Some(name)
+                }
             },
             fixed_point: match gu.get("fixed_point") {
                 None => None,

@@ -3339,8 +3339,33 @@ pub struct TrainReport {
     pub difference: Option<crate::train::Difference>,
     /// The largest difference from one device over the steps, measured when `difference` is.
     pub largest_difference: Option<crate::train::Difference>,
+    /// Under the guarantee `deterministic`, the largest difference of one step from the step of one device that starts from
+    /// the same parameters and optimizer state: what `guarantees.training_step_tolerance` bounds.
+    pub largest_step_difference: Option<crate::train::Difference>,
+    /// What the last step sent, by interface.
+    pub sent: Vec<StepTraffic>,
     /// The lines the command prints.
     pub text: String,
+}
+
+/// What a step sent over every interface of the plan; `forward` and `backward`: `[from * devices + to]`.
+pub(crate) fn sent_by_interface(plan: &PartitionPlan, devices: usize, forward: &[u64], backward: &[u64]) -> Vec<StepTraffic> {
+    let of = |bytes: &[u64], a: usize, b: usize| if a < devices && b < devices { bytes[a * devices + b] } else { 0 };
+    plan.interfaces.iter().map(|i| {
+        let (fa, fb, ba, bb) = (of(forward, i.a, i.b), of(forward, i.b, i.a), of(backward, i.a, i.b), of(backward, i.b, i.a));
+        StepTraffic { interface: i.id, a_to_b: fa + ba, b_to_a: fb + bb, forward: fa + fb, backward: ba + bb }
+    }).collect()
+}
+
+/// What one training step sends over an interface: the same bytes by direction and by what they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepTraffic {
+    pub interface: usize,
+    pub a_to_b: u64,
+    pub b_to_a: u64,
+    /// values and updated parameters, and gradient terms or their sums; both directions together
+    pub forward: u64,
+    pub backward: u64,
 }
 
 /// What training steps gave, without the split they ran on: the fields of [`TrainReport`].
@@ -3351,17 +3376,21 @@ pub(crate) struct TrainSteps {
     pub verified: Option<bool>,
     pub difference: Option<crate::train::Difference>,
     pub largest_difference: Option<crate::train::Difference>,
+    pub largest_step_difference: Option<crate::train::Difference>,
+    pub sent: Vec<StepTraffic>,
     pub text: String,
 }
 
 impl TrainReport {
     pub(crate) fn steps(&self) -> TrainSteps {
-        TrainSteps { losses: self.losses.clone(), parameters_sha256: self.parameters_sha256.clone(), verified: self.verified, difference: self.difference, largest_difference: self.largest_difference, text: self.text.clone() }
+        TrainSteps { losses: self.losses.clone(), parameters_sha256: self.parameters_sha256.clone(), verified: self.verified, difference: self.difference, largest_difference: self.largest_difference, largest_step_difference: self.largest_step_difference, sent: self.sent.clone(), text: self.text.clone() }
     }
 
     /// The run as one line of JSON (`training.json` in the output directory): `batch`, `difference` (from one
     /// device after the last step: `loss_relative` and `parameters_relative_l2`, or null when it was not measured),
-    /// `guarantee`, `largest_difference` (the same over all steps), `losses`, `optimizer`,
+    /// `guarantee`, `interfaces` (what the last step sent over each: `bytes_a_to_b`, `bytes_b_to_a`, and the same bytes as
+    /// `forward_bytes`, `backward_bytes`), `largest_difference` (the same over all steps), `largest_step_difference` (of one
+    /// step from the same state, under `deterministic`), `losses`, `optimizer`,
     /// `parameters_sha256`, `steps`, `verified` (true, false or null), keys in alphabetical order.
     pub fn to_json(&self, settings: &PartitionSettings) -> String {
         self.steps().to_json(settings)
@@ -3373,12 +3402,14 @@ impl TrainSteps {
     pub(crate) fn to_json(&self, settings: &PartitionSettings) -> String {
         let number = |x: f64| if x.is_finite() { format!("{x:?}") } else { "null".to_string() };
         let of = |d: &Option<crate::train::Difference>| d.as_ref().map_or("null".to_string(), |d| format!("{{\"loss_relative\":{},\"parameters_relative_l2\":{}}}", number(d.loss_relative), number(d.parameters_relative_l2)));
-        let (difference, largest) = (of(&self.difference), of(&self.largest_difference));
+        let (difference, largest, in_one_step) = (of(&self.difference), of(&self.largest_difference), of(&self.largest_step_difference));
+        let sent: Vec<String> = self.sent.iter().map(|s| format!("{{\"backward_bytes\":{},\"bytes_a_to_b\":{},\"bytes_b_to_a\":{},\"forward_bytes\":{},\"interface\":{}}}", s.backward, s.a_to_b, s.b_to_a, s.forward, s.interface)).collect();
         let losses: Vec<String> = self.losses.iter().map(|l| if l.is_finite() { format!("{l:?}") } else { "null".to_string() }).collect();
         format!(
-            "{{\"batch\":{},\"difference\":{difference},\"guarantee\":\"{}\",\"largest_difference\":{largest},\"losses\":[{}],\"optimizer\":\"{}\",\"parameters_sha256\":\"{}\",\"steps\":{},\"verified\":{}}}\n",
+            "{{\"batch\":{},\"difference\":{difference},\"guarantee\":\"{}\",\"interfaces\":[{}],\"largest_difference\":{largest},\"largest_step_difference\":{in_one_step},\"losses\":[{}],\"optimizer\":\"{}\",\"parameters_sha256\":\"{}\",\"steps\":{},\"verified\":{}}}\n",
             settings.batch,
             settings.train_guarantee.as_deref().unwrap_or("bit_exact"),
+            sent.join(","),
             losses.join(","),
             settings.optimizer,
             self.parameters_sha256,
@@ -3392,6 +3423,11 @@ impl TrainSteps {
 pub(crate) fn differences_text(last: &crate::train::Difference, largest: &crate::train::Difference) -> String {
     let line = |what: &str, d: &crate::train::Difference| format!("{what}: loss {:e} relative, parameters {:e} relative L2\n", d.loss_relative, d.parameters_relative_l2);
     line("difference from one device after the last step", last) + &line("largest difference from one device", largest)
+}
+
+/// The line on the largest difference of a single step ([`crate::train::TrainGuarantee::step_tolerance`]).
+pub(crate) fn step_difference_text(largest: &crate::train::Difference) -> String {
+    format!("largest difference of one step from the same parameters: loss {:e} relative, parameters {:e} relative L2; at most 1e-6 is allowed\n", largest.loss_relative, largest.parameters_relative_l2)
 }
 
 fn parameters_digest(net: &crate::dense::Network) -> String {
@@ -3494,14 +3530,23 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let measured = (run.verify_single || guarantee == TrainGuarantee::Deterministic) && saves.is_none();
     let mut worst = crate::train::Difference { loss_relative: 0.0, parameters_relative_l2: 0.0 };
     let mut now = worst;
+    let mut in_one_step = worst;
+    let mut sent = Vec::new();
     for done in losses.len() as u64 + 1..=run.steps {
         let (step, next) = train_step_on_plan(&net, &mut part, &inputs, &targets, rate, &hyper, &state, guarantee)?;
+        sent = sent_by_interface(&part.plan, step.devices, &step.forward_bytes, &step.backward_bytes);
         losses.push(step.step.loss);
         finite.look(losses.len(), step.step.loss, step.step.gradients.numbers(), step.step.updated.numbers());
         if measured {
             let (single, single_next) = train_step(&single_net, &inputs, &targets, rate, &hyper, &single_state)?;
             now = crate::train::difference(&single, &step.step);
             worst = worst.or(&now);
+            if guarantee == TrainGuarantee::Deterministic {
+                // one step from the same state, which the run on one device has left
+                let one = crate::train::difference(&train_step(&net, &inputs, &targets, rate, &hyper, &state)?.0, &step.step);
+                one.within_step_tolerance(done)?;
+                in_one_step = in_one_step.or(&one);
+            }
             let same = match guarantee {
                 TrainGuarantee::BitExact => {
                     single.loss.to_bits() == step.step.loss.to_bits() && single.gradients.same_bits(&step.step.gradients) && single.updated.same_bits(&step.step.updated) && single_next == next
@@ -3547,7 +3592,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     text += &finite.text();
     if guarantee == TrainGuarantee::Deterministic {
         // (a run that is saved is not compared: the run to compare with is not in the save)
-        text += &if measured { differences_text(&now, &worst) } else { "not compared with one device, because the run is saved\n".to_string() };
+        text += &if measured { differences_text(&now, &worst) + &step_difference_text(&in_one_step) } else { "not compared with one device, because the run is saved\n".to_string() };
     }
     verified = verified.map(|v| v && finite.holds());
     if let Some(v) = verified {
@@ -3556,7 +3601,7 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
             TrainGuarantee::Deterministic => text += &format!("the same bits when the split run is repeated: {}\n", yes(v)),
         }
     }
-    Ok(TrainReport { partitioned: part, losses, parameters_sha256, verified, difference: measured.then_some(now), largest_difference: measured.then_some(worst), text })
+    Ok(TrainReport { partitioned: part, losses, parameters_sha256, verified, difference: measured.then_some(now), largest_difference: measured.then_some(worst), largest_step_difference: (measured && guarantee == TrainGuarantee::Deterministic).then_some(in_one_step), sent, text })
 }
 
 /// The warnings a plan carries in its `decisions` (a decision whose rule is a warning code), in the form the
