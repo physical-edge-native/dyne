@@ -3511,6 +3511,7 @@ pub fn report_warnings(plan: &PartitionPlan) {
 
 /// The device map of a command line: `--devices VALUE` (a file, or a whole number) or `--nodes N`.
 /// What `--parts`, `--inferences`, `--time-limit` and `--periodic` of `dyne partition` ask for; `None` without `--parts`.
+#[cold]
 fn schedule_wish<'a>(option: &dyn Fn(&str) -> Option<&'a str>, set: &[&str], settings: &PartitionSettings) -> Result<Option<crate::schedule::Wish>, SplitError> {
     let Some(parts) = option("--parts") else {
         return match ["--inferences", "--time-limit"].into_iter().find(|n| option(n).is_some()).or(set.iter().copied().find(|f| *f == "--periodic")) {

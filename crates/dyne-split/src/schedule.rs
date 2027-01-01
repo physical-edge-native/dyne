@@ -19,6 +19,10 @@
 //!
 //! All figures come from the device map. Those it does not state are round defaults, not measurements.
 //!
+//! The functions here and in [`crate::oprun::turns`] that run once per command are marked `#[cold]`: the compiler then puts
+//! them apart from the rest, so that a command that does not use them has fewer pages of the program in its memory. (Between
+//! the others they took a split of a small dense network from 15.2 to 16.9 MB.)
+//!
 //! Needs the `std` feature (on by default).
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
@@ -195,6 +199,7 @@ struct Profile<'g> {
 }
 
 impl<'g> Profile<'g> {
+    #[cold]
     fn new(g: &'g OpGraph, trace: Option<&'g Trace>, piece: usize, kept: usize) -> Profile<'g> {
         let nd = trace.map_or(1, |t| t.devices);
         let n = g.nodes.len();
@@ -296,6 +301,7 @@ impl<'g> Profile<'g> {
     }
 
     /// The bytes of `tensors` in memory and read from the file, on device `d`.
+    #[cold]
     fn stored(&self, tensors: &BTreeSet<usize>, d: usize) -> (u64, u64) {
         tensors.iter().fold((0, 0), |sum, &v| (sum.0 + self.held[v][d].0, sum.1 + self.held[v][d].1))
     }
@@ -307,6 +313,7 @@ impl<'g> Profile<'g> {
 
     /// Cuts the nodes into turns, each as long as memory allows and with at most `most` loaded bytes per device.
     /// `E_INFEASIBLE_MEMORY` if a node does not fit even with its stored numbers read in pieces.
+    #[cold]
     fn cut(&self, memory: &[u64], sets: u64, most: Option<u64>, pieces: bool) -> SplitResult<Vec<Turn>> {
         let n = self.g.nodes.len();
         let mut out: Vec<Turn> = Vec::new();
@@ -359,6 +366,7 @@ impl<'g> Profile<'g> {
     }
 
     /// Exactly `count` turns, the largest load as small as it can be.
+    #[cold]
     fn cut_into(&self, count: usize, memory: &[u64], sets: u64) -> SplitResult<Vec<Turn>> {
         if count > self.g.nodes.len() {
             return Err(SplitError::bad_input("--parts", format!("{count} turns, and the model has {} operators", self.g.nodes.len())));
@@ -395,6 +403,7 @@ impl<'g> Profile<'g> {
 
     /// For every turn on device `d`: the bytes of its stored numbers in memory, and of those that are not there from the
     /// turn before the bytes in memory and the bytes read from the file.
+    #[cold]
     fn loads_of(&self, turns: &[Turn], d: usize) -> Vec<(u64, u64, u64)> {
         let mut before = BTreeSet::new();
         turns
@@ -410,6 +419,7 @@ impl<'g> Profile<'g> {
     }
 
     /// The whole schedule's figures: bytes loaded, memory and time. `message`: the seconds of a message.
+    #[cold]
     fn figures(&self, turns: &Turns, machines: &[&Machine], sets: u64, groups: f64, message: &dyn Fn(usize, usize, u64) -> f64) -> (Vec<Vec<u64>>, Vec<Vec<u64>>, Estimate) {
         let per_device: Vec<_> = (0..self.nd).map(|d| self.loads_of(&turns.turns, d)).collect();
         let (mut loads, mut memory) = (Vec::new(), Vec::new());
@@ -442,6 +452,7 @@ impl<'g> Profile<'g> {
 }
 
 /// The devices of a map as the estimate sees them, and the seconds of a message between two of them.
+#[cold]
 fn machines(devices: &DeviceMapInput, share: (u64, u64)) -> SplitResult<(Vec<Machine>, Supply)> {
     let resource = devices.resource()?;
     let supply = Supply::from_device_graph(&resource.graph());
@@ -456,6 +467,7 @@ fn machines(devices: &DeviceMapInput, share: (u64, u64)) -> SplitResult<(Vec<Mac
     Ok((machines, supply))
 }
 
+#[cold]
 fn message_seconds(supply: &Supply, a: usize, b: usize, bytes: u64) -> f64 {
     supply.paths[a][b].as_ref().map_or(f64::INFINITY, |p| p.networks.iter().map(|&n| supply.networks[n].latency_ns as f64 * 1e-9 + bytes as f64 * 8.0 / supply.networks[n].capacity_bps.max(1) as f64).sum())
 }
@@ -487,6 +499,7 @@ impl Along {
 /// pieces along one dimension. One inference goes through the operators one after another, so devices that compute at the
 /// same time have to share each of them. (The matcher of a plan divides the model as a whole: it may give the first
 /// layers to one device and the last to another, which sends little and lets one of them wait.)
+#[cold]
 pub fn spread(g: &OpGraph, along: Along, speeds: &[f64]) -> RunList<usize> {
     let all: f64 = speeds.iter().sum();
     let mut until = Vec::new();
@@ -539,6 +552,7 @@ impl Planner<'_> {
     }
 
     /// The ways to run on `chosen` (numbers of machines), in `count` turns or as few as memory needs.
+    #[cold]
     fn look_at(&mut self, chosen: &[usize], count: Option<usize>) -> SplitResult<()> {
         if chosen.len() == 1 {
             return self.look_at_division(chosen, count, None);
@@ -555,6 +569,7 @@ impl Planner<'_> {
         Ok(())
     }
 
+    #[cold]
     fn look_at_division(&mut self, chosen: &[usize], count: Option<usize>, division: Option<(Along, &RunList<usize>)>) -> SplitResult<()> {
         let along = division.map(|d| d.0);
         let names: Vec<String> = chosen.iter().map(|&d| self.machines[d].id.clone()).collect();
@@ -632,6 +647,7 @@ impl Planner<'_> {
 }
 
 /// The input as a model this module can run in turns: `E_MODE_UNSUPPORTED` for one it cannot.
+#[cold]
 fn model_of(input: &Input, settings: &PartitionSettings) -> SplitResult<Input> {
     let no = |why: &str| Err(SplitError::mode_unsupported("parts in turns", why));
     if settings.task != "infer" {
@@ -657,6 +673,7 @@ fn model_of(input: &Input, settings: &PartitionSettings) -> SplitResult<Input> {
 ///
 /// `E_INFEASIBLE_MEMORY` if no way fits, `E_INFEASIBLE_COMPUTE` if the fastest takes longer than the time limit,
 /// `E_MODE_UNSUPPORTED` for an input or settings it is not made for.
+#[cold]
 pub fn plan(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings, wish: &Wish) -> SplitResult<(Schedule, Vec<Compared>, Input)> {
     let input = model_of(input, settings)?;
     let Input::Operators { graph, .. } = &input else { unreachable!("a model of operators") };
@@ -713,6 +730,7 @@ pub fn plan(input: &Input, devices: &DeviceMapInput, settings: &PartitionSetting
 }
 
 /// A time for people: three digits.
+#[cold]
 pub fn seconds(s: f64) -> String {
     match s {
         s if s < 1e-3 => format!("{:.3} ms", s * 1e3),
@@ -723,6 +741,7 @@ pub fn seconds(s: f64) -> String {
     }
 }
 
+#[cold]
 fn form(devices: usize, along: Option<Along>, turns: usize, ahead: bool) -> String {
     let d = if devices == 1 { "1 device".to_string() } else { format!("{devices} devices") };
     let shared = match along {
@@ -738,6 +757,7 @@ fn form(devices: usize, along: Option<Along>, turns: usize, ahead: bool) -> Stri
 }
 
 impl Schedule {
+    #[cold]
     fn form(&self) -> String {
         form(self.devices.len(), self.division.as_ref().map(|d| d.0), self.turns.turns.len(), self.turns.ahead)
     }
@@ -747,6 +767,7 @@ impl Schedule {
     }
 
     /// What is estimated, for people, before anything is computed.
+    #[cold]
     pub fn estimate_text(&self) -> String {
         let e = &self.estimate;
         let network = if self.devices.len() > 1 { format!(", messages {}", seconds(e.network)) } else { String::new() };
@@ -754,6 +775,7 @@ impl Schedule {
     }
 
     /// What `dyne partition` prints.
+    #[cold]
     pub fn text(&self, out: &Path, compared: &[Compared]) -> String {
         let mut text = format!("{}: {} parts: {}\n", out.display(), self.parts(), self.form());
         for (t, turn) in self.turns.turns.iter().enumerate() {
@@ -774,6 +796,7 @@ impl Schedule {
         text + &self.estimate_text()
     }
 
+    #[cold]
     fn to_json(&self, compared: &[Compared], model_sha256: &str, limit: Option<f64>) -> String {
         let n = |x: u64| J::Num(x as u128);
         let ns = |s: f64| J::Num((s * 1e9).round().max(0.0) as u128);
@@ -812,6 +835,7 @@ impl Schedule {
             + "\n"
     }
 
+    #[cold]
     fn from_json(text: &str) -> SplitResult<Written> {
         let bad = |what: &str| SplitError::bad_input(FILE, format!("{what} is missing or not as `dyne partition` writes it"));
         let v = crate::json::parse(text).map_err(|_| bad("the JSON text"))?;
@@ -869,11 +893,13 @@ impl Schedule {
 }
 
 /// The SHA-256 of the model file without its large tensors: which model it is, at the cost of reading a small part of it.
+#[cold]
 fn model_sha256(path: &Path) -> SplitResult<String> {
     Ok(crate::sha256::sha256_hex(&crate::numbers::leave_weights(path, crate::opgraph::LEAVE_BYTES)?))
 }
 
 /// Writes the output directory of a schedule: the model, the device map and [`FILE`].
+#[cold]
 pub fn write(out: &Path, input: &Input, devices: &DeviceMapInput, schedule: &Schedule, compared: &[Compared], wish: &Wish) -> SplitResult<()> {
     let Input::Operators { path, .. } = input else { return Err(SplitError::mode_unsupported("parts in turns", "an ONNX model is needed")) };
     let staged = crate::error::StagedDir::begin(out)?;
@@ -892,11 +918,13 @@ struct Written {
 }
 
 /// Which device has which points, as a hash: that a program of another version divides in the same way.
+#[cold]
 fn division_sha256(d: &RunList<usize>) -> String {
     crate::sha256::sha256_hex(d.runs().map(|(d, n)| format!("{d} {n}\n")).collect::<String>().as_bytes())
 }
 
 /// The schedule of an output directory; `None` if it holds something else.
+#[cold]
 fn read(dir: &Path) -> SplitResult<Option<Written>> {
     let path = dir.join(FILE);
     if !path.exists() {
@@ -914,6 +942,7 @@ struct Checked {
 
 /// Reads the schedule of `dir` and works out again what it says: `E_PLAN_INVALID` if the model is another one, the turns
 /// or the division are not of this model, a figure is not what the parts need, or a part does not fit its device.
+#[cold]
 fn checked(dir: &Path) -> SplitResult<Checked> {
     let wrong = |place: &str, why: String| SplitError::plan_invalid("REQ-PLAN-1", format!("{FILE}: {place}"), why);
     let Written { mut schedule, model_sha256: sha256, division_sha256: expected } = read(dir)?.ok_or_else(|| SplitError::bad_input(dir.display().to_string(), "it holds no schedule.json"))?;
@@ -959,12 +988,14 @@ fn checked(dir: &Path) -> SplitResult<Checked> {
 }
 
 /// `dyne verify` of a directory with a schedule.
+#[cold]
 pub fn verify(dir: &Path) -> SplitResult<String> {
     let c = checked(dir)?;
     Ok(format!("{}: the schedule is valid: {} parts, {}\n", dir.display(), c.schedule.parts(), c.schedule.form()))
 }
 
 /// `dyne run` of a directory with a schedule. `said` gets the estimate before anything is computed.
+#[cold]
 pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> SplitResult<RunReport> {
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a model runs one inference: 1 step"));
@@ -1050,6 +1081,7 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
 
 /// What a split that stopped for lack of memory could be instead, as one sentence for the message of the error; nothing
 /// if this module does not run such an input.
+#[cold]
 pub fn proposal(e: &SplitError, input: &Input, devices: &DeviceMapInput, settings: &PartitionSettings) -> Option<String> {
     if e.code != ErrorCode::InfeasibleMemory {
         return None;

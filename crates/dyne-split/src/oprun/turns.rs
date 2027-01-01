@@ -62,6 +62,7 @@ pub fn size(stretches: &[Stretch]) -> usize {
 }
 
 /// All elements of any of the lists, in order.
+#[cold]
 fn together(lists: Vec<Vec<Stretch>>) -> Vec<Stretch> {
     let mut all: Vec<Stretch> = lists.concat();
     all.sort_unstable();
@@ -84,6 +85,7 @@ pub struct Columns {
 }
 
 /// `read`, of a tensor of `len` numbers, as columns, if it is that and not one stretch.
+#[cold]
 pub fn columns_of(read: &[Stretch], len: usize) -> Option<Columns> {
     let (&(first, end), &(second, _)) = (read.first()?, read.get(1)?);
     let c = Columns { period: second - first, first, width: end - first };
@@ -100,6 +102,7 @@ fn add(to: &mut Vec<Stretch>, from: usize, end: usize) {
 
 /// The stored tables that `k` looks up rows of. Which rows is known only when the numbers are there, so they are never
 /// loaded as a whole.
+#[cold]
 pub fn looked_up(g: &OpGraph, k: usize) -> Vec<usize> {
     let mut out = Vec::new();
     if let Op::Lookup { table, .. } = &g.nodes[k].op {
@@ -108,6 +111,7 @@ pub fn looked_up(g: &OpGraph, k: usize) -> Vec<usize> {
     out
 }
 
+#[cold]
 pub fn roots_of(g: &OpGraph, v: usize, take: &mut dyn FnMut(usize)) {
     match &g.values[v].kind {
         Kind::View(map) => map.roots().for_each(take),
@@ -116,6 +120,7 @@ pub fn roots_of(g: &OpGraph, v: usize, take: &mut dyn FnMut(usize)) {
 }
 
 /// The stored tensors left in their file that node `k` reads and that are loaded for it, each once.
+#[cold]
 pub fn loaded_by(g: &OpGraph, k: usize) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     for v in g.nodes[k].op.operands() {
@@ -133,6 +138,7 @@ pub fn loaded_by(g: &OpGraph, k: usize) -> BTreeSet<usize> {
 
 /// Works out who computes, sends and reads what when point `p` is on device `device_of_point[p]`, without computing
 /// anything.
+#[cold]
 pub fn trace(g: &OpGraph, device_of_point: Devices<'_>) -> SplitResult<Trace> {
     let empty: Vec<Tensor> = g.inputs.iter().map(|&v| Tensor { name: String::new(), dtype: if g.values[v].int { Dtype::I64 } else if g.format == Format::F32 { Dtype::F32 } else { Dtype::F64 }, dims: g.values[v].dims.clone(), data: vec![0.0; g.values[v].len()] }).collect();
     let mut st = prepare(g, &empty, Some(device_of_point), None, false)?;
@@ -198,6 +204,7 @@ pub fn trace(g: &OpGraph, device_of_point: Devices<'_>) -> SplitResult<Trace> {
 
 impl Trace {
     /// Who has value `v`, all of whose readers were seen.
+    #[cold]
     fn take(&mut self, st: &mut State<'_>, v: usize) {
         let s = st.split.as_mut().expect("a split");
         s.unpack(v);
@@ -225,6 +232,7 @@ impl Trace {
     }
 
     /// The bytes every device sends to every other one in one inference, `[from * devices + to]`.
+    #[cold]
     pub fn bytes(&self, g: &OpGraph) -> Vec<u64> {
         let mut out = vec![0; self.devices * self.devices];
         for (v, sent) in self.sent.iter().enumerate() {
@@ -279,6 +287,7 @@ fn blocks(own: &[Stretch], rows: usize, cols: usize) -> Vec<(usize, Stretch, Str
 impl<'g> State<'g> {
     /// What the devices read of the stored matrix `root`, the right side of product `k`, for the elements of batch `t`:
     /// whole columns.
+    #[cold]
     pub(super) fn read_columns(&mut self, k: usize, t: usize, root: usize) {
         let g = self.g;
         let Op::MatMul { b, rows, inner, cols, .. } = &g.nodes[k].op else { return };
@@ -326,6 +335,7 @@ impl<'g> State<'g> {
     }
 
     /// What the devices read for node `k`, without computing it.
+    #[cold]
     fn note_reads(&mut self, k: usize) {
         let g = self.g;
         let node = &g.nodes[k];
@@ -567,6 +577,7 @@ impl<'g> Held<'g> {
 }
 
 /// The stored numbers of `turn` that device `d` does not have yet, read from the file.
+#[cold]
 fn load<'g>(g: &'g OpGraph, trace: Option<&Trace>, d: usize, values: &[usize]) -> SplitResult<(Vec<(usize, Held<'g>)>, u64, f64)> {
     let started = Instant::now();
     let (mut out, mut bytes) = (Vec::new(), 0);
@@ -615,6 +626,7 @@ fn load<'g>(g: &'g OpGraph, trace: Option<&Trace>, d: usize, values: &[usize]) -
 }
 
 /// The stretches with gaps of up to `gap` elements closed: a file is read faster along than in many short pieces.
+#[cold]
 pub fn near_together(stretches: &[Stretch], gap: usize) -> Vec<Stretch> {
     let mut out: Vec<Stretch> = Vec::new();
     for &(a, b) in stretches {
@@ -627,6 +639,7 @@ pub fn near_together(stretches: &[Stretch], gap: usize) -> Vec<Stretch> {
 }
 
 /// What device `d` loads for `turn`: the stored tensors it reads there, without those read in pieces.
+#[cold]
 pub fn wanted(g: &OpGraph, trace: Option<&Trace>, d: usize, turn: &Turn) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     for k in turn.nodes.0..turn.nodes.1 {
@@ -664,6 +677,7 @@ const GONE: &str = "another device stopped";
 
 impl<'g> Worker<'g, '_> {
     /// Sends and receives value `v`, which is there now.
+    #[cold]
     fn exchange(&mut self, v: usize, spent: &mut Spent) -> SplitResult<()> {
         let Some(trace) = self.trace else { return Ok(()) };
         for (_, to, stretches) in trace.sent[v].iter().filter(|x| x.0 == self.d) {
@@ -683,6 +697,7 @@ impl<'g> Worker<'g, '_> {
     }
 
     /// The nodes of a turn for the set of inputs whose values are in place.
+    #[cold]
     fn nodes(&mut self, turn: &Turn, spent: &mut Spent) -> SplitResult<()> {
         let g = self.g;
         for k in turn.nodes.0..turn.nodes.1 {
@@ -704,6 +719,7 @@ impl<'g> Worker<'g, '_> {
         Ok(())
     }
 
+    #[cold]
     fn run(&mut self) -> SplitResult<()> {
         let g = self.g;
         let (trace, d, turns) = (self.trace, self.d, self.turns);
@@ -770,6 +786,7 @@ impl<'g> Worker<'g, '_> {
 /// them. `trace`: the devices ([`trace()`]); `None`: one. The outputs have the bits of [`super::infer`].
 ///
 /// A model with parts that another runtime runs is refused.
+#[cold]
 pub fn run(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor>]) -> SplitResult<TurnsRun> {
     if !g.fallback.is_empty() {
         return Err(SplitError::mode_unsupported("parts in turns", "the model has operators that another runtime runs, and those are not computed in turns"));
