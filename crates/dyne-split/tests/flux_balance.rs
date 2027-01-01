@@ -328,3 +328,35 @@ fn the_command_makes_checks_and_runs_it() {
     assert!(!dir.join("x").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Heat with values exchanged stays within its first values whatever arrives (`docs/research/2027-01-01-late-values-stability.md`). The
+/// global model adds to the field what was lost at the borders, so that argument ends with it: the plan must not claim it,
+/// and a run does leave the range.
+#[test]
+fn a_plan_with_the_balancing_model_does_not_claim_what_holds_without_it() {
+    let dir = std::env::temp_dir().join(format!("dyne-flux-balance-{}-claim", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("heat.toml"), "[problem]\nkind = \"heat\"\ngrid = [12, 8]\nspacing = 0.1\ndt = 0.002\nsteps = 30\n\n[coefficients]\nalpha = 1\n").unwrap();
+    let stability = |out: &str| {
+        let text = std::fs::read_to_string(dir.join(out).join("plan.json")).unwrap();
+        dyne_split::plan::PartitionPlan::from_json(&text).unwrap().guarantees.stability
+    };
+    dyne(&dir, "partition heat.toml --devices 3 --mode realtime -o plain").unwrap();
+    let plain = stability("plain");
+    assert_eq!((&*plain.status, &*plain.method), ("verified", "weighted_mean_of_earlier_values"));
+    dyne(&dir, "partition heat.toml --devices 3 --mode realtime --ai-mode structure-native --convert-mode solvers --allow-unverified -o balanced").unwrap();
+    let balanced = stability("balanced");
+    assert_eq!(balanced.status, "unverified", "{balanced:?}");
+    dyne(&dir, "verify balanced").unwrap();
+    // one half at 1 and the other at 0; of the messages to one side many are lost
+    let Case::Builtin(name, instance, _) = heat(12, 8, r(1, 4)) else { unreachable!() };
+    let first: Vec<f64> = (0..96).map(|k| if k % 12 < 6 { 1.0 } else { 0.0 }).collect();
+    let p = Problem::new(Case::Builtin(name, instance, first), 2);
+    let uneven = |i: usize, s: u64| if i == 0 && drawn(i, s) % 10 < 9 { None } else { Some(s) };
+    let smallest = |run: &RealtimeRun| run.states.iter().flatten().fold(f64::INFINITY, |m, v| m.min(*v));
+    assert_eq!(smallest(&p.run(60, &uneven)), 0.0);
+    let left = smallest(&p.balanced(60, &uneven, 5, &|_, _, s| Some(s)).0);
+    assert!(left < -0.04, "{left}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -906,10 +906,10 @@ pub struct PlanOptions {
     /// Take the largest number of rounds of such a solve from [`PlanOptions::condition_bound`] and the tolerance where that
     /// is more than [`PlanOptions::max_exchanges`] ([`rounds_allowed`]): for a user who has set no number.
     pub rounds_from_condition: bool,
-    /// For a stable step every new value is a weighted mean of the unit's own value and its neighbours' (heat, upwind
-    /// transport): with values exchanged, none of them can then leave the range of the first ones, also in realtime
-    /// mode. The plan of a realtime split says so.
-    pub weighted_mean: bool,
+    /// The largest sum of the neighbours' weights, for a problem whose every new value is a weighted mean of the unit's own
+    /// value and its neighbours' ([`neighbour_weights`]; [`partition_instance`] sets it). With values exchanged none of them can
+    /// then leave the range of the first ones, also in realtime mode, and a realtime split is verified ([`late_values`]).
+    pub neighbour_weights: Option<crate::rational::Rational>,
     /// For a field solved by iteration: the rounds of one step that the load, the deadline, the power and the traffic are
     /// counted for. `None`: one.
     pub solve_rounds: Option<u64>,
@@ -1052,7 +1052,7 @@ impl Default for PlanOptions {
             single_tolerance: ratio(1, 10_000),
             condition_bound: None,
             rounds_from_condition: false,
-            weighted_mean: false,
+            neighbour_weights: None,
             solve_rounds: None,
             next_to: Vec::new(),
             modules: None,
@@ -1468,6 +1468,11 @@ pub fn build_plan_with_means(
         }
     }
     conservation.sort_by(|a, b| a.quantity.cmp(&b.quantity));
+    // late values do no harm if each side computes with values (not the other's flux), in floating point, and nothing else acts on the field
+    let mean_of_earlier = options.neighbour_weights.filter(|_| {
+        let values = interfaces.iter().all(|i| i.exchange.form == Form::Values);
+        values && global.is_none() && gathers.is_none() && options.next_to.is_empty() && !m.parts.iter().any(|p| in_fixed_point(supply, p.device, options))
+    });
     let guarantees = Guarantees {
         equivalence: if realtime { "tolerance" } else { "bit_exact" }.to_string(),
         equivalence_reference: if realtime { None } else { global.as_ref().map(|_| TWO_LEVEL.to_string()) },
@@ -1484,7 +1489,7 @@ pub fn build_plan_with_means(
         sums: None,
         backend: None,
         conservation,
-        stability: if realtime && (!interfaces.is_empty() || global.is_some()) { with_late_values(&options.stability) } else { options.stability.clone() },
+        stability: if realtime && (!interfaces.is_empty() || global.is_some()) { late_values(&options.stability, mean_of_earlier) } else { options.stability.clone() },
         recovery: None,
         training: if options.task == "train" { Some(options.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string())) } else { None },
         fixed_point: options.fixed_point_run.and_then(|(steps, operations, magnitude)| {
@@ -1508,7 +1513,7 @@ pub fn build_plan_with_means(
             })
         }),
     };
-    let mut decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means);
+    let mut decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means, &guarantees.stability);
     if let (Some(g), Some(b)) = (&gathers, &options.gathering) {
         decisions.push(Decision {
             interface: None,
@@ -1830,6 +1835,7 @@ fn decisions(
     global: Option<&PlanGlobal>,
     options: &PlanOptions,
     edge_means: Option<(u128, Option<u128>)>,
+    stability: &Stability,
 ) -> Vec<Decision> {
     let fx = |r: Ratio| -> u128 {
         let whole = r.num() / r.den();
@@ -2162,16 +2168,23 @@ fn decisions(
             });
         }
     }
-    if settings.mode == crate::matching::Mode::Realtime && options.stability.status == "verified" && (!interfaces.is_empty() || global.is_some()) {
+    if stability.method == WEIGHTED_MEAN {
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-ST-3".to_string(),
+            source: vec!["equation".to_string()],
+            evidence: vec![("method".to_string(), stability.method.clone())],
+            alternatives: Vec::new(),
+            text: "The realtime run cannot grow without bound: the parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive and whichever are lost, so the values stay within the initial ones (and 0 at a fixed edge), apart from rounding. How far the run is from that of the synchronous mode (`exact`) is not bounded by that.".to_string(),
+        });
+    } else if settings.mode == crate::matching::Mode::Realtime && options.stability.status == "verified" && (!interfaces.is_empty() || global.is_some()) {
         out.push(Decision {
             interface: None,
             rule: "W_STABILITY_UNVERIFIED".to_string(),
             source: vec!["equation".to_string()],
             evidence: vec![("method".to_string(), options.stability.method.clone())],
             alternatives: Vec::new(),
-            text: if options.weighted_mean && interfaces.iter().all(|i| i.exchange.form == Form::Values) {
-                format!("The stability of the realtime run is not verified: {LATE_VALUES}. The parts exchange values, and every new value is a weighted mean of values that were there before, however late they arrive: the values stay within the initial ones (and 0 at a fixed edge). How far the run is from that of the synchronous mode (`exact`) is not bounded by that.")
-            } else if !interfaces.is_empty() && interfaces.iter().all(|i| matches!(i.exchange.per_step, PerStep::UntilConverged { .. })) {
+            text: if !interfaces.is_empty() && interfaces.iter().all(|i| matches!(i.exchange.per_step, PerStep::UntilConverged { .. })) {
                 format!("The stability of the realtime run is not verified: {LATE_VALUES}. The field is solved by iteration: sweeps with older values converge to the same solution in more rounds, and the run says at its end whether the residual is within the tolerance.")
             } else {
                 format!("The stability of the realtime run is not verified: {LATE_VALUES}. The run can move away from that of the synchronous mode (`exact`) without bound.")
@@ -3403,12 +3416,56 @@ pub(crate) fn exchange_values(demand: &mut Demand) {
     }
 }
 
+/// For an equation whose new value is `(1 - w) u + sum of w_j × (a neighbour's value)` with `w = sum of w_j` and every `w_j >= 0`: an
+/// upper bound of the largest `w` of any unit, if it is at most 1. Heat conduction has two neighbours per axis, each
+/// with at most the largest `alpha dt / dx²` (a face between two places has the harmonic mean of theirs, which is no
+/// larger than the larger one); transport by a flow has one per axis, with `u_a dt / dx`. `None` for every other
+/// equation (the wave equation's new value takes the unit's own with the weight 2 and the one before with -1), and for a
+/// problem some places of which take small steps of their own.
+pub(crate) fn neighbour_weights(template: &crate::template::Template, instance: &crate::template::ProblemInstance) -> Option<crate::rational::Rational> {
+    use crate::template::equations;
+    let sha = template.sha256_hex();
+    let per_axis = if sha == equations::heat().sha256_hex() { 2 * instance.grid.len() as u64 } else if sha == equations::advection_upwind().sha256_hex() { 1 } else { return None };
+    let check = crate::template::check_stability(template, instance, true).ok()?;
+    if check.max_substeps > 1 {
+        return None;
+    }
+    let mut sum = crate::rational::Rational::from_int(0);
+    for e in &check.evidence {
+        sum = sum.checked_add(e.value)?;
+    }
+    sum.checked_mul(crate::rational::Rational::from_int(per_axis)).filter(|w| *w <= crate::rational::Rational::from_int(1))
+}
+
+/// The method of a realtime split's stability record that is verified.
+pub(crate) const WEIGHTED_MEAN: &str = "weighted_mean_of_earlier_values";
+
 /// The stability record of a split that runs in realtime mode (REQ-ST-3): the condition was checked for a step that
 /// uses its neighbours' newest values. Here they can arrive late, and with that the same step can grow without bound
 /// (the wave equation does), so nothing is verified.
-pub(crate) fn with_late_values(exact: &Stability) -> Stability {
+///
+/// The exception is `weights`, the largest sum of the neighbours' weights ([`neighbour_weights`]) of a split that exchanges values: with at
+/// most 1, every new value is a weighted mean of values that were there before, whichever they are, so none
+/// leaves their range. That holds for every delay and for lost messages, in exact arithmetic; each step's rounding can add its own
+/// error. It bounds the values, not their difference from the run on one device. The argument and its sources are in
+/// `docs/research/2027-01-01-late-values-stability.md`.
+pub(crate) fn late_values(exact: &Stability, weights: Option<crate::rational::Rational>) -> Stability {
     let mut s = exact.clone();
-    if s.status == "verified" {
+    if s.status != "verified" {
+        return s;
+    }
+    if let Some(w) = weights {
+        s.method = WEIGHTED_MEAN.to_string();
+        for (k, v) in [
+            ("realtime: largest sum of a unit's neighbours' weights", w.text()),
+            ("realtime: limit (must not exceed)", "1".to_string()),
+            ("realtime: longest delay", "any; messages may also be lost".to_string()),
+            ("realtime: what holds", "no value leaves the range of the first ones (and 0 at a fixed edge), apart from rounding".to_string()),
+            ("realtime: not shown", "how far the run is from that of one device".to_string()),
+        ] {
+            s.evidence.push((k.to_string(), v));
+        }
+    } else {
         s.status = "unverified".to_string();
         s.evidence.push(("realtime".to_string(), LATE_VALUES.to_string()));
     }
@@ -3485,6 +3542,7 @@ pub fn partition_instance(
     let mut options = options.clone();
     options.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
     options.values_in_device_format = true;
+    options.neighbour_weights = neighbour_weights(template, instance);
     options.substeps = substeps;
     if substeps > 1 {
         options.unit_substeps = made.substeps.clone();
