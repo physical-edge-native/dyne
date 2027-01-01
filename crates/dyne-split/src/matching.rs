@@ -56,6 +56,7 @@ use alloc::vec::Vec;
 pub use crate::coupling::{Kind, Reach};
 mod lists;
 mod memory;
+mod narrow;
 mod packing;
 mod step_time;
 
@@ -3598,6 +3599,12 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             sort_candidates(ctx, &mut cands);
         }
     }
+    let too_narrow = ctx.furthest.borrow().as_ref().is_some_and(|(_, e)| e.code == crate::error::ErrorCode::InfeasibleBandwidth);
+    if cands.is_empty() && ctx.all_used && ctx.balance.is_some() && too_narrow {
+        // the bandwidth comes before the balance: splits out of balance that the networks carry
+        cands = narrow::candidates(ctx, &orders, &chain);
+        improve(ctx, settings, &mut cands);
+    }
     if cands.is_empty() {
         // Say why. Every assignment tried so far left its first broken rule behind; two more are tried that
         // look only at the memory (largest groups first, each on the allowed device with the most room left, or
@@ -4927,6 +4934,12 @@ pub fn describe_assignment(demand: &Demand, supply: &Supply, settings: &Settings
         let objective = ctx.eval_why(&assign)?.objective;
         describe(ctx, &[Candidate { label: "given".to_string(), assign, objective }])
     })
+}
+
+/// Whether the bandwidth of a network is what keeps the split `device` (per unit) from a better balance, in the real-time
+/// mode: moving one group of units to a neighbour's device would be closer to the shares, and a network would not carry it.
+pub(crate) fn bandwidth_in_the_way(demand: &Demand, supply: &Supply, settings: &Settings, device: &[usize]) -> bool {
+    settings.mode == Mode::Realtime && with_assignment(demand, supply, settings, device, |ctx, assign| Ok(narrow::in_the_way(ctx, &assign))).unwrap_or(false)
 }
 
 /// Calls `f` with the assignment (`device[u]`: the device of unit `u`) as one device per block of units.
