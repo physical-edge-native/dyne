@@ -54,6 +54,11 @@ that names the lost one**. It does not hand its parts to another computer. Three
 the self-healing run (`heal`) too, which is where taking over belongs later; its signs come every 100 ms, for devices of
 which others take over at once. Here a lost computer only ends a run, and a false alarm would cost more than a second.
 
+For a later version that goes on without the lost computer, in step with the self-healing run: the times become settings
+with the names of `runtime.yaml` (`heartbeat_interval_s`, `heartbeat_timeout_s`), "a computer is lost" and "the run ends because
+of it" are kept apart (`on_loss`, issue #621), and every computer says which step it finished last and keeps the state it
+can go back to.
+
 ## Who may connect
 
 - **Nothing listens by default.** `dyne node` needs the address to listen on, and takes only addresses of a private network
