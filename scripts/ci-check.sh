@@ -409,9 +409,6 @@
 #      builds hold the cells they say in 1, 2 and 4 pages; and `dyne partition`, `verify`, `run --verify-single`
 #  99. the unit tests of the actors outside the workspace that no other step runs: heat1d-pinn-actor,
 #      heat2d-mlp-actor, imu-fusion-actor and swarm-agent-actor (issue #561)
-#  100. the commands with an ONNX model on the documentation's page "Modes" (issue #578): scripts/docs_modes_check.py makes
-#      the two small models of examples/structure-native, runs the commands in both languages and compares what they
-#      print. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
 # 100. the parts of a plan through the firmware's own C code (node-esp32/host_run, issue #573): node_v2.c and the files
 #      it uses, compiled here, one process per board, UDP between them. Heat, waves, vibration, transport and the 3D
 #      airflow, in f64, f32 and mixed fixed point, with and without 30 % of the datagrams dropped: the checksum of the
@@ -422,14 +419,17 @@
 #      boards over MQTT that run the firmware's C code of step 100: its seven cases pass, and a wrong checksum, a board
 #      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
 #      parts' files without the C code
-# 100. the route to a GPU without a GPU (crates/dyne-gpu with its feature onnxruntime, issue #569): the choice of ONNX
+# 102. the commands with an ONNX model on the documentation's page "Modes" (issue #578): scripts/docs_modes_check.py makes
+#      the two small models of examples/structure-native, runs the commands in both languages and compares what they
+#      print. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
+# 103. the route to a GPU without a GPU (crates/dyne-gpu with its feature onnxruntime, issue #569): the choice of ONNX
 #      Runtime's provider with a stand-in for a GPU, the parts of divided models through its CPU provider within the
 #      tolerance, the error when a GPU is asked for and there is none, and the check command; skipped without numpy
 #      and onnxruntime unless REQUIRE_ONNX=1. That the parts have the bits is in step 1 (tests/parts.rs)
-# 101. the CUDA kernel of heat, wave and vibration without a GPU (crates/dyne-gpu with its feature cuda, issue #585): its
+# 104. the CUDA kernel of heat, wave and vibration without a GPU (crates/dyne-gpu with its feature cuda, issue #585): its
 #      source compiled by a C compiler against the solver on one CPU, bit for bit, whole and in parts; the calls of a GPU
 #      with a stand-in for CuPy; the error when there is no GPU; and the check command. Needs numpy and a C compiler
-# 101. G4 (issue #559): the warm learned actor's linearisation along the chain's trajectory
+# 105. G4 (issue #559): the warm learned actor's linearisation along the chain's trajectory
 #      (crates/dyne-core/examples/learned_warm_jacobian.rs; its table reduced and pinned in
 #      theory/guarantee/warm_jacobian.txt by theory/guarantee/warm_jacobian.py). The harness: a restored memory
 #      snapshot continues bit-identically (WJ-H0a), and the in-process chain equals dyne-sim's field bit for bit after
@@ -2088,16 +2088,6 @@ for c in heat1d-pinn-actor heat2d-mlp-actor imu-fusion-actor swarm-agent-actor; 
   fi
 done
 
-echo "== [100] the documentation's commands with an ONNX model (issue #578) =="
-cargo build -q --release -p dyne-split --bin dyne
-if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
-  "$PY" scripts/docs_modes_check.py "target/release/dyne${EXE}" || { echo "docs-modes FAIL (issue #578)"; fail=1; }
-elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
-  echo "docs-modes FAIL (needs: pip install numpy onnx)"; fail=1
-else
-  echo "docs-modes SKIP (numpy or onnx not installed)"
-echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issue #573) =="
-echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issues #573, #574) =="
 echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issues #573 to #575) =="
 if [ -n "$EXE" ]; then
   echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
@@ -2119,7 +2109,19 @@ elif { [ "$HWB" = "-" ] || (cd node-esp32/host_run && cargo build --quiet); } > 
   echo "hwday-parts      PASS ($(tail -n 1 target/ci-hwday-parts.log))"
 else
   cat target/ci-hwday-parts.log; echo "hwday-parts      FAIL (issue #581)"; fail=1
-echo "== [100] the parts of a model computed by ONNX Runtime, the route to a GPU, without a GPU (issue #569) =="
+fi
+
+echo "== [102] the documentation's commands with an ONNX model (issue #578) =="
+cargo build -q --release -p dyne-split --bin dyne
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+  "$PY" scripts/docs_modes_check.py "target/release/dyne${EXE}" || { echo "docs-modes FAIL (issue #578)"; fail=1; }
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "docs-modes FAIL (needs: pip install numpy onnx)"; fail=1
+else
+  echo "docs-modes SKIP (numpy or onnx not installed)"
+fi
+
+echo "== [103] the parts of a model computed by ONNX Runtime, the route to a GPU, without a GPU (issue #569) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy, onnxruntime" > /dev/null 2>&1; then
   if GP_GOT=$("$PY" crates/dyne-gpu/tests/test_ort_worker.py 2>&1) \
      && GP_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime --test ort --test agreement --test engine 2>&1) \
@@ -2134,7 +2136,7 @@ else
   echo "gpu-route        SKIP (numpy or onnxruntime not installed; the parts' bits are checked by cargo test)"
 fi
 
-echo "== [101] the kernel of the physics solvers for a GPU, without a GPU (issue #585) =="
+echo "== [104] the kernel of the physics solvers for a GPU, without a GPU (issue #585) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
   if KN_GOT=$("$PY" crates/dyne-gpu/tests/test_kernel_worker.py 2>&1) \
      && KN_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features cuda --test kernels 2>&1) \
@@ -2148,7 +2150,8 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
 else
   echo "gpu-kernel       SKIP (numpy not installed)"
 fi
-echo "== [101] G4: the warm learned actor's linearisation along the trajectory (issue #559) =="
+
+echo "== [105] G4: the warm learned actor's linearisation along the trajectory (issue #559) =="
 WJ_FD=crates/heat1d-actor/target/wasm32-unknown-unknown/release/heat1d_actor.wasm
 WJ_LW=crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm
 cargo build -q --release -p dyne-core --example learned_warm_jacobian
