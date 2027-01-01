@@ -175,6 +175,9 @@ fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
         Arithmetic::F32 => MODEL_FLUX_SINGLE,
     };
     let inst = &file.instance;
+    if file.kind == "poisson" {
+        return Err(no("the parts of a Poisson problem run together with its global component, and the plan names no module of theirs".to_string()));
+    }
     if !["heat", "wave", "vibration"].contains(&file.kind.as_str()) {
         return Err(no(format!("the solver \"{}\" is not one of heat, wave, vibration, advection_upwind and lbm", file.kind)));
     }
@@ -412,7 +415,7 @@ pub fn section_of(module: &[u8]) -> Result<&[u8], SplitError> {
 }
 
 /// The solver in a part's module: the bytes before the section with its configuration.
-fn solver_of(module: &[u8]) -> Result<&[u8], SplitError> {
+pub(crate) fn solver_of(module: &[u8]) -> Result<&[u8], SplitError> {
     let (at, _) = find_section(module)?.ok_or_else(|| bad("module", format!("it has no section {SECTION}: it is not a part of a plan")))?;
     Ok(&module[..at])
 }
