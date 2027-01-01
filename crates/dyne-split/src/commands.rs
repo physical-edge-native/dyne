@@ -3871,9 +3871,6 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 }
                 return Ok(report.text);
             }
-            if crate::sn::inherit::is_inherited(&dir) {
-                return Err(SplitError::mode_unsupported("--runtime", "a model converted with its weights kept has no run under self-healing (losing and gaining devices, statistics over time, a record): run it without --runtime and --record"));
-            }
             if !set.contains(&"--skip-verify") {
                 verify_to_run(&dir)?;
             }

@@ -90,6 +90,8 @@ pub mod heal_cmd;
 #[cfg(feature = "std")]
 pub mod heal_infer;
 #[cfg(feature = "std")]
+pub(crate) mod heal_rows;
+#[cfg(feature = "std")]
 pub mod heal_live;
 #[cfg(feature = "std")]
 pub mod heal_run;

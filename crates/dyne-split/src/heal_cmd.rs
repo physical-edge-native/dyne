@@ -80,6 +80,9 @@ use crate::record::{first_difference, replay as replay_record, Record};
 use crate::yaml::{Node, Value};
 
 impl Stepper for std::boxed::Box<dyn Stepper> {
+    fn needs_global(&self) -> bool {
+        (**self).needs_global()
+    }
     fn units(&self) -> usize {
         (**self).units()
     }
@@ -971,7 +974,7 @@ const NEAR_LINE: &str = "relative L2 difference ";
 /// Whether the text of a run under self-healing says that it is not the run on one device.
 pub(crate) fn differs_from_one_device(text: &str) -> bool {
     // (what one device is said to have computed differs: the same problem, inferences, or converted model)
-    text.contains("bit for bit: NO") || text.lines().any(|l| l.starts_with(NEAR_LINE) && l.ends_with(": NO"))
+    text.contains("bit for bit: NO") || text.lines().any(|l| (l.starts_with(NEAR_LINE) || l.contains("; within the tolerance ")) && l.ends_with(": NO"))
 }
 
 /// The comparison of a realtime run with one device, as `dyne run` makes it: by the relative L2 difference and the
@@ -1208,8 +1211,10 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     if crate::sn::run::is_converted(dir) {
         return live_under_healing(dir, &plan, args);
     }
-    let converted = crate::sn::inherit::is_inherited(dir);
-    if !converted && (dir.join("model.dynm").exists() || crate::commands::onnx_of(dir)?.is_some()) {
+    if crate::sn::inherit::is_inherited(dir) {
+        return rows_under_healing(dir, &plan, args);
+    }
+    if dir.join("model.dynm").exists() || crate::commands::onnx_of(dir)?.is_some() {
         return infer_under_healing(dir, &plan, args);
     }
     if let Some(name) = args.training_options.first() {
@@ -1626,6 +1631,81 @@ fn infer_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resu
         }
         let (line, finite) = crate::commands::largest_line(&values);
         text += &std::format!("{line}equal to one device bit for bit: {}\n", if equal && finite { "yes" } else { "NO" });
+    }
+    if let Some(path) = &args.stats {
+        crate::error::write_file_atomic(path, stats_json(&stats, &record, &values, &plans).as_bytes())?;
+    }
+    Ok(text)
+}
+
+/// A model converted with its weights kept under `dyne run --runtime` ([`crate::heal_rows`]): `--steps` uses of it, each with an input of its own. With
+/// `--verify-single` every answer is compared with the original model's on one device, within the conversion's tolerance.
+fn rows_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Result<String, SplitError> {
+    let refuse = |what: &str| Err(SplitError::mode_unsupported("a model converted with its weights kept under --runtime", std::format!("{what} is not possible")));
+    if let Some(form) = crate::sn::roles::form_of(dir) {
+        return refuse(&std::format!("a conversion of the form {form:?} (only one of a message-passing model)"));
+    }
+    if plan.mode != "exact" {
+        return refuse("the realtime mode");
+    }
+    if let Some(name) = args.training_options.iter().find(|n| n.as_str() != "--input-seed") {
+        return refuse(name);
+    }
+    if args.record.is_some() {
+        return refuse("--record");
+    }
+    let mut heal = HealSettings { recovery: Some(Recovery::None), allow_no_fallback: true, plans_ahead: false, ..HealSettings::default() };
+    let rt = not_served(runtime_of(args.runtime.as_deref(), &mut heal)?)?;
+    if rt.go_on == Some(true) {
+        return Err(needs_all_parts("a use of this model"));
+    }
+    if rt.given.iter().any(|k| k == "inputs") {
+        return refuse("the setting inputs (every use draws its own)");
+    }
+    if let Some(f) = rt.faults.first() {
+        return refuse(&std::format!("the event {}", f.4));
+    }
+    let steps = args.steps.unwrap_or(1);
+    if steps == 0 {
+        return Err(bad("--steps", "at least one use"));
+    }
+    let devices = DeviceMapInput::from_yaml(&read(&dir.join("device.yaml"))?)?;
+    let matcher = healing_of(dir, plan)?.1.matcher;
+    let memory_share = matcher.memory_share;
+    let moving = crate::sn::inherit::Moving::from_dir(dir, matcher)?;
+    let stepper = Rc::new(crate::heal_rows::RowsStepper::new(moving, &devices, args.training.input_seed, args.verify_single)?);
+    let splits = stepper.clone();
+    let split = move |d: &DeviceMapInput| splits.split(d);
+    let prepared = crate::heal::prepare_with(&devices, memory_share, &heal, &split, None)?;
+    check_names(&rt, &devices, prepared.partitioned.demand.units.len(), false)?;
+    let mock = MockClock::new();
+    let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
+    let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(split))?;
+    run.set_drops(rt.drops.clone());
+    let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
+    let parts = run.plan().parts.len();
+    let (mut stats, record, _) = run.finish();
+    stats.traffic = stepper.traffic();
+    stats.without_effect = unreached.clone();
+    let (answers, values, worst) = stepper.answers(steps);
+    let mut text = std::format!("converted model ({}), weights inherited: {steps} uses, inputs of the seeds from {}\n", plan.kind, args.training.input_seed);
+    for (k, sha) in answers.iter().enumerate() {
+        text += &std::format!("use {}: sha256 of the outputs {sha}\n", k + 1);
+    }
+    text += &std::format!("self-healing: {} switches, {} rewrites of resource.yaml, {} steps computed\n", stats.switches.iter().filter(|s| s.changed).count(), stats.rewrites.len(), stats.steps_computed);
+    for w in &stats.warnings {
+        std::eprintln!("{{\"code\":{},\"message\":{},\"details\":{{\"step\":{}}}}}", Json::Str(w.code.clone()).to_json(), Json::Str(w.message.clone()).to_json(), w.step);
+    }
+    for e in &unreached {
+        text += &std::format!("did not happen, the run ended before it: {e}\n");
+        std::eprintln!("{{\"code\":\"E_BAD_INPUT\",\"message\":{},\"details\":{{\"step\":{steps}}}}}", Json::Str(std::format!("the run ended before the event {e}")).to_json());
+    }
+    text += &std::format!("{parts} parts ran {steps} steps; sha256 of the outputs of the last use {}\n", crate::heal_infer::digest(&values));
+    if let Some(worst) = worst {
+        let allowed = crate::sn::inherit::TOLERANCE;
+        text += &std::format!("against the original model on one device, every use: largest |got - expected| / (1 + |expected|) = {worst:e}");
+        // (a conversion that sends less than everything gives another result, and its plan has the measure of it)
+        text += &if plan.round_exchange.is_none() { std::format!("; within the tolerance {allowed:e}: {}\n", if worst <= allowed { "yes" } else { "NO" }) } else { " (an approximation: not everything is sent)\n".to_string() };
     }
     if let Some(path) = &args.stats {
         crate::error::write_file_atomic(path, stats_json(&stats, &record, &values, &plans).as_bytes())?;

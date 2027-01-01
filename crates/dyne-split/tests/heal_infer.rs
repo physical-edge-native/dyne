@@ -147,14 +147,15 @@ fn a_model_without_such_a_run_is_refused_and_not_counted() {
     ok(&["partition", s(&dir.join("arm.xml")), "--devices", s(&map), "--set", "parts=auto", "-o", s(&body)]);
     refused(&body, "a joint tree");
     // a converted model is known by a file of its own; the graph beside it alone would be run by counting. One that
-    // kept its weights cannot change its neighbours yet
+    // kept its weights needs its model
     std::fs::write(dir.join("p.toml"), "[problem]\nkind = \"heat\"\ngrid = [8]\nspacing = 0.05\ndt = 0.001\nsteps = 5\n\n[coefficients]\nalpha = 0.5\n").unwrap();
     ok(&["analyze", s(&dir.join("p.toml")), "-o", s(&dir.join("graph.dcg"))]);
     let graph = dir.join("graph");
     ok(&["partition", s(&dir.join("graph.dcg")), "--devices", s(&map), "-o", s(&graph)]);
     ok(&["run", s(&graph), "--runtime", s(&dir.join("calm.yaml")), "--steps", "3"]);
     std::fs::write(graph.join("inherit.json"), "{}\n").unwrap();
-    refused(&graph, "converted with its weights kept");
+    let o = dyne(&["run", s(&graph), "--runtime", s(&dir.join("calm.yaml")), "--steps", "3", "--skip-verify"]);
+    assert!(!o.status.success() && o.stdout.is_empty(), "{}", String::from_utf8_lossy(&o.stdout));
     std::fs::remove_file(graph.join("inherit.json")).unwrap();
     std::fs::write(graph.join("layout.json"), "{}\n").unwrap();
     assert!(!dyne(&["run", s(&graph), "--runtime", s(&dir.join("calm.yaml")), "--steps", "3", "--skip-verify"]).status.success());

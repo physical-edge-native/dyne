@@ -97,6 +97,30 @@ pub struct Inherited {
     pub resource_yaml: String,
 }
 
+/// [`Inherited`] without the model, and the split its plan is of.
+struct Made {
+    plan: PartitionPlan,
+    kind: PlanKind,
+    conditions: Conditions,
+    division: Division,
+    part_of_place: Vec<usize>,
+    representatives: Vec<usize>,
+    coarse: usize,
+    decided: Decided,
+    planned: Sent,
+    coupling: CouplingGraph,
+    artifacts: Vec<(String, String)>,
+    resource: Resource,
+    part: crate::plan::Partitioned,
+}
+
+impl Made {
+    fn with(self, program: Program) -> Inherited {
+        let Made { plan, kind, conditions, division, part_of_place, representatives, coarse, decided, planned, coupling, artifacts, resource, part: _ } = self;
+        Inherited { plan, kind, conditions, program, division, part_of_place, representatives, coarse, decided, planned, coupling, artifacts, resource_yaml: resource.to_yaml() }
+    }
+}
+
 /// The number of the first place of every vertex space.
 fn first_places(p: &Program) -> BTreeMap<usize, usize> {
     let mut first = BTreeMap::new();
@@ -228,20 +252,25 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
         return Err(SplitError::bad_input("sending", "an exchange every so many rounds: at least 1"));
     }
     let ground = Ground::of(&program, positions, settings.representatives, settings.rate_hz)?;
+    Ok(search(&program, &ground, devices, settings)?.with(program))
+}
+
+/// The conversion for `devices`: the division is the matcher's, with fewer edges between devices that do not talk to each other.
+fn search(program: &Program, ground: &Ground, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Made> {
     let n = ground.units.len();
     let share = Rational::from_int(settings.representatives as u64).checked_div(Rational::from_int(n as u64)).unwrap_or(Rational::ONE);
     if share > settings.representative_limit {
         return Err(SplitError::bad_input("representative_limit", format!("{} of {n} vertices are coarse, more than the limit {}", settings.representatives, settings.representative_limit.text())));
     }
-    let coupling = ground.graph(&program, &ground.between)?;
+    let coupling = ground.graph(program, &ground.between)?;
     let part = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance::default(), &options())?;
     let of_place = part.plan.part_of_units(n)?;
     let mut part_of_unit: Vec<usize> = ground.of_mesh.iter().map(|&i| of_place[i]).collect();
     let resource = devices.resource()?;
-    let moved = settle(&part.plan, &mut part_of_unit, &part.supply, &resource, &ground, settings);
+    let moved = settle(&part.plan, &mut part_of_unit, &part.supply, &resource, ground, settings);
     let part_of_place: Vec<usize> = ground.with.iter().map(|&k| part_of_unit[k]).collect();
     let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
-    let mut out = finish(program, &ground, &part_of_place, &device_of_part, devices, settings)?;
+    let mut out = finish(program, ground, &part_of_place, &device_of_part, devices, settings)?;
     out.plan.analysis.notes.extend(part.plan.analysis.notes.iter().filter(|n| !out.plan.analysis.notes.contains(n)).cloned().collect::<Vec<_>>());
     if moved > 0 {
         out.plan.analysis.notes.push(format!("{moved} vertices of the mesh moved between parts after the matching, so that fewer edges join devices that do not talk to each other directly; every part stays within the balance tolerance of its work"));
@@ -377,8 +406,7 @@ fn is_long(coarse: (usize, usize), to: usize, from: &[usize]) -> bool {
 /// The conversion for a division that is settled: `part_of_place` over the devices `device_of_part`. Everything in the
 /// plan and the files follows from this, the model and the device map, so the check of an output directory makes it
 /// again and compares ([`expected`]).
-fn finish(program: Program, ground: &Ground, part_of_place: &[usize], device_of_part: &[String], devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Inherited> {
-    let p = &program;
+fn finish(p: &Program, ground: &Ground, part_of_place: &[usize], device_of_part: &[String], devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Made> {
     let resource = devices.resource()?;
     let decided = neighbors::decide(&PlaceGraph { adj: ground.place_adj.clone() }, part_of_place, device_of_part, &resource)?;
     // the graph of the plan holds what the small models compute: an edge between devices that do not talk is the
@@ -435,8 +463,9 @@ fn finish(program: Program, ground: &Ground, part_of_place: &[usize], device_of_
         (GlobalSetting::Required, _) => division.global = Some(global),
     }
     let planned = rows::planned(p, &division)?;
-    let mut out = Inherited {
-        plan: part.plan,
+    let supply = part.supply.clone();
+    let mut out = Made {
+        plan: part.plan.clone(),
         kind: PlanKind::Distributed,
         conditions: Conditions { device_mapping: false, matching: true, neighbor_only: false, global_model: false },
         part_of_place: part_of_place.to_vec(),
@@ -446,24 +475,16 @@ fn finish(program: Program, ground: &Ground, part_of_place: &[usize], device_of_
         planned,
         coupling,
         artifacts: Vec::new(),
-        resource_yaml: resource.to_yaml(),
-        program,
+        resource: resource.clone(),
         division,
+        part,
     };
-    out.fill_plan(&resource, &part.supply, device_of_part, global_edges, settings.rate_hz)?;
+    out.fill_plan(p, &resource, &supply, device_of_part, global_edges, settings.rate_hz)?;
     Ok(out)
 }
 
-/// The plan the files of an output directory lead to, with the division of `plan`: made again from the model, the
-/// positions in `graph.dcg` and `device.yaml`, without searching for a division. `E_PLAN_INVALID` when a file
-/// besides the plan is not the one that belongs to it.
-pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings) -> SplitResult<PartitionPlan> {
-    match super::roles::form_of(dir).as_deref() {
-        Some("attention") => return super::tokens::expected(dir, plan, matcher),
-        Some("roles") => return super::roles::expected(dir, plan, matcher),
-        Some("limbs") => return super::limbs::expected(dir, plan, matcher),
-        _ => {}
-    }
+/// The model in an output directory, its graph, and what the conversion was made with.
+fn made_with(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings) -> SplitResult<(Program, CouplingGraph, Ground, Settings)> {
     let program = Program::from_onnx(&dir.join("model.onnx"))?;
     let coupling = crate::dcg::read_file(&dir.join("graph.dcg"))?;
     let n = coupling.len();
@@ -484,8 +505,23 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
     if ground.units.len() != n {
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "graph.dcg", format!("{n} units; the model has {} vertices", ground.units.len())));
     }
+    Ok((program, coupling, ground, settings))
+}
+
+/// The plan the files of an output directory lead to, with the division of `plan`: made again from the model, the
+/// positions in `graph.dcg` and `device.yaml`, without searching for a division. `E_PLAN_INVALID` when a file
+/// besides the plan is not the one that belongs to it.
+pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Settings) -> SplitResult<PartitionPlan> {
+    match super::roles::form_of(dir).as_deref() {
+        Some("attention") => return super::tokens::expected(dir, plan, matcher),
+        Some("roles") => return super::roles::expected(dir, plan, matcher),
+        Some("limbs") => return super::limbs::expected(dir, plan, matcher),
+        _ => {}
+    }
+    let (program, coupling, ground, settings) = made_with(dir, plan, matcher)?;
+    let n = coupling.len();
     let device_of_part: Vec<String> = plan.parts.iter().map(|p| p.device.clone()).collect();
-    let mut made = finish(program, &ground, &plan.part_of_units(n)?, &device_of_part, &super::expected::devices(dir, plan)?, &settings)?;
+    let mut made = finish(&program, &ground, &plan.part_of_units(n)?, &device_of_part, &super::expected::devices(dir, plan)?, &settings)?;
     super::expected::same_files(dir, &made.artifacts)?;
     if made.coupling != coupling {
         return Err(SplitError::plan_invalid("REQ-SN-5", "graph.dcg", "it is not the graph of the model with this division"));
@@ -493,7 +529,7 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
     if !settings.sending.is_full() {
         // the data are not in the directory: the measure is what the conversion found
         // (but which outputs it is given for follows from the model)
-        let outputs = output_names(&made.program);
+        let outputs = output_names(&program);
         if plan.guarantees.task_metric.as_ref().is_none_or(|m| m.groups.iter().map(|g| &g.0).ne(&outputs)) {
             return Err(SplitError::plan_invalid("REQ-SN-1", "guarantees.equivalence.groups", format!("the measure is given for every output of the model, in its order: {outputs:?}")));
         }
@@ -914,14 +950,14 @@ pub(crate) fn conditions(plan: &mut PartitionPlan, resource: &Resource, device_o
     (c, kind)
 }
 
-impl Inherited {
-    fn fill_plan(&mut self, resource: &Resource, supply: &Supply, device_of_part: &[String], global_edges: u64, rate_hz: Rational) -> SplitResult<()> {
+impl Made {
+    fn fill_plan(&mut self, program: &Program, resource: &Resource, supply: &Supply, device_of_part: &[String], global_edges: u64, rate_hz: Rational) -> SplitResult<()> {
         let plan = &mut self.plan;
         let facts = Facts {
             decided: &self.decided,
             planned: &self.planned,
             part_of_place: &self.part_of_place,
-            rounds: self.program.rounds() as u64,
+            rounds: program.rounds() as u64,
             has_global: self.division.global.is_some(),
             representative: Some(Representative { vertices: self.representatives.len() as u64, edges: global_edges }),
             number_bytes: self.division.sending.number_bytes(),
@@ -942,13 +978,13 @@ impl Inherited {
         }
         // the files
         let list = |r: &[u32]| ranges(&r.iter().map(|&e| e as usize).collect::<Vec<_>>());
-        let edges = |share: &Share| J::Arr(self.program.edge_spaces().iter().map(|&s| list(&share.rows[s])).collect());
+        let edges = |share: &Share| J::Arr(program.edge_spaces().iter().map(|&s| list(&share.rows[s])).collect());
         let mut members = vec![
-            ("vertices", J::Arr(self.program.vertex_spaces().iter().map(|&s| J::Num(self.program.spaces[s].rows as u128)).collect())),
-            ("edges", J::Arr(self.program.edge_spaces().iter().map(|&s| J::Num(self.program.spaces[s].rows as u128)).collect())),
+            ("vertices", J::Arr(program.vertex_spaces().iter().map(|&s| J::Num(program.spaces[s].rows as u128)).collect())),
+            ("edges", J::Arr(program.edge_spaces().iter().map(|&s| J::Num(program.spaces[s].rows as u128)).collect())),
             ("coarse", J::Num(self.coarse as u128)),
             ("representatives", ranges(&self.representatives)),
-            ("model_sha256", J::Arr(self.program.files.iter().map(|(name, sha)| J::Arr(vec![J::Str(name.clone()), J::Str(sha.clone())])).collect())),
+            ("model_sha256", J::Arr(program.files.iter().map(|(name, sha)| J::Arr(vec![J::Str(name.clone()), J::Str(sha.clone())])).collect())),
             ("global_edges", self.division.global.as_ref().map_or(J::Null, &edges)),
         ];
         if let Some(r) = &plan.round_exchange {
@@ -966,8 +1002,8 @@ impl Inherited {
                 ("device", J::Str(part.device.clone())),
                 ("solver", J::Str(part.solver.clone())),
                 ("format", J::Str("f32".to_string())),
-                ("vertices", J::Arr(self.program.vertex_spaces().iter().map(|&s| list(&share.rows[s])).collect())),
-                ("edges", J::Arr(self.program.edge_spaces().iter().map(|&s| J::Num(share.rows[s].len() as u128)).collect())),
+                ("vertices", J::Arr(program.vertex_spaces().iter().map(|&s| list(&share.rows[s])).collect())),
+                ("edges", J::Arr(program.edge_spaces().iter().map(|&s| J::Num(share.rows[s].len() as u128)).collect())),
                 ("model", J::Str("model.onnx".to_string())),
             ])
             .text();
@@ -979,11 +1015,13 @@ impl Inherited {
         }
         // no edge reads more than its worker may
         let pairs: Vec<(usize, usize)> = plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
-        let wired = wiring(&self.program, &self.division, &self.part_of_place, &pairs, &self.representatives).is_none();
+        let wired = wiring(program, &self.division, &self.part_of_place, &pairs, &self.representatives).is_none();
         (self.conditions, self.kind) = conditions(plan, resource, device_of_part, covered, wired);
         Ok(())
     }
+}
 
+impl Inherited {
     /// Runs the converted model: one thread per small model and one for the global model.
     pub fn run(&self, inputs: &[Block], options: Options) -> SplitResult<(Vec<Block>, Sent)> {
         rows::run(&self.program, &self.division, inputs, options)
@@ -1150,6 +1188,59 @@ pub fn read_dir(dir: &Path) -> SplitResult<(PartitionPlan, Program, Division)> {
         return Err(SplitError::plan_invalid("REQ-SN-1", FILE, what));
     }
     Ok((plan, p, division))
+}
+
+/// A conversion whose places can go to other devices while it runs: the weights are the original's, which every device has.
+pub(crate) struct Moving {
+    pub program: Program,
+    /// Uses of the model per second.
+    pub rate_hz: Rational,
+    ground: Ground,
+    settings: Settings,
+    plan: PartitionPlan,
+}
+
+impl Moving {
+    pub fn from_dir(dir: &Path, matcher: crate::matching::Settings) -> SplitResult<Moving> {
+        let plan = PartitionPlan::from_json(&std::fs::read_to_string(dir.join("plan.json")).map_err(|e| SplitError::io(&dir.join("plan.json"), &e))?)?;
+        let (program, _, ground, settings) = made_with(dir, &plan, matcher)?;
+        Ok(Moving { program, rate_hz: settings.rate_hz, ground, settings, plan })
+    }
+
+    /// The split for the devices as they are observed, who computes what in it, and the devices. For those the plan of the directory was made for
+    /// (`home`) it is that plan; else the conversion from the start for the devices that are left.
+    pub fn split(&self, devices: &DeviceMapInput, home: bool) -> SplitResult<(crate::plan::Partitioned, Division, Resource)> {
+        let made = if home {
+            let device_of_part: Vec<String> = self.plan.parts.iter().map(|p| p.device.clone()).collect();
+            let mut made = finish(&self.program, &self.ground, &self.plan.part_of_units(self.ground.units.len())?, &device_of_part, devices, &self.settings)?;
+            made.plan = self.plan.clone();
+            made
+        } else {
+            match search(&self.program, &self.ground, devices, &self.settings) {
+                // (the devices that are left all talk to each other, and no vertices were named coarse: nothing is left for a global model)
+                // (if something is, what is missing is the device)
+                Err(e) if e.code == crate::error::ErrorCode::GlobalWithoutCoarse => {
+                    search(&self.program, &self.ground, devices, &Settings { global: GlobalSetting::Forbid, ..self.settings.clone() }).map_err(|_| e)?
+                }
+                made => made?,
+            }
+        };
+        let Made { plan, division, resource, mut part, .. } = made;
+        part.plan = plan;
+        Ok((part, division, resource))
+    }
+
+    /// The shape of input `k`, all its rows first.
+    pub fn shape(&self, k: usize) -> Vec<usize> {
+        let (space, row) = self.program.shape_of(k);
+        core::iter::once(self.program.spaces[space].rows).chain(row.iter().copied()).collect()
+    }
+
+    /// Numbers for every input, from the seed.
+    pub fn drawn(&self, seed: u64) -> Vec<Block> {
+        let mut rng = crate::sn::data::Rng(seed);
+        (0..self.program.inputs).map(|k| Block { data: (0..self.shape(k).iter().product()).map(|_| rng.symmetric() as f32).collect(), dims: self.shape(k) }).collect()
+    }
 }
 
 /// `dyne run out/` for this conversion. With `verify_single` the result is compared with the original model on one

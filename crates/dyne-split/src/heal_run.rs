@@ -126,6 +126,11 @@ pub trait Stepper {
     fn stateless(&self) -> bool {
         false
     }
+    /// Whether no step can be computed without the plan's global component: the run then waits for its device, or for a plan with it on another one.
+    /// `false`: the others go on without it, with reduced accuracy.
+    fn needs_global(&self) -> bool {
+        false
+    }
     /// Whether the plan's global component takes part in step `_step`.
     fn corrects(&self, _step: u64) -> bool {
         true
@@ -1076,6 +1081,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     }
 
     fn open_degraded(&mut self, reason: &str, units: Vec<u64>) {
+        // (nothing is computed without it, so nothing is less accurate)
+        if reason == "no_global" && self.stepper.needs_global() {
+            return;
+        }
         if self.stats.degraded.iter().any(|d| d.reason == reason && d.until_step.is_none()) {
             return;
         }
@@ -1640,7 +1649,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let goes_on = self.stepper.goes_on_without_all();
         // (nor is a device waited for that is known to be gone and that nobody replaces)
         let waits = missing && self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty() && !self.without.contains(o));
-        if waits && self.mode != "realtime" && !goes_on {
+        let waits = waits && !goes_on || self.stepper.needs_global() && self.global_down();
+        if waits && self.mode != "realtime" {
             return Ok(Progress::Waiting);
         }
         let missing = missing || (goes_on && self.global_down());

@@ -735,3 +735,50 @@ fn late_messages_are_replaced_by_the_last_ones() {
     }
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+/// A device is lost while the conversion is used and comes back later (issue #629): the devices that are left divide the
+/// same weights again and go on, the answers stay those of the original model within the tolerance, and with the device
+/// back the plan and the answers' bits are those of a run in which nothing happened.
+#[test]
+fn a_lost_device_changes_the_division_and_not_the_answers() {
+    let dir = scratch("lost");
+    let (path, out, stats) = (dir.join("m.onnx"), dir.join("out"), dir.join("stats.json"));
+    std::fs::write(&path, on_the_mesh(3, true)).unwrap();
+    let s = |p: &Path| p.to_str().unwrap().to_string();
+    let main = |a: &[&str]| dyne_split::commands::main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    let map = dir.join("device.yaml");
+    std::fs::write(&map, "global_model: [big, n2]\nnetworks:\n  - {id: lan, kind: wired, devices: [n0, n1, n2, big]}\ndevices:\n  - {id: n0, class: cpu}\n  - {id: n1, class: cpu}\n  - {id: n2, class: cpu}\n  - {id: big, class: gpu, parts: false}\n").unwrap();
+    main(&["partition", &s(&path), "--devices", &s(&map), "--ai-mode", "structure-native", "--representatives", "18", "-o", &s(&out)]).unwrap();
+    let planned = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(planned.global.as_ref().unwrap().device, "big");
+    let run = |runtime: &str, more: &[&str]| {
+        std::fs::write(dir.join("runtime.yaml"), runtime).unwrap();
+        let (out, rt, stats) = (s(&out), s(&dir.join("runtime.yaml")), s(&stats));
+        main(&[&["run", &out, "--runtime", &rt, "--steps", "9", "--input-seed", "5", "--stats", &stats, "--verify-single"][..], more].concat())
+    };
+    let answers = |t: &str| t.lines().filter(|l| l.starts_with("use ")).map(str::to_string).collect::<Vec<_>>();
+    let calm = run("step_s: 0.1\n", &[]).unwrap();
+    assert!(calm.contains("within the tolerance") && calm.contains(": yes") && calm.contains("self-healing: 0 switches"), "{calm}");
+    assert!(std::fs::read_to_string(&stats).unwrap().contains(&format!("\"traffic\":{}", planned.traffic.to_json())));
+    assert_eq!(answers(&calm).len(), 9);
+    // a device with a small model, and the one with the global model
+    for lost in ["n1", "big"] {
+        let t = run(&format!("step_s: 0.1\nevents:\n  - {{step: 3, stop_device: {lost}}}\n  - {{at_s: 1.0, start_device: {lost}}}\n"), &[]).unwrap();
+        assert!(t.contains(": yes") && !t.contains(": NO") && t.contains("self-healing: 2 switches") && t.contains("9 steps computed"), "{lost}: {t}");
+        let (a, b) = (answers(&t), answers(&calm));
+        assert_eq!((a.len(), &a[..3], a.last()), (9, &b[..3], b.last()), "{lost}: {t}");
+        let json = std::fs::read_to_string(&stats).unwrap();
+        assert!(json.contains("\"cause\":\"device_lost\"") && json.contains("\"cause\":\"device_returned\""), "{json}");
+    }
+    // where the map names no other device for the global model, the others wait for the one that has it
+    std::fs::write(&map, std::fs::read_to_string(&map).unwrap().replace("[big, n2]", "big")).unwrap();
+    main(&["partition", &s(&path), "--devices", &s(&map), "--ai-mode", "structure-native", "--representatives", "18", "-o", &s(&out)]).unwrap();
+    let t = run("step_s: 0.1\nevents:\n  - {step: 3, stop_device: big}\n  - {at_s: 2.0, start_device: big}\n", &[]).unwrap();
+    assert!(t.contains("self-healing: 0 switches") && answers(&t) == answers(&calm), "{t}");
+    assert!(!std::fs::read_to_string(&stats).unwrap().contains("no_global"));
+    // what such a run cannot do is said
+    for (runtime, more) in [("step_s: 0.1\n", &["--record", "r"][..]), ("on_loss: go_on\n", &[][..])] {
+        assert_eq!(run(runtime, more).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED", "{runtime} {more:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

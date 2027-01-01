@@ -103,6 +103,9 @@ pub struct HealSettings {
     pub flow_turn_degrees: f64,
     /// The split is made again when the flow stayed turned for this many steps in a row. Default 100.
     pub flow_turn_steps: u64,
+    /// Plans for the loss of every device are made beforehand (the default). `false`: the plan for a loss is made when it has happened, where
+    /// making one takes long and a loss is rare.
+    pub plans_ahead: bool,
     /// Nobody takes over what a lost device computed: its parts wait for it, their neighbours go on with the last values they
     /// got, and the plan stays. No fallback plans are made and nothing is saved.
     pub go_on: bool,
@@ -132,6 +135,7 @@ impl Default for HealSettings {
             undelivered_limit: 10,
             flow_turn_degrees: 45.0,
             flow_turn_steps: 100,
+            plans_ahead: true,
             go_on: false,
             allow_no_fallback: false,
             allow_suspended: false,
@@ -1136,7 +1140,7 @@ fn prepare(
     let (mut fallbacks, mut plans) = (Vec::new(), Vec::new());
     let mut single_points = Vec::new();
     // (none is prepared for where nobody takes over)
-    let lost_ones: Vec<&crate::resource::ResourceDevice> = base.devices.iter().filter(|d| d.observed.alive && !heal.go_on).collect();
+    let lost_ones: Vec<&crate::resource::ResourceDevice> = base.devices.iter().filter(|d| d.observed.alive && !heal.go_on && heal.plans_ahead).collect();
     let state_without = |id: &str| -> Result<Resource, SplitError> {
         let mut without = base.clone();
         without.set_alive(id, false)?;

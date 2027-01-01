@@ -188,7 +188,7 @@ time. A part that waits keeps the values the run went back to. A model that keep
 to save, and the options are refused. After `dyne replace` a model may no longer be shown to bear being used again and
 again; then its saves are dropped, and that is said. Comparison
 is with the same model, with the same neighbours, on one device, in every step. Not possible: `--record`, faults, lost
-messages by rate, and models converted with their weights kept.
+messages by rate. Models converted with their weights kept are treated differently since 2027-01-01 (last section).
 
 ## What a run can go back to (corrected 2026-12-28)
 
@@ -237,3 +237,27 @@ What `go_on` does was left to the implementation:
 It was tried with 1,200 drawn runs of five equations in both modes, with devices stopping and coming back at random
 times: all ended, none grew, and every record replayed bit for bit. 384 runs without the setting were the same byte for byte
 as before. All of it is simulated on one computer; how the firmware for boards behaves is not part of this.
+
+## A model converted with its weights kept (2027-01-01, issue #629)
+
+The small models of such a conversion have the weights of the original, and every device has the original's files. So,
+unlike the converted models above, nothing has to be trained for another division, and REQ-HEAL-5 holds: after a loss
+the plan is the conversion from the start for the devices that are left, and when the devices are as they were it is
+the plan of the directory again. `dyne run out/ --runtime …` uses the model `--steps` times, each time with an input
+drawn from `--input-seed`; the use that was not finished is computed again (`heal_rows`).
+
+- **The plan for a loss is made at the loss**, not beforehand for every device, since dividing a large mesh takes longer than using
+  the model. The run stands still meanwhile; in simulated time this is not counted. *Alternative:* plans beforehand as for
+  other models. Left out for now: one search and one pass over all edges per device.
+- **The answers agree with the original's within the conversion's tolerance** (1e-4), not bit for bit: the order in which the
+  edges into a vertex are added up depends on the division. `--verify-single` compares every answer.
+- **The global model is needed for every answer.** If its device is lost, another one of the map's `global_model` list
+  takes it, or any device if the map names none. If the map allows no other, the run waits for the device, and does not go
+  on without corrections as a simulation does. If the lost device had a small model too, or if the loss cuts the others off
+  from the only device named, the run ends with `E_NO_FALLBACK`, as for other computations.
+- **Refused by name:** the realtime mode, `--record`, `on_loss: go_on`, the other forms of conversion with weights kept
+  (Transformers, roles, parts of a body without `--serve`), and given inputs.
+
+It was tried with 300 drawn cases on a made-up mesh model (2 to 6 devices, in one network or in a row, one or two lost and back
+at random times): 233 ran to the end with every answer within the tolerance, 26 ended with `E_NO_FALLBACK` because the map named
+no other device for the global model, and in 41 the conversion itself was refused for its settings. All of it is simulated on one computer.
