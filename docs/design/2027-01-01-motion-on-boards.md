@@ -28,7 +28,7 @@ shifts. In full, this takes about 1.4 s per step. The interpreter on a board nee
   has. The first form was another: a board collected what lands in its own area, and neighbours exchanged shifts too. oersted
   found that a thing could vanish for a step at a border, when one board used the new shift and the other still the old one.
   In its simulation this cost contacts with the robot: +3.6 points (1.6 to 6.0) against the full computation in the open room at 700
-  rows, more than the 3 it allowed, while one board for the whole room had none of it. The new form is to be counted the same way;
+  rows, more than the 3 it allowed, while one board for the whole room had none of it. The new form does better and still misses that condition, see below;
 - six cells travel in each number of a message, so the wire format stays as it is;
 - a board that is off predicts nothing, and its neighbours go on. Whoever puts the maps together must treat its area as unknown.
 
@@ -56,6 +56,21 @@ These runs used the first form, with shifts one step late. Differences in the th
 oersted counted a shift that was too old in 0.3 % of the board steps at 700 rows and in 2.8 % at 300 (12 episodes).
 That shifts up to 0.33 s old cost no visible contacts with the robot was tested in
 oersted (experiment 4, G8), not here.
+
+### Contacts with the robot: the condition is not met
+
+oersted counted contacts in its simulation, 1000 episodes and 265 pushes per room, new seeds, commit 2f407bb1, neighbours' cells
+always one step old. Extra contacts against the full computation, in points; the condition, written before, allows at most 3
+at the upper end:
+
+| Limit (rows) | Open room | Furniture room | Condition |
+|---:|---|---|---|
+| 700 | +1.5 (0.4 to 3.019) | +1.1 (-0.4 to 3.019) | missed by a hair in both |
+| 300 | upper end 2.6 | upper end 4.2 | missed in the furniture room |
+
+So the boards' prediction is not shown to be as good as the full computation. By oersted's rule the prediction in the film is planned on
+the PC for now. Where the remaining contacts come from is not known; late cells and things lying across a border are
+candidates. A larger count at 700 rows follows.
 
 ## Steps by the clock
 
