@@ -272,7 +272,9 @@ figure of the divided model is too low.** One device that does the work alone ne
 `centralized_baseline`. `dyne run` takes `sensor_input` from the plan and does not measure it: a run on your PC reads the
 model's inputs from a file.
 
-The declaration changes what is counted. It does not yet change which device gets which place.
+The declaration also decides where a place is computed: `sensor_input` counts in the step time and in the bytes sent, like
+the values between parts, so a place tends to go to the device whose sensor sees it. An equal share of the work for
+every device still comes first.
 
 ## Other inputs
 
