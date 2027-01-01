@@ -132,10 +132,6 @@ Rehearse the same commands without hardware, against simulated boards and a
 broker inside the PC (this is step 9 of the regression suite):
 
 ```sh
-cargo build --release -p dyne-sim2d
-(cd crates/wave2d-actor && cargo build --release --target wasm32-unknown-unknown)
-(cd crates/wave2d-actor && RUSTFLAGS="-C link-arg=-zstack-size=8192" \
-  cargo build --release --target wasm32-unknown-unknown --features small --target-dir target-small)
 python scripts/wave2d_rehearsal.py
 # ends with: ALL OK
 ```

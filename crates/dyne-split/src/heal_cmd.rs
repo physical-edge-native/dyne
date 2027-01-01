@@ -866,7 +866,7 @@ fn number_json(x: f64) -> String {
 /// `interfaces[] = {id, resent, missed}`, `bad_device_maps`, `direction_switches` (the steps from which interfaces
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
 /// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
-/// per network and in total, in the plan's four classes: [`RunStats::traffic`]), `without_effect` (events the run ended before), `strangers` (heartbeats of devices the device map does not list,
+/// per network and in total, of the division, beside the plan's computed figure for gathering everything on one device: [`RunStats::traffic`]), `without_effect` (events the run ended before), `strangers` (heartbeats of devices the device map does not list,
 /// by their name), `status[] = {code, step, at_s, message}`, `late_steps[] = {plan, plan_from_step, part, device, not_computed,
 /// on_older_values}` ([`crate::heal::LateSteps`]), `exchanged[] = {plan, plan_from_step, interface, from, to, exchanges, bytes}`
 /// ([`crate::heal::Exchanged`]), `single_device_format` (the number format of the one device the run is compared with; null
@@ -1296,7 +1296,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     for w in &behind {
         text += &std::format!("{w}\n");
     }
-    // (in the exact mode a lost message is sent again and changes nothing)
+    // (in the synchronous mode a lost message is sent again and changes nothing)
     let missed: u64 = stats.interfaces.iter().map(|i| i.2).sum();
     if missed > 0 {
         text += &std::format!("{missed} messages were lost and not sent again: their receivers went on with older values, so the result can differ from that of a run without losses\n");

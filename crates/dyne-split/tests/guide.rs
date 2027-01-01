@@ -1,4 +1,4 @@
-//! The guide docs/en/split-with-dyne.md, carried out: its files are written, its commands run, and what they print is
+//! The guide docs/2026-12-31-split-with-dyne.md, carried out: its files are written, its commands run, and what they print is
 //! compared with what the guide quotes (`...` in a quoted line stands for anything).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
@@ -13,7 +13,7 @@ fn fits(line: &str, quoted: &str) -> bool {
 
 #[test]
 fn the_guides_commands_print_what_it_quotes() {
-    let guide = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/en/split-with-dyne.md")).unwrap().replace("\r\n", "\n");
+    let guide = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/2026-12-31-split-with-dyne.md")).unwrap().replace("\r\n", "\n");
     let dir = std::env::temp_dir().join(format!("dyne-guide-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

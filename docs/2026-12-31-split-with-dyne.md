@@ -4,11 +4,11 @@ This guide splits a heat problem over three computers, runs the split, checks it
 the three fail during the run. The computers are simulated: everything runs on your PC, in a few seconds. You write two
 small files and no code.
 
-To split a model of your own that is written in Rust, see [split your own model](split-your-own-model.md).
+To split a model of your own that is written in Rust, see [split your own model](en/split-your-own-model.md).
 
 ## 1. Build the command
 
-You need Rust and the WebAssembly target ([installation](installation.md), step 1) and a copy of this repository. In
+You need Rust and the WebAssembly target ([installation](en/installation.md), step 1) and a copy of this repository. In
 the root of the repository:
 
 ```sh
