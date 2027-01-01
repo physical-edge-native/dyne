@@ -211,6 +211,29 @@ fn shared_run(plan: &PartitionPlan, models: BoardModels, at: Vec<String>, uses: 
     Ok(SharedRun { models, boards, uses, free_outputs, addresses: at })
 }
 
+/// Runs a part's `file` on this computer as a board would, by the `message` the board would get, listening on `port`: for
+/// practising a run without boards. The values are the board's; `mode` in the message (reports, lost datagrams) is not followed.
+pub fn run_as_board(file: &[u8], message: &str, port: u16, waits: &Waits) -> Result<Joined, SplitError> {
+    use crate::json::Value;
+    let bad = |why: &str| SplitError::bad_input("message", why);
+    let config = read_part_module(file)?;
+    let v = crate::json::parse(message).map_err(|e| bad(&format!("{e:?}")))?;
+    let number = |v: Option<&Value>| v.and_then(Value::as_u64);
+    let part = v.get("part").ok_or_else(|| bad("it has no `part`"))?;
+    if number(v.get("node").and_then(|n| n.get("idx"))) != Some(config.idx as u64) || number(part.get("crc32")) != Some(u64::from(dyne_wire::envelope::crc32(section_of(file)?))) {
+        return Err(bad(&format!("the file holds part {}, or a part of another plan", config.idx)));
+    }
+    let steps = number(v.get("cluster").and_then(|c| c.get("steps"))).filter(|&s| s > 0).ok_or_else(|| bad("no number of steps"))?;
+    let calls = config.cfg.iter().find(|(k, _)| *k == dyne_wire::abi::split::CFG_SUBSTEPS).map_or(1, |x| x.1 as u64);
+    let peers = part.get("peers").and_then(Value::as_arr).unwrap_or(&[]);
+    let address = |q: usize| peers.iter().find(|p| number(p.get("part")) == Some(q as u64)).and_then(|p| p.get("peer")?.as_str()?.parse::<std::net::SocketAddr>().ok());
+    let links = config.links.iter().map(|&(id, q)| Ok((id, address(q).ok_or_else(|| bad(&format!("no address for part {q}")))?))).collect::<Result<Vec<_>, SplitError>>()?;
+    let socket = std::net::UdpSocket::bind(("0.0.0.0", port)).map_err(|e| SplitError::bad_input("port", format!("{port}: {e}")))?;
+    let mut node = crate::sn::boards::PartNode::new(file)?;
+    let traffic = take_part(&mut node, &socket, &links, config.idx as u32, steps.saturating_mul(calls), waits)?;
+    Ok(Joined { values: node.values()?, traffic })
+}
+
 /// What a device that [`join`]ed a run did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Joined {

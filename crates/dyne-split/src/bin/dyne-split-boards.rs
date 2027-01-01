@@ -4,6 +4,8 @@
 //!     dyne-split-boards out/ --addresses boards.txt [--steps N] [--gen G] -o messages/
 //!     dyne-split-boards out/ --addresses boards.txt [--steps N] [--input-seed S | --inputs FOLDER] --join global|DEVICE
 //!
+//!     dyne-split-boards --as-board part.wasm message.json PORT
+//!
 //! `out/` is a directory of `dyne partition`; `boards.txt` has a line per device of the map: its name and `ip:port`.
 //!
 //! **A physics problem** whose parts are all on microcontrollers: for every part it writes `part-NNNN.json`, the message for
@@ -18,6 +20,8 @@
 //! **A Poisson problem**: the same as for a converted model, with its global component in the place of the global model. The
 //! input is the problem's.
 //!
+//! **`--as-board`** runs one part's file here as a board would, for practising without boards, and prints the checksum.
+//!
 //! The values behind the CRC-32 are those of the run on one device.
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
@@ -27,7 +31,7 @@ use std::path::PathBuf;
 use dyne_split::board::crc32;
 use dyne_split::commands::RunSettings;
 use dyne_split::error::SplitError;
-use dyne_split::part_boards::{join, part_boards, poisson_run, read_addresses, small_model_boards, PartBoard, GLOBAL};
+use dyne_split::part_boards::{join, part_boards, poisson_run, read_addresses, run_as_board, small_model_boards, PartBoard, GLOBAL};
 use dyne_split::peer::Waits;
 use dyne_split::problem_file::read_file;
 
@@ -35,6 +39,14 @@ const USAGE: &str = "usage: dyne-split-boards out/ --addresses boards.txt [--ste
 
 fn run(args: &[String]) -> Result<String, SplitError> {
     let bad = |what: &str, why: &str| SplitError::bad_input(what, why);
+    if let [first, file, message, port] = args {
+        if first == "--as-board" {
+            let read = |p: &String| std::fs::read(p).map_err(|e| SplitError::io(std::path::Path::new(p), &e));
+            let message = String::from_utf8(read(message)?).map_err(|_| bad("message", "not UTF-8 text"))?;
+            let done = run_as_board(&read(file)?, &message, port.parse().map_err(|_| bad(port, "not a port"))?, &Waits::default())?;
+            return Ok(format!("{{\"crc32\":\"0x{:08X}\",\"sent\":{},\"resend\":{}}}\n", crc32(&done.values), done.traffic.sent, done.traffic.resent));
+        }
+    }
     let (mut dir, mut addresses, mut out, mut who, mut generation) = (None, None, None, None, 1u32);
     let mut settings = RunSettings::default();
     let mut it = args.iter();
@@ -69,6 +81,8 @@ fn run(args: &[String]) -> Result<String, SplitError> {
     if let Some(who) = who {
         let models = models.ok_or_else(|| bad("--join", "only a converted model and a Poisson problem have devices that are not boards"))?;
         let part = if who == GLOBAL { None } else { Some(models.boards.iter().find(|b| b.device == who).map(|b| b.part).ok_or_else(|| bad("--join", "no part is on this device"))?) };
+        // (the plan is read and the files are made: from here on this computer answers at once)
+        println!("ready to take part as {who}");
         let joined = join(&models, part, &Waits::default())?;
         let t = joined.traffic;
         let mut said = format!("took part as {who} in {} uses of the model (or iterations of the solve): {} messages, {} bytes, {} sent again\n", models.uses, t.sent, t.sent_bytes, t.resent);
