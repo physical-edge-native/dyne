@@ -1,7 +1,7 @@
 """How long Dyne's operators take against ONNX Runtime's, one operator at a time, on one thread (issue #623).
 
     python -m dyne_export.operator_times --out DIR [--bin target/release/examples/operator_times] [--repeat 3]
-        [--only NAME,NAME] [--models-only]
+        [--only NAME,NAME] [--models-only] [--bits]
 
 Writes small ONNX models whose operators and proportions are those of a vision-language-action model (attention over 256
 tokens, a picture encoder's first convolution), each in 32 bits with inputs and weights from a fixed seed: nothing is
@@ -10,9 +10,13 @@ together. Every model is run by Dyne (`cargo build --release -p dyne-split --exa
 graph optimisations on. Reading a model is not counted. The time is the shortest of `--repeat` runs. The last column is the
 largest `|dyne - ort| / (1 + |ort|)`.
 
+With `--bits` ONNX Runtime is not run and no time is printed, only one SHA-256 over the results of all models. It must be the
+same on every system and after every change of an operator's code (CI step 130).
+
 Needs numpy, onnx and onnxruntime. Written by an AI assistant (Claude Code), 2027-01-01.
 """
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -159,6 +163,7 @@ def main():
     p.add_argument('--repeat', type=int, default=3)
     p.add_argument('--only', default='')
     p.add_argument('--models-only', action='store_true')
+    p.add_argument('--bits', action='store_true')
     a = p.parse_args()
     chosen = [m for m in models() if not a.only or m[0] in a.only.split(',')]
     for seed, (name, _, build) in enumerate(models()):
@@ -167,8 +172,14 @@ def main():
             g.save(os.path.join(a.out, name), build(g))
     if a.models_only:
         return
+    if a.bits:
+        a.repeat = 1
     lines = subprocess.run([a.bin, a.out, '--repeat', str(a.repeat)], check=True, capture_output=True, text=True).stdout.splitlines()
     dyne = {r['model']: r for r in map(json.loads, lines)}
+    if a.bits:
+        both = ''.join(f"{name} {dyne[name]['sha256']}\n" for name, _, _ in chosen)
+        print(f'{len(chosen)} models, sha256 {hashlib.sha256(both.encode()).hexdigest()}')
+        return
     print('| model | what | Dyne [ms] | ONNX Runtime [ms] | Dyne / ONNX Runtime | largest difference |\n|---|---|---:|---:|---:|---:|')
     for name, what, _ in chosen:
         seconds, out = run_ort(os.path.join(a.out, name), a.repeat)

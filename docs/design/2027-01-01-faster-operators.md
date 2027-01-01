@@ -1,6 +1,7 @@
 # Faster operators with the same bits
 
-Issue #623. Written by an AI assistant (Claude Code), 2027-01-01, before the code.
+Issue #623. Written by an AI assistant (Claude Code), 2027-01-01. Written before the code, except where it says
+"added".
 
 ## The question
 
@@ -54,6 +55,9 @@ Built, because no result can change:
   never fuses a multiplication and an addition by itself. So no fixed number of lanes is needed.
 - **Copying in stretches**, and the element-by-element operators over stretches.
 - **Dyne's functions over several arguments at once**, with the same operations in the same order for each.
+- **Another formula for `erf` in 32 bits, with a proof for every result** (added). A polynomial gives a 64-bit number whose
+  distance from Dyne's `erf` is bounded. If all numbers within the bound round to the same 32-bit number, that is the result;
+  if not, Dyne's `erf` itself is computed. The series needs up to 80 divisions, which wide instructions hardly speed up.
 - **Several threads over different rows.** Not built here: how many threads a device has belongs to the device map and the
   runners.
 
@@ -63,7 +67,7 @@ Not built, because results would change:
 - **Splitting one sum into partial sums** (several lanes of one dot product). It would be the same everywhere if the number of
   lanes were fixed, but it is another order than today's. It would help where one sum is long and stands alone
   (`ReduceMean`, the sum in `Softmax`).
-- **Other approximations** of `exp`, `tanh` or `erf`, and the processor's approximate reciprocals.
+- **Other approximations** of `exp`, `tanh` or `erf` without such a proof, and the processor's approximate reciprocals.
 
 Not-a-number: which not-a-number comes out of two of them depends on the order of the operands, as before. The checks compare
 that it is one, not its bits.
@@ -79,3 +83,46 @@ compares each width with the plain loop; every existing check passes unchanged.
 
 Limits of these measurements: small models that fit in the processor's caches, one machine, one thread. The large model
 was not run again.
+
+## Results (added after the code)
+
+The same machine, one thread, the shortest of 7 runs, before and after in one session. The machine is shared: single operators
+varied by up to a factor of 1.6 between sessions (Gelu before: 97 to 155 ms), the layer by 2 %.
+
+| model | before [ms] | after [ms] | faster | ONNX Runtime [ms] | still slower than it |
+|---|---:|---:|---:|---:|---:|
+| a transformer layer | 259 | 36.7 | 7.1 | 12.0 | 3.1 |
+| 256x512 by a stored 512x2048 | 27.5 | 9.0 | 3.0 | 3.1 | 2.9 |
+| 1x512 by a stored 512x2048 | 7.5 | 0.73 | 10 | 0.15 | 4.8 |
+| 8 times 256x64 by 64x256 | 4.4 | 2.1 | 2.1 | 0.47 | 4.4 |
+| the same through a Transpose | 5.3 | 2.2 | 2.4 | 0.43 | 5.2 |
+| first convolution of a picture encoder | 16.5 | 5.6 | 2.9 | 1.1 | 5.2 |
+| convolution 3x3 | 14.9 | 6.2 | 2.4 | 1.3 | 4.6 |
+| Softmax | 40 | 4.2 | 9.5 | 0.16 | 26 |
+| LayerNormalization | 10.0 | 1.1 | 9.3 | 0.06 | 18 |
+| Gelu (with Erf) | 155 | 6.3 | 24 | 0.35 | 18 |
+| Tanh | 14.9 | 4.4 | 3.4 | 0.18 | 25 |
+| Sigmoid | 20.7 | 3.2 | 6.4 | 0.16 | 20 |
+| Exp | 21.9 | 3.1 | 7.2 | 0.16 | 19 |
+| Sqrt | 8.1 | 2.6 | 3.1 | 0.16 | 17 |
+| Add | 9.1 | 2.5 | 3.7 | 0.23 | 11 |
+| Mul by a row | 11.2 | 1.6 | 7.2 | 0.15 | 10 |
+| Add of a column | 18.1 | 1.9 | 9.7 | 0.15 | 12 |
+| ReduceMean | 3.1 | 0.45 | 6.8 | 0.05 | 9 |
+| heads and tokens exchanged, and a sum | 2.7 | 0.72 | 3.7 | 0.08 | 9 |
+| rows of a stored table | 4.1 | 1.4 | 2.9 | 0.03 | 46 |
+
+**Every operator is still slower than ONNX Runtime's.** A model of one operator also pays for turning the input and the result
+into the 64-bit numbers of Dyne's interface, which a large model pays once; the small models overstate what is left.
+
+The bits: the results of all 20 models are the same before and after, on x86-64 and on aarch64 (under qemu, not on a real
+aarch64 processor; CI runs macOS on one). CI step 130 pins them. The kernels are tested against plain loops at every width.
+`erf` was compared for every 32-bit number from 0 to 8 and every third one from -8 to 0.
+
+Not done:
+
+- The large model was not run again. Its matrix products should gain most; how much is not known, since its weights do not fit
+  in any cache and are read from a file.
+- Training: the backward pass got the faster products, but its element-by-element operators are as before.
+- On a split, the numbers are computed side by side, but who reads which number is still noted one by one.
+- Operators on whole numbers and conditions, `Where`, `Pow`, pooling, and a `Softmax` or mean over another axis than the last.

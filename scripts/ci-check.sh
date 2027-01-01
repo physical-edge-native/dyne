@@ -437,6 +437,8 @@
 #      101 steps (WJ-H0b). One line (L31 | F3 | L31, r = 0.55, 2000 steps) is recomputed and must equal
 #      theory/guarantee/warm_jacobian_line.txt, and the pinned result must stay: the frozen-history radius is not below 1 at r = 0.50 for every chain
 #      (WJ-H1 refuted) and its crossing does not predict the limits (WJ-H2 refuted).
+# 130. the operators of a model (issue #623): the results of 20 small models made by a script have pinned bits, those of the
+#      operators before they were made faster (python/dyne_export/operator_times.py --bits). Needs numpy and onnx.
 set -euo pipefail
 
 EXE=""
@@ -2199,6 +2201,24 @@ else
   echo "warm-jac        SKIP (numpy not installed)"
 fi
 rm -rf "$WJ_TMP"
+
+echo "== [130] the operators of a model have the same bits on every system (issue #623) =="
+# 20 small models made by a script, one operator each and a whole transformer layer; the value is that of the operators
+# before they were made faster, and of x86-64 and aarch64
+OPB_WANT="20 models, sha256 469d77933a8ea2dafe5683d96f90ce3a31bcd2e40e346842922070d2d9eec7dd"
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+  cargo build -q --release -p dyne-split --example operator_times
+  OPB_GOT=$(cd python && "$PY" -m dyne_export.operator_times --out ../target/ci-operators --bin "../target/release/examples/operator_times${EXE}" --bits 2>&1 | tr -d '\r') || true
+  if [ "$OPB_GOT" = "$OPB_WANT" ]; then
+    echo "operator-bits    PASS ($OPB_GOT)"
+  else
+    printf '%s\n' "$OPB_GOT"; echo "operator-bits    FAIL (want $OPB_WANT; issue #623)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "operator-bits    FAIL (needs: pip install numpy onnx)"; fail=1
+else
+  echo "operator-bits    SKIP (numpy or onnx not installed)"
+fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"

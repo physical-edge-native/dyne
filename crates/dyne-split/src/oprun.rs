@@ -3458,4 +3458,69 @@ mod tests {
             }
         }
     }
+
+    /// Softmax, a mean of rows, functions, and operations with broadcasting and a transposed operand, on one device and on
+    /// three: the same numbers, messages and memory side by side as element by element.
+    #[test]
+    fn operators_side_by_side_have_the_bits_and_the_readings_of_their_elements() {
+        let (rows, cols) = (5, 37);
+        let len = rows * cols;
+        for f in [Format::F32, Format::F64] {
+            let value = |dims: &[usize], kind: Kind| Value { name: String::new(), dims: dims.to_vec(), int: false, small: false, kind };
+            let all = |dims: &[usize]| Even::new(0, dims, &(0..dims.len()).map(|k| dims[k + 1..].iter().product::<usize>() as isize).collect::<Vec<_>>());
+            let of_row = Even::new(0, &[rows, cols], &[1, 0]);
+            let base: Vec<u32> = (0..rows as u32).map(|r| r * cols as u32).collect();
+            let offs: Vec<u32> = (0..cols as u32).collect();
+            let full = [rows, cols];
+            let binary = |a, b, f, ib| Op::Binary { a, b, f, ia: all(&full), ib };
+            let ops = vec![
+                (Op::Softmax { x: 0, base: Even::new(0, &full, &[cols as isize, 0]), offs: offs.clone() }, &full[..]),
+                (Op::Reduce { x: 3, base, offs, mean: true }, &full[..1]),
+                (binary(3, 4, Binary::Div, of_row.clone()), &full[..]),
+                (binary(5, 2, Binary::Sub, all(&full)), &full[..]),
+                (Op::Unary { x: 6, f: Unary::Erf }, &full[..]),
+                (Op::Unary { x: 7, f: Unary::Tanh }, &full[..]),
+                (binary(8, 1, Binary::Mul, Even::new(0, &full, &[0, 1])), &full[..]),
+            ];
+            let mut values = vec![
+                value(&full, Kind::Input),
+                value(&[cols], Kind::Const { data: numbers(f, 5, cols).into(), param: false }),
+                // the input with its columns along its rows
+                value(&full, Kind::View(crate::opgraph::Elements::Even(0, Even::new(len - 1, &[len], &[-1])))),
+            ];
+            values.extend(ops.iter().enumerate().map(|(k, (_, dims))| value(dims, Kind::Node(k))));
+            let g = OpGraph {
+                format: f,
+                outputs: vec![values.len() - 1],
+                values,
+                nodes: ops.into_iter().enumerate().map(|(k, (op, _))| OpNode { name: String::new(), onnx_op: String::new(), op, out: 3 + k }).collect(),
+                inputs: vec![0],
+                params: Vec::new(),
+                fallback: Vec::new(),
+                other_format: Vec::new(),
+                trained: Default::default(),
+            };
+            let x = [Tensor { name: String::new(), dtype: Dtype::F32, dims: full.to_vec(), data: numbers(f, 3, len) }];
+            let devices: Vec<usize> = (0..g.points()).map(|p| p * p % 7 % 3).collect();
+            for split in [None, Some(Devices::from(&devices))] {
+                let mut by_element = prepare(&g, &x, split, None, false).unwrap();
+                let mut together = prepare(&g, &x, split, None, false).unwrap();
+                by_element.by_element = true;
+                for k in 0..g.nodes.len() {
+                    for st in [&mut by_element, &mut together] {
+                        st.attend(st.of_node(k));
+                        st.compute(k, true).unwrap();
+                        st.weigh();
+                    }
+                    assert!(together.side_by_side(k), "node {k}");
+                    let out = g.nodes[k].out;
+                    assert!((0..g.values[out].len()).all(|e| by_element.val[out].get(e).to_bits() == together.val[out].get(e).to_bits()), "node {k} in {}", f.name());
+                }
+                if let (Some(a), Some(b)) = (&by_element.split, &together.split) {
+                    assert_eq!((&a.forward, memory(&g, a), &a.most), (&b.forward, memory(&g, b), &b.most));
+                    assert!(a.forward.iter().any(|&n| n > 0));
+                }
+            }
+        }
+    }
 }
