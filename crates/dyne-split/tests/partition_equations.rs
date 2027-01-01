@@ -543,10 +543,10 @@ fn a_heavy_unit_goes_to_the_device_that_finishes_it_in_time() {
     assert_eq!(go(&map(15_000_000_000)).err().expect("must stop").code.as_str(), "E_INFEASIBLE_COMPUTE");
 }
 
-/// A realtime split is not verified: its neighbours' values can arrive late, which the step's condition does not
-/// cover. The plan says so and warns; on one device nothing arrives late.
+/// A realtime split is verified only where late values are shown to do no harm: for heat conduction, whose new values are
+/// weighted means of earlier ones. For waves the plan says that it is not, and warns; on one device nothing arrives late.
 #[test]
-fn a_realtime_split_does_not_claim_the_exact_steps_stability() {
+fn a_realtime_split_is_verified_only_where_late_values_do_no_harm() {
     let split = |t: &Template, mode: &str, devices: &str| {
         let mut settings = Settings::default();
         settings.set("mode", mode).unwrap();
@@ -555,17 +555,25 @@ fn a_realtime_split_does_not_claim_the_exact_steps_stability() {
         partition_instance(t, &instance(&[16, 16]), &DeviceMapInput::from_yaml(devices).unwrap(), &settings, &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json())).plan
     };
     let two = "version: 1\nnetworks:\n  - {id: lan, kind: wired, latency_s: 0.0001, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n";
+    let fixed_point = two.replace("{id: b, class: cpu}", "{id: b, class: cpu, numeric: q15.16}");
     let one = "version: 1\nnetworks: []\ndevices:\n  - {id: a, class: cpu}\n";
-    for t in [equations::heat(), equations::wave()] {
+    let warnings = |p: &dyne_split::plan::PartitionPlan| p.decisions.iter().filter(|d| d.rule == "W_STABILITY_UNVERIFIED").count();
+    for (t, devices, verified) in [(equations::heat(), two, true), (equations::wave(), two, false), (equations::heat(), &fixed_point, false)] {
         let exact = split(&t, "exact", two).guarantees.stability;
-        let plan = split(&t, "realtime", two);
+        let plan = split(&t, "realtime", devices);
         let late = &plan.guarantees.stability;
-        assert_eq!((exact.status.as_str(), late.status.as_str(), &late.method), ("verified", "unverified", &exact.method));
-        assert!(late.evidence.iter().any(|(k, v)| k == "realtime" && v.contains("arrive late")), "{:?}", late.evidence);
-        assert_eq!(plan.decisions.iter().filter(|d| d.rule == "W_STABILITY_UNVERIFIED").count(), 1);
+        assert_eq!((exact.status.as_str(), late.status.as_str()), ("verified", if verified { "verified" } else { "unverified" }), "{devices}");
+        assert_eq!(warnings(&plan), usize::from(!verified));
+        let said = |key: &str| late.evidence.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        if verified {
+            assert_eq!(late.method, "weighted_mean_of_earlier_values");
+            assert!(said("realtime: longest delay").unwrap().starts_with("any") && said("realtime: not shown").unwrap().contains("how far"), "{late:?}");
+        } else {
+            assert_eq!(late.method, exact.method);
+            assert!(said("realtime").unwrap().contains("arrive late"), "{late:?}");
+        }
         let alone = split(&t, "realtime", one);
-        assert_eq!(alone.guarantees.stability.status, "verified");
-        assert!(alone.decisions.iter().all(|d| d.rule != "W_STABILITY_UNVERIFIED"));
+        assert_eq!((alone.guarantees.stability.status.as_str(), alone.guarantees.stability.method.as_str(), warnings(&alone)), ("verified", exact.method.as_str(), 0));
     }
 }
 

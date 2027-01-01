@@ -73,7 +73,7 @@ fn the_command_splits_and_runs_it() {
         let part = commands::partition(&input, &devices, &settings).unwrap_or_else(|e| panic!("{}", e.to_json()));
         assert_eq!(part.plan.parts.len(), 2);
         assert!(part.plan.interfaces.iter().all(|i| i.exchange.form == dyne_split::plan::Form::Values) && part.plan.guarantees.conservation.is_empty());
-        assert!(part.plan.guarantees.stability.status == "unverified" && part.plan.decisions.iter().any(|d| d.text.contains("weighted mean of values that were there")));
+        assert!(part.plan.guarantees.stability.status == "verified" && part.plan.decisions.iter().any(|d| d.rule == "REQ-ST-3" && d.text.contains("weighted mean of values that were there")));
         let out = dir.join(latency);
         commands::write_output(&out, &input, &devices, &part).unwrap();
         let ran = commands::run(&out, &RunSettings { verify_single: true, ..RunSettings::default() }).unwrap();
