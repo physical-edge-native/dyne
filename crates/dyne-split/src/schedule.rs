@@ -1095,7 +1095,7 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str), engin
         while t < count {
             let range = (t, (t + next).min(count));
             let from = Instant::now();
-            let (after, times) = crate::oprun::turns::go(&g, traced.as_ref(), &schedule.turns, range, group, now, &mut crate::oprun::turns::Hooks { engines: &mut by })?;
+            let (after, times) = crate::oprun::turns::go(&g, traced.as_ref(), &schedule.turns, range, group, now, &mut crate::oprun::turns::Hooks { engines: &mut by, ..Default::default() })?;
             let took = from.elapsed();
             now = after;
             for (all, now) in spent[range.0..range.1].iter_mut().flatten().zip(times.iter().flatten()) {

@@ -667,6 +667,20 @@ fn mine<'g>(g: &OpGraph, trace: Option<&Trace>, d: usize, v: usize, x: &Held<'g>
 pub struct Hooks<'h> {
     /// Per device: what computes its parts in place of Dyne's own arithmetic ([`crate::engine`]). Empty: nothing does.
     pub engines: &'h mut [Option<Box<dyn Engine>>],
+    /// What a device goes on with in place of a message it takes from the network: as many numbers as the message has. `None`:
+    /// the message itself. (The run still waits for the message; whoever lets messages be late decides here what was there.)
+    pub received: Option<&'h (dyn Fn(Received) -> Vec<f64> + Sync)>,
+}
+
+/// A message that has come to a device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Received {
+    /// The value it is of. In one inference a device sends another at most one message of a value.
+    pub value: usize,
+    pub from: usize,
+    pub to: usize,
+    /// Its numbers in the order of the sender's stretches ([`Trace::sent`]).
+    pub numbers: Vec<f64>,
 }
 
 struct Worker<'g, 'a> {
@@ -685,6 +699,7 @@ struct Worker<'g, 'a> {
     done: Vec<Vec<usize>>,
     spent: Vec<Spent>,
     engine: Option<&'a mut Box<dyn Engine>>,
+    received: Option<&'a (dyn Fn(Received) -> Vec<f64> + Sync)>,
 }
 
 const GONE: &str = "another device stopped";
@@ -700,10 +715,18 @@ impl<'g> Worker<'g, '_> {
         }
         for (from, _, stretches) in trace.sent[v].iter().filter(|x| x.1 == self.d) {
             let started = Instant::now();
-            let message = self.from[*from].recv().map_err(|_| bad("a run in turns", GONE))?;
+            let mut message = self.from[*from].recv().map_err(|_| bad("a run in turns", GONE))?;
             spent.waiting += started.elapsed().as_secs_f64();
             if self.st.val[v].len() == 0 {
                 self.st.val[v] = Held::zeros(self.st.f, &self.g.values[v]);
+            }
+            if let Some(received) = self.received {
+                let count = message.numbers.len();
+                let numbers = received(Received { value: v, from: *from, to: self.d, numbers: (0..count).map(|e| message.numbers.get(e)).collect() });
+                if numbers.len() != count {
+                    return Err(bad("a run in turns", format!("{} numbers in place of a message of {count}", numbers.len())));
+                }
+                message.numbers = Held::Wide(Cow::Owned(numbers));
             }
             self.st.val[v].give(stretches, &message.numbers);
         }
@@ -948,6 +971,7 @@ pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usiz
     if !hooks.engines.is_empty() && hooks.engines.len() != nd {
         return Err(bad("engines", format!("{} for {nd} devices", hooks.engines.len())));
     }
+    let received = hooks.received;
     let engines = hooks.engines.iter_mut().map(Option::as_mut).chain(std::iter::repeat_with(|| None)).take(nd);
     // a channel for every ordered pair of devices
     let (mut to, mut from): (Vec<Vec<Sender<Message<'g>>>>, Vec<Vec<Receiver<Message<'g>>>>) = ((0..nd).map(|_| Vec::new()).collect(), (0..nd).map(|_| Vec::new()).collect());
@@ -963,7 +987,7 @@ pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usiz
         let mut st = prepare(g, &sets[0], None, None, false)?;
         st.piece = turns.piece;
         g.inputs.iter().for_each(|&v| st.val[v] = Held::NONE);
-        let mut w = Worker { g, d, trace, turns, range, st, sets: mine, to, from, done: done.clone(), spent: Vec::new(), engine };
+        let mut w = Worker { g, d, trace, turns, range, st, sets: mine, to, from, done: done.clone(), spent: Vec::new(), engine, received };
         w.run()?;
         Ok((w.sets, w.spent))
     };

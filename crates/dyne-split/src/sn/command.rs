@@ -722,9 +722,6 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         return by_limbs(path, &limbs, options, flags, devices, settings, out).map(Some);
     }
     if mode.as_deref() != Some("train") && (mode.is_some() || option("--roles-file").is_some() || may_pass_messages(path)?) {
-        if option("--roles-file").is_none() && !may_pass_messages(path)? {
-            exact_inference(settings)?;
-        }
         let settings = &for_mode(settings, false, flags)?;
         if let Some(roles) = option("--roles-file") {
             if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !INHERIT_ROLES.contains(k)) {
