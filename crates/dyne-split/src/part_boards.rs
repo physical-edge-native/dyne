@@ -42,6 +42,8 @@ pub struct PartBoard {
     pub part: usize,
     /// The device of the plan's device map.
     pub device: String,
+    /// Whether it is a microcontroller; a part on a larger device runs there ([`join`]).
+    pub on_board: bool,
     /// The part's file, relative to the plan's directory.
     pub file: String,
     /// The message for `dyne/cfg/<board>`.
@@ -112,6 +114,7 @@ pub fn part_boards(dir: &Path, addresses: &BTreeMap<String, String>, steps: Opti
         out.push(PartBoard {
             part: i,
             device: part.device.clone(),
+            on_board: part.target.0 == "mcu",
             file: file.clone(),
             message: message(generation, run.steps, i, section_of(&bytes)?, &peers),
             expected_crc32: crc32(&values),
@@ -175,7 +178,7 @@ pub fn small_model_boards(dir: &Path, addresses: &BTreeMap<String, String>, sett
             return Err(SplitError::plan_invalid("REQ-SN-1", format!("parts[{p}]"), "its file does not give the values of the converted model on one device"));
         }
         let peers: Vec<(usize, String)> = read_part_module(&m.bytes)?.links.iter().map(|&(_, q)| (q, at[q].clone())).collect();
-        boards.push(PartBoard { part: p, device: parts[p].device.clone(), file: m.path.clone(), message: message(generation, uses, p, section_of(&m.bytes)?, &peers), expected_crc32: crc32(&want) });
+        boards.push(PartBoard { part: p, device: parts[p].device.clone(), on_board: parts[p].target.0 == "mcu", file: m.path.clone(), message: message(generation, uses, p, section_of(&m.bytes)?, &peers), expected_crc32: crc32(&want) });
     }
     Ok(SmallModelBoards { models, boards, uses, free_outputs, addresses: at })
 }

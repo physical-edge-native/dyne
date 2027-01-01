@@ -82,7 +82,11 @@ fn run(args: &[String]) -> Result<String, SplitError> {
     for b in &boards {
         write(format!("part-{:04}.json", b.part), b.message.as_bytes())?;
         table.push(format!("{{\"part\":{},\"device\":\"{}\",\"file\":\"{}\",\"crc32\":\"0x{:08X}\"}}", b.part, b.device, b.file, b.expected_crc32));
-        said += &format!("part {} on {}: send {} to the board, it must report 0x{:08X}\n", b.part, b.device, b.file, b.expected_crc32);
+        said += &if b.on_board {
+            format!("part {} on {}: send {} to the board, it must report 0x{:08X}\n", b.part, b.device, b.file, b.expected_crc32)
+        } else {
+            format!("part {} on {}: run this command there with --join {} instead of -o, it must report 0x{:08X}\n", b.part, b.device, b.device, b.expected_crc32)
+        };
     }
     write("expected.json".to_string(), format!("[{}]\n", table.join(",")).as_bytes())?;
     if models.is_some_and(|m| m.models.global_node().is_some()) {

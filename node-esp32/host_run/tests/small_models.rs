@@ -50,11 +50,10 @@ fn convert(name: &str, boards: usize, more: &[&str]) -> (PathBuf, SmallModelBoar
 fn run_mixed(name: &str, boards: usize, more: &[&str], loss: &str) {
     let (dir, run, ports) = convert(name, boards, more);
     assert!(run.uses > 1 || !more.is_empty());
-    let on_board = |device: &str| device.starts_with('m');
     let started: Vec<_> = run
         .boards
         .iter()
-        .filter(|b| on_board(&b.device))
+        .filter(|b| b.on_board)
         .map(|b| {
             let (file, message) = (dir.join(format!("{}.wasm", b.part)), dir.join(format!("{}.json", b.part)));
             std::fs::write(&file, &run.models.modules[b.part].bytes).unwrap();
@@ -65,7 +64,7 @@ fn run_mixed(name: &str, boards: usize, more: &[&str], loss: &str) {
         .collect();
     // microcontrollers and a computer in one run: the computer has a small model of its own too
     assert!(started.len() == boards && started.len() + 1 == run.boards.len(), "{name}: {:?}", run.boards);
-    let here: Vec<usize> = run.boards.iter().filter(|b| !on_board(&b.device)).map(|b| b.part).collect();
+    let here: Vec<usize> = run.boards.iter().filter(|b| !b.on_board).map(|b| b.part).collect();
     std::thread::scope(|scope| {
         let global = scope.spawn(|| join(&run, None, &waits()));
         let parts: Vec<_> = here.iter().map(|&p| { let run = &run; (p, scope.spawn(move || join(run, Some(p), &waits()))) }).collect();
