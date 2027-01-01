@@ -20,6 +20,13 @@
 //! by which the global model reads the inputs without a place (a word's number can be 30,000) start and step in
 //! inverse proportion to the input's deviation ([`free_deviations`]); an input that never changes gets weight zero.
 //!
+//! **A bound of the influence** ([`Bound`], `--max-influence`). For a model that reads its own output in the real-time mode the influence of
+//! the values on a new one can be kept below a limit, so that late and lost values are shown to do no harm
+//! ([`crate::sn::late`]). The bound is the sum over all ways through the network of the products of the weights' magnitudes. In every
+//! step its gradient is added to the objective's, times a factor that grows while the limit is exceeded and shrinks while it is
+//! not, and then the output layer is made smaller until the limit holds. So it holds after every step. Such a network has to be nearly
+//! straight where it works, which means small inner and large outer weights: they start so, and step in proportion.
+//!
 //! Training stops when the measure on the data set aside reaches the threshold; it is looked at every
 //! [`CHECK_EVERY`] steps and after the last step. If it is not reached in `max_steps` steps the conversion stops
 //! with `E_TASK_METRIC`.
@@ -190,6 +197,104 @@ impl Params {
                 free_w: self.v[l.free_w..l.free_b].to_vec(),
                 free_b: self.v[l.free_b..l.len].to_vec(),
             });
+        }
+    }
+}
+
+/// The limit of a shared network's influence on each of its outputs while it is trained; see the module's description.
+struct Bound {
+    limit: f64,
+    /// The most neighbours of a place.
+    near: f64,
+    /// Per output of a place what the bound's gradient is multiplied by, and how fast that changes.
+    factor: Vec<f64>,
+    gain: f64,
+}
+
+/// How much smaller the inner weights of a network under a [`Bound`] start, and how much larger the steps of its output layer are.
+const INNER: f64 = 0.03;
+const OUTER: f64 = 100.0;
+
+impl Bound {
+    /// Per output of a place a bound of the sum of all influences on it: every slope of `tanh` taken as 1. With `grad` the gradient of
+    /// each, times its factor, is added there.
+    fn of(&self, p: &Params, grad: Option<&mut [f64]>) -> Vec<f64> {
+        let (l, v) = (p.layout(), &p.v);
+        let (h, ci, d) = (p.hidden, p.ci, p.dim);
+        let (pin, q) = (phi_inputs(ci), h + psi_extra_inputs(ci, p.co));
+        let message: Vec<f64> = (0..h).map(|m| v[l.w1 + m * pin..l.w1 + m * pin + 2 * ci].iter().map(|w| w.abs()).sum()).collect();
+        let (mut of_summary, mut of_hidden, mut correction) = (vec![0.0; d], vec![0.0; h], 0.0);
+        if p.has_global {
+            for k in 0..d {
+                of_summary[k] = v[l.proj + k * ci..l.proj + (k + 1) * ci].iter().map(|w| w.abs()).sum();
+            }
+            for j in 0..h {
+                of_hidden[j] = (0..d).map(|k| (v[l.own + j * d + k].abs() + v[l.mean + j * d + k].abs()) * of_summary[k]).sum();
+                correction += v[l.out + j].abs() * of_hidden[j];
+            }
+        }
+        let inner: Vec<f64> = (0..h)
+            .map(|j| {
+                let w = &v[l.w2 + j * q..l.w2 + (j + 1) * q];
+                let own: f64 = w[..ci].iter().map(|w| w.abs()).sum();
+                let sum: f64 = w[ci..ci + h].iter().zip(&message).map(|(w, m)| w.abs() * m).sum();
+                own + self.near * sum + w[q - 1].abs() * correction
+            })
+            .collect();
+        let out: Vec<f64> = (0..p.co).map(|o| (0..h).map(|j| v[l.w3 + o * h + j].abs() * inner[j]).sum()).collect();
+        let Some(grad) = grad else { return out };
+        let sign = |x: f64| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 };
+        for (o, &f) in self.factor.iter().enumerate().filter(|(_, f)| **f > 0.0) {
+            let mut of_sum = vec![0.0; h];
+            let mut of_correction = 0.0;
+            for j in 0..h {
+                let w3 = v[l.w3 + o * h + j];
+                grad[l.w3 + o * h + j] += f * sign(w3) * inner[j];
+                let a = f * w3.abs();
+                let at = l.w2 + j * q;
+                for c in 0..ci {
+                    grad[at + c] += a * sign(v[at + c]);
+                }
+                for m in 0..h {
+                    grad[at + ci + m] += a * self.near * message[m] * sign(v[at + ci + m]);
+                    of_sum[m] += a * self.near * v[at + ci + m].abs();
+                }
+                grad[at + q - 1] += a * correction * sign(v[at + q - 1]);
+                of_correction += a * v[at + q - 1].abs();
+            }
+            for m in 0..h {
+                for c in 0..2 * ci {
+                    grad[l.w1 + m * pin + c] += of_sum[m] * sign(v[l.w1 + m * pin + c]);
+                }
+            }
+            if p.has_global {
+                for j in 0..h {
+                    grad[l.out + j] += of_correction * of_hidden[j] * sign(v[l.out + j]);
+                    for k in 0..d {
+                        let a = of_correction * v[l.out + j].abs();
+                        for at in [l.own + j * d + k, l.mean + j * d + k] {
+                            grad[at] += a * of_summary[k] * sign(v[at]);
+                        }
+                        for c in 0..ci {
+                            grad[l.proj + k * ci + c] += a * (v[l.own + j * d + k].abs() + v[l.mean + j * d + k].abs()) * sign(v[l.proj + k * ci + c]);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Makes the output layer smaller where the limit is exceeded, and moves the factors.
+    fn keep(&mut self, n: Format, p: &mut Params) {
+        let (l, h) = (p.layout(), p.hidden);
+        for (o, b) in self.of(p, None).into_iter().enumerate() {
+            self.factor[o] = (self.factor[o] + self.gain * (b - self.limit)).max(0.0);
+            if b > self.limit {
+                for w in &mut p.v[l.w3 + o * h..l.w3 + (o + 1) * h] {
+                    *w = n.round(*w * (self.limit / b));
+                }
+            }
         }
     }
 }
@@ -482,9 +587,10 @@ pub struct Fit {
 /// Trains `model` (its weights must be network weights, [`initial`]) on `train` against `want` (the original
 /// model's outputs for `train`), `batch` samples per step, at most `max_steps` steps. `measure(model)` gives the
 /// measure on the data set aside; training stops when it is at least `threshold`. `scale`: see the module's
-/// description. `weight`: per output, what its error is multiplied by in the objective, for outputs of different units.
+/// description. `weight`: per output, what its error is multiplied by in the objective, for outputs of different units. `influence`: the limit of
+/// the sum of all influences on a new value, if there is one (see the module's description).
 #[allow(clippy::too_many_arguments)]
-pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usize, max_steps: u64, threshold: f64, scale: Option<&OutputScale>, weight: Option<&[f64]>, measure: &mut dyn FnMut(&Model) -> SplitResult<f64>) -> SplitResult<Fit> {
+pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usize, max_steps: u64, threshold: f64, scale: Option<&OutputScale>, weight: Option<&[f64]>, influence: Option<f64>, measure: &mut dyn FnMut(&Model) -> SplitResult<f64>) -> SplitResult<Fit> {
     let n = model.format;
     let Local::Shared(Weights::Net(weights)) = &model.local else {
         return Err(crate::error::SplitError::bad_input("model", "training needs shared network weights"));
@@ -518,6 +624,32 @@ pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usiz
         }
         p.write(model, scale_rel);
     }
+    let mut bound = influence.map(|limit| {
+        for k in l.w1..l.w3 {
+            p.v[k] = n.mul(p.v[k], n.round(INNER));
+            rate[k] = n.mul(rate[k], n.round(INNER));
+        }
+        for k in l.w3..l.b3 {
+            rate[k] = n.mul(rate[k], n.round(OUTER));
+        }
+        // in the units of the objective: the mean square of what is wanted
+        let (mut sum, mut count) = (0.0, 0usize);
+        for y in want {
+            for (k, v) in y.iter().enumerate().filter(|(_, v)| !v.is_nan()) {
+                let v = v * weight.map_or(1.0, |w| w[k]);
+                (sum, count) = (sum + v * v, count + 1);
+            }
+        }
+        // (a little below the limit: the weights are rounded to their format)
+        let below = limit * (1.0 - if n == Format::F32 { 1e-6 } else { 1e-12 });
+        Bound { limit: below, near: model.neighbors.iter().map(Vec::len).max().unwrap_or(0) as f64, factor: vec![0.0; p.co], gain: 0.01 * sum / count.max(1) as f64 }
+    });
+    if let Some(b) = &mut bound {
+        // (the first weights exceed the limit by far, which says nothing about the training)
+        b.keep(n, &mut p);
+        b.factor.iter_mut().for_each(|f| *f = 0.0);
+        p.write(model, scale_rel);
+    }
     // the relative positions phi reads, once
     let rel: Vec<Vec<[f64; 3]>> = (0..model.len())
         .map(|i| {
@@ -544,6 +676,10 @@ pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usiz
             loss = n.add(loss, sample_gradient(model, &p, &rel, &train[at], &want[at], weight, per_value, &mut grad));
             at = (at + 1) % train.len();
         }
+        if let Some(b) = &bound {
+            b.of(&p, Some(&mut grad));
+            grad.iter_mut().for_each(|g| *g = n.round(*g));
+        }
         pow1 *= BETA1;
         pow2 *= BETA2;
         let (c1, c2) = (n.round(1.0 - pow1), n.round(1.0 - pow2));
@@ -552,6 +688,9 @@ pub fn fit(model: &mut Model, train: &[Vec<f64>], want: &[Vec<f64>], batch: usiz
             m2[k] = n.add(n.mul(n.round(BETA2), m2[k]), n.mul(n.round(1.0 - BETA2), n.mul(grad[k], grad[k])));
             let update = n.div(n.div(m1[k], c1), n.add(n.sqrt(n.div(m2[k], c2)), n.round(FLOOR)));
             p.v[k] = n.sub(p.v[k], n.mul(rate[k], update));
+        }
+        if let Some(b) = &mut bound {
+            b.keep(n, &mut p);
         }
         fit.steps = step;
         fit.last_loss = n.mul(loss, per_value);
@@ -616,6 +755,27 @@ mod tests {
     fn loss_of(model: &Model, x: &[f64], want: &[f64]) -> f64 {
         let run = model.run(x).unwrap();
         run.outputs.iter().chain(&run.free_outputs).zip(want).map(|(y, w)| (y - w) * (y - w)).sum()
+    }
+
+    #[test]
+    fn the_bound_of_the_influence_has_its_gradient_and_is_kept() {
+        let model = small();
+        let Local::Shared(Weights::Net(w)) = model.local.clone() else { unreachable!() };
+        let mut p = Params::of(&model, &w);
+        let mut b = Bound { limit: 0.9, near: 3.0, factor: vec![0.5, 0.0, 2.0], gain: 0.01 };
+        let mut grad = vec![0.0; p.layout().len];
+        b.of(&p, Some(&mut grad));
+        let value = |p: &Params| b.of(p, None).iter().zip(&b.factor).map(|(x, f)| x * f).sum::<f64>();
+        for k in 0..grad.len() {
+            let mut q = Params { v: p.v.clone(), ..p };
+            q.v[k] += 1e-6;
+            let up = value(&q);
+            q.v[k] -= 2e-6;
+            let numeric = (up - value(&q)) / 2e-6;
+            assert!((numeric - grad[k]).abs() < 1e-6 * (1.0 + grad[k].abs()), "parameter {k}: {numeric} against {}", grad[k]);
+        }
+        b.keep(Format::F64, &mut p);
+        assert!(b.of(&p, None).iter().all(|&x| x <= 0.9 * (1.0 + 1e-12)) && b.factor[0] > 0.5);
     }
 
     #[test]

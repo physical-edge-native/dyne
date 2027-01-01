@@ -4,7 +4,7 @@
 //! dyne partition <input> --devices device.yaml|N --ai-mode structure-native -o out/
 //!      [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R]
 //!      [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]]
-//!      [--metric-threshold X] [--max-steps N] [--summary-dim D] [--seed S]
+//!      [--metric-threshold X] [--max-steps N] [--max-influence X] [--summary-dim D] [--seed S]
 //!      [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false]
 //!      [--target kind=wave,c=C,dt=T,spacing=S] [--recurrent] [--allow-unverified]
 //! ```
@@ -70,12 +70,12 @@ use crate::rational::Rational;
 use crate::sn::{convert, inherit, AirModel, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
-pub const OPTIONS: [&str; 31] =
-    ["--convert-mode", "--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format", "--limbs-file", "--width", "--message-dim", "--learning-rate", "--resume", "--max-cpu-hours", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const OPTIONS: [&str; 32] =
+    ["--convert-mode", "--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format", "--limbs-file", "--width", "--message-dim", "--learning-rate", "--resume", "--max-cpu-hours", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--max-influence", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
 pub const FLAGS: [&str; 2] = ["--recurrent", "--uneven-places"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--exchange-every N] [--global-exchange-every N] [--exchange-format f32|f16] [--rate-hz X] [--roles-file FILE] [--limbs-file FILE [--width N] [--message-dim N] [--learning-rate X] [--resume DIR] [--max-cpu-hours X]] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--exchange-every N] [--global-exchange-every N] [--exchange-format f32|f16] [--rate-hz X] [--roles-file FILE] [--limbs-file FILE [--width N] [--message-dim N] [--learning-rate X] [--resume DIR] [--max-cpu-hours X]] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--max-influence X] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -180,6 +180,9 @@ pub fn arguments(option: &dyn Fn(&str) -> Option<String>, flag: &dyn Fn(&str) ->
     }
     if let Some(v) = option("--metric-threshold") {
         s.metric_threshold = if v == "none" { None } else { Some(Rational::parse(&v).ok_or_else(|| bad("--metric-threshold", format!("a number or none, not {v:?}")))?) };
+    }
+    if let Some(v) = option("--max-influence") {
+        s.max_influence = Some(Rational::parse(&v).ok_or_else(|| bad("--max-influence", format!("a number above 0 and below 1, not {v:?}")))?);
     }
     if let Some(v) = option("--max-steps") {
         s.max_steps = whole("--max-steps", &v)?;
@@ -449,7 +452,7 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
     }
     // one step of a problem whose step limit was checked when the step was read off, with its own coefficients
     if matches!(input, Input::Problem { .. }) && converted.direct && !arguments.settings.recurrent {
-        converted.plan.guarantees.stability = if matcher.mode == crate::matching::Mode::Realtime { super::stability::late(&own_step()) } else { own_step() };
+        converted.plan.guarantees.stability = if matcher.mode == crate::matching::Mode::Realtime { super::stability::late(&own_step(), &converted.model, arguments.settings.allow_unverified) } else { own_step() };
     }
     Ok(converted)
 }
@@ -791,7 +794,7 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         if option("--roles-file").is_none() && !may_pass_messages(path)? {
             exact_inference(settings)?;
         }
-        let settings = &for_mode(settings, false, flags)?;
+        let settings = &for_mode(settings)?;
         if let Some(roles) = option("--roles-file") {
             if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !INHERIT_ROLES.contains(k)) {
                 return Err(bad(k, "it has no effect on a conversion by roles (--roles-file)"));
@@ -821,7 +824,7 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         return Ok(None);
     }
     refuse_for(false, options, flags)?;
-    let settings = &for_mode(settings, flags.contains(&"--recurrent"), flags)?;
+    let settings = &for_mode(settings)?;
     let mut arguments = arguments(&option, &|name| flags.contains(&name))?;
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
     let (model, tensors, _) = declared(&bytes)?;
@@ -898,7 +901,7 @@ fn by_limbs(path: &Path, limbs: &str, options: &[(&str, &str)], flags: &[&str], 
 /// The settings of a conversion for either mode: for the realtime mode the matcher's mode is set, the deadline is allowed, and the
 /// rest is checked as for the synchronous mode. A model that goes on from its own output (`feeds`) needs
 /// `--allow-unverified` there: nothing shows what late values do to it in the long run.
-fn for_mode(settings: &crate::commands::PartitionSettings, feeds: bool, flags: &[&str]) -> SplitResult<crate::commands::PartitionSettings> {
+fn for_mode(settings: &crate::commands::PartitionSettings) -> SplitResult<crate::commands::PartitionSettings> {
     let mut s = settings.clone();
     if settings.mode != "realtime" && settings.matcher.mode != crate::matching::Mode::Realtime {
         exact_inference(&s)?;
@@ -907,9 +910,6 @@ fn for_mode(settings: &crate::commands::PartitionSettings, feeds: bool, flags: &
     s.mode = "exact".to_string();
     s.matcher.deadline_s = None;
     exact_inference(&s)?;
-    if feeds && !flags.contains(&"--allow-unverified") {
-        return Err(SplitError::stability_unverified("in the realtime mode a model that reads its own output goes on with values that can be late or lost, and nothing shows that this is stable; --allow-unverified makes the plan, which says so"));
-    }
     (s.matcher.mode, s.matcher.deadline_s) = (crate::matching::Mode::Realtime, settings.matcher.deadline_s);
     Ok(s)
 }
@@ -1049,7 +1049,7 @@ pub fn from_command_line(
     if let Some(m) = options.iter().find(|(k, v)| *k == "--convert-mode" && *v != "train") {
         return Err(bad("--convert-mode", format!("train, not {:?}: only an ONNX model of message passing, or one with Attention, can keep its weights", m.1)));
     }
-    let settings = &for_mode(settings, flags.contains(&"--recurrent") || matches!(input, Input::Problem { .. }), flags)?;
+    let settings = &for_mode(settings)?;
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
     let arguments = arguments(&option, &|name| flags.contains(&name))?;
     // (what cannot be saved is said before the conversion is made)
