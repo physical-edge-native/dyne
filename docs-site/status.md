@@ -25,7 +25,7 @@ What Dyne guarantees depends on the run. `plan.json` states it (`guarantees.stab
 | Problem solved by iteration (Poisson), synchronous mode | the run ends when the remaining error is within the tolerance; if it does not get there, it stops with an error |
 | AI model used once per input | the question does not arise: nothing is fed back |
 | AI model that reads its own output again | Dyne refuses it unless a bound can be shown or you accept the risk (`--allow-unverified`) |
-| **Realtime mode** | **no general guarantee.** The condition was checked for values that arrive in time. Dyne warns (`W_STABILITY_UNVERIFIED`), and a run reports how far it is from one device |
+| **Realtime mode** | **no general guarantee.** For heat conduction and for transport by a constant flow, in floating point, late or lost values cannot make the run grow without bound. For everything else the condition was checked only for values that arrive in time, and Dyne warns (`W_STABILITY_UNVERIFIED`). Where it can be computed, a run reports how far it is from one device |
 
 What is proven and what is open is on the page [Theory](theory.md).
 

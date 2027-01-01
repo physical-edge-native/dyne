@@ -382,7 +382,7 @@ number format of the one device compared with: f64
 relative L2 difference of the final state from one device: 2.275174049648792e-2 (largest over the steps 2.3843706910999598e-2); within the tolerance 1e-5: NO
 ```
 
-The last line compares the run with one device. With these values every message arrives one step late, and the difference is about 2 %. Dyne warns that the stability of such a run is not verified (`W_STABILITY_UNVERIFIED`). Of the converted AI models, only robot controllers divided by body parts (`--limbs-file`) run in the realtime mode today; for the others it is planned.
+The last line compares the run with one device. With these values every message arrives one step late, and the difference is about 2 %. For heat conduction, late or lost values cannot make the run grow without bound, and the plan says so (`guarantees.stability`). That does not bound the difference from one device. For other problems, Dyne warns that the stability of a realtime run is not verified (`W_STABILITY_UNVERIFIED`); the wave equation is known to grow when values are late. Of the converted AI models, only robot controllers divided by body parts (`--limbs-file`) run in the realtime mode today; for the others it is planned.
 
 ### When a device is lost
 

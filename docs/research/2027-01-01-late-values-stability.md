@@ -123,7 +123,7 @@ gain Dyne does not know. For that case nothing follows.
 | 5 | Vogl, Atkins, Fox, Międlar, Ponce, *Modifying the asynchronous Jacobi method for data corruption resilience*, [arXiv 2206.08479](https://arxiv.org/abs/2206.08479) | the passage on Chazan and Miranker |
 | 6 | Feyzmahdavian, Charalambous, Johansson, *Asymptotic stability and decay rates of homogeneous positive systems with bounded and unbounded delays*, [arXiv 1406.7210](https://arxiv.org/abs/1406.7210) | the theorems' statements; not the proofs |
 
-**Not read**, because this environment's network did not reach them: Chazan and Miranker, *Chaotic relaxation* (1969); Baudet,
+**Still to be read** (this environment's network did not reach them): Chazan and Miranker, *Chaotic relaxation* (1969); Baudet,
 *Asynchronous iterative methods for multiprocessors* (1978); Bertsekas and Tsitsiklis, *Parallel and distributed computation* (1989),
 and their papers on partially asynchronous iterations. What is said of them here comes from [4] and [5]. Whether
 `rho(|A|) < 1` is also *necessary* is often stated; no proof of it was read, and nothing here uses it. The proof for heat and transport does not
