@@ -413,7 +413,8 @@
 #      it uses, compiled here, one process per board, UDP between them. Heat, waves, vibration, transport and the 3D
 #      airflow, in f64, f32 and mixed fixed point, with and without 30 % of the datagrams dropped: the checksum of the
 #      run on one device. And the small models of a converted model (crates/sn-actor, issue #574) on such boards, with the
-#      global model and one small model on a computer that takes part over the same messages. Linux and macOS
+#      global model and one small model on a computer that takes part over the same messages; and a Poisson problem with its
+#      global component there (issue #575). Linux and macOS
 set -euo pipefail
 
 EXE=""
@@ -2066,11 +2067,11 @@ for c in heat1d-pinn-actor heat2d-mlp-actor imu-fusion-actor swarm-agent-actor; 
   fi
 done
 
-echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issues #573, #574) =="
+echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issues #573 to #575) =="
 if [ -n "$EXE" ]; then
   echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
 elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
-  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models with a global model on a computer: the bits of the run on one device)"
+  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device)"
 else
   cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
 fi

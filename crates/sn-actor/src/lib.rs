@@ -21,6 +21,12 @@
 //! Every link carries one message per call; where the list above has nothing for it, the message is empty. The output of
 //! one use is the input of the next, for a model with as many outputs as inputs.
 //!
+//! # A linear system solved by iteration
+//!
+//! The third form (`FORM_ITERATION`, issue #575) is one part of a system `u_i = c_i + sum_j w_ij u_j`, as a Poisson problem gives
+//! it, with the global component of `dyne_split::global` on a larger device. What travels when is described at
+//! `FORM_ITERATION`; the operations are those of `dyne_split::global::solve_plan`.
+//!
 //! # Bit-exactness
 //!
 //! Every operation is that of `dyne_split::sn::Model::place_output` and `summary_of`, in the same order, in `f64` or in
@@ -55,12 +61,15 @@ const SCRATCH_CAP: usize = 4 * (4 + 24 + 8 + 8 * LINK_MAX) + 4;
 /// A number of the model's format. Every operation is one of IEEE 754 in that format.
 trait Real: Copy + 'static + core::ops::Add<Output = Self> + core::ops::Sub<Output = Self> + core::ops::Mul<Output = Self> + core::ops::Div<Output = Self> + PartialOrd {
     const FORMAT: num::Format;
+    /// The smallest number above 0
+    const TINY: f64;
     fn of(x: f64) -> Self;
     fn wide(self) -> f64;
 }
 
 impl Real for f64 {
     const FORMAT: num::Format = num::Format::F64;
+    const TINY: f64 = f64::from_bits(1);
     fn of(x: f64) -> f64 {
         x
     }
@@ -71,6 +80,7 @@ impl Real for f64 {
 
 impl Real for f32 {
     const FORMAT: num::Format = num::Format::F32;
+    const TINY: f64 = f32::from_bits(1) as f64;
     fn of(x: f64) -> f32 {
         x as f32
     }
@@ -125,7 +135,13 @@ struct State {
     computed: bool,
     step: u64,
     rejected: u64,
+    /// What the global model said last: the correction; for an iteration the order, and the corrections of this part and of
+    /// the neighbour on every face
     correction: f64,
+    order: f64,
+    beside: [f64; 4],
+    /// For an iteration: the sums of the residuals and of their squares
+    sums: [f64; 2],
     /// Work space: the values of every slot, the own places' output, the sum of the messages, and two layers
     values: Piece,
     next: Piece,
@@ -153,6 +169,9 @@ static mut S: State = State {
     step: 0,
     rejected: 0,
     correction: 0.0,
+    order: ORDER_STOP,
+    beside: [0.0; 4],
+    sums: [0.0; 2],
     values: NONE,
     next: NONE,
     sum: NONE,
@@ -191,6 +210,7 @@ struct Shape {
     ci: usize,
     co: usize,
     net: bool,
+    iteration: bool,
     global: Option<usize>,
     phi: usize,
     psi: usize,
@@ -212,7 +232,8 @@ impl State {
         Shape {
             ci: at(SHAPE_VALUES_IN),
             co: at(SHAPE_VALUES_OUT),
-            net: s[SHAPE_FORM] == 1,
+            net: s[SHAPE_FORM] == FORM_NETWORK,
+            iteration: s[SHAPE_FORM] == FORM_ITERATION,
             global: Some(at(SHAPE_GLOBAL_FACE)).filter(|&f| f < 4),
             phi: at(SHAPE_PHI_LAYERS),
             psi: at(SHAPE_PSI_LAYERS),
@@ -304,7 +325,8 @@ impl State {
         let s = self.shape();
         let yes = |b: bool| b.then_some(());
         let rounds = all[SHAPE_ROUNDS] as usize;
-        yes(s.ci > 0 && s.co > 0 && s.own > 0 && rounds > 0 && (rounds == 1 || s.ci == s.co) && all[SHAPE_FORM] <= 1)?;
+        yes(s.ci > 0 && s.co > 0 && s.own > 0 && rounds > 0 && (rounds == 1 || s.ci == s.co) && all[SHAPE_FORM] <= FORM_ITERATION)?;
+        yes(!s.iteration || (s.ci == 1 && s.co == 1 && rounds as u64 + 1 == ITERATION_CALLS && s.global.is_some() && s.dim == 1 && s.sets == 0))?;
         yes(all.len() == SHAPE_LEN + 3 * (s.phi + s.psi))?;
         // a call before the rounds, for the global model; a part it does not reach makes it with the others
         let lead = self.substeps.checked_sub(rounds as u64)?;
@@ -315,7 +337,7 @@ impl State {
         yes(len(LIST_PROJECTION) == s.dim * s.ci && (s.dim > 0) == s.global.is_some())?;
         // the weights
         let block = s.ci.checked_mul(s.co)?;
-        let mut weights = if s.net { s.terms.checked_mul(3)? } else { block.checked_mul(s.sets.checked_add(s.terms.checked_mul(2)?)?)? };
+        let mut weights = if s.net { s.terms.checked_mul(3)? } else if s.iteration { s.terms } else { block.checked_mul(s.sets.checked_add(s.terms.checked_mul(2)?)?)? };
         if s.net {
             yes(s.phi > 0 && s.psi > 0)?;
             let message = self.layer(s.phi - 1).1;
@@ -339,7 +361,7 @@ impl State {
         let (places, neighbors) = (read::<u32>(self.lists[LIST_PLACES as usize]), read::<u32>(self.lists[LIST_NEIGHBORS as usize]));
         let mut end = 0;
         for p in places.chunks_exact(3) {
-            yes(p[0] >= end && p[0] as usize * 2 <= neighbors.len() && p[2] <= 3 && (s.net || (p[1] as usize) < s.sets))?;
+            yes(p[0] >= end && p[0] as usize * 2 <= neighbors.len() && p[2] <= 3 && (s.net || s.iteration || (p[1] as usize) < s.sets))?;
             yes(!s.net || p[2] & PLACE_CLASSICAL == 0)?;
             end = p[0];
         }
@@ -357,6 +379,7 @@ impl State {
 
     fn init(&mut self) -> i32 {
         (self.ready, self.computed, self.step, self.got, self.correction) = (false, false, 0, [false; 4], 0.0);
+        (self.order, self.beside, self.sums) = (ORDER_STOP, [0.0; 4], [0.0; 2]);
         if self.model != MODEL_SMALL && !self.single() {
             return -2;
         }
@@ -399,6 +422,9 @@ impl State {
     /// a round.
     fn call(&self) -> (u64, bool, bool) {
         let c = self.step % self.substeps;
+        if self.shape_list()[SHAPE_FORM] == FORM_ITERATION {
+            return (c, c == 0, true);
+        }
         let lead = self.substeps != u64::from(self.shape_list()[SHAPE_ROUNDS]);
         (c, !lead || c != 1, !lead || c > 0)
     }
@@ -442,7 +468,11 @@ impl State {
                 n += 1;
             };
             if s.global == Some(f) {
-                if call == 0 {
+                if s.iteration {
+                    if call == 1 {
+                        self.sums.iter().for_each(|&x| put(x));
+                    }
+                } else if call == 0 {
                     (0..s.dim).for_each(|k| put(self.summary::<R>(&s, k)));
                 }
             } else if neighbors {
@@ -487,6 +517,7 @@ impl State {
             let taken = match (face, payload) {
                 (Some(f), wire::Payload::IfaceBand { data, count, per_point: 1 }) if hdr.step == self.step => {
                     let want = match s.global {
+                        Some(g) if g == f && s.iteration => if call == 2 { 2 + (0..4).filter(|&b| b != g && self.kind[b] == BC_INTERFACE).count() } else { 0 },
                         Some(g) if g == f => usize::from(call == 1),
                         _ if neighbors => s.received[f] * s.ci,
                         _ => 0,
@@ -495,6 +526,11 @@ impl State {
                     if good && s.global == Some(f) {
                         if want == 1 {
                             self.correction = wire::band_get(data, 0);
+                        } else if want > 1 {
+                            (self.order, self.correction) = (wire::band_get(data, 0), wire::band_get(data, 1));
+                            for (k, b) in (0..4).filter(|&b| b != f && self.kind[b] == BC_INTERFACE).enumerate() {
+                                self.beside[b] = wire::band_get(data, 2 + k);
+                            }
                         }
                     } else if good {
                         let at = (s.own + s.received[..f].iter().sum::<usize>()) * s.ci;
@@ -605,6 +641,54 @@ impl State {
         }
     }
 
+    /// `c_i + sum_j w_ij u_j` for the constant `c_i` and the place's `list` of slots and weights.
+    fn swept<R: Real>(constant: R, list: &[u32], weights: &[R], values: &[R]) -> R {
+        list.chunks_exact(2).fold(constant, |x, n| x + weights[n[1] as usize] * values[n[0] as usize])
+    }
+
+    /// One call of an iteration ([`FORM_ITERATION`]).
+    fn iterate<R: Real>(&mut self, call: u64) {
+        let s = self.shape();
+        let zero = R::of(0.0);
+        let (places, neighbors) = (read::<u32>(self.lists[LIST_PLACES as usize]), read::<u32>(self.lists[LIST_NEIGHBORS as usize]));
+        let (weights, constants) = (read::<R>(self.lists[LIST_WEIGHTS as usize]), read::<R>(self.lists[LIST_OUTSIDE as usize]));
+        let lists = (0..s.own).map(|i| &neighbors[if i == 0 { 0 } else { 2 * places[3 * i - 3] as usize }..2 * places[3 * i] as usize]);
+        if call == 0 {
+            let values = read::<R>(self.values);
+            let factor = read::<R>(self.lists[LIST_PROJECTION as usize])[0];
+            let (mut sum, mut squares, mut largest) = (zero, zero, zero);
+            for (i, list) in lists.enumerate() {
+                let r = Self::swept(constants[i], list, weights, values) - values[i];
+                let scaled = r * factor;
+                sum = sum + r;
+                squares = squares + scaled * scaled;
+                let size = if r < zero { zero - r } else { r };
+                if size > largest {
+                    largest = size;
+                }
+            }
+            // (every square vanished although a residual is not zero: the smallest number above 0)
+            let squares = if squares == zero && largest > zero { R::TINY } else { squares.wide() };
+            self.sums = [sum.wide(), squares];
+        } else if call == 2 && self.order != ORDER_STOP {
+            let values = write::<R>(self.values);
+            if self.order == ORDER_CORRECT {
+                let mut add = |range: core::ops::Range<usize>, e: f64| values[range].iter_mut().for_each(|x| *x = *x + R::of(e));
+                add(0..s.own, self.correction);
+                let mut at = s.own;
+                for f in 0..4 {
+                    add(at..at + s.received[f], self.beside[f]);
+                    at += s.received[f];
+                }
+            }
+            let next = write::<R>(self.next);
+            for (i, list) in lists.enumerate() {
+                next[i] = Self::swept(constants[i], list, weights, values);
+            }
+            values[..s.own].copy_from_slice(next);
+        }
+    }
+
     fn step(&mut self) -> i32 {
         if !self.ready || (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]) {
             return STEP_MISSING_GHOST;
@@ -614,7 +698,13 @@ impl State {
         if call == 0 && self.computed && s.ci != s.co {
             return STEP_NO_INPUT;
         }
-        if computes {
+        if s.iteration {
+            if self.single() {
+                self.iterate::<f32>(call);
+            } else {
+                self.iterate::<f64>(call);
+            }
+        } else if computes {
             if self.single() {
                 self.round::<f32>();
             } else {

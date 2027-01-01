@@ -61,6 +61,8 @@ m2-esp32 はマイルストーン成果物として凍結し、以後の実機�
 3. PC で `dyne-split-boards out/ --addresses boards.txt --input-seed 0 --join global`。PC は同じメッセージで実行に加わる。
    小モデルを PC に置いた計画では、その機器の名前で `--join` をもう1つ動かす。
 
+ポアソン方程式(`kind = "poisson"`)も同じ手順で動く(issue #575)。大域成分が `global` にあたり、入力は問題のファイルのもの。
+
 1台の相手は4つまで(大域モデルを含む)。上限と費用の見積もりは docs/design/2027-01-01-small-models-on-boards.md。
 **これも実機ではまだ確かめていない。**
 

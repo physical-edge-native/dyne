@@ -71,6 +71,8 @@ pub mod part_boards;
 #[cfg(feature = "std")]
 pub mod peer;
 #[cfg(feature = "std")]
+pub mod poisson_boards;
+#[cfg(feature = "std")]
 pub mod part_module;
 pub mod flow_run;
 #[cfg(feature = "std")]
