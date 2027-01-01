@@ -21,6 +21,14 @@ cargo build --release -p dyne-split
 
 期待する出力: 最後の行が `Finished`(`release` を含む行)。
 
+ボードなしで練習する(約 2 分。見せかけのボード3台がこの PC の中で動く):
+
+```powershell
+python scripts\hwday_parts.py --practice
+```
+
+期待する出力: 最後の行が `6 of 6 cases PASS. This was practice; ...`。時間の欄は `-` になる(測るのは実機だけ)。
+
 ## 2. ファームを作る(前の日までに。約 15 分)
 
 `node-esp32\sdkconfig.local` に、Wi-Fi の名前・パスワードと `CONFIG_DYNE_BROKER_URI="mqtt://<PC>:1883"` があることを確かめてから:

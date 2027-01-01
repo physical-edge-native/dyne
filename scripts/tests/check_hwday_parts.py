@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The hardware day's command (scripts/hwday_parts.py, issue #581) rehearsed on a PC.
 
-Three fake boards answer over MQTT as scripts/wave2d_fake_nodes.py's do. What they run is the firmware's own C code: the program `board` of
-node-esp32/host_run, with the file they were sent and the message they got. All cases must pass, and a board that
+Three fake boards (scripts/hwday_fake_boards.py) run the firmware's own C code, the program `board` of node-esp32/host_run, or with
+"-" in its place `dyne-split-boards --as-board`, which every system has. All cases must pass, and a board that
 reports another checksum, one that is switched off and one that refuses must be told apart.
 
   python scripts/tests/check_hwday_parts.py BOARD_PROGRAM PROGRAMS_DIR OUT_DIR
@@ -15,48 +15,11 @@ import shutil
 import socket
 import subprocess
 import sys
-import urllib.request
 
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SCRIPTS)
 import dyne_mqtt_lite  # noqa: E402
-from wave2d_fake_nodes import FakeNode  # noqa: E402
-
-
-class Board(FakeNode):
-    """A fake board whose run is the firmware's C code in a process of its own."""
-    program = work = None
-    wrong = refuses = False
-
-    def ota_actor(self, d):
-        self.file = os.path.join(self.work, f"{self.nid}.wasm")
-        with open(self.file, "wb") as f:
-            f.write(urllib.request.urlopen(d["wasm"]["url"], timeout=15).read())
-        super().ota_actor(d)
-
-    def on_cfg(self, payload):
-        d = json.loads(payload)
-        self.cfg, self.message = {"idx": d["node"]["idx"]}, payload
-        ack = {"ok": not self.refuses, "idx": self.cfg["idx"], "gen": d["gen"]}
-        self.pub(f"cfg/{self.nid}/ack", dict(ack, err="this board holds part 9") if self.refuses else ack, qos=1)
-
-    def run_bsp(self):
-        self.udp.close()
-        path = os.path.join(self.work, f"{self.nid}.json")
-        with open(path, "wb") as f:
-            f.write(self.message)
-        p = subprocess.Popen([self.program, self.file, path, str(self.udp_port)], stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, text=True)
-        for line in p.stdout:
-            topic, text = line.split(" ", 1)
-            d = json.loads(text)
-            if topic == "status":
-                state = d.pop("state")
-                if state == "done" and self.wrong:
-                    d["crc32"] = "0x00000000"
-                self.pub_status({"error": "err"}.get(state, state), **d)
-            elif topic.endswith("/rt"):
-                self.pub(topic, d)
+from hwday_fake_boards import Board  # noqa: E402
 
 
 def free_port(kind):
@@ -69,7 +32,10 @@ def main():
     program, programs, out = sys.argv[1:]
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
-    Board.program, Board.work = os.path.abspath(program), out
+    exe = ".exe" if os.name == "nt" else ""
+    firmware = program != "-"
+    first = [os.path.abspath(program)] if firmware else [os.path.join(programs, "dyne-split-boards" + exe), "--as-board"]
+    Board.command, Board.work = staticmethod(lambda *run: [*first, *run]), out
     broker = dyne_mqtt_lite.Broker("127.0.0.1", 0)
     port = broker.start()
     args = argparse.Namespace(broker="127.0.0.1", port=port, die={}, seed=1)
@@ -95,11 +61,11 @@ def main():
     code, text = day()
     need(code == 0 and "6 of 6 cases PASS" in text, "every case passes")
     results = json.load(open(os.path.join(out, "2", "results.json"), encoding="utf-8"))["results"]
-    need(all(b["compute_ms"] is not None and b["calls_timed"] > 0 for r in results for b in r["boards"]), "every board's times")
-    need(all(b["dropped"] > 0 for r in results if r["case"] == "loss" for b in r["boards"]), "datagrams were dropped")
+    need(not firmware or all(b["compute_ms"] is not None and b["calls_timed"] > 0 for r in results for b in r["boards"]), "every board's times")
+    need(not firmware or all(b["dropped"] > 0 for r in results if r["case"] == "loss" for b in r["boards"]), "datagrams were dropped")
     need(all(b["resent"] < 50 for r in results if r["case"] != "loss" for b in r["boards"]), "no board waits for the PC to join")
     text = open(os.path.join(out, "2", "results.md"), encoding="utf-8").read()
-    need("Rehearsal on a PC" in text and "one use of the model took" in text, "the text for the issue")
+    need("Rehearsal on a PC" in text and (not firmware or "one use of the model took" in text), "the text for the issue")
     boards[1].wrong = True
     code, said = day("--only", "heat")
     text = open(os.path.join(out, "3", "results.md"), encoding="utf-8").read()
@@ -112,7 +78,7 @@ def main():
     code, text = day("--only", "heat")
     need(code == 2 and "boards [12] are not online" in text, "a board that is off")
     broker.stop()
-    print("6 cases on 3 fake boards that run the firmware's C code; a wrong checksum, a refusal and a board that is off are found")
+    print("6 cases on 3 fake boards that run " + ("the firmware's C code" if firmware else "the parts' files without it") + "; a wrong checksum, a refusal and a board that is off are found")
 
 
 if __name__ == "__main__":

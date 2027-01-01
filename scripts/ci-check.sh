@@ -417,7 +417,8 @@
 #      global component there (issue #575). Linux and macOS
 # 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
 #      boards over MQTT that run the firmware's C code of step 100: its six cases pass, and a wrong checksum, a board
-#      that refuses and one that is off are told apart. Linux and macOS
+#      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
+#      parts' files without the C code
 set -euo pipefail
 
 EXE=""
@@ -2080,13 +2081,13 @@ else
 fi
 
 echo "== [101] the hardware day's command for the parts of a plan, rehearsed on fake boards (issue #581) =="
-if [ -n "$EXE" ]; then
-  echo "hwday-parts      SKIP (Windows: needs the boards' program of step 100)"
-elif [ -z "$PY" ]; then
+HWB=node-esp32/host_run/target/debug/board
+if [ -n "$EXE" ]; then HWB="-"; fi
+if [ -z "$PY" ]; then
   echo "hwday-parts      FAIL (no Python 3.8+ found)"; fail=1
-elif (cd node-esp32/host_run && cargo build --quiet) > target/ci-hwday-parts.log 2>&1 \
+elif { [ "$HWB" = "-" ] || (cd node-esp32/host_run && cargo build --quiet); } > target/ci-hwday-parts.log 2>&1 \
      && cargo build --release --quiet -p dyne-split --bins >> target/ci-hwday-parts.log 2>&1 \
-     && "$PY" scripts/tests/check_hwday_parts.py node-esp32/host_run/target/debug/board target/release target/ci-hwday-parts \
+     && "$PY" scripts/tests/check_hwday_parts.py "$HWB" target/release target/ci-hwday-parts \
           >> target/ci-hwday-parts.log 2>&1; then
   echo "hwday-parts      PASS ($(tail -n 1 target/ci-hwday-parts.log))"
 else

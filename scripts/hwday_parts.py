@@ -4,6 +4,7 @@
   python scripts/hwday_parts.py --broker 192.168.50.2 --nodes 11,12,13
   python scripts/hwday_parts.py --broker 192.168.50.2 --nodes 11,12,13 --only heat,model      (some cases again)
   python scripts/hwday_parts.py --broker 192.168.50.2 --nodes 11,12,13 --check                (only looks; runs nothing)
+  python scripts/hwday_parts.py --practice                                       (without boards, all on this PC; no times)
 
 For every case it splits a small problem over the boards (`dyne partition`), writes their messages and expected checksums
 (`dyne-split-boards`), sends every board its file (`dyne_ota.py actor`), sends the messages, starts, waits, and compares
@@ -27,7 +28,9 @@ import concurrent.futures
 import json
 import os
 import subprocess
+import shutil
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -222,7 +225,7 @@ def markdown(a, results, commit):
         for b in r.get("boards", []):
             lines.append(f"| {r['case']} | {b['part']} | {b['board']} | "
                          + ("yes" if b["equal"] else f"**NO**: {b['reported']}, expected {b['expected']}")
-                         + f" | {b['compute_ms']} | {b['exchange_ms']} | {b['resent']} |")
+                         + " | " + " | ".join("-" if b[k] is None else str(b[k]) for k in ("compute_ms", "exchange_ms", "resent")) + " |")
     lines.append("")
     for r in results:
         if r.get("error"):
@@ -237,8 +240,9 @@ def markdown(a, results, commit):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--broker", required=True, help="address of the MQTT broker (this PC, as the boards see it)")
-    ap.add_argument("--nodes", required=True, help="node ids of the boards, for example 11,12,13 (2 to 4)")
+    ap.add_argument("--practice", action="store_true", help="three pretended boards on this PC, and nothing else needed")
+    ap.add_argument("--broker", help="address of the MQTT broker (this PC, as the boards see it)")
+    ap.add_argument("--nodes", help="node ids of the boards, for example 11,12,13 (2 to 4)")
     ap.add_argument("--only", help="some of " + ",".join(CASES))
     ap.add_argument("--check", action="store_true", help="look whether everything is ready, and run nothing")
     ap.add_argument("--timeout", type=float, default=300.0, help="longest wait for one run (s)")
@@ -252,6 +256,18 @@ def main():
     ap.add_argument("--out", help="directory of the results (default hwday_out/<time>_parts)")
     ap.add_argument("--rehearsal", action="store_true", help=argparse.SUPPRESS)  # scripts/tests/check_hwday_parts.py
     a = ap.parse_args()
+    broker = None
+    if a.practice:
+        from hwday_fake_boards import Board
+        broker = dyne_mqtt_lite.Broker("127.0.0.1", 0)
+        a.broker, a.nodes, a.pc_ip, a.rehearsal, a.mqtt_port = "127.0.0.1", "11,12,13", "127.0.0.1", True, broker.start()
+        Board.command = staticmethod(lambda *run: [os.path.join(a.programs, "dyne-split-boards" + EXE), "--as-board", *run])
+        Board.work = tempfile.mkdtemp(prefix="dyne_practice_")
+        fake = argparse.Namespace(broker=a.broker, port=a.mqtt_port, die={}, seed=1)
+        boards = [Board(n, fake, dyne_mqtt_lite) for n in (11, 12, 13)]
+        print(f"PRACTICE: {len(boards)} pretended boards on this PC, no real one takes part")
+    elif not a.broker or not a.nodes:
+        ap.error("--broker and --nodes are needed (or --practice)")
     a.nodes = [int(n) for n in a.nodes.split(",")]
     names = a.only.split(",") if a.only else list(CASES)
     if not 2 <= len(a.nodes) <= 4 or len(set(a.nodes)) != len(a.nodes) or any(n not in CASES for n in names):
@@ -294,13 +310,18 @@ def main():
             with open(os.path.join(out, "results.md"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(markdown(a, results, commit))
         good = sum(r["ok"] for r in results)
-        print(f"{good} of {len(results)} cases PASS. Paste this file into issue #581: {os.path.join(out, 'results.md')}")
+        where = os.path.join(out, "results.md")
+        print(f"{good} of {len(results)} cases PASS. " + (f"This was practice; the results are in {where}" if a.practice
+                                                       else f"Paste this file into issue #581: {where}"))
         return 0 if good == len(results) else 1
     except Stop as e:
         print(f"NOT READY: {e}")
         return 2
     finally:
         obs.close()
+        if broker:
+            broker.stop()
+            shutil.rmtree(Board.work, ignore_errors=True)
 
 
 if __name__ == "__main__":
