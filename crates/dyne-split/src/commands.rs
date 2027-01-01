@@ -189,14 +189,14 @@
 //! L2 difference of the final state from one device against the plan's tolerance
 //! (`guarantees.equivalence.tolerance`); with `--verify-single` a run outside the tolerance fails.
 //!
-//! **A conversion for the mode `realtime`** (`--ai-mode structure-native --mode realtime`; trained small models, and a message-passing
-//! model that keeps its weights) runs with [`crate::sn::realtime`]: every device goes on with the newest message of each kind
+//! **A conversion for the mode `realtime`** (`--ai-mode structure-native --mode realtime`; trained small models, a message-passing
+//! model that keeps its weights, and a conversion by roles) runs with [`crate::sn::realtime`]: every device goes on with the newest message of each kind
 //! that has arrived, and every step is compared with the same model in the synchronous mode. `--runtime FILE` may say
 //! `message_delay_s` (added to every way), `drop_rate` and `seed`. A whole-body controller runs with `--serve`.
 //!
 //! **Not implemented yet, and stopping with `E_MODE_UNSUPPORTED`** (never silently ignored): `dyne run` on a
 //! realtime plan of another input, `deadline_s` in the synchronous mode (it is the realtime mode's setting),
-//! and `--mode realtime` for a conversion of a model with Attention or by roles. `--allow-suspended` is
+//! and `--mode realtime` for a conversion of a model with Attention that is not by roles. `--allow-suspended` is
 //! read and checked; a split that would need it stops with the error it stops with without it.
 //!
 //! Every failure is a [`SplitError`]; the binary prints it as one line of JSON and exits with status 1. A plan's
