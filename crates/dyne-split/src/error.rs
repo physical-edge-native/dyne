@@ -739,7 +739,8 @@ mod output {
     }
 
     /// What Dyne writes into an output directory besides the copy of the input: made by a split or by a later command.
-    const GENERATED: [&str; 21] = [
+    const GENERATED: [&str; 22] = [
+        "schedule.json",
         "plan.json",
         "resource.yaml",
         "device.yaml",
@@ -845,7 +846,7 @@ mod output {
         /// `E_BAD_INPUT`, with nothing changed, where that could take away something that is not Dyne's: the directory
         /// holds the input of another split (`INPUTS`), or it holds no plan but a folder of a name written now.
         pub fn commit_output(self) -> SplitResult<()> {
-            let is_output = self.dest.join("plan.json").exists();
+            let is_output = ["plan.json", "schedule.json"].iter().any(|n| self.dest.join(n).exists());
             let other = "give another directory, or remove it if it is not needed";
             if is_output {
                 if let Some(name) = INPUTS.iter().find(|n| self.dest.join(n).exists() && !self.tmp.join(n).exists()) {

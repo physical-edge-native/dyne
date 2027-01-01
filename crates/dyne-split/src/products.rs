@@ -22,12 +22,15 @@ use std::vec::Vec;
 pub(crate) trait Real: Copy + Default + Add<Output = Self> + Mul<Output = Self> + Into<f64> {
     /// The number, if the format holds it (or it is not a number).
     fn of(x: f64) -> Option<Self>;
-    /// Adds these numbers at the end of `into`; `false` if one is not of the format.
-    fn extend_narrow(into: &mut Vec<Self>, x: impl ExactSizeIterator<Item = f32>) -> bool;
+    /// Adds these 32-bit numbers, which both formats hold.
+    fn extend_narrow(into: &mut Vec<Self>, x: impl ExactSizeIterator<Item = f32>);
     /// [`Real::extend_narrow`] of numbers that lie side by side.
-    fn extend_slice(into: &mut Vec<Self>, x: &[f32]) -> bool {
-        Self::extend_narrow(into, x.iter().copied())
+    fn narrow(x: &[f32], into: &mut Vec<Self>) {
+        Self::extend_narrow(into, x.iter().copied());
     }
+    /// 32-bit, or 64-bit, numbers as they are, if they are of this format.
+    fn same32(x: &[f32]) -> Option<&[Self]>;
+    fn same64(x: &[f64]) -> Option<&[Self]>;
 }
 
 impl Real for f32 {
@@ -37,14 +40,18 @@ impl Real for f32 {
         (f64::from(y) == x || x.is_nan()).then_some(y)
     }
     #[inline]
-    fn extend_narrow(into: &mut Vec<f32>, x: impl ExactSizeIterator<Item = f32>) -> bool {
+    fn extend_narrow(into: &mut Vec<f32>, x: impl ExactSizeIterator<Item = f32>) {
         into.extend(x);
-        true
     }
     #[inline]
-    fn extend_slice(into: &mut Vec<f32>, x: &[f32]) -> bool {
+    fn narrow(x: &[f32], into: &mut Vec<f32>) {
         into.extend_from_slice(x);
-        true
+    }
+    fn same32(x: &[f32]) -> Option<&[f32]> {
+        Some(x)
+    }
+    fn same64(_: &[f64]) -> Option<&[f32]> {
+        None
     }
 }
 
@@ -54,9 +61,14 @@ impl Real for f64 {
         Some(x)
     }
     #[inline]
-    fn extend_narrow(into: &mut Vec<f64>, x: impl ExactSizeIterator<Item = f32>) -> bool {
+    fn extend_narrow(into: &mut Vec<f64>, x: impl ExactSizeIterator<Item = f32>) {
         into.extend(x.map(f64::from));
-        true
+    }
+    fn same32(_: &[f32]) -> Option<&[f64]> {
+        None
+    }
+    fn same64(x: &[f64]) -> Option<&[f64]> {
+        Some(x)
     }
 }
 

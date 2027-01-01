@@ -70,6 +70,8 @@ use crate::products::{add_products, Real};
 use crate::run_list::RunList;
 use crate::train::TrainGuarantee;
 
+pub mod turns;
+
 const FREE: u32 = u32::MAX;
 /// 2 / sqrt(pi)
 const TWO_OVER_SQRT_PI: f64 = core::f64::consts::FRAC_2_SQRT_PI;
@@ -726,6 +728,12 @@ struct State<'g> {
     takes: (bool, bool),
     /// compute products and `Softmax` element by element too (what the faster ways are tested against)
     by_element: bool,
+    /// only who reads what is noted and no number is there: every number reads as 0 ([`turns::trace`])
+    only_reads: bool,
+    /// with `only_reads`, by stored matrix and device: the columns it reads, as stretches, once per product
+    columns: BTreeMap<(usize, usize), Vec<Vec<turns::Stretch>>>,
+    /// how much of a right side is copied at one time, in bytes ([`PIECE_BYTES`])
+    piece: usize,
     outside: Option<Outside<'g>>,
     /// what runs fallback blocks, and which blocks have been run
     runner: Option<&'g dyn Runner>,
@@ -742,15 +750,15 @@ pub(crate) const KEPT_BYTES: usize = 256 << 20;
 /// How much of the right side of a matrix product is copied at one time.
 const PIECE_BYTES: usize = if cfg!(test) { 64 } else { 64 << 20 };
 
-/// Columns of a transposed matrix that are copied at one time.
-const TURNED: usize = 64;
-
 /// The numbers of one value in a run: those of a 32-bit model in 32 bits, as a device holds them; whole numbers, and stored
 /// tensors in inference, in 64 bits.
 #[derive(Clone)]
 enum Held<'g> {
     Wide(Cow<'g, [f64]>),
     Narrow(Cow<'g, [f32]>),
+    /// Some columns of a stored matrix, the only ones a device reads: of every `period` numbers those from `first` on,
+    /// `width` of them ([`turns`]). They are not written.
+    Columns { numbers: Box<Held<'g>>, period: usize, first: usize, width: usize },
 }
 
 impl<'g> Held<'g> {
@@ -783,6 +791,11 @@ impl<'g> Held<'g> {
         match self {
             Held::Wide(x) => x[e],
             Held::Narrow(x) => f64::from(x[e]),
+            Held::Columns { numbers, period, first, width } => {
+                let c = e % period;
+                assert!(c >= *first && c < first + width, "a column that is not here");
+                numbers.get(e / period * width + c - first)
+            }
         }
     }
 
@@ -792,6 +805,7 @@ impl<'g> Held<'g> {
         match self {
             Held::Wide(all) => all.to_mut()[e] = x,
             Held::Narrow(all) => all.to_mut()[e] = x as f32,
+            Held::Columns { .. } => unreachable!("stored numbers are not written"),
         }
     }
 
@@ -799,6 +813,7 @@ impl<'g> Held<'g> {
         match self {
             Held::Wide(x) => x.len(),
             Held::Narrow(x) => x.len(),
+            Held::Columns { numbers, period, width, .. } => numbers.len() / width * period,
         }
     }
 }
@@ -810,29 +825,41 @@ struct Patches {
 }
 
 impl Patches {
+    fn of(win: &crate::opgraph::Window) -> Patches {
+        let taps = (0..win.out_len())
+            .map(|sp| {
+                let mut of = Vec::new();
+                win.taps(sp, |kp, at| of.push((kp as u32, at as u32)));
+                of
+            })
+            .collect();
+        Patches { taps }
+    }
+
     /// The input's numbers under the kernel for the `width` output positions from `s0` on, zero outside the input: a row per
     /// (input channel, kernel position) and a column per output position, or the other way round (`turned`).
-    fn fill<T: Real>(&self, into: &mut Vec<T>, input: &[T], (channels, isz, ksz): (usize, usize, usize), s0: usize, width: usize, turned: bool) {
+    fn fill<T: Real>(&self, into: &mut Vec<T>, input: &[T], (channels, isz, ksz): (usize, usize, usize), positions: &[usize], turned: bool) {
+        let width = positions.len();
         let line = channels * ksz;
         into.clear();
         into.resize(line * width, T::default());
         if !turned {
-            // row after row: where each output position finds the number under kernel position `kp`, for every channel
-            let mut under = vec![u32::MAX; ksz * width];
-            for (s, taps) in self.taps[s0..s0 + width].iter().enumerate() {
-                taps.iter().for_each(|&(kp, at)| under[kp as usize * width + s] = at);
+            // one kernel position after another, each along the output positions: the numbers of a line of `into` are
+            // next to each other, and nearly so those it takes from the input
+            let mut of_position: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ksz];
+            for (s, &position) in positions.iter().enumerate() {
+                self.taps[position].iter().for_each(|&(kp, at)| of_position[kp as usize].push((s as u32, at)));
             }
-            for (c, rows) in into.chunks_exact_mut((ksz * width).max(1)).enumerate() {
+            for (c, lines) in into.chunks_exact_mut((ksz * width).max(1)).enumerate() {
                 let input = &input[c * isz..(c + 1) * isz];
-                for (to, &at) in rows.iter_mut().zip(&under) {
-                    if at != u32::MAX {
-                        *to = input[at as usize];
-                    }
+                for (to, taps) in lines.chunks_exact_mut(width).zip(&of_position) {
+                    taps.iter().for_each(|&(s, at)| to[s as usize] = input[at as usize]);
                 }
             }
             return;
         }
-        for (s, taps) in self.taps[s0..s0 + width].iter().enumerate() {
+        for (s, &position) in positions.iter().enumerate() {
+            let taps = &self.taps[position];
             for c in 0..channels {
                 for &(kp, at) in taps {
                     let q = c * ksz + kp as usize;
@@ -853,6 +880,9 @@ impl<'g> State<'g> {
     /// Element `re` of value `rv`, which is not a view.
     #[inline]
     fn number(&self, rv: usize, re: usize) -> f64 {
+        if self.only_reads {
+            return 0.0;
+        }
         match self.stored.get(rv) {
             Some(Some(r)) => r.borrow_mut().get(re),
             _ => self.val[rv].get(re),
@@ -912,7 +942,7 @@ impl<'g> State<'g> {
     /// `places` being its places in `v` (`None`: its own).
     fn copy_at<T: Real>(&self, v: usize, places: Option<&Even>, first: usize, count: usize, into: &mut Vec<T>) -> Option<()> {
         into.reserve(count);
-        if self.outside.is_some() {
+        if self.outside.is_some() || self.only_reads {
             return (first..first + count).try_for_each(|e| T::of(self.pk(v, places.map_or(e, |p| p.at(e)))).map(|x| into.push(x)));
         }
         let (mut e, end) = (first, first + count);
@@ -920,12 +950,29 @@ impl<'g> State<'g> {
             let (rv, re, step, n) = self.g.root_stretch(v, places, e);
             let n = n.min(end - e);
             let at = |i: usize| re.wrapping_add_signed(i as isize * step);
+            let one_by_one = |x: &Held<'_>, into: &mut Vec<T>, at: &dyn Fn(usize) -> usize| (0..n).all(|i| T::of(x.get(at(i))).map(|x| into.push(x)).is_some());
             let done = match (self.stored.get(rv), &self.val[rv]) {
                 (Some(Some(r)), _) => r.borrow_mut().extend(into, re, step, n),
                 (_, held) if held.len() <= re.max(at(n - 1)) => false,
-                (_, Held::Narrow(x)) if step == 1 => T::extend_slice(into, &x[re..re + n]),
-                (_, Held::Narrow(x)) => T::extend_narrow(into, (0..n).map(|i| x[at(i)])),
-                (_, held) => (0..n).all(|i| T::of(held.get(at(i))).map(|x| into.push(x)).is_some()),
+                (_, Held::Narrow(x)) => {
+                    if step == 1 {
+                        T::narrow(&x[re..re + n], into);
+                    } else {
+                        T::extend_narrow(into, (0..n).map(|i| x[at(i)]));
+                    }
+                    true
+                }
+                (_, Held::Columns { numbers, period, first, width }) if step == 1 && re % period >= *first && re % period + n <= first + width => {
+                    let from = re / period * width + re % period - first;
+                    match &**numbers {
+                        Held::Narrow(x) => {
+                            T::narrow(&x[from..from + n], into);
+                            true
+                        }
+                        x => one_by_one(x, into, &|i| from + i),
+                    }
+                }
+                (_, x) => one_by_one(x, into, &at),
             };
             if !done {
                 return None;
@@ -933,12 +980,6 @@ impl<'g> State<'g> {
             e += n;
         }
         Some(())
-    }
-
-    /// Elements `first..first + count` of value `v` ([`State::copy`]).
-    fn copied<T: Real>(&self, v: usize, first: usize, count: usize) -> Option<Vec<T>> {
-        let mut out = Vec::new();
-        self.copy(v, first, count, &mut out).map(|()| out)
     }
 
     /// Makes room for the error terms of the computed values (and of parameters kept on disk) that `v` is or shows, where
@@ -1699,16 +1740,8 @@ impl<'g> State<'g> {
     fn side_by_side(&mut self, k: usize) -> bool {
         let g = self.g;
         let node = &g.nodes[k];
-        if self.by_element || self.outside.is_some() || node.op.operands().iter().chain([&node.out]).any(|&v| g.values[v].int) && !matches!(node.op, Op::Lookup { .. }) || g.values[node.out].int {
-            return false;
-        }
-        let Some(out) = (match self.f {
-            Format::F32 => self.side_by_side_in::<f32>(k).map(|x| Held::Narrow(Cow::Owned(x))),
-            Format::F64 => self.side_by_side_in::<f64>(k).map(|x| Held::Wide(Cow::Owned(x))),
-        }) else {
-            return false;
-        };
-        debug_assert_eq!(out.len(), g.values[node.out].len());
+        let all = [(0, g.values[node.out].len())];
+        let Some(out) = self.side_by_side_of(k, &all) else { return false };
         if self.split.is_some() {
             self.note_readings(k);
         }
@@ -1716,13 +1749,29 @@ impl<'g> State<'g> {
         true
     }
 
-    /// The numbers of [`State::side_by_side`]; `None` if the node is none for it or a number is not one of the format `T`.
-    fn side_by_side_in<T: Number>(&self, k: usize) -> Option<Vec<T>> {
+    /// The elements `own` of node `k`, one stretch after another, as [`State::side_by_side`] computes them.
+    fn side_by_side_of(&self, k: usize, own: &[(usize, usize)]) -> Option<Held<'g>> {
+        let g = self.g;
+        let node = &g.nodes[k];
+        if self.by_element || self.outside.is_some() || self.only_reads || node.op.operands().iter().chain([&node.out]).any(|&v| g.values[v].int) && !matches!(node.op, Op::Lookup { .. }) || g.values[node.out].int {
+            return None;
+        }
+        let out = match self.f {
+            Format::F32 => Held::Narrow(Cow::Owned(self.side_by_side_in::<f32>(k, own)?)),
+            Format::F64 => Held::Wide(Cow::Owned(self.side_by_side_in::<f64>(k, own)?)),
+        };
+        debug_assert_eq!(out.len(), own.iter().map(|s| s.1 - s.0).sum::<usize>());
+        Some(out)
+    }
+
+    /// The numbers of [`State::side_by_side_of`]; `None` if the node is none for it or a number is not one of the format `T`.
+    fn side_by_side_in<T: Number>(&self, k: usize, own: &[(usize, usize)]) -> Option<Vec<T>> {
         /// Elements handled at one time: they stay in the processor's first cache.
         const PIECE: usize = 2048;
         let g = self.g;
         let node = &g.nodes[k];
         let len = g.values[node.out].len();
+        let pieces = || own.iter().flat_map(|&(from, to)| (from..to).step_by(PIECE).map(move |i| (i, PIECE.min(to - i))));
         let mut out: Vec<T> = Vec::new();
         let (mut x, mut y, mut less): (Vec<T>, Vec<T>, Vec<T>) = (Vec::new(), Vec::new(), Vec::new());
         match &node.op {
@@ -1737,10 +1786,10 @@ impl<'g> State<'g> {
                     Unary::Reciprocal => Function::Reciprocal,
                     _ => return None,
                 };
-                out.reserve_exact(len);
-                for i in (0..len).step_by(PIECE) {
+                out.reserve_exact(own.iter().map(|s| s.1 - s.0).sum());
+                for (i, n) in pieces() {
                     x.clear();
-                    self.copy(*of, i, PIECE.min(len - i), &mut x)?;
+                    self.copy(*of, i, n, &mut x)?;
                     lanes::apply(f, &x, &mut out);
                 }
             }
@@ -1752,9 +1801,8 @@ impl<'g> State<'g> {
                     Binary::Div => Operation::Div,
                     _ => return None,
                 };
-                out.reserve_exact(len);
-                for i in (0..len).step_by(PIECE) {
-                    let n = PIECE.min(len - i);
+                out.reserve_exact(own.iter().map(|s| s.1 - s.0).sum());
+                for (i, n) in pieces() {
                     x.clear();
                     y.clear();
                     self.copy_at(*a, Some(ia), i, n, &mut x)?;
@@ -1769,11 +1817,16 @@ impl<'g> State<'g> {
                 if n == 0 || len % n != 0 || !offs.iter().enumerate().all(|(j, &o)| j == o as usize) || !(0..len).step_by(n).all(in_line) {
                     return None;
                 }
-                out.reserve_exact(len);
-                for i in (0..len).step_by(n) {
-                    x.clear();
-                    self.copy(*of, i, n, &mut x)?;
-                    lanes::softmax(&x, &mut y, &mut less, &mut out);
+                out.reserve_exact(own.iter().map(|s| s.1 - s.0).sum());
+                let mut row: Vec<T> = Vec::new();
+                for &(from, to) in own.iter().filter(|s| s.0 < s.1) {
+                    for i in (from / n * n..to).step_by(n) {
+                        x.clear();
+                        self.copy(*of, i, n, &mut x)?;
+                        row.clear();
+                        lanes::softmax(&x, &mut y, &mut less, &mut row);
+                        out.extend_from_slice(&row[from.max(i) - i..to.min(i + n) - i]);
+                    }
                 }
             }
             Op::Reduce { x: of, base, offs, mean } => {
@@ -1781,8 +1834,8 @@ impl<'g> State<'g> {
                 if n == 0 || !offs.iter().enumerate().all(|(j, &o)| j == o as usize) {
                     return None;
                 }
-                out.reserve_exact(len);
-                for some in base.chunks((PIECE / n).max(16)) {
+                out.reserve_exact(own.iter().map(|s| s.1 - s.0).sum());
+                for some in own.iter().flat_map(|s| base[s.0..s.1].chunks((PIECE / n).max(16))) {
                     x.clear();
                     some.iter().try_for_each(|&b| self.copy(*of, b as usize, n, &mut x))?;
                     lanes::row_sums(&x, n, &mut out);
@@ -1795,15 +1848,16 @@ impl<'g> State<'g> {
             // whole rows of the table; who reads which is noted element by element on a split
             Op::Lookup { table, indices, dim, post } if self.split.is_none() && *post > 0 => {
                 let count = g.values[*indices].len();
-                out.reserve_exact(len);
-                for row in 0..len / post {
+                out.reserve_exact(own.iter().map(|s| s.1 - s.0).sum());
+                let rows = own.iter().filter(|s| s.0 < s.1).flat_map(|&(from, to)| (from / post..=(to - 1) / post).map(move |row| (row, from.max(row * post) - row * post, to.min((row + 1) * post) - row * post)));
+                for (row, from, to) in rows {
                     let raw = self.pk(*indices, row % count) as i64;
                     let index = if raw < 0 { raw + *dim as i64 } else { raw };
                     // (the general path says what is wrong)
                     if index < 0 || index >= *dim as i64 {
                         return None;
                     }
-                    self.copy(*table, (row / count * dim + index as usize) * post, *post, &mut out)?;
+                    self.copy(*table, (row / count * dim + index as usize) * post + from, to - from, &mut out)?;
                 }
             }
             _ => return None,
@@ -1870,40 +1924,9 @@ impl<'g> State<'g> {
         }) else {
             return false;
         };
-        let Op::MatMul { a, b, rows, inner, cols, ba, bb, c, alpha, beta } = &node.op else { return false };
+        let Op::MatMul { c, alpha, beta, .. } = &node.op else { return false };
         let f = self.f;
-        if self.split.is_some() {
-            // every device reads the rows of `a` and the columns of `b` its elements are computed from, once
-            // (one bit per line and device that has read it: a weight is the right side of every batch, and reading a line
-            // again changes nothing)
-            let words = self.split.as_ref().map_or(0, |s| s.nd.div_ceil(64));
-            let bits = |batches: &[u32], lines: usize| vec![0u64; batches.iter().max().map_or(0, |&m| m as usize + 1) * lines * words];
-            let mut seen = [bits(ba, *rows), bits(bb, *cols)];
-            let mut readers: Vec<u32> = Vec::new();
-            for t in 0..ba.len() {
-                let owner = |s: &Self, r: usize, col: usize| s.split.as_ref().map_or(FREE, |x| x.owner[node.out][(t * rows + r) * cols + col]);
-                for (lines, across, by_row) in [(*rows, *cols, true), (*cols, *rows, false)] {
-                    let (seen, matrix) = if by_row { (&mut seen[0], ba[t]) } else { (&mut seen[1], bb[t]) };
-                    for l in 0..lines {
-                        let seen = &mut seen[(matrix as usize * lines + l) * words..][..words];
-                        readers.clear();
-                        for m in 0..across {
-                            let d = if by_row { owner(self, l, m) } else { owner(self, m, l) };
-                            if d != FREE && seen[d as usize / 64] & 1 << (d % 64) == 0 {
-                                seen[d as usize / 64] |= 1 << (d % 64);
-                                readers.push(d);
-                            }
-                        }
-                        for q in 0..if readers.is_empty() { 0 } else { *inner } {
-                            let (rv, re) = if by_row { g.root(*a, (ba[t] as usize * rows + l) * inner + q) } else { g.root(*b, (bb[t] as usize * inner + q) * cols + l) };
-                            for &d in &readers {
-                                self.split.as_mut().expect("a split").read(d, rv, re);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.read_products(k);
         if *alpha != 1.0 || c.is_some() {
             for i in 0..out.len() {
                 let mut acc = out.get(i);
@@ -1922,7 +1945,142 @@ impl<'g> State<'g> {
         true
     }
 
+    /// On a split: notes what every device reads for its elements of matrix product `k`.
+    fn read_products(&mut self, k: usize) {
+        let g = self.g;
+        let node = &g.nodes[k];
+        let Op::MatMul { a, b, rows, inner, cols, ba, bb, .. } = &node.op else { return };
+        if self.split.is_none() {
+            return;
+        }
+        // every device reads the rows of `a` and the columns of `b` its elements are computed from, once
+        // (one bit per line and device that has read it: a weight is the right side of every batch, and reading a line
+        // again changes nothing)
+        let words = self.split.as_ref().map_or(0, |s| s.nd.div_ceil(64));
+        let bits = |batches: &[u32], lines: usize| vec![0u64; batches.iter().max().map_or(0, |&m| m as usize + 1) * lines * words];
+        let mut seen = [bits(ba, *rows), bits(bb, *cols)];
+        let mut readers: Vec<u32> = Vec::new();
+        for t in 0..ba.len() {
+            let owner = |s: &Self, r: usize, col: usize| s.split.as_ref().map_or(FREE, |x| x.owner[node.out][(t * rows + r) * cols + col]);
+            for (lines, across, by_row) in [(*rows, *cols, true), (*cols, *rows, false)] {
+                // (of a stored matrix a device reads whole columns: noted as such, and not number by number)
+                if let (true, false, Some(root)) = (self.only_reads, by_row, g.whole_stored(*b).filter(|_| g.values[*b].len() == inner * cols)) {
+                    self.read_columns(k, t, root);
+                    continue;
+                }
+                let (seen, matrix) = if by_row { (&mut seen[0], ba[t]) } else { (&mut seen[1], bb[t]) };
+                for l in 0..lines {
+                    let seen = &mut seen[(matrix as usize * lines + l) * words..][..words];
+                    readers.clear();
+                    for m in 0..across {
+                        let d = if by_row { owner(self, l, m) } else { owner(self, m, l) };
+                        if d != FREE && seen[d as usize / 64] & 1 << (d % 64) == 0 {
+                            seen[d as usize / 64] |= 1 << (d % 64);
+                            readers.push(d);
+                        }
+                    }
+                    for q in 0..if readers.is_empty() { 0 } else { *inner } {
+                        let (rv, re) = if by_row { g.root(*a, (ba[t] as usize * rows + l) * inner + q) } else { g.root(*b, (bb[t] as usize * inner + q) * cols + l) };
+                        for &d in &readers {
+                            self.split.as_mut().expect("a split").read(d, rv, re);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds the elements `first`, `first + apart`, ... of value `v`, `count` of them, to `into`.
+    fn column<T: Real>(&self, v: usize, first: usize, apart: usize, count: usize, into: &mut Vec<T>) -> Option<()> {
+        if count > 1 && self.outside.is_none() && !self.only_reads {
+            if let Kind::View(crate::opgraph::Elements::Even(root, at)) = &self.g.values[v].kind {
+                // (the columns of a transposed matrix are the rows of the matrix)
+                if let Some((a, 1)) = at.column(first, apart, count) {
+                    return self.copy(*root, a, count, into);
+                }
+            }
+        }
+        (0..count).try_for_each(|q| {
+            into.push(T::of(self.pk(v, first + q * apart))?);
+            Some(())
+        })
+    }
+
+    /// The elements `first..first + count` of value `v` where they are, if they are in memory one after another and in the
+    /// format `T`.
+    fn in_place<T: Real>(&self, v: usize, first: usize, count: usize) -> Option<&[T]> {
+        if count == 0 || self.outside.is_some() || self.only_reads {
+            return None;
+        }
+        let (rv, re, step, n) = self.g.root_stretch(v, None, first);
+        if step != 1 || n < count || matches!(self.stored.get(rv), Some(Some(_))) {
+            return None;
+        }
+        match &self.val[rv] {
+            Held::Narrow(x) => T::same32(&x[re..re + count]),
+            Held::Wide(x) => T::same64(&x[re..re + count]),
+            Held::Columns { .. } => None,
+        }
+    }
+
+    /// The columns `some` of a matrix of `lines` x `cols` elements from element `first` of value `v` on, where they are:
+    /// if `v` holds these columns and no others.
+    fn columns_in_place<T: Real>(&self, v: usize, first: usize, lines: usize, cols: usize, some: (usize, usize)) -> Option<&[T]> {
+        if lines == 0 || self.outside.is_some() || self.only_reads {
+            return None;
+        }
+        let (rv, re, step, n) = self.g.root_stretch(v, None, first);
+        let Held::Columns { numbers, period, first: from, width } = &self.val[rv] else { return None };
+        if step != 1 || n < lines * cols || *period != cols || re % cols != 0 || (*from, from + width) != some {
+            return None;
+        }
+        let at = re / cols * width..(re / cols + lines) * width;
+        match &**numbers {
+            Held::Narrow(x) => T::same32(x.get(at)?),
+            Held::Wide(x) => T::same64(x.get(at)?),
+            _ => None,
+        }
+    }
+
+    /// [`State::in_place`], or else a copy in `room`.
+    fn numbers<'a, T: Real>(&'a self, v: usize, first: usize, count: usize, room: &'a mut Vec<T>) -> Option<&'a [T]> {
+        if let Some(x) = self.in_place(v, first, count) {
+            return Some(x);
+        }
+        room.clear();
+        self.copy(v, first, count, room)?;
+        Some(room)
+    }
+
     /// The sums of [`State::products`], before `alpha` and `c`; `None` if a number is not one of the format `T`.
+    /// Whether the matrix of `inner` x `cols` elements from element `first` of value `v` on lies column after column.
+    fn lies_turned(&self, v: usize, first: usize, inner: usize, cols: usize) -> bool {
+        let at = |q: usize, c: usize| self.g.root(v, first + q * cols + c).1;
+        inner > 1 && cols > 1 && at(0, 0).abs_diff(at(1, 0)) < at(0, 0).abs_diff(at(0, 1))
+    }
+
+    /// `some` columns of a matrix of `inner` x `cols` elements that lies column after column, as `inner` lines of `some`
+    /// numbers in `piece`; `first` is the first element of the first of them.
+    fn turned_piece<T: Real>(&self, v: usize, first: usize, (inner, cols): (usize, usize), some: usize, piece: &mut Vec<T>) -> Option<()> {
+        piece.clear();
+        piece.resize(inner * some, T::default());
+        // blocks of 16 columns are turned at a time: a column's numbers are next to each other
+        let mut line: Vec<T> = Vec::new();
+        for l1 in (0..some).step_by(16) {
+            let now = 16.min(some - l1);
+            line.clear();
+            for l in l1..l1 + now {
+                self.column(v, first + l, cols, inner, &mut line)?;
+            }
+            for q in 0..inner {
+                for (l, x) in piece[q * some + l1..q * some + l1 + now].iter_mut().enumerate() {
+                    *x = line[l * inner + q];
+                }
+            }
+        }
+        Some(())
+    }
+
     fn products_in<T: Real>(&self, k: usize) -> Option<Vec<T>> {
         let g = self.g;
         let Op::MatMul { a, b, rows, inner, cols, ba, bb, .. } = &g.nodes[k].op else { return None };
@@ -1930,41 +2088,36 @@ impl<'g> State<'g> {
         let mut out = Vec::with_capacity(ba.len() * rows * cols);
         // `b` is taken in pieces along the direction its numbers lie in, so that a stored matrix is read once, in
         // the order of the file: columns of a transposed one, else rows
-        let at = |q: usize, c: usize| g.root(*b, bb.first().map_or(0, |&m| m as usize) * inner * cols + q * cols + c);
-        let turned = inner > 1 && cols > 1 && !ba.is_empty() && at(0, 0).1.abs_diff(at(1, 0).1) < at(0, 0).1.abs_diff(at(0, 1).1);
-        let most = (PIECE_BYTES / core::mem::size_of::<T>()).max(1);
+        let turned = !ba.is_empty() && self.lies_turned(*b, bb.first().map_or(0, |&m| m as usize) * inner * cols, inner, cols);
+        let most = (self.piece / core::mem::size_of::<T>()).max(1);
         let (across, along) = if turned { (inner, cols) } else { (cols, inner) };
         let step = (most / across.max(1)).clamp(1, along.max(1));
         // the piece of `b` that was read last: batch and first line
         let (mut have, mut piece): (Option<(u32, usize)>, Vec<T>) = (None, Vec::new());
+        let mut left_room: Vec<T> = Vec::new();
         for (&ma, &mb) in ba.iter().zip(bb) {
-            let left: Vec<T> = self.copied(*a, ma as usize * rows * inner, rows * inner)?;
+            let left = self.numbers(*a, ma as usize * rows * inner, rows * inner, &mut left_room)?;
             let mut sum = vec![T::default(); rows * cols];
             let first_b = mb as usize * inner * cols;
+            if let Some(right) = self.in_place(*b, first_b, inner * cols) {
+                add_products(left, inner, 0, right, cols, &mut sum, cols, 0);
+                out.extend(sum);
+                continue;
+            }
             for l0 in (0..along).step_by(step) {
                 let lines = step.min(along - l0);
                 let width = if turned { lines } else { cols };
                 if have != Some((mb, l0)) {
-                    piece.clear();
                     if turned {
-                        piece.resize(inner * lines, T::default());
-                        // a few columns at a time: each lies in one stretch, and so few stay in the processor's cache
-                        let mut some: Vec<T> = Vec::new();
-                        for l in (0..lines).step_by(TURNED) {
-                            let n = TURNED.min(lines - l);
-                            for q in 0..inner {
-                                some.clear();
-                                self.copy(*b, first_b + q * cols + l0 + l, n, &mut some)?;
-                                piece[q * lines + l..][..n].copy_from_slice(&some);
-                            }
-                        }
+                        self.turned_piece(*b, first_b + l0, (inner, cols), lines, &mut piece)?;
                     } else {
+                        piece.clear();
                         self.copy(*b, first_b + l0 * cols, lines * cols, &mut piece)?;
                     }
                     have = Some((mb, l0));
                 }
                 let (first, first_col) = if turned { (0, l0) } else { (l0, 0) };
-                add_products(&left, inner, first, &piece, width, &mut sum, cols, first_col);
+                add_products(left, inner, first, &piece, width, &mut sum, cols, first_col);
             }
             out.extend(sum);
         }
@@ -2203,14 +2356,7 @@ impl<'g> State<'g> {
         if !self.all_finite(*w) {
             return None;
         }
-        let taps = (0..win.out_len())
-            .map(|sp| {
-                let mut of = Vec::new();
-                win.taps(sp, |kp, at| of.push((kp as u32, at as u32)));
-                of
-            })
-            .collect();
-        Some(Patches { taps })
+        Some(Patches::of(win))
     }
 
     /// Computes convolution `k` as products of its kernels with patches of the input, with the bits and, on a split, the
@@ -2235,51 +2381,25 @@ impl<'g> State<'g> {
         let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
         let line = cg * ksz;
         let mut result = vec![T::default(); g.values[out].len()];
-        let step = (PIECE_BYTES / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
+        let step = (self.piece.min(PIECE_BYTES / 8) / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
         let mut patch: Vec<T> = Vec::new();
+        let positions: Vec<usize> = (0..osz).collect();
         for gi in 0..*group {
-            let kernels: Vec<T> = self.copied(*w, gi * per_group * line, per_group * line)?;
+            let mut kernels: Vec<T> = Vec::with_capacity(per_group * line);
+            self.copy(*w, gi * per_group * line, per_group * line, &mut kernels)?;
             for n in 0..xd[0] {
-                let input: Vec<T> = self.copied(*x, (n * xd[1] + gi * cg) * isz, cg * isz)?;
+                let mut input: Vec<T> = Vec::with_capacity(cg * isz);
+                self.copy(*x, (n * xd[1] + gi * cg) * isz, cg * isz, &mut input)?;
                 let first = (n * m + gi * per_group) * osz;
                 for s0 in (0..osz).step_by(step) {
                     let width = step.min(osz - s0);
                     // row (channel, kernel position), column (output position)
-                    patches.fill(&mut patch, &input, (cg, isz, ksz), s0, width, false);
+                    patches.fill(&mut patch, &input, (cg, isz, ksz), &positions[s0..s0 + width], false);
                     add_products(&kernels, line, 0, &patch, width, &mut result[first..first + per_group * osz], osz, s0);
                 }
             }
         }
-        if self.split.is_some() {
-            let nd = self.split.as_ref().map_or(0, |s| s.nd);
-            let mut by_input = vec![usize::MAX; nd * isz];
-            let mut by_kernel = vec![usize::MAX; nd * ksz];
-            for (row, of_row) in patches.rows(xd[0] * m) {
-                let (n, o) = (row / m, row % m);
-                let (gi, set) = (o / per_group, n * group + o / per_group);
-                for (sp, taps) in of_row {
-                    let d = self.split.as_ref().map_or(FREE, |s| s.owner[out][row * osz + sp]);
-                    if d == FREE {
-                        continue;
-                    }
-                    for &(kp, at) in taps {
-                        let (kp, at) = (kp as usize, at as usize);
-                        if std::mem::replace(&mut by_kernel[d as usize * ksz + kp], row) != row {
-                            for c in 0..cg {
-                                let (rv, re) = g.root(*w, (o * cg + c) * ksz + kp);
-                                self.split.as_mut().expect("a split").read(d, rv, re);
-                            }
-                        }
-                        if std::mem::replace(&mut by_input[d as usize * isz + at], set) != set {
-                            for c in 0..cg {
-                                let (rv, re) = g.root(*x, (n * xd[1] + gi * cg + c) * isz + at);
-                                self.split.as_mut().expect("a split").read(d, rv, re);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.read_convolution(k, patches);
         if let Some(b) = b {
             for (i, y) in result.iter_mut().enumerate() {
                 let d = self.split.as_ref().map_or(0, |s| s.owner[out][i]);
@@ -2287,6 +2407,47 @@ impl<'g> State<'g> {
             }
         }
         Some(result)
+    }
+
+    /// On a split: notes what every device reads of the input and the kernels for its elements of convolution `k`.
+    fn read_convolution(&mut self, k: usize, patches: &Patches) {
+        let g = self.g;
+        let out = g.nodes[k].out;
+        let Op::Conv { x, w, group, win, .. } = &g.nodes[k].op else { return };
+        let (wd, xd) = (&g.values[*w].dims, &g.values[*x].dims);
+        let (m, cg, per_group) = (wd[0], wd[1], wd[0] / group);
+        let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
+        if self.split.is_none() {
+            return;
+        }
+        let nd = self.split.as_ref().map_or(0, |s| s.nd);
+        let mut by_input = vec![usize::MAX; nd * isz];
+        let mut by_kernel = vec![usize::MAX; nd * ksz];
+        for (row, of_row) in patches.rows(xd[0] * m) {
+            let (n, o) = (row / m, row % m);
+            let (gi, set) = (o / per_group, n * group + o / per_group);
+            for (sp, taps) in of_row {
+                let d = self.split.as_ref().map_or(FREE, |s| s.owner[out][row * osz + sp]);
+                if d == FREE {
+                    continue;
+                }
+                for &(kp, at) in taps {
+                    let (kp, at) = (kp as usize, at as usize);
+                    if std::mem::replace(&mut by_kernel[d as usize * ksz + kp], row) != row {
+                        for c in 0..cg {
+                            let (rv, re) = g.root(*w, (o * cg + c) * ksz + kp);
+                            self.split.as_mut().expect("a split").read(d, rv, re);
+                        }
+                    }
+                    if std::mem::replace(&mut by_input[d as usize * isz + at], set) != set {
+                        for c in 0..cg {
+                            let (rv, re) = g.root(*x, (n * xd[1] + gi * cg + c) * isz + at);
+                            self.split.as_mut().expect("a split").read(d, rv, re);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The backward computation of convolution `k` by blocks, as [`State::products_back`] for products.
@@ -2359,6 +2520,7 @@ impl<'g> State<'g> {
         }
         let step = (PIECE_BYTES / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
         let mut patch: Vec<T> = Vec::new();
+        let positions: Vec<usize> = (0..osz).collect();
         for n in 0..xd[0] {
             for gi in 0..*group {
                 let (w0, x0, first) = (gi * per_group * line, (n * xd[1] + gi * cg) * isz, (n * m + gi * per_group) * osz);
@@ -2376,7 +2538,7 @@ impl<'g> State<'g> {
                         let input: Vec<T> = (0..cg * isz).map(|e| of(self.pk(*x, x0 + e))).collect();
                         let mut sums: Vec<T> = (0..of_rows.len() * line).map(|e| of(self.error_at(giver, *w, at(e)))).collect();
                         for s0 in (s_first..s_end).step_by(step) {
-                            patches.fill(&mut patch, &input, (cg, isz, ksz), s0, step.min(s_end - s0), true);
+                            patches.fill(&mut patch, &input, (cg, isz, ksz), &positions[s0..s_end.min(s0 + step)], true);
                             add_products(&errors, osz, s0, &patch, line, &mut sums, line, 0);
                         }
                         sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(giver, *w, at(e), v.into()));
@@ -2637,7 +2799,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             last_of[first_reader[v].expect("a parameter is read by a node")].push(j);
         }
     }
-    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, graded: if train { g.graded() } else { Vec::new() }, last_of, release, tasks, takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, graded: if train { g.graded() } else { Vec::new() }, last_of, release, tasks, takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -2654,7 +2816,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -2675,6 +2837,10 @@ pub fn infer_with(g: &OpGraph, inputs: &[Tensor], runner: &dyn Runner) -> SplitR
     st.run_forward()?;
     Ok(st.outputs())
 }
+
+/// What a run says before it compares a split with one device, where both are one computation: [`infer_split`] and the
+/// training step go through the model once and count what every device would hold and send (issue #636).
+pub const ONE_COMPUTATION: &str = "one computation stood for all parts: what follows holds by construction and was not measured by a divided run\n";
 
 /// The result of [`infer_split`].
 #[derive(Clone, Debug, PartialEq)]
@@ -2702,7 +2868,8 @@ fn memory(g: &OpGraph, s: &Split<'_>) -> Vec<u64> {
 }
 
 /// Runs the model with its points spread over devices: `device_of_point[p]` is the device of point `p`
-/// ([`OpGraph::point_ranges`]). The outputs have the bits of [`infer`] for every assignment.
+/// ([`OpGraph::point_ranges`]). The outputs have the bits of [`infer`] for every assignment, by construction: it is one
+/// computation that counts what the devices would hold and send. [`turns::run_apart`] runs them apart.
 pub fn infer_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor]) -> SplitResult<SplitRun> {
     infer_split_with(g, device_of_point, inputs, &crate::fallback::NoRunner)
 }
@@ -2881,6 +3048,7 @@ fn finish(st: &mut State<'_>, rate: f64, loss: f64) -> Step {
         let gradient = match gradient {
             Held::Wide(x) => x.into_owned(),
             Held::Narrow(x) => x.iter().map(|&x| f64::from(x)).collect(),
+            Held::Columns { .. } => unreachable!("stored numbers only"),
         };
         gradients.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: gradient });
         updated.push(Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: new });
@@ -3042,6 +3210,7 @@ impl Ending<'_, '_> {
             Storage::Memory => in_memory.into_iter().map(|x| match x {
                 Held::Wide(x) => Numbers::Held(x.into_owned()),
                 Held::Narrow(x) => Numbers::Narrow(x.into_owned()),
+                Held::Columns { .. } => unreachable!("a training step has whole tensors"),
             }).collect(),
             Storage::File(file) => (0..=states).map(|k| file.numbers(self.first[j] + k * len, len)).collect(),
             Storage::Nowhere => vec![Numbers::Held(Vec::new()); 1 + states],
@@ -3241,7 +3410,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 
@@ -3513,6 +3682,11 @@ mod tests {
                         st.weigh();
                     }
                     assert!(together.side_by_side(k), "node {k}");
+                    // some stretches of it, as a device computes its own elements only
+                    let n = g.values[g.nodes[k].out].len();
+                    let own: Vec<(usize, usize)> = [(0, 1), (2, n / 3), (n / 2, n / 2), (n / 2, n)].into_iter().filter(|s| s.0 <= s.1).collect();
+                    let some = together.side_by_side_of(k, &own).expect("these operators");
+                    assert!(own.iter().flat_map(|s| s.0..s.1).enumerate().all(|(at, e)| some.get(at).to_bits() == together.val[g.nodes[k].out].get(e).to_bits()), "node {k}, stretches");
                     let out = g.nodes[k].out;
                     assert!((0..g.values[out].len()).all(|e| by_element.val[out].get(e).to_bits() == together.val[out].get(e).to_bits()), "node {k} in {}", f.name());
                 }
