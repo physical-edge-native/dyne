@@ -26,9 +26,9 @@ fn the_loss_is_noticed_after_the_steps_the_setting_says() {
             let got = losses(&format!("{setting}{stop}")).unwrap();
             assert!(got.matches("\"device\":\"node1\"").count() == 1 && got.contains(&noticed) && got.contains(&after), "{mode} {setting:?}: {got}");
         }
-        // every message lost at the first try: in the synchronous mode it is sent again and comes
+        // a lost message is no sign of life; in the synchronous mode it is sent again until it comes
         if mode == "exact" {
-            assert_eq!(losses("step_s: 0.01\nheartbeats: messages\nlost_after_steps: 1\ndrop_rate: 1\n").unwrap(), "[]");
+            assert_eq!(losses("step_s: 0.01\nheartbeats: messages\nlost_after_steps: 1\ndrop_rate: 0.3\nseed: 2\n").unwrap(), "[]");
         } else {
             let some = losses("step_s: 0.01\nheartbeats: messages\nlost_after_steps: 1\ndrop_rate: 0.2\nseed: 2\n").unwrap();
             assert!(some.contains("\"stopped_at_s\":null"), "{some}");

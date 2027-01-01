@@ -251,12 +251,13 @@ fn observations_rewrite_resource_yaml_and_an_unchanged_plan_is_not_switched() {
     let ran = ok(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml")), "--stats", s(&dir.join("stats.json")), "--verify-single"]);
     assert!(ran.contains("equal to one device bit for bit: yes"), "{ran}");
     let resource = read(&out.join("resource.yaml"));
-    // twenty misses in a row: the strength was halved twice; then the device was seen in another zone
-    assert!(resource.contains("observed_strength: 0.25"), "{resource}");
-    assert!(resource.starts_with("version: 1\nrevision: 4\n"), "{resource}");
+    // twenty misses in a row: the strength was halved twice; then the device was seen in another zone. The run loses no message itself, so after a
+    // hundred arrivals in a row the strength is the declared one again, and that is recorded like every other change
+    assert!(resource.contains("observed_strength: 1\n"), "{resource}");
+    assert!(resource.starts_with("version: 1\nrevision: 5\n"), "{resource}");
     assert!(resource.contains("zone: lab"), "{resource}");
     let stats = read(&dir.join("stats.json"));
-    assert_eq!(stats.matches("\"cause\":\"strength_changed\",\"subject\":\"cable\"").count(), 2, "{stats}");
+    assert_eq!(stats.matches("\"cause\":\"strength_changed\",\"subject\":\"cable\"").count(), 3, "{stats}");
     assert!(stats.contains("\"cause\":\"device_moved\",\"subject\":\"a\""), "{stats}");
     // the plans made again have the same parts and interfaces: recorded, not switched
     assert!(stats.contains("\"changed\":false") && !stats.contains("\"changed\":true"), "{stats}");
@@ -1396,5 +1397,31 @@ fn a_move_has_a_threshold_and_strangers_are_counted() {
     assert!(moved.contains("\"cause\":\"device_moved\"") && moved.contains("\"strangers\":{\"zz\":2}"), "{moved}");
     std::fs::write(&file, "move_threshold_m: 0\n").unwrap();
     assert!(fails(&["run", s(&out), "--runtime", s(&file)], "E_BAD_INPUT").contains("move_threshold_m"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Lost messages in the synchronous mode (issue #626): each is sent again until it arrives, so the result keeps its bits; what never arrives stops
+/// the run; and a network that loses most of them is observed to be weak, and as strong as declared again once they arrive.
+#[test]
+fn lost_messages_are_sent_again_until_they_arrive() {
+    let (dir, out) = prepared("again", &["--recovery", "none"]);
+    let stats = dir.join("stats.json");
+    let run = |runtime: &str| {
+        std::fs::write(dir.join("runtime.yaml"), runtime).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_dyne")).args(["run", s(&out), "--runtime", s(&dir.join("runtime.yaml")), "--stats", s(&stats), "--verify-single"]).output().unwrap();
+        (o.status.success(), text(&o.stdout), text(&o.stderr), std::fs::read_to_string(&stats).unwrap_or_default())
+    };
+    let resent = |t: &str| t.split("\"resent\":").skip(1).map(|x| x.split(',').next().unwrap().parse::<u64>().unwrap()).sum::<u64>();
+    let exchanges = |t: &str| t.split("\"exchanges\":").skip(1).map(|x| x.split(',').next().unwrap().parse::<u64>().unwrap()).sum::<u64>();
+    for (rate, low, high) in [("0.5", 0.7, 1.4), ("0.9", 6.0, 13.0)] {
+        let (ok, said, _, t) = run(&format!("drop_rate: {rate}\nseed: 3\n"));
+        assert!(ok && said.contains("equal to one device bit for bit: yes"), "{said}");
+        // rate / (1 - rate) times more sends than messages
+        let share = resent(&t) as f64 / exchanges(&t) as f64;
+        assert!(share > low && share < high, "{rate}: {share} {t}");
+        assert_eq!(t.contains("\"cause\":\"strength_changed\""), rate == "0.9", "{rate}: {t}");
+    }
+    let (ok, _, said, _) = run("drop_rate: 1\nseed: 3\n");
+    assert!(!ok && said.contains("E_MODE_UNSUPPORTED") && said.contains("did not arrive"), "{said}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

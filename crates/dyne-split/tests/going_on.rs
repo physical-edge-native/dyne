@@ -76,7 +76,7 @@ fn number(entry: &str, key: &str) -> u64 {
 }
 
 fn values(t: &str) -> Vec<f64> {
-    t.split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|v| v.parse().unwrap()).collect()
+    t.split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|v| if v == "null" { f64::NAN } else { v.parse().unwrap() }).collect()
 }
 
 #[test]
@@ -172,9 +172,13 @@ fn a_converted_model_goes_on_without_a_part() {
         let (t, out, err) = case.run("on_loss: go_on\n", &[(10, "stop", device)], &["--steps", "60"]);
         assert!(t.contains("\"switches\":[]") && t.contains("\"until_step\":null,\"reason\":\"not_taken_over\"") && out.contains("to the end, and not taken over: places "), "{out}{t}");
         assert_eq!(t.contains("\"reason\":\"no_global\""), device == global, "{err}");
-        assert!(values(&t).iter().all(|v| v.is_finite() && v.abs() < 10.0));
+        // what is not computed is not reached by the others, except for the values they got; the rest went with the device
+        let units = t.split("\"reason\":\"not_taken_over\",\"units\":[").nth(1).unwrap().split(']').next().unwrap().split(',').count();
+        let gone = values(&t).iter().filter(|v| v.is_nan()).count();
+        assert!(gone < units && values(&t).iter().all(|v| v.is_nan() || v.abs() < 10.0), "{gone} of {units}: {t}");
         let (t, _, _) = case.run("on_loss: go_on\n", &[(10, "stop", device), (30, "start", device)], &["--steps", "60"]);
         assert!(!t.contains("\"until_step\":null") && t.contains("\"reason\":\"not_taken_over\"") && t.contains("\"rollbacks\":[]"), "{t}");
+        assert!(values(&t).iter().all(|v| v.is_finite() && v.abs() < 10.0), "{t}");
     }
     std::fs::remove_dir_all(&case.dir).unwrap();
 }

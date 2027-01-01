@@ -85,6 +85,9 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn needs_global(&self) -> bool {
         (**self).needs_global()
     }
+    fn lost(&self, step: u64, saved: u64) {
+        (**self).lost(step, saved)
+    }
     fn units(&self) -> usize {
         (**self).units()
     }

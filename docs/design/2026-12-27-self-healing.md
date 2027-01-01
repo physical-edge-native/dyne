@@ -291,3 +291,40 @@ False alarms in 5,000 steps with no device lost (one seed, simulated on one comp
 
 They fit what independent losses give: with the probability `p` of losing a message and `m` messages a step, a device is silent for `n` steps
 in a row with the probability `p^(m n)`. On a real radio losses come in bursts, which makes false alarms more frequent than this.
+
+## What is lost is gone in the simulation too (2027-01-01, issue #626)
+
+An independent check found that the runs which simulate losses took nothing away: a lost device's values stayed in place, and lost
+messages were only counted. Such a run reports the right events and cannot show that the recovery works. Since #626:
+
+- **A device that stops takes its values with it.** Its units are not a number from then on, except for the values another
+  device had received from it. What it held of the others' saves is gone too; a part of a save that no device holds any more
+  cannot be gone back to. In training, the parameters before the step at hand are dropped.
+- **A lost message is not at its receiver.** In the synchronous mode it is sent again until it arrives, and a step is computed with the messages
+  that arrived. After 1,000 sends of one message the run stops with `E_MODE_UNSUPPORTED`. `resent` counts every repeated send; before, it counted at most one
+  per message.
+- **The return of a network's strength** to the declared one, after a hundred arrivals in a row, is a change of `resource.yaml` like any other:
+  it is in the statistics, and the plan is made again. Arrivals are counted without `drop_rate`, too.
+
+**What this changed.** Going back to a save and starting again gave the same bits as before. Two things had depended on values that were gone:
+
+- `reconstruct` made up a part from the newest values of its border, which nobody had received. It now uses the last ones sent, which are
+  one step older. The result is approximate, as before, and differs from the earlier one.
+- A global component with units of its own (only in a coupling graph given directly) went on with its state after the loss of its device. No
+  save holds that state. It now goes on from the values the parts got last, which are approximate, and `W_DEGRADED` says so. With
+  `rollback`, when a part is lost with it, the run starts from step 0.
+
+**What a run shows, and what holds by construction** (all in one process on one computer):
+
+| Property | Shown by a run |
+|---|---|
+| going back to a save, or to the start; making up a part (heat, wave, vibration, airflow) | yes: without it the values are not a number, or differ |
+| the same for converted models that read their own outputs, and for training | yes |
+| sending lost messages again (heat, wave, vibration, airflow, `poisson`) | yes: without the message the step cannot be computed |
+| sending lost messages again in an inference, in training, and for a coupling graph given directly | no: the sends are counted, and the computation does not use them |
+| the sums and corrections of a global component | no: they are not lost in the synchronous mode |
+| all devices agree on a loss and on the step of a switch; a save arrives whole; what a resend takes in time | no: assumed |
+
+**A limit of the comparison.** On a small heat problem a part that holds little of the total can be replaced by zeros and the result stays
+within the tolerance of the realtime mode. Such a run does not show how good a reconstruction is; the test that compares it with the straight line between
+the values received does.

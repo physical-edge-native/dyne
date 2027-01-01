@@ -292,6 +292,10 @@ impl Stepper for Rc<TrainStepper> {
         }
         Ok(())
     }
+    fn lost(&self, step: u64, saved: u64) {
+        // (the first parameters are in the files of every device)
+        self.at.borrow_mut().retain(|&k, _| k == 0 || (k != step && k <= saved));
+    }
     fn step(&self, step: u64, _state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.compute(step, table, None)
     }

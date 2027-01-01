@@ -929,31 +929,25 @@ pub fn run_builtin_resending(
     lost: &dyn Fn(usize, u64, u64) -> bool,
     max_attempts: u64,
 ) -> Result<(BuiltinRun, Vec<Resends>), SplitError> {
-    let run = run_builtin(kind, instance, initial, Some(table), steps)?;
-    let mut out = Vec::with_capacity(table.flows.len());
-    for (i, (f, m)) in table.flows.iter().zip(&run.measured).enumerate() {
-        let mut r = Resends { interface: f.interface, from: f.from, to: f.to, delivered: 0, resent: 0, longest_miss_run: 0 };
-        let mut miss_run = 0u64;
-        // the steps at which this flow exchanged (every step for the built-in runs, when it carries anything)
-        for step in 0..m.exchanges {
-            let mut attempt = 0u64;
-            while lost(i, step, attempt) {
-                attempt += 1;
-                r.resent += 1;
-                miss_run += 1;
-                r.longest_miss_run = r.longest_miss_run.max(miss_run);
-                if attempt >= max_attempts {
-                    return Err(unsupported(&format!(
-                        "the message of step {step} from part {} to part {} did not arrive in {max_attempts} sends; the synchronous mode (`exact`) cannot go on without it",
-                        f.from, f.to
-                    )));
-                }
+    let mut out: Vec<Resends> = table.flows.iter().map(|f| Resends { interface: f.interface, from: f.from, to: f.to, delivered: 0, resent: 0, longest_miss_run: 0 }).collect();
+    // a receiver has nothing of a message that was lost: every step is computed from those that arrived in the end
+    let run = crate::builtin_run::run_builtin_delivering(kind, instance, initial, table, steps, &mut |i, step| {
+        let r = &mut out[i];
+        let mut attempt = 0u64;
+        while lost(i, step, attempt) {
+            attempt += 1;
+            r.resent += 1;
+            r.longest_miss_run = r.longest_miss_run.max(attempt);
+            if attempt >= max_attempts {
+                return Err(unsupported(&format!(
+                    "the message of step {step} from part {} to part {} did not arrive in {max_attempts} sends; the synchronous mode (`exact`) cannot go on without it",
+                    r.from, r.to
+                )));
             }
-            miss_run = 0;
-            r.delivered += 1;
         }
-        out.push(r);
-    }
+        r.delivered += 1;
+        Ok(true)
+    })?;
     Ok((run, out))
 }
 

@@ -250,11 +250,22 @@ impl<C: Clock> LiveRun<C> {
         let now = self.keeper.clock().now_ns();
         self.stopped.entry(device.to_string()).or_insert(now);
         self.saved.2.iter_mut().for_each(|on| on.retain(|d| d != device));
+        self.saves_lost();
         if self.recurrent && self.placed.iter().flatten().any(|d| d == device) {
             self.emptied.insert(device.to_string());
+            if let Some(p) = self.placed.iter().position(|d| d.as_deref() == Some(device)) {
+                self.live.put(p, &std::vec![f64::NAN; self.first.len()]);
+            }
             if let Some(p) = self.placed.iter().position(|d| d.as_deref() == Some(device)).filter(|_| self.go_on) {
                 self.heard.entry(p).or_insert_with(|| self.last_sent.clone());
             }
+        }
+    }
+
+    /// The values of a part's save that no device holds any more are gone.
+    fn saves_lost(&mut self) {
+        for p in (0..self.saved.2.len()).filter(|&p| self.saved.0 > 0 && self.saved.2[p].is_empty()) {
+            self.live.blank(p, &mut self.saved.1);
         }
     }
 
@@ -343,6 +354,7 @@ impl<C: Clock> LiveRun<C> {
         // what a lost device held of the last save is gone
         let there: Vec<&String> = self.resource.devices.iter().filter(|d| d.observed.alive).map(|d| &d.id).collect();
         self.saved.2.iter_mut().for_each(|on| on.retain(|d| there.contains(&d)));
+        self.saves_lost();
         if lost && self.recurrent {
             let whole = self.saved.0 > 0 && self.saved.2.iter().all(|on| !on.is_empty());
             let (to, values) = if whole { (self.saved.0, self.saved.1.clone()) } else { (0, self.first.clone()) };
@@ -387,7 +399,7 @@ impl<C: Clock> LiveRun<C> {
                     self.placed[p] = None;
                     if self.recurrent {
                         let sent = self.heard.get(&p).unwrap_or(&self.last_sent).clone();
-                        self.live.put(p, &sent);
+                        self.live.keep_read(p, &sent);
                     }
                 }
                 (true, false) => {

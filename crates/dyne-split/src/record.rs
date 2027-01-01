@@ -130,6 +130,9 @@ pub struct Record {
     /// Values that were not computed but made up after a loss: the step they were in place for, and per unit its
     /// values.
     pub made_up: Vec<(u64, Vec<(usize, Vec<f64>)>)>,
+    /// Values that went with a device, in the same form: what is left are the rows other devices had received, and a unit without values has
+    /// nothing left (not a number in the state). They come before [`Record::made_up`] of the same step.
+    pub taken_away: Vec<(u64, Vec<(usize, Vec<f64>)>)>,
     /// Inputs of steps that were dropped by going back; they are used again when the steps are run again.
     kept_inputs: BTreeMap<u64, Vec<(usize, f64)>>,
 }
@@ -147,7 +150,7 @@ pub struct Difference {
 impl Record {
     /// An empty record of a run that starts from `initial` under a plan that puts unit `u` on part `part[u]`.
     pub fn new(units: usize, width: usize, initial: &[f64], part: &[usize]) -> Record {
-        Record { units, width, model: String::new(), initial: initial.to_vec(), plans: vec![(0, part.to_vec())], steps: Vec::new(), made_up: Vec::new(), kept_inputs: BTreeMap::new() }
+        Record { units, width, model: String::new(), initial: initial.to_vec(), plans: vec![(0, part.to_vec())], steps: Vec::new(), made_up: Vec::new(), taken_away: Vec::new(), kept_inputs: BTreeMap::new() }
     }
 
     /// From step `step` on, unit `u` is on part `part[u]`.
@@ -159,6 +162,15 @@ impl Record {
     /// Before step `step` the state of some units was made up (`(unit, its values)`).
     pub fn made_up(&mut self, step: u64, units: Vec<(usize, Vec<f64>)>) {
         self.made_up.push((step, units));
+    }
+
+    /// Before step `step` the values of a device went with it; `units`: what is left of them.
+    pub fn taken_away(&mut self, step: u64, units: Vec<(usize, Vec<f64>)>) {
+        // (also those that were made up before the same step)
+        for (_, made_up) in self.made_up.iter_mut().filter(|m| m.0 == step) {
+            made_up.retain(|m| !units.iter().any(|u| u.0 == m.0));
+        }
+        self.taken_away.push((step, units));
     }
 
     pub fn push(&mut self, s: StepRecord) {
@@ -175,6 +187,8 @@ impl Record {
         }
         self.plans.retain(|p| p.0 <= step);
         self.made_up.retain(|m| m.0 <= step);
+        // (it has all its values at that step)
+        self.taken_away.retain(|m| m.0 < step);
     }
 
     /// The recorded inputs of a step that is about to be run again; `None` for a step that runs for the first time.
@@ -204,9 +218,9 @@ impl Record {
             while let Some(p) = plans.next_if(|p| p.0 <= st.step) {
                 s += &std::format!("plan {} {}\n", p.0, list(&p.1));
             }
-            for (_, units) in self.made_up.iter().filter(|m| m.0 == st.step) {
-                for (u, values) in units {
-                    s += &std::format!("made-up {} {u} {}\n", st.step, values.iter().map(hex).collect::<Vec<_>>().join(" "));
+            for (name, list) in [("taken-away", &self.taken_away), ("made-up", &self.made_up)] {
+                for (u, values) in list.iter().filter(|m| m.0 == st.step).flat_map(|m| &m.1) {
+                    s += &std::format!("{name} {} {u} {}\n", st.step, values.iter().map(hex).collect::<Vec<_>>().join(" "));
                 }
             }
             s += &std::format!("step {} {}\n", st.step, st.at_ns);
@@ -234,7 +248,7 @@ impl Record {
     /// Reads [`Record::to_text`]. `E_BAD_INPUT` with the line for anything else.
     pub fn from_text(text: &str) -> Result<Record, SplitError> {
         let bad = |line: usize, why: &str| SplitError::bad_input(std::format!("record line {}", line + 1), why.to_string());
-        let mut r = Record { units: 0, width: 1, model: String::new(), initial: Vec::new(), plans: Vec::new(), steps: Vec::new(), made_up: Vec::new(), kept_inputs: BTreeMap::new() };
+        let mut r = Record { units: 0, width: 1, model: String::new(), initial: Vec::new(), plans: Vec::new(), steps: Vec::new(), made_up: Vec::new(), taken_away: Vec::new(), kept_inputs: BTreeMap::new() };
         let mut rest = text;
         let mut n = 0usize;
         let mut first = true;
@@ -275,13 +289,14 @@ impl Record {
                     let (step, part) = value.split_once(' ').ok_or_else(|| bad(n, "`plan <step> <parts>`"))?;
                     r.plans.push((num(step)?, ids(part)?));
                 }
-                "made-up" => {
+                "made-up" | "taken-away" => {
                     let mut f = value.splitn(3, ' ');
-                    let (Some(step), Some(unit), Some(values)) = (f.next(), f.next(), f.next()) else { return Err(bad(n, "`made-up <step> <unit> <values>`")) };
+                    let (Some(step), Some(unit), Some(values)) = (f.next(), f.next(), f.next()) else { return Err(bad(n, "`made-up <step> <unit> <values>` (or `taken-away`)")) };
                     let (step, unit, values) = (num(step)?, num(unit)? as usize, floats(values)?);
-                    match r.made_up.last_mut() {
+                    let of = if key == "made-up" { &mut r.made_up } else { &mut r.taken_away };
+                    match of.last_mut() {
                         Some((s, units)) if *s == step => units.push((unit, values)),
-                        _ => r.made_up.push((step, vec![(unit, values)])),
+                        _ => of.push((step, vec![(unit, values)])),
                     }
                 }
                 "step" => {
@@ -317,7 +332,7 @@ impl Record {
             }
             n += 1;
         }
-        if first || r.initial.len() != r.units * r.width || r.plans.iter().any(|p| p.1.len() != r.units) || r.made_up.iter().flat_map(|m| &m.1).any(|(u, v)| *u >= r.units || v.len() != r.width) {
+        if first || r.initial.len() != r.units * r.width || r.plans.iter().any(|p| p.1.len() != r.units) || r.made_up.iter().chain(&r.taken_away).flat_map(|m| &m.1).any(|(u, v)| *u >= r.units || (v.len() != r.width && !v.is_empty())) || r.made_up.iter().flat_map(|m| &m.1).any(|m| m.1.is_empty()) {
             return Err(bad(n, "the record is incomplete: its header, its initial state or a plan does not fit the number of units"));
         }
         Ok(r)
@@ -337,8 +352,13 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
     let mut state = record.initial.clone();
     let mut flight = None;
     for st in &record.steps {
-        for (u, values) in record.made_up.iter().filter(|m| m.0 == st.step).flat_map(|m| &m.1) {
-            state[u * w..(u + 1) * w].copy_from_slice(values);
+        for (u, values) in record.taken_away.iter().chain(&record.made_up).filter(|m| m.0 == st.step).flat_map(|m| &m.1) {
+            let row = &mut state[u * w..(u + 1) * w];
+            if values.is_empty() {
+                row.fill(f64::NAN);
+            } else {
+                row.copy_from_slice(values);
+            }
         }
         if record.plans.iter().any(|p| p.0 == st.step) {
             flight = None;

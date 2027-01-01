@@ -222,6 +222,30 @@ impl Live {
         }
     }
 
+    /// Of `part`, whose device is gone with its values, those of `from` stay that other parts read. The rest is not a number.
+    pub(crate) fn keep_read(&mut self, part: usize, from: &[f64]) {
+        let (a, model) = (&self.loaded.arrangement, &self.converted.model);
+        let mut kept = vec![f64::NAN; from.len()];
+        for p in model.places_of(part) {
+            if (0..model.len()).any(|i| model.part_of_place[i] != part && model.neighbors[i].contains(&p)) {
+                a.inputs[p * a.values_in..(p + 1) * a.values_in].iter().filter(|&&e| e < from.len()).for_each(|&e| kept[e] = from[e]);
+            }
+        }
+        self.put(part, &kept);
+    }
+
+    /// The values of `part` in `state` are gone.
+    pub(crate) fn blank(&self, part: usize, state: &mut [f64]) {
+        let (a, model) = (&self.loaded.arrangement, &self.converted.model);
+        for p in model.places_of(part) {
+            for &e in &a.inputs[p * a.values_in..(p + 1) * a.values_in] {
+                if let Some(x) = state.get_mut(e) {
+                    *x = f64::NAN;
+                }
+            }
+        }
+    }
+
     /// The values of `part`, whose device is back without them: made up from those of its places that its neighbours hold, or, where they hold none, `first`.
     pub(crate) fn make_up(&mut self, part: usize, first: &[f64]) {
         let (a, model) = (&self.loaded.arrangement, &self.converted.model);

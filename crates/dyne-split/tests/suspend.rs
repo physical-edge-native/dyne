@@ -297,7 +297,9 @@ fn losing_the_global_component_is_degraded_operation_and_ends_when_the_device_is
     run.lose("far");
     go(&mut run, 60);
     assert!(run.plan().global_lost());
-    assert!(run.state()[..8].iter().all(|&x| x == 60.0) && run.state()[8] == 10.0, "{:?}", run.state());
+    // its own unit's value of step 10 went with the device; the parts had got the one of the step before
+    assert!(run.state()[..8].iter().all(|&x| x == 60.0) && run.state()[8] == 9.0, "{:?}", run.state());
+    assert!(run.stats().warnings.iter().any(|w| w.code == "W_DEGRADED" && w.message.contains("state of the global component went with its device")));
     assert!(run.stats().rollbacks.is_empty());
     assert!(run.stats().degraded.iter().any(|d| d.reason == "no_global" && d.until_step.is_none()));
     run.bring_back("far");

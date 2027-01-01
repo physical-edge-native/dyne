@@ -181,7 +181,10 @@ fn made_up_state_is_a_straight_line_between_what_the_neighbours_hold_with_the_re
     let stepper = BuiltinStepper::from_problem(&rod).unwrap();
     let exact = run_builtin_single("heat", &stepper.instance, &stepper.initial, 60).unwrap();
     let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition_alone(&input, d, &settings))).unwrap();
+    let mut sent = Vec::new();
     while run.next_step() < 25 {
+        // (what a step sends are the values before it)
+        sent = run.state().to_vec();
         run.step().unwrap();
         clock.advance_ms(10);
     }
@@ -208,11 +211,12 @@ fn made_up_state_is_a_straight_line_between_what_the_neighbours_hold_with_the_re
     let made = run.state().to_vec();
     // the others' values are untouched
     assert!((0..48).filter(|u| !lost.contains(u)).all(|u| made[u].to_bits() == held[u].to_bits()));
-    // a straight line between the two values the neighbours hold (the lost part's end points), shifted as a
+    // a straight line between the two values the neighbours hold (the lost part's end points, as it sent them in step 24: what it computed in
+    // that step nobody got), shifted as a
     // whole so that the part's sum is the sum it reported at step 20
     let (lo, hi) = (lost[0], *lost.last().unwrap());
     let n = lost.len() as f64;
-    let line = |u: usize| held[lo] + (held[hi] - held[lo]) * (u - lo) as f64 / (hi - lo) as f64;
+    let line = |u: usize| sent[lo] + (sent[hi] - sent[lo]) * (u - lo) as f64 / (hi - lo) as f64;
     let reported: f64 = lost.iter().map(|&u| exact[19][u]).sum();
     let shift = (reported - lost.iter().map(|&u| line(u)).sum::<f64>()) / n;
     for &u in &lost {
