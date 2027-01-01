@@ -414,7 +414,8 @@
 #      airflow, in f64, f32 and mixed fixed point, with and without 30 % of the datagrams dropped: the checksum of the
 #      run on one device. And the small models of a converted model (crates/sn-actor, issue #574) on such boards, with the
 #      global model and one small model on a computer that takes part over the same messages; and a Poisson problem with its
-#      global component there (issue #575). Linux and macOS
+#      global component there (issue #575). Then boards that get new input over UDP while they run (issue #608): their
+#      records of every use, computed again on one device, have the same bits. Linux and macOS
 # 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
 #      boards over MQTT that run the firmware's C code of step 100: its seven cases pass, and a wrong checksum, a board
 #      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
@@ -586,10 +587,11 @@ if [ -z "$cc_bin" ]; then
     if command -v "$c" >/dev/null 2>&1; then cc_bin="$c"; break; fi
   done
 fi
-host_test() { # name, test source, core source
-  local name="$1" src="$2" core="$3" line
+host_test() { # name, test source, core sources
+  local name="$1" src="$2" line
+  shift 2
   # shellcheck disable=SC2086 # CC may hold a command with arguments
-  $cc_bin -std=c11 -Wall -Wextra -O2 -Inode-esp32/main "$src" "$core" -o "$tdir/${name}_test${EXE}"
+  $cc_bin -std=c11 -Wall -Wextra -O2 -Inode-esp32/main "$src" "$@" -o "$tdir/${name}_test${EXE}"
   line="$("$tdir/${name}_test${EXE}" | tail -n 1 || true)"
   printf '%-16s %s\n' "$name" "$line"
   [ "$line" = "PASS" ] || fail=1
@@ -603,6 +605,7 @@ if [ -z "$cc_bin" ]; then
   echo "wire2_malformed  SKIP (no C compiler)"
   echo "energy           SKIP (no C compiler)"
   echo "part             SKIP (no C compiler)"
+  echo "input            SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -619,6 +622,8 @@ else
   host_test energy node-esp32/host_test/energy_test.c node-esp32/main/dyne_energy_core.c
   # issue #573: the part of a split plan in a solver's file, whole and damaged
   host_test part node-esp32/host_test/part_test.c node-esp32/main/dyne_part_core.c
+  # issue #608: new input at every use of a small model: the newest per place, its age, the message and the record
+  host_test input node-esp32/host_test/input_test.c node-esp32/main/dyne_input_core.c node-esp32/main/dyne_wire2.c
   rm -rf "$tdir"
 fi
 

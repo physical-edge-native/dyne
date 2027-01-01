@@ -57,11 +57,6 @@ values per class and kind of network. **They are round figures, not measurements
 matters: `flops`, `memory_bytes` for a device; `bandwidth_bps`, `latency_s` for a network. `dyne` writes the complete map, with the
 defaults it filled in, to `resource.yaml` in the output.
 
-Every device gets a part. One that should not, such as a computer that only shows the state, says `parts: false`. Where a
-model has a global model, `global_model: desk` at the top of the file puts it on that device; with a list,
-`global_model: [desk, lab]`, the second takes over when the first is lost. A device that should hold the global model
-and nothing else is named there and says `parts: false`.
-
 ## 4. Split it
 
 ```console
