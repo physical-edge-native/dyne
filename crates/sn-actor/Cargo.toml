@@ -1,0 +1,30 @@
+[package]
+name = "sn-actor"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "WebAssembly solver: one small model of a converted model, which talks to its neighbours and to a global model on a larger device, bit-exact with dyne-split's run"
+
+# Issue #574. It speaks the same interface as split-actor, so node-esp32 runs it unchanged.
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Wire format v2 and the solver interface constants (abi::field2d, abi::split, abi::small_model)
+dyne-wire = { path = "../dyne-wire" }
+# the square root of dyne-split's num.rs, which this crate compiles as its own module
+libm = "0.2"
+
+[features]
+# The room for weights, lists and values; with an 8 KiB stack: 1 page of 64 KiB, 4 pages, and without a feature 16
+small = []
+medium = []
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[workspace]

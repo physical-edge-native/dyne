@@ -1196,8 +1196,9 @@ pub fn build_plan_with_means(
         let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
         // the least that is needed on a device that reaches every part and has no room, with what it may use
         let mut no_room: Option<(u64, u64)> = None;
+        let named = supply.named_global(&m.parts.iter().map(|p| p.device).collect::<Vec<_>>())?;
         for (d, dev) in supply.devices.iter().enumerate() {
-            if !dev.alive {
+            if !supply.may_hold_global(d, named) {
                 continue;
             }
             let bytes = bytes_on(d);
@@ -1239,7 +1240,7 @@ pub fn build_plan_with_means(
         }
         let Some((_, _, d)) = best else {
             return Err(match no_room {
-                Some((needed, limit)) => SplitError::infeasible_memory(needed, limit),
+                Some((needed, limit)) => on_named(supply, SplitError::infeasible_memory(needed, limit)),
                 None => SplitError::global_without_coarse(name(m.global_fields[0])),
             });
         };
@@ -1812,7 +1813,18 @@ fn decisions(
             text: format!("A split over another number of devices was not possible: {message}."),
         });
     }
-    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d) && !m.other_format_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    let spare: Vec<String> = m.unused_devices.iter().filter(|&&d| supply.devices[d].parts).filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d) && !m.other_format_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    let without: Vec<String> = supply.devices.iter().filter(|d| !d.parts).map(|d| d.id.clone()).collect();
+    if !without.is_empty() {
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-MAP-1".to_string(),
+            source: vec!["device".to_string()],
+            evidence: vec![("devices_without_parts".to_string(), without.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: the device map says `parts: false` for them.", without.join(", ")),
+        });
+    }
     if !spare.is_empty() {
         out.push(Decision {
             interface: None,
@@ -2779,7 +2791,7 @@ fn partition_or_describe(
                 let mut only = supply.clone();
                 only.devices.iter_mut().for_each(|d| d.alive &= d.numeric == format);
                 let mut m = search(demand, &only, settings)?;
-                m.other_format_devices = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive && !only.devices[d].alive).collect();
+                m.other_format_devices = (0..supply.devices.len()).filter(|&d| supply.devices[d].takes_parts() && !only.devices[d].alive).collect();
                 Ok(m)
             }
         },
@@ -2873,6 +2885,15 @@ fn partition_or_describe(
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
     Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), fallback_files: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand: alloc::sync::Arc::new(demand), supply })
+}
+
+/// `e`, which the choice of the global component's device ended in, with the devices the map names for it, if it names any.
+pub(crate) fn on_named(supply: &Supply, mut e: SplitError) -> SplitError {
+    if !supply.global_model.is_empty() {
+        let named: Vec<String> = supply.global_model.iter().map(|d| format!("`{d}`")).collect();
+        e.message = format!("the global component has no room on {}, which the device map names for it (`global_model`): {}", named.join(", "), e.message);
+    }
+    e
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
@@ -2978,6 +2999,7 @@ fn partition_with_global_units(
         }
         None
     };
+    let named = supply.named_global(&part_device)?;
     let mut too_slow: Option<SplitError> = None;
     let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
     for (d, dev) in supply.devices.iter().enumerate() {
@@ -2989,7 +3011,20 @@ fn partition_with_global_units(
                 && u.sensor.as_ref().is_none_or(|x| dev.sensors.contains(x) && (u.zone.is_none() || u.zone == dev.zone))
                 && u.requires.as_ref().is_none_or(|x| dev.sensors.contains(&crate::matching::runtime_capability(x)))
         });
-        if !dev.alive || !allowed || !same_format(dev) || held.saturating_add(needed) > limit {
+        if !supply.may_hold_global(d, named) {
+            continue;
+        }
+        if named.is_some() {
+            // (the device is given: say what stands in the way)
+            if !allowed || !same_format(dev) {
+                let why = if allowed { format!("it computes in {}, and the parts do not", dev.numeric.name()) } else { "the global units are tied to another device, a sensor or a runtime".to_string() };
+                return Err(SplitError::bad_input("global_model", format!("`{}` cannot have the global units: {why}", dev.id)));
+            }
+            if held.saturating_add(needed) > limit {
+                return Err(on_named(supply, SplitError::infeasible_memory(held.saturating_add(needed), limit)));
+            }
+        }
+        if !allowed || !same_format(dev) || held.saturating_add(needed) > limit {
             continue;
         }
         let mut worst = 0u128;

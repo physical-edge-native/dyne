@@ -55,9 +55,14 @@ Issues and pull requests may be written in English or Japanese.
 
 ## Scope
 
-In scope: the runtime, simulators, solvers compiled to WebAssembly, firmware,
-and tools for experiments with many small devices. Ideas for new physics or
-applications are welcome as issues; larger directions are discussed across the
+In scope: splitting AI models and physics simulations over the GPUs, CPUs and microcontrollers at hand, and running the
+parts. That serves two kinds of user: those who want exact results from a model or a simulation that is too large for
+their devices, and those who want to bring a Physical AI model to a site as small cooperating models
+([Structure-Native Model](https://physical-edge-native.github.io/dyne/structure-native-model/)). It includes the
+`dyne` command and its runtimes, solvers, simulators, firmware, tests and documentation. The digital twin of a room is
+in [biot](https://github.com/physical-edge-native/biot).
+
+Ideas for new physics, models or applications are welcome as issues; larger directions are discussed across the
 [Physical-Edge Native Architecture](https://github.com/physical-edge-native) organization.
 
 ## Code of conduct

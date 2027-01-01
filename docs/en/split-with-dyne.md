@@ -4,11 +4,11 @@ This guide splits a heat problem over three computers, runs the split, checks it
 the three fail during the run. The computers are simulated: everything runs on your PC, in a few seconds. You write two
 small files and no code.
 
-To split a model of your own that is written in Rust, see [split your own model](en/split-your-own-model.md).
+To split a model of your own that is written in Rust, see [split your own model](split-your-own-model.md).
 
 ## 1. Build the command
 
-You need Rust and the WebAssembly target ([installation](en/installation.md), step 1) and a copy of this repository. In
+You need Rust and the WebAssembly target ([installation](installation.md), step 1) and a copy of this repository. In
 the root of the repository:
 
 ```sh
@@ -56,6 +56,11 @@ A device's `class` is `cpu`, `gpu` or `mcu` (a microcontroller). Speed, memory, 
 values per class and kind of network. **They are round figures, not measurements.** State your own where the result
 matters: `flops`, `memory_bytes` for a device; `bandwidth_bps`, `latency_s` for a network. `dyne` writes the complete map, with the
 defaults it filled in, to `resource.yaml` in the output.
+
+Every device gets a part. One that should not, such as a computer that only shows the state, says `parts: false`. Where a
+model has a global model, `global_model: desk` at the top of the file puts it on that device; with a list,
+`global_model: [desk, lab]`, the second takes over when the first is lost. A device that should hold the global model
+and nothing else is named there and says `parts: false`.
 
 ## 4. Split it
 

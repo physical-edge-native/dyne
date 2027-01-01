@@ -31,6 +31,7 @@ use crate::heal_run::{Around, Own, Stepper, Way};
 use crate::rational::Rational;
 use crate::record::StepRecord;
 use crate::sn::limb_net::{add, Net, Shape};
+use crate::sn::mailbox::{drawn, steps_late};
 
 /// What is sent: a part's summary, its correction, or its message of a round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,23 +104,6 @@ fn exchange(what: What, has_global: bool) -> u64 {
         What::Correction => 2,
         What::Round(r) => r as u64 + 1 + u64::from(has_global),
     }
-}
-
-/// How many steps after the one it is sent for a message can be used (the module's description).
-fn steps_late((delay, compute): Way, exchange: u64) -> u64 {
-    let whole = |x: Option<Rational>| x.map_or(u64::MAX, |x| u64::try_from(x.num() / x.den()).unwrap_or(u64::MAX));
-    match whole(delay.checked_add(compute)) {
-        0 => whole(delay.checked_mul(Rational::from_int(exchange)).and_then(|d| d.checked_add(compute))).min(1),
-        steps => steps,
-    }
-}
-
-/// A number from 0 to 1 that follows from the seed, the message and the step (splitmix64).
-fn drawn(seed: u64, message: [u64; 3], step: u64) -> f64 {
-    let mut z = message.iter().chain([&step]).fold(seed, |z, x| (z ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29));
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
 }
 
 impl Controller {

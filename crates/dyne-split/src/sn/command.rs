@@ -32,6 +32,10 @@
 //! outputs ([`crate::sn::limbs`]). Its small models are 256 wide with summaries of 32 numbers and 2 exchanges unless `--width`,
 //! `--summary-dim`, `--message-dim` and `--rounds` say otherwise; `--resume DIR` goes on with an earlier training and `--max-cpu-hours` limits all of them.
 //!
+//! **`--mode realtime`** makes the plan for the real-time mode ([`crate::sn::realtime`]), for trained small models, for a message-passing
+//! model that keeps its weights, and for a conversion by roles. A model that goes on from its own output (a problem, or `--recurrent`) needs `--allow-unverified`
+//! for it. `--rate-hz` matters there: one over it is the time a use of the model has.
+//!
 //! **Which place an element belongs to.** Without `--elements-file` the elements stand place by place. The file
 //! says otherwise for a model that stores an image colour by colour, or that has inputs or outputs without a place
 //! ([`Elements::from_text`]). With `--uneven-places` the places may hold different numbers of elements: a robot's joint
@@ -313,7 +317,7 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
     }
     // one step of a problem whose step limit was checked when the step was read off, with its own coefficients
     if matches!(input, Input::Problem { .. }) && converted.direct && !arguments.settings.recurrent {
-        converted.plan.guarantees.stability = own_step();
+        converted.plan.guarantees.stability = if matcher.mode == crate::matching::Mode::Realtime { super::stability::late(&own_step()) } else { own_step() };
     }
     Ok(converted)
 }
@@ -652,7 +656,10 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         return by_limbs(path, &limbs, options, flags, devices, settings, out).map(Some);
     }
     if mode.as_deref() != Some("train") && (mode.is_some() || option("--roles-file").is_some() || may_pass_messages(path)?) {
-        exact_inference(settings)?;
+        if option("--roles-file").is_none() && !may_pass_messages(path)? {
+            exact_inference(settings)?;
+        }
+        let settings = &for_mode(settings, false, flags)?;
         if let Some(roles) = option("--roles-file") {
             if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !INHERIT_ROLES.contains(k)) {
                 return Err(bad(k, "it has no effect on a conversion by roles (--roles-file)"));
@@ -682,7 +689,7 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         return Ok(None);
     }
     refuse_for(false, options, flags)?;
-    exact_inference(settings)?;
+    let settings = &for_mode(settings, flags.contains(&"--recurrent"), flags)?;
     let mut arguments = arguments(&option, &|name| flags.contains(&name))?;
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
     let (model, tensors, _) = declared(&bytes)?;
@@ -754,6 +761,25 @@ fn by_limbs(path: &Path, limbs: &str, options: &[(&str, &str)], flags: &[&str], 
         std::eprintln!("{}", w.to_json());
     }
     Ok(text)
+}
+
+/// The settings of a conversion for either mode: for the realtime mode the matcher's mode is set, the deadline is allowed, and the
+/// rest is checked as for the synchronous mode. A model that goes on from its own output (`feeds`) needs
+/// `--allow-unverified` there: nothing shows what late values do to it in the long run.
+fn for_mode(settings: &crate::commands::PartitionSettings, feeds: bool, flags: &[&str]) -> SplitResult<crate::commands::PartitionSettings> {
+    let mut s = settings.clone();
+    if settings.mode != "realtime" && settings.matcher.mode != crate::matching::Mode::Realtime {
+        exact_inference(&s)?;
+        return Ok(s);
+    }
+    s.mode = "exact".to_string();
+    s.matcher.deadline_s = None;
+    exact_inference(&s)?;
+    if feeds && !flags.contains(&"--allow-unverified") {
+        return Err(SplitError::stability_unverified("in the realtime mode a model that reads its own output goes on with values that can be late or lost, and nothing shows that this is stable; --allow-unverified makes the plan, which says so"));
+    }
+    (s.matcher.mode, s.matcher.deadline_s) = (crate::matching::Mode::Realtime, settings.matcher.deadline_s);
+    Ok(s)
 }
 
 fn exact_inference(settings: &crate::commands::PartitionSettings) -> SplitResult<()> {
@@ -886,7 +912,7 @@ pub fn from_command_line(
     if let Some(m) = options.iter().find(|(k, v)| *k == "--convert-mode" && *v != "train") {
         return Err(bad("--convert-mode", format!("train, not {:?}: only an ONNX model of message passing, or one with Attention, can keep its weights", m.1)));
     }
-    exact_inference(settings)?;
+    let settings = &for_mode(settings, flags.contains(&"--recurrent") || matches!(input, Input::Problem { .. }), flags)?;
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
     let arguments = arguments(&option, &|name| flags.contains(&name))?;
     // (what cannot be saved is said before the conversion is made)

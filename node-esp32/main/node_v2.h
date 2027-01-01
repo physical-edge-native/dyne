@@ -5,6 +5,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "wasm_export.h"
 #include "cJSON.h"
 
@@ -12,6 +13,9 @@
 bool dyne_v2_bind(wasm_module_inst_t inst, wasm_exec_env_t env);
 /* 本経路が有効か (false なら既存の1次元の経路) */
 bool dyne_v2_active(void);
+/* 2027-01-01 (issue #573): the content of the section "dyne.split.part" of the loaded file (dyne_part_find), which must
+ * stay where it is; NULL if the file has none */
+void dyne_v2_set_part(const uint8_t *text, uint32_t len);
 /* 本経路の設定注入 (dyne/cfg/<id>) */
 void dyne_v2_on_cfg(const char *payload, int len);
 /* 本経路の BSP 実行 (start 受信時) */

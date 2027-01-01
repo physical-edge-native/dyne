@@ -1,5 +1,7 @@
 # Raw data or summaries: where sending a summary starts to cost fewer bytes and less energy
 
+> **Goal labels retired (2026-12-27, #567).** The goals G1 to G7 of #205 were retired; this work now belongs to stage 2 of the dyne-split rework (#561: sensors, power and traffic records). The text below is unchanged.
+
 - Date: 2026-12-19
 - Issues: #503 (this question), part of goal G3 (#205, the effect study); #247 (radio and computation energy on the
   ESP32, measured on 2026-12-23); context #494 and #470

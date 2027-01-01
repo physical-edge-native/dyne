@@ -200,7 +200,14 @@ fn split_is_allowed(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, S
             return Err(SplitError::plan_invalid("REQ-MAP-8", place.clone(), format!("{id} is not alive in resource.yaml")));
         }
     }
+    let named_global = &given.resource.global_model;
+    if let Some((place, id)) = named.iter().skip(plan.parts.len()).find(|(_, id)| !named_global.is_empty() && !named_global.iter().any(|g| g == id)) {
+        return Err(SplitError::plan_invalid("REQ-MAP-1", place.clone(), format!("{id} is not among the devices that `global_model` in resource.yaml names ({})", named_global.join(", "))));
+    }
     for p in &plan.parts {
+        if devices.iter().any(|d| d.id == p.device && d.parts == Some(false)) {
+            return Err(SplitError::plan_invalid("REQ-MAP-1", format!("parts[{}].device", p.id), format!("resource.yaml says `parts: false` for {}", p.device)));
+        }
         if let Some(other) = seen.insert(&p.device, p.id) {
             return Err(SplitError::plan_invalid("REQ-SP-7", format!("parts[{}].device", p.id), format!("{} already has part {other}: a device has one part", p.device)));
         }
@@ -293,9 +300,30 @@ fn split_is_allowed(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, S
         provenance.template_sha256 = Some(file.template().sha256_hex());
         provenance.instance_sha256 = Some(file.instance.sha256_hex());
     }
-    let mut devices = given.devices.with_observed(given.resource.clone());
-    devices.generated_from_nodes = plan.input.generated_device_yaml.as_ref().map(|_| given.resource.devices.len());
-    let made = crate::plan::partition_graph(split_graph, &devices, &matcher, &provenance, &options_for(plan, given, known.as_ref(), split_graph)?).map_err(|e| {
+    let options = options_for(plan, given, known.as_ref(), split_graph)?;
+    let split_for = |resource: &Resource| {
+        let mut devices = given.devices.with_observed(resource.clone());
+        devices.generated_from_nodes = plan.input.generated_device_yaml.as_ref().map(|_| resource.devices.len());
+        crate::plan::partition_graph(split_graph, &devices, &matcher, &provenance, &options)
+    };
+    let made = split_for(given.resource).or_else(|e| {
+        // a plan for going on without the global component, whose device held no part: the plan with that device there, less
+        // the component, as [`crate::heal`] makes it. That no other device can hold it is what the error just said.
+        let lost = plan.decisions.iter().find(|d| d.rule == "W_DEGRADED").and_then(|d| d.evidence.iter().find(|(k, _)| k == "failed_device")).map(|(_, id)| id.as_str());
+        let Some(lost) = lost.filter(|_| plan.global_lost() && plan.suspended.iter().all(|s| s.1 != "global")) else { return Err(e) };
+        let mut with = given.resource.clone();
+        if !with.set_alive(lost, true).unwrap_or(false) {
+            return Err(e);
+        }
+        let Ok(mut made) = split_for(&with) else { return Err(e) };
+        if made.plan.global.as_ref().is_none_or(|g| g.device != lost) {
+            return Err(e);
+        }
+        crate::heal::lose_global(&mut made.plan, lost, &e);
+        made.plan.input.devices_sha256 = given.resource.sha256();
+        Ok(made)
+    });
+    let made = made.map_err(|e| {
         if e.code == ErrorCode::PlanInvalid {
             return e;
         }
