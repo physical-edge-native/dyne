@@ -25,7 +25,7 @@ It has these features:
 You want to fine-tune π0 on data of your own robot, but you cannot buy a GPU with more than 70 GB of memory. (More than 70 GB is what the [authors of π0 state](https://github.com/Physical-Intelligence/openpi#requirements) for full fine-tuning.) Dyne splits the model to fit the devices you have, for training or for inference.
 
 !!! warning "Where this stands today"
-    Dyne splits such a model for the maps below. The parts then run **on the CPU of one PC, which simulates the devices**: computing on GPUs is in progress, and running on several computers has been tried on one computer only. π0 was split over six simulated devices of 8 GB in this way, for inference and for one training step; that run counted what each device would hold and send, and the parts did not compute with separate memories ([what a run shows](status.md#what-a-run-on-one-pc-shows)). That is a check of the split, not yet a way to fine-tune π0 in practice: it is slow ([Status and limits](status.md#speed)).
+    Dyne splits such a model for the maps below. The parts then run **on the CPU of one PC, which simulates the devices**: computing on GPUs is in progress, and running on several computers has been tried on one computer only. π0 was split over six simulated devices of 8 GB in this way, for inference and for one training step; that run counted what each device would hold and send, and the parts did not yet compute with separate memories ([what a run shows](status.md#what-a-run-on-one-pc-shows)). That is a check of the split, not yet a way to fine-tune π0 in practice: it is slow ([Status and limits](status.md#speed)).
 
 ### Step 1: write down your devices
 
