@@ -131,7 +131,9 @@
 //! | `tolerance` | above 0, below 1 | `1/100000`; `1/1000` with a fixed-point device, and for `poisson` with all parts in f32 | realtime mode: the criterion for the relative L2 difference from one device, which the plan records and `run` reports against |
 //!
 //! The flags: `--allow-unverified` goes on when a field's stability cannot be verified (the plan then says
-//! `unverified`) instead of stopping with `E_STABILITY_UNVERIFIED`; `--allow-suspended` lets a first split leave
+//! `unverified`) instead of stopping with `E_STABILITY_UNVERIFIED` (a condition that is met and is necessary, not
+//! sufficient, as that of the lattice Boltzmann method, does not stop: the plan says `unverified`, with the warning
+//! `W_STABILITY_UNVERIFIED`); `--allow-suspended` lets a first split leave
 //! out units no device can take; `--input-shape` fixes the free dimensions of an ONNX model's input;
 //! `--actor FILE` names another built solver for microcontrollers than the one that is part of this library
 //! (`crates/split-actor`; `build.rs` builds it). Every part of a problem on a device of the class `mcu`, or with a
@@ -1163,7 +1165,7 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         Input::Body { .. } => {
             let mut notes = vec!["joint tree from an MJCF file, with the default figures per body and joint (entries::BodyCosts)".to_string()];
             notes.extend((!realtime).then(|| crate::plan::NOT_RUN.to_string()));
-            partition_graph(&input.graph()?, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &with("classical"))
+            partition_graph(&input.graph()?, devices, &matcher, &Provenance { notes, ..Provenance::default() }, &PlanOptions { stability: crate::plan::Stability::of_joint_tree(), ..with("classical") })
         }
         Input::Onnx { net, .. } => {
             let mut notes = vec!["dense network from an ONNX file, its weights read in a stream: an edge's strength is the absolute value of its weight".to_string()];

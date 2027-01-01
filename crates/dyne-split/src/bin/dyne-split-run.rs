@@ -99,7 +99,7 @@ fn write_plan(part: &Partitioned, staged: Option<&StagedDir>) -> Result<(), Spli
 /// (`dyne_split::plan::partition_graph`); with `staged`, writes `plan.json` and the parts' descriptions there.
 fn matched_plan(cg: &CouplingGraph, map: &DeviceMapInput, solver: &str, notes: Vec<String>, staged: Option<&StagedDir>) -> Result<Partitioned, SplitError> {
     let provenance = Provenance { notes, ..Provenance::default() };
-    let options = PlanOptions { solver: solver.to_string(), ..PlanOptions::default() };
+    let options = PlanOptions { solver: solver.to_string(), stability: dyne_split::plan::Stability::of_network("infer"), ..PlanOptions::default() };
     let part = partition_graph(cg, map, &Settings::default(), &provenance, &options)?;
     dyne_split::commands::report_warnings(&part.plan);
     write_plan(&part, staged)?;
@@ -277,60 +277,61 @@ fn main() {
     if split != "all" && split != "match" && !keys.contains(&split.as_str()) {
         die(&format!("--split: one of rows, layers, greedy, multilevel, all, match (not {split})"));
     }
-    let staged = out_dir.as_ref().map(|dir| {
-        let staged = StagedDir::begin(dir).unwrap_or_else(|e| e.exit());
-        map.record(&staged, &resource).unwrap_or_else(|e| e.exit());
-        staged
-    });
-    let mut all: Vec<(String, Choice, &str)> = all.into_iter().zip(keys).map(|((label, choice), key)| (label.to_string(), choice, key)).collect();
-    if split == "match" {
-        // the network's computation graph as a coupling graph, matched against the device map
-        let matched = || -> Result<(String, Split), SplitError> {
-            let cg = dyne_split::entries::mlp(&*m, Rational::ONE).map_err(SplitError::from)?;
-            if cg.len() != p.len() {
-                return Err(SplitError::bad_input(path.clone(), "the network's coupling graph and its computation graph differ in size"));
-            }
-            let notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
-            let matching = matched_plan(&cg, &map, "neural", notes, staged.as_ref())?.matching;
-            Ok((matching.label.clone(), Split { device: matching.device }))
-        };
-        let (label, s) = matched().unwrap_or_else(|e| e.exit());
-        all.push((format!("matched against the device map ({label})"), Choice::Given(s), "match"));
-    }
-    println!(
-        "network {path}: widths {widths:?}, {} parameters; {n} devices of the device map{}; per inference:",
-        m.n_params(),
-        if map.generated_from_nodes.is_some() { " generated for that number" } else { "" }
-    );
-    let mut all_exact = true;
-    for (label, choice, key) in all {
-        if split != key && (split != "all" || key == "match") {
-            continue;
+    // every way out of this block drops the staged directory first: `exit` would leave it behind (REQ-ERR-2)
+    let run = || -> Result<(), SplitError> {
+        let staged = out_dir.as_ref().map(StagedDir::begin).transpose()?;
+        if let Some(staged) = &staged {
+            map.record(staged, &resource)?;
         }
-        let mut o = Options::new(choice);
-        o.allow_violations = true;
-        let out = split_and_run(&p, &d, &net, steps, &o).unwrap_or_else(|e| SplitError::mode_unsupported("exact", format!("{label}: the split could not be run: {e:?}")).exit());
-        let exact = out.bit_exact && net.output(&out.split_run.values).iter().map(|y| y.to_bits()).eq(reference.iter().map(|y| y.to_bits()));
-        all_exact &= exact;
-        let mut broken: Vec<String> = out.violations.iter().map(|v| format!("{v:?}")).collect();
-        let nb = most_neighbours(&p, &out.split);
-        if nb > MAX_LINKS {
-            broken.push(format!("{nb} neighbours (limit {MAX_LINKS})"));
+        let mut all: Vec<(String, Choice, &str)> = all.into_iter().zip(keys).map(|((label, choice), key)| (label.to_string(), choice, key)).collect();
+        if split == "match" {
+            // the network's computation graph as a coupling graph, matched against the device map
+            let matched = || -> Result<(String, Split), SplitError> {
+                let cg = dyne_split::entries::mlp(&*m, Rational::ONE).map_err(SplitError::from)?;
+                if cg.len() != p.len() {
+                    return Err(SplitError::bad_input(path.clone(), "the network's coupling graph and its computation graph differ in size"));
+                }
+                let notes = vec!["dense network from a .dynm file: an edge's strength is the absolute value of its weight".to_string()];
+                let matching = matched_plan(&cg, &map, "neural", notes, staged.as_ref())?.matching;
+                Ok((matching.label.clone(), Split { device: matching.device }))
+            };
+            let (label, s) = matched()?;
+            all.push((format!("matched against the device map ({label})"), Choice::Given(s), "match"));
         }
         println!(
-            "  {label}: {} B, {:.3} ms, {:.3e} J; {} neighbours at most; {}; equal to the unsplit network bit for bit: {}",
-            out.report.bytes * steps,
-            out.report.step_s * 1e3 * steps as f64,
-            out.report.joules * steps as f64,
-            nb,
-            if broken.is_empty() { "within the limits".to_string() } else { format!("breaks: {}", broken.join("; ")) },
-            if exact { "yes" } else { "NO" }
+            "network {path}: widths {widths:?}, {} parameters; {n} devices of the device map{}; per inference:",
+            m.n_params(),
+            if map.generated_from_nodes.is_some() { " generated for that number" } else { "" }
         );
-    }
-    if !all_exact {
-        SplitError::mode_unsupported("exact", "the split run does not equal one device; see the lines marked NO on the standard output").exit();
-    }
-    if let Some(staged) = staged {
-        staged.commit().unwrap_or_else(|e| e.exit());
-    }
+        let mut all_exact = true;
+        for (label, choice, key) in all {
+            if split != key && (split != "all" || key == "match") {
+                continue;
+            }
+            let mut o = Options::new(choice);
+            o.allow_violations = true;
+            let out = split_and_run(&p, &d, &net, steps, &o).map_err(|e| SplitError::mode_unsupported("exact", format!("{label}: the split could not be run: {e:?}")))?;
+            let exact = out.bit_exact && net.output(&out.split_run.values).iter().map(|y| y.to_bits()).eq(reference.iter().map(|y| y.to_bits()));
+            all_exact &= exact;
+            let mut broken: Vec<String> = out.violations.iter().map(|v| format!("{v:?}")).collect();
+            let nb = most_neighbours(&p, &out.split);
+            if nb > MAX_LINKS {
+                broken.push(format!("{nb} neighbours (limit {MAX_LINKS})"));
+            }
+            println!(
+                "  {label}: {} B, {:.3} ms, {:.3e} J; {} neighbours at most; {}; equal to the unsplit network bit for bit: {}",
+                out.report.bytes * steps,
+                out.report.step_s * 1e3 * steps as f64,
+                out.report.joules * steps as f64,
+                nb,
+                if broken.is_empty() { "within the limits".to_string() } else { format!("breaks: {}", broken.join("; ")) },
+                if exact { "yes" } else { "NO" }
+            );
+        }
+        if !all_exact {
+            return Err(SplitError::mode_unsupported("exact", "the split run does not equal one device; see the lines marked NO on the standard output"));
+        }
+        staged.map_or(Ok(()), StagedDir::commit)
+    };
+    run().unwrap_or_else(|e| e.exit());
 }

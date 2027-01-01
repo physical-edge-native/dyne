@@ -70,7 +70,7 @@ use dyne_split::board::{board_configs, mlp_board_configs, wave_board_configs, Fl
 use dyne_split::boards_sim::run_boards;
 use dyne_split::build::{mlp_rows, rectangles};
 use dyne_split::device_map::DeviceMapInput;
-use dyne_split::error::{write_file_atomic, SplitError};
+use dyne_split::error::{SplitError, StagedDir};
 use dyne_split::netrun::NetOptions;
 use dyne_split::pipeline::{split_and_run, Choice, Options};
 use dyne_split::Split;
@@ -358,17 +358,11 @@ fn main() {
         print!("{line}");
         checked = Some(line);
     }
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("{out}: {e}")));
     // what the plan was made for: the device map as given or generated, and its canonical resource.yaml
-    write_file_atomic(format!("{out}/device.yaml"), map.yaml.as_bytes()).unwrap_or_else(|e| e.exit());
-    write_file_atomic(format!("{out}/resource.yaml"), resource.to_yaml().as_bytes()).unwrap_or_else(|e| e.exit());
-    if let Some(part) = &matched {
-        // the partition plan of the matched split, and its parts' descriptions
-        part.write(&out).unwrap_or_else(|e| e.exit());
-    }
+    let mut files = vec![("device.yaml".to_string(), map.yaml.clone()), ("resource.yaml".to_string(), resource.to_yaml())];
     let mut expected = String::new();
     for b in &boards {
-        std::fs::write(format!("{out}/cfg_idx{}.json", b.idx), &b.json).unwrap_or_else(|e| die(&format!("{e}")));
+        files.push((format!("cfg_idx{}.json", b.idx), b.json.clone()));
         let ids: Vec<String> = b.links.iter().map(|(id, e)| format!("{id}->idx{e}")).collect();
         let line = format!(
             "idx {} crc32 0x{:08X} vertices {} links {} config {} bytes\n",
@@ -384,7 +378,20 @@ fn main() {
     if let Some(line) = checked {
         expected.push_str(&line);
     }
-    std::fs::write(format!("{out}/expected.txt"), expected).unwrap_or_else(|e| die(&format!("{e}")));
+    files.push(("expected.txt".to_string(), expected));
+    // all of it or nothing (REQ-ERR-2)
+    let write = || -> Result<(), SplitError> {
+        let staged = StagedDir::begin(&out)?;
+        // the partition plan of the matched split, and its parts' descriptions
+        if let Some(part) = &matched {
+            part.write_into(&staged)?;
+        }
+        for (name, text) in &files {
+            staged.write(name, text.as_bytes())?;
+        }
+        staged.commit()
+    };
+    write().unwrap_or_else(|e| e.exit());
 }
 
 /// `greedy` within the boards' neighbour limit (issue #453).
