@@ -19,6 +19,7 @@ Command line (a broker for a local rehearsal without mosquitto):
 """
 import argparse
 import itertools
+import os
 import socket
 import struct
 import sys
@@ -310,7 +311,8 @@ class Broker:
 
     def start(self):
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name != "nt":  # on Windows the option would share the port with a broker that is running already
+            self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind((self.host, self.port))
         self._srv.listen(64)
         self.port = self._srv.getsockname()[1]
@@ -460,7 +462,11 @@ def main():
     p.add_argument("--port-file", help="write the port number here once listening")
     a = ap.parse_args()
     b = Broker(a.host, a.port)
-    port = b.start()
+    try:
+        port = b.start()
+    except OSError as e:
+        sys.exit(f"port {a.port} cannot be used ({e}): another broker, for example mosquitto, is probably running; use that "
+                 "one, or stop it first")
     print(f"dyne_mqtt_lite broker listening on {a.host}:{port}", flush=True)
     if a.port_file:
         with open(a.port_file, "w", encoding="utf-8") as f:
