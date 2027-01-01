@@ -1,5 +1,7 @@
 # Coupling strength, time scales and a slower exchange in the split decision
 
+> **Goal labels retired (2026-12-27, #567).** The goals G1 to G7 of #205 were retired; this work now belongs to stage 3 of the dyne-split rework (#561: global components and local time steps). The text below is unchanged.
+
 - Date: 2026-12-22
 - Issue: #486, steps 4 (physics in the split decision) and 6 (slow parts exchanged every few steps). Context: #473
   (sharing with a central machine, the coarse problem, step 5), G1 (#487)

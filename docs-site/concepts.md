@@ -1,6 +1,8 @@
-# How Dyne works
+# How the simulators and the boards work
 
-Dyne keeps a model of a physical space on the small devices placed in it. This page explains the pieces in the
+This page is about the older part of Dyne: solvers written as small WebAssembly modules, the simulators that run them
+(`dyne-sim`, `dyne-sim2d`) and the firmware for ESP32 boards. The `dyne` command, which splits a model or a simulation
+over a device map, is on the pages [Quickstart](quickstart.md) and [Modes](modes.md). The pieces are explained in the
 order a computation goes through them. The [Physical-Edge Native Architecture](https://physical-edge-native.github.io/)
 site explains the assumptions and principles behind the design.
 
@@ -8,7 +10,7 @@ site explains the assumptions and principles behind the design.
 
 The space (a line, a plane or a volume of grid points) is split into rectangular **regions**, one per device. A
 device owns the grid points of its region and is the only one that updates them. Regions can have different sizes;
-the assignment of regions to devices is currently written by hand in the configuration.
+in this part of Dyne the assignment of regions to devices is written by hand in the configuration.
 
 ![The twin of a real room computed by six devices, one region (3 × 2) each, shown in the dashboard](img/twin.jpg)
 
@@ -21,7 +23,7 @@ Two words recur on the following pages:
 
 ![Two views of the room of the room tutorial. (a) Every region is computed: the boundary follows the room's outline, and the distance sensors' fields of view cover the room. (b) The devices of four regions in the middle have left: the boundary also runs around the hole, away from any wall.](img/boundary.png)
 
-The figure uses the room of the [room tutorial](guide/tutorial-room.md); `scripts/boundary_figure.py` draws it.
+The room and its tutorial are in [biot](https://github.com/physical-edge-native/biot).
 
 ## 2. Each step, neighbours exchange only border values
 
@@ -68,7 +70,7 @@ The same compiled module runs in the PC simulator and on the ESP32 devices. Why 
 
 The cost is speed: the ESP32 interprets WebAssembly and emulates 64-bit floats in software (about 0.7–1.0 s per step
 for the room-shape solver). Examples: `crates/heat1d-actor`, `crates/heat2d-actor`, `crates/wave2d-actor`,
-`crates/sdf2d-grid-actor` (room shape), `crates/heat1d-pinn-actor` (learned). See the
+`crates/heat1d-pinn-actor` (learned). See the
 [tutorial that writes a solver](guide/tutorial.md) and the [reference](guide/reference.md).
 
 ## 4. Results must match bit for bit
@@ -104,8 +106,7 @@ its neighbours, boundary conditions and the solver. PC-side tools also
 - synchronise the devices' clocks over Wi-Fi (round-trip measurement, as NTP does), so sensor readings carry
   comparable timestamps;
 - send new solver modules to all devices over the air;
-- show the twin live in a browser dashboard and export it to USD, VTK and OpenFOAM
-  ([Connecting to other tools](connect.md)).
+- export a field to VTK ([Connecting to other tools](connect.md)).
 
 When a forecast faster than real time is needed, the plan is for a PC to join temporarily, receive the state the
 devices have already fitted to their measurements (with identical bits), compute ahead with the same solvers, and

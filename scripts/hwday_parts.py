@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""One command for the hardware day of split parts on real boards (issue #581, for #573, #574 and #575).
+
+  python scripts/hwday_parts.py --broker 192.168.50.2 --nodes 11,12,13
+  python scripts/hwday_parts.py --broker 192.168.50.2 --nodes 11,12,13 --only heat,model      (some cases again)
+  python scripts/hwday_parts.py --broker 192.168.50.2 --nodes 11,12,13 --check                (only looks; runs nothing)
+  python scripts/hwday_parts.py --practice                                       (without boards, all on this PC; no times)
+
+For every case it splits a small problem over the boards (`dyne partition`), writes their messages and expected checksums
+(`dyne-split-boards`), sends every board its file (`dyne_ota.py actor`), sends the messages, starts, waits, and compares
+every board's checksum with the run on one device. For `model`, `demo` and `poisson` this PC takes part as the global model or
+component. One case failing does not stop the next.
+
+  heat     heat conduction                      wave     the wave equation
+  loss     heat, each board drops 30 % of what it receives
+  room     airflow in three dimensions (lattice Boltzmann)
+  demo     small models of the size of the demo's first one (width 8, 21 places per board on 3 boards), untrained weights
+  model    small models of a converted model    poisson  a Poisson problem
+
+It writes hwday_out/<time>_parts/results.md, the text to paste into the issue, and results.json. The times are means the
+boards report: `compute` is dyne_step alone, `exchange` the rest of a call (send, wait, receive). For `model` and `demo` the time of
+one use of the model is stated too.
+
+Build the two programs first: cargo build --release -p dyne-split
+Standard library only (paho-mqtt is used if it is there). Written by an AI assistant (Claude Code), 2027-01-01.
+"""
+import argparse
+import concurrent.futures
+import json
+import os
+import subprocess
+import shutil
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import dyne_mqtt_lite  # noqa: E402
+from dyne_ota import guess_host  # noqa: E402
+from wave2d_cluster import Observer  # noqa: E402
+
+EXE = ".exe" if os.name == "nt" else ""
+GRID = '[problem]\nkind = "{kind}"\ngrid = [18, 8]\nspacing = 0.1\ndt = 0.0025\nsteps = 200\n[coefficients]\n{coefficient}\n'
+TRAINED = ["--ai-mode", "structure-native", "--direct-conversion", "forbid", "--metric-threshold", "none",
+           "--max-steps", "5", "--data-gen", "seed=3,count=16", "--allow-unverified"]
+CASES = {
+    "heat": dict(problem=GRID.format(kind="heat", coefficient="alpha = 0.5")),
+    "wave": dict(problem=GRID.format(kind="wave", coefficient="c = 1.0")),
+    "loss": dict(problem=GRID.format(kind="heat", coefficient="alpha = 0.5"), mode={"test_drop": 0.3}),
+    "room": dict(problem='[problem]\nkind = "lbm"\ngrid = [8, 6, 6]\nspacing = 0.1\ndt = 0.01\nsteps = 20\n'
+                         '[coefficients]\ntau = 0.8\n'),
+    "model": dict(problem='[problem]\nkind = "heat"\ngrid = [6, 2]\nspacing = 0.05\ndt = 0.001\nsteps = 50\n'
+                          '[coefficients]\nalpha = 0.5\n', options=TRAINED, calls=2),
+    "demo": dict(untrained="9x7,3,8", uses=50, calls=2),
+    "poisson": dict(problem='[problem]\nkind = "poisson"\ngrid = [6, 5]\nspacing = 0.1\ndt = 1\nsteps = 1\n'
+                            '[boundary]\nkind = "fixed"\n', options=["--set", "solve_tolerance=1/100"], calls=3),
+}
+
+
+class Stop(Exception):
+    """A case cannot go on; the text says why and what to do."""
+
+
+def program(a, name):
+    path = os.path.join(a.programs, name + EXE)
+    if not os.path.exists(path):
+        raise Stop(f"{path} is missing: run `cargo build --release -p dyne-split` first")
+    return path
+
+
+def call(cmd, log, what):
+    """Runs a command with its output in `log`; on failure the last lines go into the reason."""
+    with open(log, "a", encoding="utf-8") as f:
+        f.write("$ " + " ".join(cmd) + "\n")
+        f.flush()
+        code = subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT)
+    if code != 0:
+        tail = open(log, encoding="utf-8", errors="replace").read().strip().splitlines()[-4:]
+        raise Stop(f"{what} failed (status {code}): " + " / ".join(tail))
+
+
+def wait_for(obs, t0, seconds, done):
+    """Calls `done(events since t0)` until it returns something else than None; None when the time is up."""
+    end = time.time() + seconds
+    while time.time() < end:
+        r = done(obs.since(t0)[0])
+        if r is not None:
+            return r
+        time.sleep(0.1)
+    return None
+
+
+def newest(events, topic):
+    found = [d for _, t, d in events if t == topic]
+    return found[-1] if found else None
+
+
+def prepare(a, obs, name, case, run):
+    """The case's plan, files and messages: a list of boards, one entry per part."""
+    log = os.path.join(run, "pc.log")
+    out, messages = os.path.join(run, "out"), os.path.join(run, "messages")
+    if "problem" in case:
+        with open(os.path.join(run, "problem.toml"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(case["problem"])
+    ids = [f"m{n}" for n in a.nodes]
+    with open(os.path.join(run, "device.yaml"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"networks:\n  - {{id: radio, kind: wireless, devices: [{', '.join(ids)}]}}\ndevices:\n")
+        f.writelines(f"  - {{id: {i}, class: mcu}}\n" for i in ids)
+    with open(os.path.join(run, "boards.txt"), "w", encoding="utf-8", newline="\n") as f:
+        for n in a.nodes:
+            o = obs.online[n]
+            f.write(f"m{n} {o['ip']}:{o.get('udp_port', a.udp_port)}\n")
+        f.write(f"global {a.pc_ip}:{a.pc_port}\n")
+    if "untrained" in case:
+        call([program(a, "dyne-split-boards"), "--untrained", case["untrained"], os.path.join(run, "device.yaml"), out],
+             log, "dyne-split-boards --untrained")
+    else:
+        call([program(a, "dyne"), "partition", os.path.join(run, "problem.toml"), "--devices",
+              os.path.join(run, "device.yaml"), "-o", out] + case.get("options", []), log, "dyne partition")
+    call([program(a, "dyne-split-boards"), out, "--addresses", os.path.join(run, "boards.txt"), "-o", messages]
+         + (["--steps", str(case["uses"])] if "uses" in case else []),
+         log, "dyne-split-boards")
+    boards = []
+    for e in json.load(open(os.path.join(messages, "expected.json"), encoding="utf-8")):
+        # a physics problem's files are the plan's; a model's contain its input and are beside the messages
+        file = next(p for p in (os.path.join(d, e["file"]) for d in (messages, out)) if os.path.exists(p))
+        message = json.load(open(os.path.join(messages, f"part-{e['part']:04d}.json"), encoding="utf-8"))
+        # about ten reports of the times per run: a board sends about one message per second
+        calls = message["cluster"]["steps"] * case.get("calls", 5 if name == "room" else 1)
+        message["mode"].update(case.get("mode", {}), rt_every=max(1, calls // 10))
+        boards.append(dict(part=e["part"], node=int(e["device"][1:]), file=file, want=e["crc32"], message=message))
+    return boards
+
+
+def run_case(a, obs, name, case, run):
+    """Runs one case; its entry of the results."""
+    os.makedirs(run)
+    boards = prepare(a, obs, name, case, run)
+    print("  sending " + ", ".join(f"part {b['part']} ({os.path.getsize(b['file'])} bytes) to board {b['node']}"
+                                     for b in boards), flush=True)
+
+    def send(k_b):
+        k, b = k_b
+        # (a job's name is its time in seconds: one per board, or they would take each other's answers)
+        call([sys.executable, os.path.join(HERE, "dyne_ota.py"), "actor", "--broker", a.broker, "--mqtt-port",
+              str(a.mqtt_port), "--nodes", str(b["node"]), "--wasm", b["file"], "--name", f"{name}{b['part']}",
+              "--job", f"{name}-{b['node']}-{int(time.time())}", "--http-host", a.pc_ip, "--http-port",
+              str(a.http_port + k), "--timeout", str(a.ota_timeout)],
+             os.path.join(run, f"send-{b['node']}.log"), f"sending the file to board {b['node']}")
+    with concurrent.futures.ThreadPoolExecutor(len(boards)) as pool:
+        list(pool.map(send, enumerate(boards)))
+    t0 = time.time()
+    for b in boards:
+        obs.publish(f"dyne/cfg/{b['node']}", b["message"])
+    for b in boards:
+        ack = wait_for(obs, t0, 15, lambda ev, b=b: newest(ev, f"dyne/cfg/{b['node']}/ack"))
+        if ack is None:
+            raise Stop(f"board {b['node']} did not answer its configuration within 15 s")
+        if not ack.get("ok"):
+            raise Stop(f"board {b['node']} refused its configuration: {ack.get('err')}")
+    joined = None
+    if name in ("model", "demo", "poisson"):
+        cmd = [program(a, "dyne-split-boards"), os.path.join(run, "out"), "--addresses",
+               os.path.join(run, "boards.txt"), "--join", "global"]
+        cmd += ["--steps", str(case["uses"])] if "uses" in case else []
+        joined = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        # the boards start when this PC is ready, or the times would contain their wait for it
+        line = joined.stdout.readline()
+        if not line.startswith("ready"):
+            raise Stop(f"this PC could not take part: {line}{joined.communicate()[0]}".strip())
+    try:
+        t1 = time.time()
+        for b in boards:
+            obs.publish(f"dyne/ctl/{b['node']}", {"cmd": "start"})
+
+        def ended(ev):
+            last = {b["node"]: newest(ev, f"dyne/node/{b['node']}/status") for b in boards}
+            bad = [f"board {n}: {d.get('err', d['state'])}" for n, d in last.items()
+                   if d and d["state"] in ("err", "offline")]
+            if bad:
+                raise Stop("; ".join(bad))
+            return last if all(d and d["state"] == "done" for d in last.values()) else None
+        last = wait_for(obs, t1, a.timeout, ended)
+        if last is None:
+            states = {b["node"]: obs.status.get(b["node"], {}) for b in boards}
+            raise Stop(f"not done within {a.timeout} s; last states: "
+                       + "; ".join(f"board {n}: {d.get('state')}"
+                                   + (f", waiting in step {d['step']} for links {d['missing']}" if d.get("stall") else "")
+                                   for n, d in states.items()))
+        seconds = time.time() - t1
+        said = joined.communicate(timeout=70)[0].strip() if joined else None
+        if joined and joined.returncode != 0:
+            raise Stop(f"this PC could not take part: {said}")
+    except Stop:
+        for b in boards:
+            obs.publish(f"dyne/ctl/{b['node']}", {"cmd": "stop"})
+        raise
+    finally:
+        if joined and joined.poll() is None:
+            joined.kill()
+    time.sleep(1.0)  # the last reports of the times
+    events = obs.since(t1)[0]
+    rows = []
+    for b in boards:
+        got = last[b["node"]]
+        # (the first report contains the wait until every board has started)
+        rt = [d for _, t, d in events if t == f"dyne/node/{b['part']}/rt"][1:]
+        calls = sum(d["window"] for d in rt)
+        mean = (lambda k: round(sum(d[k]["mean"] * d["window"] for d in rt) / calls, 3)) if calls else (lambda k: None)
+        step, compute = mean("step_ms"), mean("compute_ms")
+        rows.append(dict(part=b["part"], board=b["node"], expected=b["want"], reported=got["crc32"],
+                         equal=got["crc32"] == b["want"], calls_timed=calls, compute_ms=compute,
+                         exchange_ms=None if step is None else round(step - compute, 3), call_ms=step,
+                         sent=got.get("sent"), resent=got.get("resend"), dropped=got.get("test_dropped")))
+    timed = [r for r in rows if r["call_ms"] is not None]
+    result = dict(case=name, ok=all(r["equal"] for r in rows), seconds=round(seconds, 1), boards=rows, joined=said)
+    if "calls" in case and timed:
+        result["calls_per_use"] = case["calls"]
+        result["use_ms"] = round(case["calls"] * max(r["call_ms"] for r in timed), 1)
+        result["use_compute_ms"] = round(case["calls"] * max(r["compute_ms"] for r in timed), 1)
+    return result
+
+
+def markdown(a, results, commit):
+    lines = ["## Parts of a split plan on real boards" if not a.rehearsal else "## Rehearsal on a PC, no board took part", "",
+             f"Commit `{commit}`, {len(a.nodes)} boards ({', '.join(map(str, a.nodes))}), {time.strftime('%Y-%m-%d %H:%M')}.", "",
+             "| case | part | board | checksum as expected | compute per call (ms) | exchange per call (ms) | sent again |",
+             "|---|---:|---:|---|---:|---:|---:|"]
+    for r in results:
+        if r.get("error"):
+            lines.append(f"| {r['case']} | - | - | **NOT RUN** | | | |")
+        for b in r.get("boards", []):
+            lines.append(f"| {r['case']} | {b['part']} | {b['board']} | "
+                         + ("yes" if b["equal"] else f"**NO**: {b['reported']}, expected {b['expected']}")
+                         + " | " + " | ".join("-" if b[k] is None else str(b[k]) for k in ("compute_ms", "exchange_ms", "resent")) + " |")
+    lines.append("")
+    for r in results:
+        if r.get("error"):
+            lines.append(f"- **{r['case']}**: {r['error']}")
+        elif r.get("use_ms") is not None:
+            what = "use of the model" if r["case"] in ("model", "demo") else "iteration"
+            lines.append(f"- **{r['case']}**: one {what} took {r['use_ms']} ms on the slowest board "
+                         f"({r['calls_per_use']} calls), {r['use_compute_ms']} ms of it computation.")
+    lines += ["", "The times are means over the run without its first tenth, as the boards report them. Written by scripts/hwday_parts.py.", ""]
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--practice", action="store_true", help="three pretended boards on this PC, and nothing else needed")
+    ap.add_argument("--broker", help="address of the MQTT broker (this PC, as the boards see it)")
+    ap.add_argument("--nodes", help="node ids of the boards, for example 11,12,13 (2 to 4)")
+    ap.add_argument("--only", help="some of " + ",".join(CASES))
+    ap.add_argument("--check", action="store_true", help="look whether everything is ready, and run nothing")
+    ap.add_argument("--timeout", type=float, default=300.0, help="longest wait for one run (s)")
+    ap.add_argument("--ota-timeout", type=float, default=120.0, help="longest wait for sending one file (s)")
+    ap.add_argument("--mqtt-port", type=int, default=1883)
+    ap.add_argument("--udp-port", type=int, default=7777, help="the boards' data port (menuconfig)")
+    ap.add_argument("--pc-ip", help="this PC's address as the boards see it (default: found from the broker's)")
+    ap.add_argument("--pc-port", type=int, default=42100, help="this PC's UDP port for model, demo and poisson")
+    ap.add_argument("--http-port", type=int, default=8070, help="the first of one port per board")
+    ap.add_argument("--programs", default=os.path.join(ROOT, "target", "release"), help="where dyne is")
+    ap.add_argument("--out", help="directory of the results (default hwday_out/<time>_parts)")
+    ap.add_argument("--rehearsal", action="store_true", help=argparse.SUPPRESS)  # scripts/tests/check_hwday_parts.py
+    a = ap.parse_args()
+    broker = None
+    if a.practice:
+        from hwday_fake_boards import Board
+        broker = dyne_mqtt_lite.Broker("127.0.0.1", 0)
+        a.broker, a.nodes, a.pc_ip, a.rehearsal, a.mqtt_port = "127.0.0.1", "11,12,13", "127.0.0.1", True, broker.start()
+        Board.command = staticmethod(lambda *run: [os.path.join(a.programs, "dyne-split-boards" + EXE), "--as-board", *run])
+        Board.work = tempfile.mkdtemp(prefix="dyne_practice_")
+        fake = argparse.Namespace(broker=a.broker, port=a.mqtt_port, die={}, seed=1)
+        boards = [Board(n, fake, dyne_mqtt_lite) for n in (11, 12, 13)]
+        print(f"PRACTICE: {len(boards)} pretended boards on this PC, no real one takes part")
+    elif not a.broker or not a.nodes:
+        ap.error("--broker and --nodes are needed (or --practice)")
+    a.nodes = [int(n) for n in a.nodes.split(",")]
+    names = a.only.split(",") if a.only else list(CASES)
+    if not 2 <= len(a.nodes) <= 4 or len(set(a.nodes)) != len(a.nodes) or any(n not in CASES for n in names):
+        ap.error("--nodes takes 2 to 4 different ids, and --only names from " + ",".join(CASES))
+    a.pc_ip = a.pc_ip or guess_host(a.broker)
+    obs = Observer(dyne_mqtt_lite.pick("auto"), a.broker, a.mqtt_port)
+    try:
+        for p in ("dyne", "dyne-split-boards"):
+            program(a, p)
+        wait_for(obs, 0, 5, lambda _: True if all(n in obs.status for n in a.nodes) else None)
+        # a board's last message says how its last run ended, and only the one after a start has its address
+        silent = [n for n in a.nodes if n not in obs.online and obs.status.get(n, {}).get("state", "offline") != "offline"]
+        if silent:
+            print(f"restarting boards {silent} to learn their addresses", flush=True)
+            for n in silent:
+                obs.publish(f"dyne/ctl/{n}", {"cmd": "reboot"})
+            wait_for(obs, 0, 60, lambda _: True if all(n in obs.online for n in silent) else None)
+        missing = [n for n in a.nodes if n not in obs.online or obs.status[n].get("state") == "offline"]
+        if missing:
+            raise Stop(f"boards {missing} are not online (seen: {sorted(obs.status)}): is their power on, and the broker's "
+                       "address the one in sdkconfig.local?")
+        print(f"ready: boards {a.nodes} are online, this PC is {a.pc_ip}")
+        if a.check:
+            return 0
+        commit = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+        out = a.out or os.path.join(ROOT, "hwday_out", time.strftime("%Y%m%d-%H%M%S") + "_parts")
+        os.makedirs(out)
+        results = []
+        for k, name in enumerate(names):
+            print(f"[{k + 1}/{len(names)}] {name}", flush=True)
+            try:
+                r = run_case(a, obs, name, CASES[name], os.path.join(out, name))
+            except Stop as e:
+                r = dict(case=name, ok=False, error=str(e))
+            print(f"  {'PASS' if r['ok'] else 'FAIL'}" + (f": {r['error']}" if r.get("error") else f" ({r['seconds']} s)"), flush=True)
+            results.append(r)
+            # written after every case, so that a run that is interrupted leaves what it has
+            with open(os.path.join(out, "results.json"), "w", encoding="utf-8") as f:
+                json.dump(dict(commit=commit, rehearsal=a.rehearsal, results=results), f, indent=1)
+            with open(os.path.join(out, "results.md"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(markdown(a, results, commit))
+        good = sum(r["ok"] for r in results)
+        where = os.path.join(out, "results.md")
+        print(f"{good} of {len(results)} cases PASS. " + (f"This was practice; the results are in {where}" if a.practice
+                                                       else f"Paste this file into issue #581: {where}"))
+        return 0 if good == len(results) else 1
+    except Stop as e:
+        print(f"NOT READY: {e}")
+        return 2
+    finally:
+        obs.close()
+        if broker:
+            broker.stop()
+            shutil.rmtree(Board.work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

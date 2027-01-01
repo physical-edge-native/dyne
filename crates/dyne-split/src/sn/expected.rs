@@ -106,9 +106,10 @@ fn converted(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Setting
     }
     base.parts.iter_mut().zip(solvers).for_each(|(p, solver)| p.solver = solver);
     let said = &plan.guarantees.stability;
-    if said.method == stability::METHOD {
+    let method = stability::synchronous_method(said);
+    if method == stability::METHOD {
         base.guarantees.stability = stability::record(&stability::model_gain(&c.model));
-    } else if said.method == crate::sn::command::STEP_LIMIT {
+    } else if method == crate::sn::command::STEP_LIMIT {
         // one step with the coefficients of the problem, whose condition is checked
         let file = crate::problem_file::parse(&read(dir, "problem.toml")?).map_err(SplitError::from)?;
         crate::plan::instance_stability(&file.template(), &file.instance, false)?;
@@ -119,6 +120,9 @@ fn converted(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Setting
     }
     if said.evidence.iter().any(|(k, _)| k == stability::ALLOWED) {
         stability::allow(&mut base.guarantees.stability);
+    }
+    if said.method == stability::LATE {
+        base.guarantees.stability = stability::late(&base.guarantees.stability);
     }
     c.plan = base;
     let rate_hz = c.coupling.units().iter().map(|u| u.rate_hz).max().unwrap_or(Rational::ONE);

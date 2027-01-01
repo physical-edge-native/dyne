@@ -192,9 +192,14 @@
 //! L2 difference of the final state from one device against the plan's tolerance
 //! (`guarantees.equivalence.tolerance`); with `--verify-single` a run outside the tolerance fails.
 //!
+//! **A conversion for the mode `realtime`** (`--ai-mode structure-native --mode realtime`; trained small models, a message-passing
+//! model that keeps its weights, and a conversion by roles) runs with [`crate::sn::realtime`]: every device goes on with the newest message of each kind
+//! that has arrived, and every step is compared with the same model in the synchronous mode. `--runtime FILE` may say
+//! `message_delay_s` (added to every way), `drop_rate` and `seed`. A whole-body controller runs with `--serve`.
+//!
 //! **Not implemented yet, and stopping with `E_MODE_UNSUPPORTED`** (never silently ignored): `dyne run` on a
 //! realtime plan of another input, `deadline_s` in the synchronous mode (it is the realtime mode's setting),
-//! and `--mode realtime` together with `--ai-mode structure-native`. `--allow-suspended` is
+//! and `--mode realtime` for a conversion of a model with Attention that is not by roles. `--allow-suspended` is
 //! read and checked; a split that would need it stops with the error it stops with without it.
 //!
 //! Every failure is a [`SplitError`]; the binary prints it as one line of JSON and exits with status 1. A plan's
@@ -1041,7 +1046,8 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             // making the units of such a model takes minutes for each candidate: first what no units can change
             let supply = crate::matching::Supply::from_device_graph(&devices.resource()?.graph());
             let share = |bytes: u64| (bytes as u128 * matcher.memory_share.0 as u128 / matcher.memory_share.1.max(1) as u128) as u64;
-            crate::opgrain::weights_fit(graph, supply.devices.iter().fold(0u64, |sum, d| sum.saturating_add(share(d.memory_bytes))), supply.devices.len())?;
+            let taking = || supply.devices.iter().filter(|d| d.parts);
+            crate::opgrain::weights_fit(graph, taking().fold(0u64, |sum, d| sum.saturating_add(share(d.memory_bytes))), taking().count())?;
         }
         for grain in candidates {
             let units = made.coupling(graph, grain, training)?;
@@ -1862,6 +1868,7 @@ impl RunReport {
         let training = self.training.as_ref().map_or(String::new(), |t| format!("\"training\":{},", t.trim_end()));
         let substeps = self.substeps.map_or(String::new(), |m| format!("\"substeps\":{m},"));
         let runtime = self.fallback_runtime.as_ref().map_or(String::new(), |r| format!("\"fallback_runtime\":\"{r}\","));
+        let late = self.late.as_ref().map_or(String::new(), |l| format!("\"late_messages\":{l},"));
         let format = self.single_device_format.as_ref().map_or(String::new(), |f| format!("\"single_device_format\":\"{f}\","));
         // a count that failed is its error, never a bare null
         let traffic = match (&self.traffic, &self.traffic_error) {
@@ -1870,7 +1877,7 @@ impl RunReport {
             (None, None) => "null".to_string(),
         };
         format!(
-            "{{\"equal_to_single\":{},{runtime}\"interfaces\":[{}],{format}{solve}\"steps\":{},{substeps}\"traffic\":{traffic},{training}\"values\":[{}],\"values_bits\":[{}],\"values_sha256\":\"{}\"}}\n",
+            "{{\"equal_to_single\":{},{runtime}\"interfaces\":[{}],{late}{format}{solve}\"steps\":{},{substeps}\"traffic\":{traffic},{training}\"values\":[{}],\"values_bits\":[{}],\"values_sha256\":\"{}\"}}\n",
             self.equal_to_single.map_or("null".to_string(), |e| e.to_string()),
             interfaces.join(","),
             self.steps,
@@ -1919,6 +1926,8 @@ pub struct RunReport {
     /// What ran the parts of the model without an implementation of Dyne's own, with its version
     /// ([`crate::fallback::Runner::versions`]).
     pub fallback_runtime: Option<String>,
+    /// For a converted model in the realtime mode: what late messages cost ([`crate::sn::realtime`]), as JSON.
+    pub late: Option<String>,
 }
 
 /// How an iterative solve went ([`crate::global::GlobalRun`]).
@@ -3896,6 +3905,22 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 training_options: given.map(str::to_string).collect(),
             };
             let dir = one("output directory")?;
+            // a converted model in the realtime mode: late and lost messages (a whole-body controller has --serve)
+            if crate::sn::realtime::runs(&dir)? {
+                if let Some(k) = ["--record", "--rate", "--target-seed", "--input-range"].into_iter().find(|k| option(k).is_some()) {
+                    return Err(SplitError::mode_unsupported(k, "it is not for a converted model in the realtime mode"));
+                }
+                if !set.contains(&"--skip-verify") {
+                    verify_to_run(&dir)?;
+                }
+                let trouble = crate::heal_cmd::trouble_of(args.runtime.as_deref())?;
+                let settings = RunSettings { steps: args.steps, verify_single: args.verify_single, input_seed: number("--input-seed")?.unwrap_or(1), inputs: option("--inputs").map(PathBuf::from), ..RunSettings::default() };
+                let report = crate::sn::realtime::run_dir(&dir, &settings, &trouble)?;
+                if let Some(path) = &args.stats {
+                    crate::error::write_file_atomic(path, report.stats_json().as_bytes())?;
+                }
+                return Ok(report.text);
+            }
             if crate::sn::inherit::is_inherited(&dir) {
                 return Err(SplitError::mode_unsupported("--runtime", "a model converted with its weights kept has no run under self-healing (losing and gaining devices, statistics over time, a record): run it without --runtime and --record"));
             }

@@ -34,6 +34,7 @@ use std::{format, vec};
 
 use crate::error::{SplitError, SplitResult};
 use crate::num::Format;
+use crate::sn::mailbox::{Mailboxes, Which};
 use crate::onnx_run::{Attr, Dtype, Model, Node, Tensor};
 
 /// Values in 32 bits with their shape, row-major.
@@ -1427,6 +1428,12 @@ type Incoming = BTreeMap<usize, mpsc::Receiver<Message>>;
 /// model, which hold their own rows and get everything else as messages. `inputs` are whole; the result holds the
 /// whole outputs and what was sent.
 pub fn run(p: &Program, division: &Division, inputs: &[Block], options: Options) -> SplitResult<(Vec<Block>, Sent)> {
+    run_late(p, division, inputs, options, None)
+}
+
+/// [`run`] in which, with `late`, every worker goes on with the newest messages that have arrived
+/// ([`crate::sn::mailbox`]); the global model is the last worker.
+pub fn run_late(p: &Program, division: &Division, inputs: &[Block], options: Options, late: Option<&Mailboxes<f32>>) -> SplitResult<(Vec<Block>, Sent)> {
     if inputs.len() != p.inputs {
         return Err(SplitError::bad_input("input", format!("{} inputs; the model has {}", inputs.len(), p.inputs)));
     }
@@ -1453,7 +1460,7 @@ pub fn run(p: &Program, division: &Division, inputs: &[Block], options: Options)
             .enumerate()
             .map(|(w, (out, inc))| {
                 let (x, workers, rounds) = (&x, &workers, &rounds);
-                scope.spawn(move || Worker { p, division, me: w, share: workers[w], x, rounds, out, inc, options, sent: Sent::default(), last: BTreeMap::new() }.run(inputs))
+                scope.spawn(move || Worker { p, division, me: w, share: workers[w], x, rounds, out, inc, options, sent: Sent::default(), last: BTreeMap::new(), late, exchange: 0, numbers: BTreeMap::new() }.run(inputs))
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(stopped()))).collect()
@@ -1509,6 +1516,10 @@ struct Worker<'a> {
     /// What was received last, where a later round may use it again: by the edges, the exchange in the round (`None`: a
     /// correction) and the sender.
     last: BTreeMap<(usize, Option<usize>, usize), Vec<f32>>,
+    late: Option<&'a Mailboxes<f32>>,
+    /// How many exchanges this use has had so far, and how many messages came from every worker.
+    exchange: u64,
+    numbers: BTreeMap<usize, u32>,
 }
 
 impl Worker<'_> {
@@ -1536,10 +1547,16 @@ impl Worker<'_> {
     }
 
     /// The next `count` numbers from a worker.
-    fn receive(&self, from: usize, count: usize) -> SplitResult<Vec<f32>> {
+    fn receive(&mut self, from: usize, count: usize) -> SplitResult<Vec<f32>> {
         let message = self.inc[&from].recv().map_err(|_| stopped())?;
         if message.bytes() != count as u64 * self.division.sending.number_bytes() {
             return Err(stopped());
+        }
+        if let Some(m) = self.late {
+            let number = self.numbers.entry(from).or_default();
+            let which = Which { number: *number, exchange: self.exchange };
+            *number += 1;
+            return Ok(m.exchange(from, self.me, which, message.read()));
         }
         Ok(message.read())
     }
@@ -1613,6 +1630,7 @@ impl Worker<'_> {
     /// Sends the rows others read and receives the rows this worker reads.
     fn exchange(&mut self, x: &Exchange, round: Option<&Round>, mine: &Block) -> SplitResult<Block> {
         let (width, me) = (mine.width(), self.me);
+        self.exchange += 1;
         for ((_, to), at) in x.messages.iter().filter(|((from, _), _)| *from == me) {
             if self.due(round, *to) {
                 self.send(*to, mine.rows(at).data)?;
@@ -1681,6 +1699,7 @@ impl Worker<'_> {
             return Ok(Block { data: rounded(add(&self.share.rows[vertices])?), dims });
         };
         let targets = corrected(p, self.division, global, list, edges, vertices);
+        self.exchange += 1;
         let due = Sending::due(round, self.division.sending.global);
         if self.is_global() {
             dims[0] = 0;

@@ -1,5 +1,7 @@
 # G1: a room's 3D airflow with a classical solver, over 6 GB of state, without a GPU
 
+> **Goal labels retired (2026-12-27, #567).** The goals G1 to G7 of #205 were retired; this work now belongs to stage 2 of the dyne-split rework (#561: the whole device map: capacity, device kinds, traffic), with the cross-split checks under stage 0 (determinism). The text below is unchanged.
+
 - Date: 2026-12-18
 - Issues: #487 (G1), #486 (devices' placement and physics in the split decision), #205 (goals for 2027-02-21)
 - Decided by: the goal and its acceptance conditions are the maintainer's (pena-meta

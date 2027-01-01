@@ -523,6 +523,9 @@ pub fn convert_file(original: &Original<'_>, limbs_file: &Path, devices: &Device
     let split = crate::plan::partition_graph(&coupling, devices, &settings.matcher, &Provenance::default(), &options_of(&settings.matcher))?;
     let part_of = split.plan.part_of_units(limbs.names.len())?;
     let device_of_part: Vec<String> = split.plan.parts.iter().map(|p| p.device.clone()).collect();
+    if settings.global {
+        super::named_global_does(&split.supply, &device_of_part)?;
+    }
     let device_of: Vec<usize> = part_of.iter().map(|&p| resource.devices.iter().position(|d| d.id == device_of_part[p]).expect("a device of the map")).collect();
     let shape = shape_of(&limbs, decided(&limbs, &part_of, &device_of_part, &resource)?.place, settings);
     let pairs = pairs(&limbs, original, data)?;
@@ -742,7 +745,7 @@ impl Moving {
                 bytes * u128::from(self.matcher.memory_share.1) <= u128::from(resource.devices[d].memory_bytes) * u128::from(self.matcher.memory_share.0)
             };
             let mut best: Option<(Rational, usize)> = None;
-            for d in (0..resource.devices.len()).filter(|&d| alive(d) && holds(d)) {
+            for d in (0..resource.devices.len()).filter(|&d| alive(d) && resource.devices[d].parts != Some(false) && holds(d)) {
                 let t = time(d);
                 if best.as_ref().is_none_or(|b| t < b.0) {
                     best = Some((t, d));
