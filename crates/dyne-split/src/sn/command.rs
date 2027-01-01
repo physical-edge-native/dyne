@@ -15,7 +15,9 @@
 //! required. A problem (`.toml`) of a linear equation ([`LINEAR`]): the original model is one explicit step of the
 //! solver, read off by running the single-device solver on unit inputs (a place of a `wave` or a `vibration` has two values,
 //! the one now and the one a step earlier); the places, their positions and their
-//! couplings are the problem's coupling graph; it computes in the number format of its devices, f32 or f64. An ONNX model (`.onnx`) with places like a network's: it is known
+//! couplings are the problem's coupling graph; it computes in the number format of its devices, f32 or f64. Airflow
+//! (`lbm`) is no linear equation: a place holds its 9 or 19 populations, and its small model is the solver's own step ([`AirModel`]), or a
+//! trained network with `--direct-conversion forbid`; data that are generated are air near rest. An ONNX model (`.onnx`) with places like a network's: it is known
 //! through recorded pairs, so `--data` must name a file with its inputs and outputs (`python -m
 //! dyne_export.pairs` writes one by running the model in ONNX Runtime).
 //!
@@ -65,7 +67,7 @@ use crate::device_map::DeviceMapInput;
 use crate::error::{Json, SplitError, SplitResult, StagedDir};
 use crate::num::Format;
 use crate::rational::Rational;
-use crate::sn::{convert, inherit, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
+use crate::sn::{convert, inherit, AirModel, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
 pub const OPTIONS: [&str; 31] =
@@ -311,10 +313,70 @@ pub fn problem_step(file: &crate::problem_file::ProblemFile) -> SplitResult<Line
     Ok(LinearModel { format: Format::F64, inputs: n * values, constant: vec![0.0; rows.len()], rows })
 }
 
+/// One explicit step of a problem as a model of its places: [`problem_step`] of a linear equation, or one step of airflow
+/// ([`AirModel`], `lbm`), whose places hold 9 populations on a 2D grid and 19 on a 3D one.
+pub fn problem_model(file: &crate::problem_file::ProblemFile) -> SplitResult<Original> {
+    if file.kind != "lbm" {
+        return problem_step(file).map(Original::Linear);
+    }
+    if file.voxel.is_some() || file.instance.solid.is_some() {
+        return Err(SplitError::mode_unsupported("structure-native", "a problem with solid cells is not taken"));
+    }
+    crate::plan::instance_stability(&file.template(), &file.instance, false)?;
+    let (lattice, tau) = crate::lattice::Lattice::of(&file.instance, &|why| SplitError::mode_unsupported("structure-native", why))?;
+    let dims = [0, 1, 2].map(|a| file.instance.grid.get(a).map_or(1, |&g| i64::from(g)));
+    let periodic = file.instance.boundary == crate::template::Boundary::Periodic;
+    let n = dims.iter().product::<i64>();
+    let from = (0..n).map(|v| {
+        let at = [v % dims[0], v / dims[0] % dims[1], v / (dims[0] * dims[1])];
+        (0..lattice.q).map(|k| {
+            let c = lattice.from(k);
+            let mut q = [0i64; 3];
+            for a in 0..3 {
+                let x = at[a] + i64::from(c[a]);
+                q[a] = if periodic { x.rem_euclid(dims[a]) } else { x };
+                if q[a] < 0 || q[a] >= dims[a] {
+                    return None;
+                }
+            }
+            Some((q[0] + dims[0] * (q[1] + dims[1] * q[2])) as usize)
+        }).collect()
+    }).collect();
+    Ok(Original::Air(AirModel { format: Format::F64, tau, from }))
+}
+
+/// The step of a problem in the number format its small models compute in.
+pub(crate) fn in_format(model: &mut Original, format: Format) {
+    match model {
+        Original::Linear(m) => m.round_to(format),
+        Original::Air(m) => m.format = format,
+        _ => {}
+    }
+}
+
+/// Inputs for a step of airflow from generated numbers: air at rest of the density 1 whose populations are changed by up to
+/// about a twentieth. (Any numbers would be no air: a density of zero or less has no next step.)
+fn of_air(data: Data, values: usize, places: usize) -> SplitResult<Data> {
+    if !matches!(data, Data::Generated { .. }) {
+        return Ok(data);
+    }
+    let axes = if values == 19 { 3 } else { 2 };
+    let rest = crate::lattice::Lattice::for_axes(axes).expect("2 or 3 axes").at_rest(crate::builtin_run::Arithmetic::F64, 1.0);
+    let drawn = crate::sn::data::samples(&data, values * places, values * places)?;
+    let held_out = drawn.held_out.len();
+    let inputs: Vec<Vec<f64>> = drawn.train.into_iter().chain(drawn.held_out).map(|x| x.iter().enumerate().map(|(k, v)| rest[k % values] * (1.0 + 0.05 * v.clamp(-3.0, 3.0))).collect()).collect();
+    let sha256 = crate::sha256::sha256_hex(&inputs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    Ok(Data::Given { inputs, answers: None, held_out, sha256 })
+}
+
 /// The values the steps of [`problem_step`] start from: the problem's initial values, and for `wave` and `vibration`, which start from
 /// rest, the values a step earlier with which the first step is the solver's own (up to rounding).
 pub fn problem_start(file: &crate::problem_file::ProblemFile) -> SplitResult<Vec<f64>> {
     use crate::exec::VertexModel;
+    if file.kind == "lbm" {
+        // air at rest of the given densities
+        return Ok(crate::builtin_run::BuiltinState::initial("lbm", &file.instance, &file.start()?).values);
+    }
     let u = file.initial_state().map_err(SplitError::from)?;
     if values_of(&file.kind) == 1 {
         return Ok(u);
@@ -342,14 +404,14 @@ pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places
             let count = |ids: &[usize]| ids.iter().map(|&v| graph.values[v].len()).sum();
             Ok((Original::Recorded { format: graph.format, inputs: count(&graph.inputs), outputs: count(&graph.outputs) }, given()?, "neural"))
         }
-        Input::Problem { file, .. } if LINEAR.contains(&file.kind.as_str()) => {
+        Input::Problem { file, .. } if file.kind == "lbm" || LINEAR.contains(&file.kind.as_str()) => {
             if grid.is_some() || declared.is_some() {
                 return Err(bad("--places", "a problem's places are its grid; --places is for a network"));
             }
             let graph = file.graph().map_err(SplitError::from)?.graph;
-            Ok((Original::Linear(problem_step(file)?), Places::from_coupling_graph(&graph)?, "classical"))
+            Ok((problem_model(file)?, Places::from_coupling_graph(&graph)?, "classical"))
         }
-        Input::Problem { file, .. } => Err(SplitError::mode_unsupported("structure-native", format!("the conversion reads the original model off the solver of a linear equation ({}) or a network; the equation {:?} is not converted", LINEAR.join(", "), file.kind))),
+        Input::Problem { file, .. } => Err(SplitError::mode_unsupported("structure-native", format!("the conversion reads the original model off the solver of a linear equation ({}) or of airflow (lbm), or a network; the equation {:?} is not converted", LINEAR.join(", "), file.kind))),
         _ => Err(SplitError::mode_unsupported("structure-native", "the conversion needs a model that can be run: a network (.dynm), an ONNX model with recorded pairs (.onnx) or a problem (.toml)")),
     }
 }
@@ -368,10 +430,14 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
         Input::Operators { graph, .. } => graph.outputs.iter().map(|&v| (graph.values[v].name.clone(), graph.values[v].len())).collect(),
         _ => Vec::new(),
     };
-    let timed = Arguments { settings: Settings { outputs, problem: matches!(input, Input::Problem { .. }), rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
-    if let (Original::Linear(step), Input::Problem { .. }) = (&mut model, input) {
+    let mut timed = Arguments { settings: Settings { outputs, problem: matches!(input, Input::Problem { .. }), rate_hz: arguments.rate_hz.or(own_rate).unwrap_or(arguments.settings.rate_hz), ..arguments.settings.clone() }, ..arguments.clone() };
+    if let Input::Problem { .. } = input {
+        let values = model.values_per_place(places.len())?;
+        if matches!(model, Original::Air(_)) {
+            timed.settings.data = of_air(timed.settings.data, values.0, places.len())?;
+        }
         let settings = Settings { matcher: matcher.clone(), solver: solver.to_string(), ..timed.settings.clone() };
-        step.round_to(devices_format(&places, devices, &settings)?);
+        in_format(&mut model, devices_format(&places, devices, &settings, values)?);
     }
     let mut converted = convert_given(&model, &places, solver, devices, &timed, matcher)?;
     if arguments.rate_hz.is_none() {
@@ -393,7 +459,7 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
 /// has the shortest step.
 ///
 /// `E_MODE_UNSUPPORTED` when no device computes in 32- or 64-bit floating point, the formats a small model runs in.
-fn devices_format(places: &Places, devices: &DeviceMapInput, settings: &Settings) -> SplitResult<Format> {
+fn devices_format(places: &Places, devices: &DeviceMapInput, settings: &Settings, values: (usize, usize)) -> SplitResult<Format> {
     use crate::device_graph::numeric_of;
     let resource = devices.resource()?;
     let alive = || resource.devices.iter().filter(|d| d.observed.alive);
@@ -416,7 +482,7 @@ fn devices_format(places: &Places, devices: &DeviceMapInput, settings: &Settings
     let mut best = None;
     let mut failed = None;
     for f in formats {
-        match super::layout(places, f, devices, settings, (1, 1)) {
+        match super::layout(places, f, devices, settings, values) {
             Ok(l) => {
                 let o = l.part.matching.objective;
                 let key = (o.weighted, o.t_exact.clone(), o);
@@ -910,7 +976,8 @@ fn staged_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, mor
 
 /// The settings of the split when they are not the defaults, for `dyne verify`.
 pub(crate) fn write_settings(staged: &StagedDir, matcher: &crate::matching::Settings) -> SplitResult<()> {
-    let settings = crate::commands::PartitionSettings { matcher: matcher.clone(), ..Default::default() };
+    let mode = if matcher.mode == crate::matching::Mode::Realtime { "realtime" } else { "exact" };
+    let settings = crate::commands::PartitionSettings { matcher: matcher.clone(), mode: mode.to_string(), ..Default::default() };
     match crate::verify_rules::settings_file(&settings) {
         Some((name, text)) => staged.write(&name, text.as_bytes()),
         None => Ok(()),
@@ -941,7 +1008,11 @@ pub fn summary(dir: &Path, c: &Converted) -> String {
     }
     text += &format!(
         "{}: {} = {:?} on the data set aside (threshold {}), {} training steps\n",
-        if c.direct { "weights cut out of the Jacobian" } else { "weights trained" },
+        match &c.model.local {
+            _ if !c.direct => "weights trained",
+            crate::sn::model::Local::PerPlace(w) if matches!(w.first(), Some(crate::sn::model::Weights::Air(_))) => "the solver's own step",
+            _ => "weights cut out of the Jacobian",
+        },
         c.equivalence.metric,
         c.equivalence.value,
         c.equivalence.threshold.map_or("none".to_string(), |t| t.text()),

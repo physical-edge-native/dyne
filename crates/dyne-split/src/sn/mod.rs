@@ -66,7 +66,7 @@ pub mod train;
 pub use check::Structure;
 pub use data::{Data, Distribution};
 pub use direct::LinearModel;
-pub use model::{GlobalModel, LinearWeights, Local, Model, NetWeights, Run, Summary, Term, Weights};
+pub use model::{AirModel, AirWeights, GlobalModel, LinearWeights, Local, Model, NetWeights, Run, Summary, Term, Weights};
 pub use neighbors::{Decided, Neighbors, PartPair};
 pub use places::{PlaceGraph, Places};
 
@@ -87,6 +87,8 @@ use crate::sha256::sha256_hex;
 pub enum Original {
     /// `y = A x + b`.
     Linear(LinearModel),
+    /// One step of airflow.
+    Air(AirModel),
     /// A dense network.
     Network(Network),
     /// A model that is not evaluated here: it is known through recorded pairs of inputs and outputs (made by
@@ -105,6 +107,13 @@ impl Original {
                     return Err(SplitError::bad_input("model", "a linear model needs one row and one constant per output, and entries that name inputs"));
                 }
                 Ok((m.inputs, m.rows.len()))
+            }
+            Original::Air(m) => {
+                let (n, q) = (m.from.len(), m.values());
+                if ![9, 19].contains(&q) || m.from.iter().any(|f| f.len() != q || f.iter().flatten().any(|&j| j >= n)) {
+                    return Err(SplitError::bad_input("model", "a step of airflow has 9 or 19 populations per place, each from a place that there is"));
+                }
+                Ok((n * q, n * q))
             }
             Original::Network(net) => {
                 let w = net.widths();
@@ -132,6 +141,7 @@ impl Original {
     pub fn format(&self) -> Format {
         match self {
             Original::Linear(m) => m.format,
+            Original::Air(m) => m.format,
             Original::Network(net) => net.arithmetic.format,
             Original::Recorded { format, .. } => *format,
         }
@@ -142,7 +152,7 @@ impl Original {
         match self {
             Original::Linear(m) => Some(m.clone()),
             Original::Network(net) => LinearModel::of_network(net),
-            Original::Recorded { .. } => None,
+            Original::Air(_) | Original::Recorded { .. } => None,
         }
     }
 
@@ -152,6 +162,12 @@ impl Original {
             Original::Linear(m) => {
                 if x.len() != m.inputs {
                     return Err(SplitError::bad_input("input", format!("{} values for {} inputs", x.len(), m.inputs)));
+                }
+                Ok(m.eval(x))
+            }
+            Original::Air(m) => {
+                if x.len() != m.from.len() * m.values() {
+                    return Err(SplitError::bad_input("input", format!("{} values for {} inputs", x.len(), m.from.len() * m.values())));
                 }
                 Ok(m.eval(x))
             }
@@ -697,6 +713,11 @@ fn weights_json(w: &Weights) -> J {
             ("own", nums(&l.own)),
             ("terms", J::Arr(l.terms.iter().map(|t| J::Obj(vec![("rel", nums(&t.rel)), ("own", nums(&t.own)), ("neighbor", nums(&t.neighbor))])).collect())),
         ]),
+        Weights::Air(a) => J::Obj(vec![
+            ("form", J::Str("airflow".to_string())),
+            ("tau", num(a.tau)),
+            ("from", J::Arr(a.from.iter().map(|f| f.map_or(J::Null, |j| J::Num(j as u128))).collect())),
+        ]),
         Weights::Net(n) => J::Obj(vec![("form", J::Str("network".to_string())), ("rel_scale", num(n.rel_scale)), ("phi", network_json(&n.phi)), ("psi", network_json(&n.psi))]),
     }
 }
@@ -1103,6 +1124,12 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
                 sharing.form = form.map(|f| if f == direct::SharedForm::Plain { "plain" } else { "difference" }.to_string());
                 local = Some(w);
             }
+        }
+    }
+    if let (true, 1, Original::Air(m), true) = (settings.direct_conversion, settings.rounds, original, arrangement.is_plain()) {
+        if (0..n).all(|i| m.reads(i).all(|j| decided.place[i].binary_search(&j).is_ok())) {
+            sharing.reason = "per_place".to_string();
+            local = Some(Local::PerPlace((0..n).map(|i| m.weights(i)).collect()));
         }
     }
     let direct = local.is_some();
@@ -1718,13 +1745,15 @@ impl Converted {
     /// conversion's threshold. For a [`Settings::recurrent`] model the stability is examined again
     /// (`E_STABILITY_UNVERIFIED`). The part's load in the plan stays the one it was split with.
     pub fn replace_solver(&self, part: usize, solver: &LinearModel, original: &Original) -> SplitResult<Converted> {
+        self.replace_solver_by(part, &Original::Linear(solver.clone()), original)
+    }
+
+    /// [`Converted::replace_solver`] by one step of any solver: a linear equation's or airflow's.
+    pub fn replace_solver_by(&self, part: usize, solver: &Original, original: &Original) -> SplitResult<Converted> {
         let model = &self.model;
         let (n, ci, co) = (model.len(), model.values_in, model.values_out);
         if part >= model.parts {
             return Err(SplitError::bad_input("part", format!("part {part}; there are {} parts", model.parts)));
-        }
-        if solver.constant.len() != solver.rows.len() {
-            return Err(SplitError::bad_input("solver", "one constant per output is needed"));
         }
         if !self.arrangement.is_even() {
             return Err(SplitError::mode_unsupported("structure-native", "a part is not replaced by a classical solver in a model whose places hold different numbers of elements"));
@@ -1733,14 +1762,22 @@ impl Converted {
             return Err(SplitError::bad_input("model", "not the model this was converted from: it has other numbers of inputs or outputs"));
         }
         let form = |inputs: usize, outputs: usize, format: Format| Json::object([("inputs", Json::from(inputs as u64)), ("outputs", Json::from(outputs as u64)), ("format", Json::from(format.name()))]);
-        if (solver.inputs, solver.rows.len(), solver.format) != (n * ci, n * co, model.format) {
-            return Err(SplitError::interface_mismatch(form(n * ci, n * co, model.format), form(solver.inputs, solver.rows.len(), solver.format)));
+        if !matches!(solver, Original::Linear(_) | Original::Air(_)) {
+            return Err(SplitError::bad_input("solver", "one step of a solver, not a network"));
+        }
+        let (inputs, outputs) = solver.elements()?;
+        if (inputs, outputs, solver.format()) != (n * ci, n * co, model.format) {
+            return Err(SplitError::interface_mismatch(form(n * ci, n * co, model.format), form(inputs, outputs, solver.format())));
         }
         let kept = PlaceGraph { adj: model.neighbors.clone() };
         let mut out = self.clone();
         for i in model.places_of(part) {
-            for &(j, _) in solver.rows[i * co..(i + 1) * co].iter().flatten() {
-                let from = j / ci;
+            let reads: Vec<usize> = match solver {
+                Original::Linear(s) => s.rows[i * co..(i + 1) * co].iter().flatten().map(|&(j, _)| j / ci).collect(),
+                Original::Air(s) => s.reads(i).collect(),
+                _ => Vec::new(),
+            };
+            for from in reads {
                 if from != i && kept.adj[i].binary_search(&from).is_err() {
                     return Err(SplitError::interface_mismatch(
                         Json::object([("place", Json::from(i as u64)), ("reads", Json::uints(kept.adj[i].iter().map(|&k| k as u64)))]),
@@ -1748,6 +1785,14 @@ impl Converted {
                     ));
                 }
             }
+            let solver = match solver {
+                Original::Linear(s) => s,
+                Original::Air(s) => {
+                    out.model.classical.insert(i, s.weights(i));
+                    continue;
+                }
+                _ => continue,
+            };
             let weights = direct::of_place(solver, &model.places, &kept, i, ci, co)
                 .ok_or_else(|| SplitError::bad_input("places", format!("two neighbours of place {i} lie in the same direction at the same distance, so their coefficients cannot be told apart")))?;
             out.model.classical.insert(i, Weights::Linear(weights));
