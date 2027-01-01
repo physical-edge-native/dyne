@@ -42,6 +42,8 @@
 //! Last, only when there are any, the values that a run holds only for a time ([`crate::coupling::Held`]):
 //! `"held":[{"unit":U,"bytes":B,"first":P,"last":Q}]`, from position P to position Q of the run, both included. They
 //! are not in the units' `memory` either.
+//! After it, also only when there are any, what devices' sensors say about the units' places
+//! ([`crate::coupling::Delivery`]): `"deliveries":[{"unit":U,"device":"a","bytes":B}]`, B bytes per update of the unit.
 //! After it, for a graph with a global model that is no unit ([`crate::coupling::Reduction`]), one entry:
 //! `"reduction":[{"up":3,"down":2,"bytes":4,"every":1}]`: every part sends it 3 numbers of 4 bytes at every step and gets 2
 //! back.
@@ -213,6 +215,15 @@ fn write_in_pieces(g: &CouplingGraph, labels: bool, written: &mut dyn FnMut(&mut
         for (i, h) in g.held().iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
             let _ = write!(o, "{{\"unit\":{},\"bytes\":{},\"first\":{},\"last\":{}}}", h.unit, h.bytes, h.first, h.last);
+            written(&mut o);
+        }
+    }
+    // and what devices' sensors say about the units' places
+    if !g.deliveries().is_empty() {
+        o.push_str("\n],\n\"deliveries\":[");
+        for (i, d) in g.deliveries().iter().enumerate() {
+            o.push_str(if i == 0 { "\n" } else { ",\n" });
+            let _ = write!(o, "{{\"unit\":{},\"device\":{},\"bytes\":{}}}", d.unit, crate::error::Json::Str(d.device.clone()).to_json(), d.bytes);
             written(&mut o);
         }
     }
@@ -572,6 +583,13 @@ fn reduction_of(v: &Value, i: usize) -> Result<crate::coupling::Reduction, Graph
     Ok(crate::coupling::Reduction { up: int(v, &place, "up")?, down: int(v, &place, "down")?, bytes: int(v, &place, "bytes")?, every: int(v, &place, "every")? })
 }
 
+fn delivery_of(v: &Value, i: usize) -> Result<crate::coupling::Delivery, GraphError> {
+    let place = format!("deliveries[{i}]");
+    members(v, &place, &["unit", "device", "bytes"])?;
+    let device = opt_str(v, &place, "device")?.unwrap_or_default();
+    Ok(crate::coupling::Delivery { unit: int(v, &place, "unit")?, device, bytes: int(v, &place, "bytes")? })
+}
+
 fn weights_of(v: &Value, i: usize) -> Result<crate::coupling::StoredNumbers, GraphError> {
     let place = format!("weights[{i}]");
     members(v, &place, &["count", "dtype", "sha256"])?;
@@ -589,7 +607,7 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
         Ok(v) => v,
         Err(e) => return bad(&format!("line {}", e.line), e.reason),
     };
-    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared", "sends", "held", "reduction", "weights"])?;
+    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared", "sends", "held", "deliveries", "reduction", "weights"])?;
     let version = int(&v, "the graph", "version")?;
     if version != VERSION {
         return bad("version", format!("version {version} is not supported (this reader reads version {VERSION})"));
@@ -616,6 +634,9 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     }
     if v.get("held").is_some() {
         g = g.with_held(list("held")?.iter().enumerate().map(|(i, x)| held_of(x, i)).collect::<Result<Vec<_>, _>>()?)?;
+    }
+    if v.get("deliveries").is_some() {
+        g = g.with_deliveries(list("deliveries")?.iter().enumerate().map(|(i, x)| delivery_of(x, i)).collect::<Result<Vec<_>, _>>()?)?;
     }
     if v.get("reduction").is_some() {
         let rows = list("reduction")?.iter().enumerate().map(|(i, x)| reduction_of(x, i)).collect::<Result<Vec<_>, _>>()?;
@@ -689,7 +710,7 @@ fn from_pieces(from: impl std::io::Read) -> Option<CouplingGraph> {
     let mut seen: Vec<String> = Vec::new();
     let (mut fields, mut units, mut couplings) = (Vec::new(), Vec::new(), crate::pair_list::Collector::after(Default::default(), 0));
     let mut reduction = None;
-    let (mut blocks, mut shared, mut sends, mut held, mut weights) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut blocks, mut shared, mut sends, mut held, mut deliveries, mut weights) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     if r.mark()? != b'{' {
         return None;
     }
@@ -728,6 +749,7 @@ fn from_pieces(from: impl std::io::Read) -> Option<CouplingGraph> {
                     "shared" => shared.push(shared_of(&row, i).ok()?),
                     "sends" => sends.push(sends_of(&row, i).ok()?),
                     "held" => held.push(held_of(&row, i).ok()?),
+                    "deliveries" => deliveries.push(delivery_of(&row, i).ok()?),
                     "reduction" => reduction = Some(reduction_of(&row, i).ok()?),
                     "weights" => weights.push(weights_of(&row, i).ok()?),
                     _ => return None,
@@ -758,7 +780,7 @@ fn from_pieces(from: impl std::io::Read) -> Option<CouplingGraph> {
     }
     let couplings = couplings.finish();
     let g = if blocks.is_empty() { CouplingGraph::from_list(fields, units, couplings) } else { CouplingGraph::with_blocks(fields, units, couplings.to_vec(), blocks) };
-    g.and_then(|g| g.with_shared(shared)).and_then(|g| g.with_sends(sends)).and_then(|g| g.with_held(held)).and_then(|g| g.with_reduction(reduction)).and_then(|g| g.with_weights(weights)).ok()
+    g.and_then(|g| g.with_shared(shared)).and_then(|g| g.with_sends(sends)).and_then(|g| g.with_held(held)).and_then(|g| g.with_deliveries(deliveries)).and_then(|g| g.with_reduction(reduction)).and_then(|g| g.with_weights(weights)).ok()
 }
 
 /// Whether the file holds [`to_text`] of `g`, byte for byte. Nothing of it is kept: a graph that is there already need not
@@ -848,6 +870,7 @@ mod tests {
         let g = CouplingGraph::new(f, u, c)
             .and_then(|g| g.with_shared(vec![crate::coupling::SharedWeights::of_units(12, [0, 1, 3])]))
             .and_then(|g| g.with_held(vec![crate::coupling::Held { unit: 2, bytes: 5, first: 0, last: 3 }]))
+            .and_then(|g| g.with_deliveries(vec![crate::coupling::Delivery { unit: 1, device: "a \"b\"".into(), bytes: 6 }]))
             .and_then(|g| g.with_weights(vec![crate::coupling::StoredNumbers { count: 3, dtype: crate::num::Format::F32, sha256: "0a".repeat(32) }]))
             .unwrap();
         let text = to_text(&g);

@@ -222,6 +222,9 @@ pub struct Demand {
     /// needs room for the largest set of them (and of the values it receives, held as long as the unit that sends
     /// them holds its own) alive at one time. Empty: every value is in its unit's `memory` and there all the time.
     pub held: Vec<DemandHeld>,
+    /// What devices' sensors say about the units' places, in increasing order of unit and device. The data go over the
+    /// network when another device computes the unit.
+    pub deliveries: Vec<DemandDelivery>,
     /// The units' `memory` already holds what they receive of values listed in `sends` (the gradient terms of a
     /// training step): a device then needs room for one value per sending unit, not for all of them. `false`: a
     /// device needs room for everything it is sent.
@@ -252,6 +255,18 @@ pub struct DemandHeld {
     pub bytes: u64,
     pub first: u32,
     pub last: u32,
+}
+
+/// Data a unit reads that the device `device` of the map makes from what its sensor sees ([`crate::coupling::Delivery`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DemandDelivery {
+    pub unit: usize,
+    /// The identifier of the device whose sensor sees the unit's place.
+    pub device: String,
+    /// Bytes per update of the unit, and the updates per second. (Not the unit's own rate: where a solve takes several
+    /// rounds in one step, a unit's rate counts all of them, and a sensor is read once.)
+    pub bytes: u64,
+    pub rate_hz: Ratio,
 }
 
 /// Some of the values one unit sends: those that exactly `readers` read.
@@ -454,6 +469,11 @@ impl ModuleSizes {
 }
 
 impl Supply {
+    /// The fastest device that is there, the first of several.
+    pub(crate) fn fastest(&self) -> Option<usize> {
+        (0..self.devices.len()).filter(|&d| self.devices[d].alive).max_by_key(|&d| (self.devices[d].flops, core::cmp::Reverse(d)))
+    }
+
     /// What the part on device `d` asks for as a module, if it is one and a build holds `units` units.
     pub fn module(&self, d: usize, units: u64) -> Option<(u64, u64, u64)> {
         self.modules.get(d)?.as_ref()?.of(units)
@@ -4791,6 +4811,7 @@ impl Demand {
             shared: graph.shared().iter().map(|w| DemandShared { bytes: w.bytes, units: w.units.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
             held: graph.held().iter().map(|h| DemandHeld { unit: h.unit as usize, bytes: h.bytes, first: h.first, last: h.last }).collect(),
             sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect(), passing: x.passing, returned: x.returned }).collect(),
+            deliveries: graph.deliveries().iter().map(|d| DemandDelivery { unit: d.unit as usize, device: d.device.clone(), bytes: d.bytes, rate_hz: graph.unit(d.unit).rate_hz }).collect(),
             received_in_units: false,
             values_in_device_format: false,
         }
@@ -4969,7 +4990,7 @@ mod tests {
     fn path(n: usize) -> Demand {
         let units = (0..n).map(|u| DemandUnit { field: 0, compute: 1_000 + (u as u64 * 7_919) % 4_001, memory: 16, rate_hz: ratio(if u % 5 == 0 { 500 } else { 1000 }, 1), pin: None, group: None, sensor: None, zone: None, pos: None }).collect();
         let field = DemandField { id: 0, name: "u".to_string(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None, flux_form: false };
-        let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false, units, edges: Default::default(), fields: vec![field] };
+        let mut d = Demand { shared: vec![], sends: vec![], held: vec![], deliveries: vec![], received_in_units: false, values_in_device_format: false, units, edges: Default::default(), fields: vec![field] };
         for u in 0..n - 1 {
             let strength = ratio(1, 2 + (u as u128 * 5) % 7);
             for (src, dst) in [(u, u + 1), (u + 1, u)] {

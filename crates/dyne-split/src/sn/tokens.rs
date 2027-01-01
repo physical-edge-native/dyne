@@ -131,7 +131,7 @@ impl Ground {
         let couplings = near.adj.iter().enumerate().flat_map(|(i, adj)| adj.iter().map(|&j| (i, j)).collect::<Vec<_>>()).map(|(i, j)| Coupling::new(j as u64, i as u64, Rational::ONE, Timescale::Inf, Kind::Info, work.token.max(1))).collect();
         let mut field = Field::new(0, FieldReach::Finite { hops: 1 });
         field.label = "places".to_string();
-        let coupling = CouplingGraph::new(vec![field], units, couplings)?.with_shared(vec![SharedWeights { bytes: work.stored, units: vec![(0, places.len() as u64 - 1)] }])?;
+        let coupling = CouplingGraph::new(vec![field], units, couplings)?.with_shared(vec![SharedWeights { bytes: work.stored, units: vec![(0, places.len() as u64 - 1)] }])?.with_deliveries(places.reads.clone())?;
         Ok(Ground { files: hashes(model)?, graph, places, near, elements, reach, coupling })
     }
 
@@ -293,6 +293,9 @@ fn places_text(places: &Places, near: &PlaceGraph) -> String {
     for (a, b) in near.edges() {
         s += &format!("edge {a} {b}\n");
     }
+    for r in &places.reads {
+        s += &format!("reads {} {} {}\n", r.unit, r.device, r.bytes);
+    }
     s
 }
 
@@ -380,6 +383,7 @@ fn summary(dir: &Path, c: &Converted) -> String {
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per inference: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);
     }
+    text += &c.plan.traffic.sensor_input_line();
     for (p, (halo, means)) in c.plan.parts.iter().zip(&c.rewritten.seen) {
         let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
         text += &format!("part {} on {}: {units} places, refers to {halo} tokens of others and {means} means\n", p.id, p.device);

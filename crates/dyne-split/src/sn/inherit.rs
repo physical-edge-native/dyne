@@ -28,7 +28,7 @@ use std::prelude::v1::*;
 use std::{format, vec};
 
 use crate::commands::{RunReport, RunSettings};
-use crate::coupling::{Coupling, CouplingGraph, Field, Kind, Reach, SharedWeights, Timescale, Unit};
+use crate::coupling::{Coupling, CouplingGraph, Delivery, Field, Kind, Reach, SharedWeights, Timescale, Unit};
 use crate::device_map::DeviceMapInput;
 use crate::error::{SplitError, SplitResult};
 use crate::json::Value;
@@ -62,12 +62,14 @@ pub struct Settings {
     /// What is sent in the rounds on the mesh. Less than everything (not the default) gives another result than the
     /// original's.
     pub sending: Sending,
+    /// What devices' sensors say about the vertices ([`Places::reads`]): traffic, when another device computes the vertex.
+    pub reads: Vec<Delivery>,
     pub matcher: crate::matching::Settings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { representatives: 0, representative_limit: Rational::new(1, 10).expect("a number"), rate_hz: Rational::new(1, 3600).expect("a number"), global: GlobalSetting::Required, sending: Sending::default(), matcher: crate::matching::Settings::default() }
+        Settings { representatives: 0, representative_limit: Rational::new(1, 10).expect("a number"), rate_hz: Rational::new(1, 3600).expect("a number"), global: GlobalSetting::Required, sending: Sending::default(), reads: Vec::new(), matcher: crate::matching::Settings::default() }
     }
 }
 
@@ -227,7 +229,7 @@ pub fn convert(program: Program, positions: &[[f64; 3]], devices: &DeviceMapInpu
     if settings.sending.neighbors == 0 || settings.sending.global == 0 {
         return Err(SplitError::bad_input("sending", "an exchange every so many rounds: at least 1"));
     }
-    let ground = Ground::of(&program, positions, settings.representatives, settings.rate_hz)?;
+    let ground = Ground::of(&program, positions, settings)?;
     let n = ground.units.len();
     let share = Rational::from_int(settings.representatives as u64).checked_div(Rational::from_int(n as u64)).unwrap_or(Rational::ONE);
     if share > settings.representative_limit {
@@ -273,10 +275,12 @@ struct Ground {
     mesh_adj: Vec<BTreeMap<usize, u64>>,
     compute: Vec<u64>,
     memory: Vec<u64>,
+    reads: Vec<Delivery>,
 }
 
 impl Ground {
-    fn of(p: &Program, positions: &[[f64; 3]], representatives: usize, rate_hz: Rational) -> SplitResult<Ground> {
+    fn of(p: &Program, positions: &[[f64; 3]], settings: &Settings) -> SplitResult<Ground> {
+        let (representatives, rate_hz) = (settings.representatives, settings.rate_hz);
         let first = first_places(p);
         let n: usize = p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).sum();
         // the sets with edges inside are the ones to divide
@@ -356,7 +360,7 @@ impl Ground {
                 u
             })
             .collect();
-        Ok(Ground { first, of_mesh, with, coarse, units, between, place_adj, mesh_adj, compute, memory })
+        Ok(Ground { first, of_mesh, with, coarse, units, between, place_adj, mesh_adj, compute, memory, reads: settings.reads.clone() })
     }
 
     /// The coupling graph with the edges of `between`.
@@ -364,7 +368,7 @@ impl Ground {
         let mut field = Field::new(0, Reach::Finite { hops: 1 });
         field.label = "vertices".to_string();
         let couplings = between.iter().map(|(&(from, to), &bytes)| Coupling::new(from as u64, to as u64, Rational::ONE, Timescale::Inf, Kind::Info, bytes)).collect();
-        Ok(CouplingGraph::new(vec![field], self.units.clone(), couplings)?.with_shared(vec![SharedWeights { bytes: 4 * p.shared_numbers() as u64, units: vec![(0, self.units.len() as u64 - 1)] }])?)
+        Ok(CouplingGraph::new(vec![field], self.units.clone(), couplings)?.with_shared(vec![SharedWeights { bytes: 4 * p.shared_numbers() as u64, units: vec![(0, self.units.len() as u64 - 1)] }])?.with_deliveries(self.reads.clone())?)
     }
 }
 
@@ -478,9 +482,10 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
         rate_hz,
         global: if plan.global.is_some() { GlobalSetting::Required } else { GlobalSetting::Forbid },
         sending: sending_of(&v)?,
+        reads: coupling.deliveries().to_vec(),
         matcher,
     };
-    let ground = Ground::of(&program, &positions, settings.representatives, rate_hz)?;
+    let ground = Ground::of(&program, &positions, &settings)?;
     if ground.units.len() != n {
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "graph.dcg", format!("{n} units; the model has {} vertices", ground.units.len())));
     }
@@ -869,6 +874,9 @@ pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply,
     for ((_, row), (interface, summary)) in plan.traffic.networks.iter_mut().zip(&rows) {
         (row.interface, row.summary) = (*interface, *summary);
     }
+    for (net, (_, row)) in plan.networks.iter_mut().zip(&plan.traffic.networks).filter(|(_, (_, row))| row.sensor_input.is_some()) {
+        net.load_bps = row.load_bps().unwrap_or(net.load_bps);
+    }
     let between = bytes_of * facts.planned.between.values().sum::<u64>();
     (plan.traffic.total.interface, plan.traffic.total.summary) = (per_second(between), per_second(up_sent + down_sent));
     plan.traffic.per_inference = Some(PerInference { interface: between, summary: up_sent, correction: down_sent });
@@ -1019,6 +1027,7 @@ pub fn convert_file(path: &Path, positions: Option<&Places>, devices: &DeviceMap
         (false, None) => return Err(SplitError::bad_input("--data", "with fewer exchanges or 16-bit numbers the result is an approximation, and its measure goes into the plan: give samples of the input (with the right outputs, or without: then the original's are taken)")),
         _ => {}
     }
+    let settings = &Settings { reads: positions.map_or(Vec::new(), |p| p.reads.clone()), ..settings.clone() };
     let mut c = convert(program, positions.map_or(&[], |p| &p.pos), devices, settings)?;
     if let Some(data) = data {
         c.plan.guarantees.task_metric = Some(measure(&c, data)?);
@@ -1077,6 +1086,7 @@ pub fn summary(dir: &Path, c: &Inherited) -> String {
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per inference: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);
     }
+    text += &c.plan.traffic.sensor_input_line();
     for p in &c.plan.parts {
         let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
         text += &format!("part {} on {}: {units} places\n", p.id, p.device);
