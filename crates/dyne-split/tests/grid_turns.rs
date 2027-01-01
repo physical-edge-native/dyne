@@ -145,6 +145,16 @@ fn a_problem_that_does_not_fit_is_computed_in_turns() {
     assert!(text.contains(": 12 parts: 3 devices x 4 turns"), "{text}");
     let run = dyne(&["run", &out, "--verify-single"]).unwrap();
     assert!(digest(&run) == digest(&whole) && run.contains("d0 to d1: "), "{run}");
+    // a device that the map says takes no part is in no schedule, and a schedule that names it is refused
+    let map = Path::new(&out).join("device.yaml");
+    let without = std::fs::read_to_string(&map).unwrap().replace("id: d0,", "id: d0, parts: false,");
+    std::fs::write(&map, &without).unwrap();
+    let e = dyne(&["verify", &out]).unwrap_err();
+    assert!(e.code.as_str() == "E_PLAN_INVALID" && e.message.contains("parts: false"), "{}", e.message);
+    std::fs::write(dir.path("without.yaml"), without).unwrap();
+    let text = dyne(&["partition", &input, "--devices", &dir.path("without.yaml"), "--parts", "12", "-o", &out]).unwrap();
+    assert!(text.contains(": 12 parts: 2 devices x 6 turns") && !text.contains("d0: "), "{text}");
+    assert_eq!(digest(&dyne(&["run", &out]).unwrap()), digest(&whole));
     // limits
     let e = dyne(&["partition", &input, "--devices", &small, "--parts", "auto", "--time-limit", "0.0000001", "-o", &out]).unwrap_err();
     assert_eq!(e.code.as_str(), "E_INFEASIBLE_COMPUTE");
