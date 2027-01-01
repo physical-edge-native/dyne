@@ -37,7 +37,8 @@
 //!
 //! Limits, the solver's: 2048 units per part, 9 neighbouring parts ([`crate::board::MAX_PART_LINKS`]), 170 values
 //! per link and 680 over all of them; uniform coefficients, no
-//! solid cells; fixed point for heat only. `node-esp32` reads the section from the file (issue #573); what a run needs
+//! solid cells; fixed point for heat only. Heat, wave and vibration with solid cells, and heat with a coefficient per place, have
+//! a solver with a list of faces (`crates/face-actor`, issue #675): 1024 units per part, in floating point. `node-esp32` reads the section from the file (issue #573); what a run needs
 //! besides it, the steps and the boards' addresses, is a short message ([`crate::part_boards`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
@@ -151,7 +152,8 @@ fn linear_modules(actor: Solver<'_>, model: &MixedDiffusion, split: &Split) -> R
 /// The modules of every part of the built-in problem `file` (`heat`, `wave` or `vibration`) split by `split`, every
 /// part in `f64`: [`run_part_modules`] then gives the bits of [`crate::builtin_run::run_builtin_single`].
 ///
-/// Errors as [`part_modules`], and `E_MODE_UNSUPPORTED` for another equation, solid cells or a coefficient per place.
+/// Errors as [`part_modules`], and `E_MODE_UNSUPPORTED` for another equation, and for solid cells or a coefficient per place in an equation other than heat,
+/// wave and vibration (a coefficient per place: heat's only).
 pub fn flux_part_modules(actor: &[u8], file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
     flux_part_modules_in(actor, Arithmetic::F64, file, split)
 }

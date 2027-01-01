@@ -43,6 +43,9 @@ fn split(name: &str, problem: &str, units: usize, scale: f64, formats: &[&str]) 
     let start: Vec<u8> = (0..units).flat_map(|p| (scale * ((p * 7 + 3) % 11) as f64 / 11.0).to_le_bytes()).collect();
     std::fs::write(dir.join("start.f64"), &start).unwrap();
     std::fs::write(dir.join("problem.toml"), format!("{problem}[initial]\nfile = \"start.f64\"\nsha256 = \"{}\"\n", sha256_hex(&start))).unwrap();
+    if problem.contains("room.vox") {
+        std::fs::write(dir.join("room.vox"), walls()).unwrap();
+    }
     let ids: Vec<String> = (0..formats.len()).map(|i| format!("m{i}")).collect();
     let devices: String = ids.iter().zip(formats).map(|(id, f)| format!("  - {{id: {id}, class: mcu, numeric: {f}}}\n")).collect();
     std::fs::write(dir.join("device.yaml"), format!("networks:\n  - {{id: radio, kind: wireless, devices: [{}]}}\ndevices:\n{devices}", ids.join(", "))).unwrap();
@@ -108,6 +111,22 @@ fn heat_wave_vibration_diffusion_and_transport_have_the_bits_of_one_device() {
     for (n, (kind, coefficients, formats)) in cases.into_iter().enumerate() {
         let s = split(&format!("grid-{n}"), &grid(kind, coefficients), 60, 1.0, formats);
         bits_of_one_device(kind, &s, &run(&s, 1, |b| b.message.clone()), 1);
+        std::fs::remove_dir_all(s.dir.parent().unwrap()).unwrap();
+    }
+}
+
+/// A room of 10 by 6 cells: a wall with a door, and a pillar.
+fn walls() -> Vec<u8> {
+    (0..60).map(|p| { let (x, y) = (p % 10, p / 10); u8::from((x == 5 && y != 2) || (x == 2 && y == 4)) }).collect()
+}
+
+/// Solid cells (issue #675): another solver, with a list of faces. Lost datagrams, and a second run of the same boards.
+#[test]
+fn rooms_with_walls_have_the_bits_of_one_device() {
+    for (kind, coefficients, format) in [("heat", "alpha = 0.5", "f64"), ("wave", "c = 1.0", "f32"), ("vibration", "k = 1000\nm = 1", "f64")] {
+        let problem = format!("{}[geometry]\nkind = \"voxel_file\"\nfile = \"room.vox\"\nsha256 = \"{}\"\n", grid(kind, coefficients), sha256_hex(&walls()));
+        let s = split(&format!("walls-{kind}"), &problem, 60, 1.0, &[format; 3]);
+        bits_of_one_device(kind, &s, &run(&s, 2, lossy), 2);
         std::fs::remove_dir_all(s.dir.parent().unwrap()).unwrap();
     }
 }
