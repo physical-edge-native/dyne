@@ -22,8 +22,8 @@ This page lists the modes of Dyne. Dyne has many uses, so there are many setting
 | | | Train again (distillation) | trains the small models and the global model (students) with the original model as the teacher | user 2 | `--convert-mode train` |
 | 7 | Use of the devices | Parallel: all devices ★ | spreads the model over all devices you gave, by their computing power | users 1 and 2 | `--set parts=all` |
 | | | Parallel: the best number of devices | Dyne chooses the number of devices that gives the most computing power in total | users 1 and 2 | `--set parts=auto` |
-| | | One after another (planned) | one device computes the parts in turn | user 1 | — |
-| | | Parallel and one after another (planned) | several devices get several parts each and compute theirs in turn; also for models larger than the memory of all devices together | user 1 | — |
+| | | One after another | one device computes the parts in turn | user 1 | `--parts auto`, `--parts N` |
+| | | Parallel and one after another | several devices get several parts each and compute theirs in turn; also for models larger than the memory of all devices together | user 1 | `--parts auto`, `--parts N` |
 | 8 | How it runs | Synchronous mode ★ | waits until the neighbours' values have arrived | users 1 and 2 | `--mode exact` |
 | | | Realtime mode | uses the last value received when the newest one has not arrived | user 2 | `--mode realtime` |
 | 9 | When a device is lost | Start again ★ | another device takes over the lost one's work, and the run starts from the beginning | users 1 and 2 | `--recovery none` |
@@ -68,7 +68,7 @@ python path/to/dyne/examples/structure-native/make_models.py models
 
 `policy.dynm` has the size of a robot's walking policy. `models/` gets a network over a mesh (`mesh.onnx`) and a network that turns a field into the next one (`field.onnx`). Their weights are random or made up: they show the commands and compute nothing useful. Use your own `model.onnx` in their place.
 
-`--verify-single` compares the split run with one device. In all examples on this page where it is used without a lost device, the parts really exchange the values they need. With your own ONNX model split exactly, they do not yet: see [what a run on one PC shows](status.md#what-a-run-on-one-pc-shows).
+`--verify-single` compares the split run with one device. In all examples on this page where it is used without a lost device, the parts really exchange the values they need. For your own ONNX model there are exceptions: see [what a run on one PC shows](status.md#what-a-run-on-one-pc-shows).
 
 ## User 1
 
@@ -92,12 +92,12 @@ flowchart TB
 
     Q3 --> W1(["All<br>I gave"]) --> P1["Run in parallel"]
     Q3 --> W2(["The fastest number,<br>chosen by Dyne"]) --> P1
-    Q3 -.->|"One"| P2["Run one after another<br>(planned)"]
-    Q3 -.->|"Several, but<br>too little memory"| P3["Parallel and one<br>after another<br>(planned)"]
+    Q3 -->|"One"| P2["Run one after another"]
+    Q3 -->|"Several, but<br>too little memory"| P3["Parallel and one<br>after another"]
 
     P1 --> R["Synchronous mode"]
-    P2 -.-> R
-    P3 -.-> R
+    P2 --> R
+    P3 --> R
 ```
 
 ### AI model: inference
@@ -166,6 +166,7 @@ interface 1, parts 0 and 2: 248 bytes of values forward and 248 bytes of gradien
 interface 2, parts 1 and 2: 256 bytes of values forward and 256 bytes of gradient terms backward in the last step
 difference from one device after the last step: loss 0e0 relative, parameters 6.2481554301144724e-18 relative L2
 largest difference from one device: loss 0e0 relative, parameters 6.2481554301144724e-18 relative L2
+largest difference of one step from the same parameters: loss 0e0 relative, parameters 4.9103885945625085e-18 relative L2; at most 1e-6 is allowed
 the same bits when the split run is repeated: yes
 3 parts ran 3 steps; sha256 of the final values f92d9727fdbf5828db4e17ea4cbcfda9ba96d4a2da191804dbdd4a8ba94cca2e
 the same bits when the split run is repeated: yes
@@ -205,7 +206,68 @@ fallback plans for the loss of a device: 3 of 3, in fallback/; no state is saved
 note: Devices pc1, pc2 get no part: using them would not shorten the step.
 ```
 
-**One device computing several parts in turn, and the combination with running in parallel, are planned.** Today a model that does not fit into the memory of the devices together stops with `E_INFEASIBLE_MEMORY`.
+### More parts than devices
+
+When a model does not fit, cut it into more parts than you have devices: each device then computes its parts one after another, and several devices share the work. `--parts auto` lets Dyne choose, `--parts 4` asks for four. Dyne compares the ways to do it and prints the estimated time before you run anything. Here two old computers take two turns each (`old.yaml` gives them a very low speed, so that sharing pays for so small a problem):
+
+```yaml old.yaml
+networks:
+  - {id: lan, kind: wired, latency_s: 0.0001, devices: [old0, old1]}
+devices:
+  - {id: old0, class: cpu, flops: 1000000}
+  - {id: old1, class: cpu, flops: 1000000}
+```
+
+```console
+$ dyne partition heat.toml --devices old.yaml --parts 4 -o turns
+turns: 4 parts: 2 devices x 2 turns, 1 step per load, loading ahead
+old0: layers 0 to 5, up to 3 at a time, needs 2048 bytes of memory
+old1: layers 6 to 11, up to 3 at a time, needs 2176 bytes of memory
+compared:
+  1 device x 4 turns, 1 step per load: 17.9 s
+  1 device x 4 turns, 1 step per load, loading ahead: 17.9 s
+  1 device x 4 turns, 1 step per load: 17.9 s
+  1 device x 4 turns, 1 step per load, loading ahead: 17.9 s
+  2 devices x 2 turns, 1 step per load: 9.2 s
+  2 devices x 2 turns, 1 step per load, loading ahead: 9.2 s
+estimated time: 9.2 s for 1500 steps (computing 8.8 s, waiting for parts to load and store 4 ms, messages 165 ms, writing the first state and reading the last 278 ms), from the speeds in resource.yaml
+$ dyne run turns --verify-single
+problem: heat, 1500 steps
+4 parts ran, 2 devices x 2 turns, 1 step per load, loading ahead; sha256 of the final values 4b479ad30dda97c7dc63a74441ea51578e934a36c90c6f16cb16f6d744ac50c0
+old0 to old1: 192000 bytes in 1500 exchanges
+old1 to old0: 192000 bytes in 1500 exchanges
+measured time: ...
+the estimate ...
+largest absolute value: 0.10525668112312772
+equal to one device bit for bit: yes
+```
+
+The same for an AI model:
+
+```text
+$ dyne partition models/field.onnx --devices old.yaml --parts 4 -o aiturns
+aiturns: 4 parts: 2 devices x 2 turns, sharing along the first dimension, loading ahead
+turn 0 on old0: operators 0 to 1, loads 0 bytes, needs 82688 bytes of memory
+turn 0 on old1: operators 0 to 1, loads 0 bytes, needs 82688 bytes of memory
+turn 1 on old0: operators 2 to 3, loads 0 bytes, needs 82816 bytes of memory
+turn 1 on old1: operators 2 to 3, loads 0 bytes, needs 82816 bytes of memory
+compared:
+  1 device x 4 turns, loading ahead: 226 ms
+  1 device x 4 turns: 226 ms
+  2 devices x 2 turns, sharing along the first dimension, loading ahead: 114 ms
+  2 devices x 2 turns, sharing along the first dimension: 114 ms
+estimated time: 114 ms (computing 114 ms, waiting for parts to load 0.000 ms, messages 0.110 ms), from the speeds in resource.yaml
+$ dyne run aiturns --verify-single
+model: 1 inferences (192 points, 1 outputs)
+4 parts ran, 2 devices x 2 turns, sharing along the first dimension, loading ahead; sha256 of the final values ...
+old0 to old1: 128 bytes
+old1 to old0: 128 bytes
+measured time: ...
+the estimate ...
+equal to one device bit for bit: yes
+```
+
+The estimate comes from the figures in the device map; `dyne measure` finds them for your computer. This works for inference with ONNX models and for heat, waves, vibration and airflow (`lbm`), on CPUs. For training and on microcontrollers it is planned: there a model that does not fit stops with `E_INFEASIBLE_MEMORY`. A long run can be stopped and resumed with `--save` and `--resume`.
 
 ## User 2
 
@@ -292,7 +354,7 @@ equal to the same converted model on one device, every step, bit for bit: yes
 
 ### Some small models are physics simulations
 
-Convert by training first, then replace single small models by a solver. This works for the solvers of linear equations: heat, waves, vibration, flow in a direction, diffusion that differs by axis, and diffusion of fourth order. Airflow is planned. Here the original is itself the heat problem:
+Convert by training first, then replace single small models by a solver. This works for the solvers of linear equations: heat, waves, vibration, flow in a direction, diffusion that differs by axis, and diffusion of fourth order. It works for airflow (`lbm`) too. Here the original is itself the heat problem:
 
 ```console
 $ dyne partition heat.toml --devices device.yaml --ai-mode structure-native --convert-mode train --data-gen seed=3,count=64 --direct-conversion forbid --metric-threshold none --max-steps 60 -o mixed
@@ -319,7 +381,34 @@ equal to the same converted model on one device, every step, bit for bit: yes
 
 ### All physics simulations
 
-A Structure-Native Model always has one global model. Among the physics simulations only the Poisson equation has one today; heat, waves and airflow are split without one, as in the exact split. A global model for them is planned.
+A Structure-Native Model always has one global model. For heat, flow in a direction, airflow, waves and vibration, `--convert-mode solvers` adds one that balances what neighbouring parts exchange. In the synchronous mode it changes no value; in the realtime mode it makes up for what late or lost messages took away:
+
+```console
+$ dyne partition heat.toml --devices device.yaml --ai-mode structure-native --convert-mode solvers -o balanced
+balanced: 3 parts, 3 interfaces, global component: yes
+kind structure_native: the parts compute with the equation's own solver; the global model on pc0 balances what they exchange every 50 steps
+its summaries and answers add 1920.0 bytes per second to the 360000.0 that the parts exchange: a split without a global model (--ai-mode exact) sends less
+part 0 on pc0: 62 units
+part 1 on pc1: 70 units
+part 2 on pc2: 60 units
+fallback plans for the loss of a device: 3 of 3, in fallback/; no state is saved (--recovery rollback saves it)
+note: `dyne run --runtime` cannot go on with this split after the loss of a device: a global model that balances what the parts exchange (--convert-mode solvers) runs without --runtime only, so far
+$ dyne run balanced --verify-single
+problem: heat, 1500 steps, initial pattern "centre_block"
+3 parts ran 1500 steps; sha256 of the final values 4b479ad30dda97c7dc63a74441ea51578e934a36c90c6f16cb16f6d744ac50c0
+interface 0, part 0 to part 1: 1500 exchanges of 64 bytes
+interface 1, part 0 to part 2: 1500 exchanges of 72 bytes
+interface 0, part 1 to part 0: 1500 exchanges of 48 bytes
+interface 2, part 1 to part 2: 1500 exchanges of 56 bytes
+interface 1, part 2 to part 0: 1500 exchanges of 72 bytes
+interface 2, part 2 to part 1: 1500 exchanges of 48 bytes
+the global model on pc0 balanced what the parts exchange every 50 steps: 90 summaries, 90 answers, 0 late, 0 lost; largest change of a cell: 0e0
+the whole before step 1450, as the global model saw it: total 2e1, values from 1.029620100155122e-1 to 1.0536605432491107e-1
+largest absolute value: 0.10525668112312772
+equal to one device bit for bit: yes
+```
+
+The Poisson equation has a global model of its own, a coarse version of the problem, which saves iterations:
 
 ```toml poisson.toml
 [problem]
@@ -382,7 +471,9 @@ number format of the one device compared with: f64
 relative L2 difference of the final state from one device: 2.275174049648792e-2 (largest over the steps 2.3843706910999598e-2); within the tolerance 1e-5: NO
 ```
 
-The last line compares the run with one device. With these values every message arrives one step late, and the difference is about 2 %. Dyne warns that the stability of such a run is not verified (`W_STABILITY_UNVERIFIED`). Converted AI models are made for the realtime mode with the same option, `--mode realtime`, at the conversion. `dyne run` then reports the difference from the same converted model in the synchronous mode. It simulates the delays and losses on one PC; the small models run as threads and use the newest message that has arrived. (Models divided by roles, `--roles-file`, or by the parts of a body, `--limbs-file`, are computed one part after another in one process.) Transformers whose tokens have places do not run in this mode yet.
+The last line compares the run with one device. With these values every message arrives one step late, and the difference is about 2 %. For heat conduction, late or lost values cannot make the run grow without bound, and the plan says so (`guarantees.stability`). That does not bound the difference from one device. This does not cover a run with the global model that balances what was lost (`--ai-mode structure-native --convert-mode solvers`): its corrections add to the values, and Dyne reports such a run as not verified. For other problems, Dyne warns that the stability of a realtime run is not verified (`W_STABILITY_UNVERIFIED`); the wave equation is known to grow when values are late.
+
+Converted AI models run in the realtime mode too, with the same option at the conversion: trained small models, models that keep their weights, models divided by roles (`--roles-file`) and robot controllers divided by body parts (`--limbs-file`). `dyne run` then reports the difference from the same converted model in the synchronous mode; delays and losses are simulated on one PC. If such a model reads its own output again, Dyne marks it as verified only where it can show that late or lost values do no harm; otherwise it asks for `--allow-unverified`.
 
 ### Which device has the global model
 
@@ -471,4 +562,4 @@ equal to one device bit for bit: yes
 
 ## Microcontrollers
 
-A device with `class: mcu` in the map gets a WebAssembly module for its part of a physics simulation: see [the guide to the `dyne` command](guide/split-with-dyne.md#6-put-a-part-on-a-microcontroller). For the Poisson equation and for models converted by training, the tool `dyne-split-boards` of the repository writes the files. All of this was checked on one PC, divided and with messages; running it on real boards is in progress.
+A device with `class: mcu` in the map gets a WebAssembly module for its part of a physics simulation: see [the guide to the `dyne` command](guide/split-with-dyne.md#6-put-a-part-on-a-microcontroller). The Poisson equation and models converted by training get files too, in `boards/`; their global model runs on a computer. Dyne counts the memory such a file needs and stops if a board has too little. All of this was checked on one PC, divided and with messages; running it on real boards is in progress.

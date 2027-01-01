@@ -8,14 +8,14 @@ First install Dyne as the [Install](install.md) page says.
 
 Dyne is a Rust library that provides the following:
 
-- It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a GPU, together with a map of the devices you have, and splits it into models or subdomain solvers (one solver per subdomain, as in the domain decomposition method, DDM) that run in parallel, or one after another from a queue *(planned)*, on cheaper GPUs.
+- It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a GPU, together with a map of the devices you have, and splits it into models or subdomain solvers (one solver per subdomain, as in the domain decomposition method, DDM) that run in parallel, or one after another from a queue, on cheaper GPUs.
 - It does the same for a task that needs a GPU and devices that are CPUs.
-- It does the same for a task that needs a CPU and devices that are microcontrollers.
+- It does the same for a task that needs a CPU and devices that are microcontrollers (running parts from a queue there is *planned*).
 - It provides the runtime for GPUs *(in progress)*, CPUs and microcontrollers *(in progress)* that runs these models and subdomain solvers.
 
 It has these features:
 
-- **Parallel, queued, or both.** The models and subdomain solvers that Dyne makes can be trained and run in parallel on several GPUs, CPUs or microcontrollers. They can also be put into the queue of one device and computed one after another, and the two can be combined: for example, a model split into 12 parts, three parts on each of 4 GPUs, each GPU computing its three in turn. *(The queue and the combination are planned; today every device has one part.)*
+- **Parallel, queued, or both.** The models and subdomain solvers that Dyne makes can be trained and run in parallel on several GPUs, CPUs or microcontrollers. They can also be put into the queue of one device and computed one after another, and the two can be combined: for example, a model split into 12 parts, three parts on each of 4 GPUs, each GPU computing its three in turn. *(With `--parts`, for inference and for heat, waves, vibration and airflow. For training and on microcontrollers this is planned: there every device has one part.)*
 - **A device map.** Dyne reads the devices you have from `device.yaml`, a file that you write, fills in what you left out with default values, and writes the complete map to `resource.yaml`, which the split is based on. The map holds: the wired and wireless networks, the devices on each, and each network's bandwidth and signal strength; for each device its computing speed, its memory, its rough position and the kinds of sensor it can read.
 - **Self-healing.** While a split runs, things can change: a device fails, or devices move far. Dyne then updates `resource.yaml` and makes the split fit it again. You can also edit `device.yaml` during a run; Dyne reads it again at a fixed interval (1 second unless you set another).
 - **Numerical stability, within limits.** What Dyne guarantees about the stability of a run, and what it does not, is on the page [Status and limits](status.md#numerical-stability).
@@ -25,7 +25,7 @@ It has these features:
 You want to fine-tune π0 on data of your own robot, but you cannot buy a GPU with more than 70 GB of memory. (More than 70 GB is what the [authors of π0 state](https://github.com/Physical-Intelligence/openpi#requirements) for full fine-tuning.) Dyne splits the model to fit the devices you have, for training or for inference.
 
 !!! warning "Where this stands today"
-    Dyne splits such a model for the maps below. The parts then run **on the CPU of one PC, which simulates the devices**: computing on GPUs is in progress, and sending the parts to several computers is not there yet. π0 was split over six simulated devices of 8 GB in this way, for inference and for one training step; that run counted what each device would hold and send, and the parts did not yet compute with separate memories ([what a run shows](status.md#what-a-run-on-one-pc-shows)). That is a check of the split, not yet a way to fine-tune π0 in practice: it is slow ([Status and limits](status.md#speed)).
+    Dyne splits such a model for the maps below. The parts then run **on the CPU of one PC, which simulates the devices**: computing on GPUs is in progress, and running on several computers has been tried on one computer only. π0 was split over six simulated devices of 8 GB in this way, for inference and for one training step; that run counted what each device would hold and send, and the parts did not compute with separate memories ([what a run shows](status.md#what-a-run-on-one-pc-shows)). That is a check of the split, not yet a way to fine-tune π0 in practice: it is slow ([Status and limits](status.md#speed)).
 
 ### Step 1: write down your devices
 
@@ -70,7 +70,7 @@ devices:
   - {id: pc0, class: cpu, memory_bytes: 17179869184}
 ```
 
-With one device (3 and 4), a model that fits into its memory is not split and runs as it is. A model that does not fit stops with the error `E_INFEASIBLE_MEMORY` and both figures; computing it part by part is planned.
+With one device (3 and 4), a model that fits into its memory is not split and runs as it is. A model that does not fit stops with the error `E_INFEASIBLE_MEMORY` and both figures; for inference, `--parts auto` then computes it [part by part](modes.md#more-parts-than-devices); for training that is planned.
 
 `memory_bytes` is in bytes (8589934592 is 8 GiB). Devices on one network can talk to each other. What you leave out gets a default value; **the defaults are round figures, not measurements**, so state `flops` (operations per second) and `bandwidth_bps` (bits per second) where the speed matters to you.
 
@@ -128,13 +128,13 @@ equal to one device bit for bit (gradients, parameters, optimizer state, every s
 equal to one device bit for bit: yes
 ```
 
-The last line says that training on three devices gave the same bits as training on one. In this run every device keeps its own values and gets the others only as messages; for a model from an ONNX file this has [not been measured yet](status.md#what-a-run-on-one-pc-shows). The inputs and targets here are drawn from a seed. Your own inputs for inference go into a folder that you name with `--inputs`.
+The last line says that training on three devices gave the same bits as training on one. In this run every device keeps its own values and gets the others only as messages; the parameters are updated in one place. [What a run shows](status.md#what-a-run-on-one-pc-shows) says how this is for other models. The inputs and targets here are drawn from a seed. Your own inputs for inference go into a folder that you name with `--inputs`.
 
 A physics simulation is split and run with the same two commands. Its input is a small text file instead of a model; the [guide to the `dyne` command](guide/split-with-dyne.md) goes through an example.
 
 ## Choose your mode
 
-Follow the chart. Dashed lines are planned. The commands for every path are on the page [Modes](modes.md#user-1).
+Follow the chart. Running parts one after another is for inference and physics simulations; for training it is planned. The commands for every path are on the page [Modes](modes.md#user-1).
 
 ```mermaid
 flowchart TB
@@ -156,10 +156,10 @@ flowchart TB
 
     Q3 --> W1(["All<br>I gave"]) --> P1["Run in parallel"]
     Q3 --> W2(["The fastest number,<br>chosen by Dyne"]) --> P1
-    Q3 -.->|"One"| P2["Run one after another<br>(planned)"]
-    Q3 -.->|"Several, but<br>too little memory"| P3["Parallel and one<br>after another<br>(planned)"]
+    Q3 -->|"One"| P2["Run one after another"]
+    Q3 -->|"Several, but<br>too little memory"| P3["Parallel and one<br>after another"]
 
     P1 --> R["Synchronous mode"]
-    P2 -.-> R
-    P3 -.-> R
+    P2 --> R
+    P3 --> R
 ```

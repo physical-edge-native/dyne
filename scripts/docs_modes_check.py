@@ -40,8 +40,8 @@ def carry_out(page, dyne):
                 if len(got) != len(want) or not all(map(fits, got, want)):
                     sys.exit(f'{page}: dyne {command} prints\n{done.stdout}\nand the page quotes\n{quoted}')
                 count += 1
-    if count != 4:
-        sys.exit(f'{page}: {count} commands, not 4')
+    if count != 6:
+        sys.exit(f'{page}: {count} commands, not 6')
 
 
 if __name__ == '__main__':

@@ -219,9 +219,9 @@ guarantees that the result equals the run on one device. Use it when a model is 
 is what `dyne partition` does unless you ask for something else (the option `--ai-mode exact` says it explicitly), and
 it works for training too, with `--task train`.
 
-For a model from an ONNX file this has not been measured with separated parts yet: one computation runs, and Dyne counts what
-each device would hold and send. That the bits are equal follows from the fixed order of computation. Running the parts
-with separate memories is in progress ([#636](https://github.com/physical-edge-native/dyne/issues/636)).
+`--verify-single` measures it for most ONNX models: every part runs by itself, with its own values and those it was sent. For a
+network of dense layers only, split without `--parts`, one computation runs and Dyne counts what each device would hold and
+send; there the equality follows from the fixed order of computation ([#636](https://github.com/physical-edge-native/dyne/issues/636)).
 
 The guarantee has limits, and `plan.json` always states the one that holds (`guarantees`):
 
