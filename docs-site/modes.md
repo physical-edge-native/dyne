@@ -419,7 +419,7 @@ part 1 on pc1: 70 units
 part 2 on pc2: 60 units
 fallback plans for the loss of a device: 3 of 3, in fallback/; the state of a lost part is made up from its neighbours
 $ dyne run estimated --runtime runtime.yaml
-2 parts ran 1500 steps; sha256 of the final values 2619f1073aa68535bb819812769cc3ac28369034171a97cd3c3e44f2e0e8847c
+2 parts ran 1500 steps; sha256 of the final values a3f6abcf904f39c4f02cac8f6cb172ab9e497c4cd63d135473ae1948e4071589
 self-healing: 1 switches, 1 rewrites of resource.yaml, 1500 steps computed
 ```
 
