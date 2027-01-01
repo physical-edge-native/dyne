@@ -42,6 +42,17 @@ What is proven and what is open is on the page [Theory](theory.md).
 
 "One device" means Dyne's own runtime. Other runtimes add up in another order and differ by rounding.
 
+## What a run on one PC shows
+
+Not every run keeps the parts apart in the same way, so the comparison with one device does not always show the same.
+
+| What runs | How the parts are kept apart |
+|---|---|
+| Inference with a small dense network (`.dynm`); conversions by training; conversions that keep the weights of a network that passes messages | one thread for each part. It has only its own values, and gets the others as messages |
+| Heat, waves, vibration, airflow and Poisson; training of a small dense network (`.dynm`) | one process computes the parts one after another. Values of another part are read only after they were handed over; if one is missing, the run stops |
+| **Models from ONNX files split exactly (inference and training); conversions of Transformers that keep the weights** | **not kept apart yet.** One computation runs, and Dyne counts what each device would hold and send. That the bits equal one device's follows from the fixed order of computation; it has not been measured with separated parts (in progress, [#636](https://github.com/physical-edge-native/dyne/issues/636)) |
+| **A lost device; a lost message in the synchronous mode** | **only recorded.** The lost device's values are not really taken away, and lost messages are counted. That recovery works when they are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)) |
+
 ## Which modes go together
 
 | Mode | Limits |

@@ -25,7 +25,7 @@ It has these features:
 You want to fine-tune π0 on data of your own robot, but you cannot buy a GPU with more than 70 GB of memory. (More than 70 GB is what the [authors of π0 state](https://github.com/Physical-Intelligence/openpi#requirements) for full fine-tuning.) Dyne splits the model to fit the devices you have, for training or for inference.
 
 !!! warning "Where this stands today"
-    Dyne splits such a model for the maps below. The parts then run **on the CPU of one PC, which simulates the devices**: computing on GPUs is in progress, and sending the parts to several computers is not there yet. π0 was split over six simulated devices of 8 GB in this way, for inference and for one training step. That is a check of the split, not yet a way to fine-tune π0 in practice: it is slow ([Status and limits](status.md#speed)).
+    Dyne splits such a model for the maps below. The parts then run **on the CPU of one PC, which simulates the devices**: computing on GPUs is in progress, and sending the parts to several computers is not there yet. π0 was split over six simulated devices of 8 GB in this way, for inference and for one training step; that run counted what each device would hold and send, and the parts did not yet compute with separate memories ([what a run shows](status.md#what-a-run-on-one-pc-shows)). That is a check of the split, not yet a way to fine-tune π0 in practice: it is slow ([Status and limits](status.md#speed)).
 
 ### Step 1: write down your devices
 
@@ -128,7 +128,7 @@ equal to one device bit for bit (gradients, parameters, optimizer state, every s
 equal to one device bit for bit: yes
 ```
 
-The last line says that training on three devices gave the same bits as training on one. The inputs and targets here are drawn from a seed. Your own inputs for inference go into a folder that you name with `--inputs`.
+The last line says that training on three devices gave the same bits as training on one. In this run every device keeps its own values and gets the others only as messages; for a model from an ONNX file this has [not been measured yet](status.md#what-a-run-on-one-pc-shows). The inputs and targets here are drawn from a seed. Your own inputs for inference go into a folder that you name with `--inputs`.
 
 A physics simulation is split and run with the same two commands. Its input is a small text file instead of a model; the [guide to the `dyne` command](guide/split-with-dyne.md) goes through an example.
 
