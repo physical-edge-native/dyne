@@ -21,6 +21,8 @@
 //! dyne run out/ --inputs FOLDER [--outputs FOLDER] [--verify-single] [--stats stats.json]     (an ONNX model)
 //! dyne run out/ [--steps N] [--rate R] [--input-seed S] [--target-seed T] [--verify-single]     (a plan for training)
 //! dyne run <lbm problem.toml> --parts NxMxK|NxM [--steps N] [--verify-single]
+//! dyne run out/ --on computers.txt  (a split with --parts: its devices are on several computers, which the file names: [`crate::computers`])
+//! dyne node --listen IP:PORT       (waits for such runs and computes this computer's part)
 //! dyne run out/ --engine NAME      (a model split with --parts: the devices of the class gpu compute with another runtime, in a program that has one: [`crate::engine`])
 //! dyne run out/ --save DIR|--resume DIR [--save-every N]      (parts in turns, and training: go on after the process stopped: [`crate::saves`])
 //! dyne verify out/
@@ -234,7 +236,7 @@ use crate::sha256::sha256_hex;
 use crate::solvers::GridSolver;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: the options at the end of `dyne --help`)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--parts auto|N [--inferences N] [--time-limit SECONDS] [--periodic]] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] [--weights-on-disk] -o out/ | resource device.yaml -o resource.yaml | measure [FILE] [--format f32|f64] | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run out/ --save FOLDER|--resume FOLDER [--save-every N] | run out/ --engine NAME | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | sn-diagnose <model> (--places-file F | --places AxBxC) [--elements-file F] --devices device.yaml|N --data FILE|FOLDER [--division AxB[xC]|FILE] [--neighbors RULE] [--seed S] [--sample K] [--halo H] [--probes N] [--directions N] [--run-with COMMAND] [-o out.json] | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--global-replica] [--allow-no-fallback] [--fallback-plans always|never] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
+pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: the options at the end of `dyne --help`)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--parts auto|N [--inferences N] [--time-limit SECONDS] [--periodic]] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] [--weights-on-disk] -o out/ | resource device.yaml -o resource.yaml | measure [FILE] [--format f32|f64] | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run out/ --save FOLDER|--resume FOLDER [--save-every N] | run out/ --engine NAME | run out/ --on computers.txt | node --listen IP:PORT [--folder FOLDER] [--once] [--allow-any-address] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | sn-diagnose <model> (--places-file F | --places AxBxC) [--elements-file F] --devices device.yaml|N --data FILE|FOLDER [--division AxB[xC]|FILE] [--neighbors RULE] [--seed S] [--sample K] [--halo H] [--probes N] [--directions N] [--run-with COMMAND] [-o out.json] | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--global-replica] [--allow-no-fallback] [--fallback-plans always|never] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified])";
 
 /// The file of an output directory of the task `train` with the options the split was made with.
 pub const TASK_FILE: &str = "task.json";
@@ -278,7 +280,7 @@ pub enum Input {
 }
 
 /// The commands, as an unknown one is answered with.
-const COMMANDS: [&str; 10] = ["analyze", "partition", "train", "resource", "measure", "run", "verify", "onnx-coverage", "replay", "replace"];
+const COMMANDS: [&str; 11] = ["analyze", "partition", "train", "resource", "measure", "run", "verify", "onnx-coverage", "replay", "replace", "node"];
 /// Where the errors of the command line point.
 const HELP: &str = "`dyne --help` lists the commands and their options";
 
@@ -3696,8 +3698,8 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
     let usage = || SplitError::bad_input("command line", format!("a command is missing: {}; {HELP}", COMMANDS.join(", ")));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
-    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--set", "--stats", "--recovery", "--fallback-plans", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range", "--sample", "--probes", "--directions", "--division", "--run-with", "--time-limit", "--inferences", "--format", "--save", "--save-every", "--engine"];
-    let flags = ["--periodic", "--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--global-replica", "--skip-verify", "--weights-on-disk", "--serve", "--without-exchange"];
+    let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--set", "--stats", "--recovery", "--fallback-plans", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range", "--sample", "--probes", "--directions", "--division", "--run-with", "--time-limit", "--inferences", "--format", "--save", "--save-every", "--engine", "--on", "--listen", "--folder"];
+    let flags = ["--periodic", "--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--global-replica", "--skip-verify", "--weights-on-disk", "--serve", "--without-exchange", "--once", "--allow-any-address"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
     let flags: Vec<&str> = flags.iter().copied().chain(crate::sn::command::FLAGS).collect();
@@ -4043,8 +4045,24 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
             crate::sn::limbs::serve(&dir, set.contains(&"--without-exchange"), set.contains(&"--verify-single"), &mut std::io::stdin().lock(), &mut std::io::stdout().lock())?;
             Ok(String::new())
         }
+        "node" => {
+            allowed(&["--listen", "--folder", "--once", "--allow-any-address"])?;
+            let listen = option("--listen").ok_or_else(|| SplitError::bad_input("--listen", "the address of this computer in your network and a port, for example --listen 192.168.1.20:4700"))?;
+            let settings = crate::computers::NodeSettings {
+                listen: listen.parse().map_err(|_| SplitError::bad_input("--listen", format!("{listen:?} is not ip:port, for example 192.168.1.20:4700")))?,
+                any_address: set.contains(&"--allow-any-address"),
+                folder: option("--folder").map(PathBuf::from),
+                once: set.contains(&"--once"),
+            };
+            crate::computers::serve(&settings, make, &mut |text| {
+                // (a program that started this one may have closed the other end)
+                let mut out = std::io::stdout().lock();
+                let _ = std::io::Write::write_all(&mut out, text.as_bytes()).and_then(|()| std::io::Write::flush(&mut out));
+            })?;
+            Ok(String::new())
+        }
         "run" => {
-            allowed(&["--steps", "--verify-single", "--skip-verify", "--weights-on-disk", "--input-seed", "--target-seed", "--rate", "--stats", "--inputs", "--outputs", "--input-range", "--save", "--resume", "--save-every", "--engine"])?;
+            allowed(&["--steps", "--verify-single", "--skip-verify", "--weights-on-disk", "--input-seed", "--target-seed", "--rate", "--stats", "--inputs", "--outputs", "--input-range", "--save", "--resume", "--save-every", "--engine", "--on"])?;
             let settings = RunSettings {
                 save: save_wish(&option)?,
                 steps: number("--steps")?,
@@ -4063,7 +4081,7 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
                     return Err(SplitError::bad_input(name, "it is for a plan of the task `train`"));
                 }
                 // the estimate is on the screen before the work begins
-                let report = crate::schedule::run(&dir, &settings, &mut |text| std::eprint!("{text}"), option("--engine").map(|name| (name, &mut *make)))?;
+                let report = crate::schedule::run(&dir, &settings, &mut |text| std::eprint!("{text}"), option("--engine").map(|name| (name, &mut *make)), option("--on").map(Path::new))?;
                 if let Some(stats) = option("--stats") {
                     crate::error::write_file_atomic(Path::new(stats), report.stats_json().as_bytes())?;
                 }
@@ -4073,6 +4091,9 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
                 return Ok(report.text);
             }
             // what the directory's kind of input does not use is refused, not ignored
+            if option("--on").is_some() {
+                return Err(SplitError::mode_unsupported("--on", "several computers compute an ONNX model or a physics problem that was split with --parts (dyne partition --parts auto, or --parts N); this directory holds something else"));
+            }
             if option("--engine").is_some() {
                 return Err(SplitError::mode_unsupported("--engine", "an engine computes the parts of an ONNX model or a physics problem that was split with --parts (dyne partition --parts auto, or --parts N); this directory holds something else"));
             }

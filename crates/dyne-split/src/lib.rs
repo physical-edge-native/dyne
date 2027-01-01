@@ -48,6 +48,8 @@ pub mod central;
 pub mod clock;
 #[cfg(feature = "std")]
 pub mod commands;
+#[cfg(feature = "std")]
+pub mod computers;
 pub mod device_graph;
 pub mod device_map;
 pub mod pair_list;

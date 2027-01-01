@@ -31,6 +31,7 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::builtin_run::{coefficient, unsupported, Arithmetic};
+use crate::computers::{gather, Computers};
 use crate::engine::{Grid, GridEngine, Slab};
 use crate::error::{SplitError, SplitResult};
 use crate::lattice::{Lattice, MOST};
@@ -450,15 +451,21 @@ impl Slabs {
         self.slabs.iter().map(Vec::len).max().unwrap_or(0)
     }
 
-    /// Bytes device `from` sends to device `to` for a round of `count` steps: the layers of `to`'s borders that are `from`'s.
+    /// Bytes device `from` sends to device `to` for a round of `count` steps.
     #[cold]
     pub fn sent(&self, p: &GridProblem<'_>, from: usize, to: usize, count: u64) -> u64 {
-        let (Some(a), Some(b)) = (self.slabs[from].first().zip(self.slabs[from].last()), self.slabs[to].first().zip(self.slabs[to].last())) else { return 0 };
+        self.border(p, from, to, count).len() as u64 * p.layer_bytes()
+    }
+
+    /// The layers of device `to`'s borders in a round of `count` steps that are device `from`'s, in order.
+    #[cold]
+    pub fn border(&self, p: &GridProblem<'_>, from: usize, to: usize, count: u64) -> Vec<usize> {
+        let (Some(a), Some(b)) = (self.slabs[from].first().zip(self.slabs[from].last()), self.slabs[to].first().zip(self.slabs[to].last())) else { return Vec::new() };
         let (mine, other) = ((a.0 .0, a.1 .1), (b.0 .0, b.1 .1));
         let (first, n) = p.loaded(other, count as usize, self.whole());
         let border = (first..first + n as isize).filter(|l| *l < other.0 as isize || *l >= other.1 as isize).map(|l| l.rem_euclid(p.layers as isize) as usize);
         let needed: std::collections::BTreeSet<usize> = border.filter(|l| (mine.0..mine.1).contains(l)).collect();
-        needed.len() as u64 * p.layer_bytes()
+        needed.into_iter().collect()
     }
 }
 
@@ -485,13 +492,17 @@ pub struct GridRun {
 /// made the save.
 #[cold]
 pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, dir: &Path, most: usize, saves: Option<(&mut Saves, Option<Found>)>) -> SplitResult<GridRun> {
-    run_with(pf, arithmetic, slabs, steps, dir, most, saves, &mut [])
+    run_with(pf, arithmetic, slabs, steps, dir, most, saves, &mut [], None)
 }
 
 /// [`run`] with `engines`: per device what computes its slabs in place of Dyne's own arithmetic; empty for none.
+///
+/// With `computers` only the devices that are here are computed. Each computer has the state's files for itself; after a round
+/// it sends the layers that the others' borders need in the next one, and writes those it gets into the file that the next
+/// round reads. At the end process 0 asks for the slabs of the others; what this gives elsewhere than there is only the times.
 #[cold]
 #[allow(clippy::too_many_arguments)]
-pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, dir: &Path, most: usize, saves: Option<(&mut Saves, Option<Found>)>, engines: &mut [Option<Box<dyn GridEngine>>]) -> SplitResult<GridRun> {
+pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, dir: &Path, most: usize, saves: Option<(&mut Saves, Option<Found>)>, engines: &mut [Option<Box<dyn GridEngine>>], mut computers: Option<&mut Computers>) -> SplitResult<GridRun> {
     let p = GridProblem::new(pf, arithmetic)?;
     let nd = slabs.slabs.len();
     let follow = slabs.slabs.iter().flatten().try_fold(0, |at, s| (s.0 == at && s.1 > at).then_some(s.1));
@@ -501,6 +512,10 @@ pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: 
     if !engines.is_empty() && engines.len() != nd {
         return Err(SplitError::bad_input("engines", format!("{} for {nd} devices", engines.len())));
     }
+    if computers.is_some() && saves.is_some() {
+        return Err(SplitError::mode_unsupported("--save", "a run on several computers is not saved yet"));
+    }
+    let here: Vec<usize> = computers.as_ref().map_or_else(|| (0..nd).collect(), |c| c.here().to_vec());
     let whole = slabs.whole();
     let (mut saves, found) = saves.map_or((None, None), |(s, f)| (Some(s), f));
     let mut done = found.as_ref().map_or(0, |f| f.done);
@@ -512,7 +527,7 @@ pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: 
         let path = state_file(dir, parity);
         File::create(&path).map_err(|e| SplitError::io(&path, &e))
     };
-    if whole {
+    if whole && !here.is_empty() {
         let mut last = match &found {
             Some(f) => f.numbers("state")?,
             None => p.start(pf, 0, p.layers),
@@ -535,6 +550,11 @@ pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: 
                 count = s.until_due(done, count, took);
             }
         }
+        if let Some(c) = computers.filter(|c| !c.leads()) {
+            write_layers(&p, &mut create(0)?, &state_file(dir, 0), 0, &last)?;
+            give_slabs(&p, c, &state_file(dir, 0))?;
+            return Ok(Result_::new(&p, 0).done(spent, vec![0], 0));
+        }
         let mut result = Result_::new(&p, most);
         result.take(&last, 0);
         return Ok(result.done(spent, vec![0], 0));
@@ -549,7 +569,14 @@ pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: 
             std::fs::copy(&from, &to).map_err(|e| SplitError::io(&to, &e))?;
         }
         None => {
-            for l in 0..p.layers {
+            // (elsewhere only the layers that are read there)
+            let near = |d: &usize| {
+                let (from, end) = (slabs.slabs[*d][0].0, slabs.slabs[*d].last().map_or(0, |s| s.1));
+                let (first, n) = p.loaded((from, end), slabs.block.min(steps) as usize, false);
+                (first..first + n as isize).map(|l| l.rem_euclid(p.layers as isize) as usize).collect::<Vec<_>>()
+            };
+            let needed: std::collections::BTreeSet<usize> = here.iter().flat_map(near).collect();
+            for l in needed {
                 write_layers(&p, &mut file, &state_file(dir, 0), l, &p.start(pf, l, l + 1))?;
             }
         }
@@ -557,15 +584,15 @@ pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: 
     drop((file, create(1)?));
     let mut bytes = vec![0u64; nd * nd];
     let mut round = 0u64;
-    while done < steps {
+    while done < steps && !whole {
         let count = slabs.block.min(steps - done);
         let (from, to) = (state_file(dir, round % 2), state_file(dir, 1 - round % 2));
         let results: Vec<SplitResult<Vec<Spent>>> = std::thread::scope(|scope| {
             let (p, from, to) = (&p, &from, &to);
-            let threads: Vec<_> = slabs.slabs.iter().zip(engines.iter_mut().map(Option::as_mut).chain(std::iter::repeat_with(|| None))).map(|(mine, engine)| scope.spawn(move || round_of(p, mine, slabs.ahead, (from, to), done, count, engine))).collect();
+            let threads: Vec<_> = slabs.slabs.iter().zip(engines.iter_mut().map(Option::as_mut).chain(std::iter::repeat_with(|| None))).enumerate().filter(|(d, _)| here.contains(d)).map(|(_, (mine, engine))| scope.spawn(move || round_of(p, mine, slabs.ahead, (from, to), done, count, engine))).collect();
             threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
-        for (d, r) in results.into_iter().enumerate() {
+        for (&d, r) in here.iter().zip(results) {
             for (t, s) in r?.into_iter().enumerate() {
                 let all = &mut spent[t][d];
                 all.loading += s.loading;
@@ -581,18 +608,105 @@ pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: 
         }
         done += count;
         round += 1;
+        if let Some(c) = computers.as_deref_mut().filter(|_| done < steps) {
+            let started = Instant::now();
+            exchange(&p, slabs, c, &state_file(dir, round % 2), slabs.block.min(steps - done))?;
+            here.iter().for_each(|&d| spent[slabs.slabs[d].len() - 1][d].waiting += started.elapsed().as_secs_f64());
+        }
         if let Some(s) = saves.as_mut().filter(|s| s.due(done)) {
             let state = state_file(dir, round % 2);
             s.save(done, |file| file("state", &mut |part| part.copy(&state)))?;
         }
     }
     let path = state_file(dir, round % 2);
+    if let Some(c) = computers {
+        if !c.leads() {
+            give_slabs(&p, c, &path)?;
+            return Ok(Result_::new(&p, 0).done(spent, bytes, round));
+        }
+        take_slabs(&p, slabs, c, &path)?;
+    }
     let mut file = File::open(&path).map_err(|e| SplitError::io(&path, &e))?;
     let mut result = Result_::new(&p, most);
     for l in 0..p.layers {
         result.take(&read_layers(&p, &mut file, &path, (l as isize, 1))?, l);
     }
     Ok(result.done(spent, bytes, round))
+}
+
+/// Between two rounds: the layers in the file `path` that the borders of devices on other computers need for the next `count`
+/// steps go there, and theirs come. Every computer knows from the slabs which these are.
+#[cold]
+fn exchange(p: &GridProblem<'_>, slabs: &Slabs, c: &mut Computers, path: &Path, count: u64) -> SplitResult<()> {
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(|e| SplitError::io(path, &e))?;
+    let there: Vec<usize> = (0..slabs.slabs.len()).filter(|d| !c.here().contains(d)).collect();
+    let away = c.away();
+    for &a in &away.here {
+        for &b in &there {
+            let mut x = Vec::new();
+            for l in slabs.border(p, a, b, count) {
+                x.extend(read_layers(p, &mut file, path, (l as isize, 1))?);
+            }
+            if !x.is_empty() {
+                (away.send)(a, b, &x)?;
+            }
+        }
+    }
+    let per = p.layer * p.kept();
+    for &b in &there {
+        for &a in &away.here {
+            let layers = slabs.border(p, b, a, count);
+            if layers.is_empty() {
+                continue;
+            }
+            let x = away.receive.get(&(b, a)).and_then(|r| gather(r, layers.len() * per)).filter(|x| x.len() == layers.len() * per);
+            let x = x.ok_or_else(|| SplitError::bad_input("computers", "the layers of a border did not come"))?;
+            for (l, x) in layers.into_iter().zip(x.chunks(per)) {
+                write_layers(p, &mut file, path, l, x)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Process 0 asks every other one for its slabs, a few layers at a time, so that no more than these are in memory.
+#[cold]
+fn take_slabs(p: &GridProblem<'_>, slabs: &Slabs, c: &Computers, path: &Path) -> SplitResult<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).map_err(|e| SplitError::io(path, &e))?;
+    let (per, at_once) = (p.layer * p.kept(), ((1usize << 25) as u64 / p.layer_bytes().max(1)).max(1) as usize);
+    for (process, _) in c.others() {
+        for d in c.devices_of(process) {
+            let (mut from, end) = (slabs.slabs[d][0].0, slabs.slabs[d].last().map_or(0, |s| s.1));
+            while from < end {
+                let n = at_once.min(end - from);
+                c.tell(process, &format!("layers {from} {n}"), &[]);
+                let x = c.take_values(process, "state")?;
+                if x.len() != n * per {
+                    return Err(SplitError::bad_input("computers", "another number of layers came than was asked for"));
+                }
+                write_layers(p, &mut file, path, from, &x)?;
+                from += n;
+            }
+        }
+        c.tell(process, "enough", &[]);
+    }
+    Ok(())
+}
+
+#[cold]
+fn give_slabs(p: &GridProblem<'_>, c: &Computers, path: &Path) -> SplitResult<()> {
+    let mut file = File::open(path).map_err(|e| SplitError::io(path, &e))?;
+    loop {
+        let (text, _) = c.hear(0)?;
+        match text.split(' ').collect::<Vec<_>>()[..] {
+            ["enough"] => return Ok(()),
+            ["layers", from, n] => {
+                let (from, n) = from.parse::<usize>().ok().zip(n.parse::<usize>().ok()).filter(|(a, n)| a.checked_add(*n).is_some_and(|e| e <= p.layers)).ok_or_else(|| SplitError::bad_input("computers", "layers that are not the grid's"))?;
+                c.tell_values(0, "state", &read_layers(p, &mut file, path, (from as isize, n))?);
+            }
+            _ => return Err(SplitError::bad_input("computers", format!("{text:?} came instead of layers"))),
+        }
+    }
 }
 
 /// The slabs of one device in one round of `count` steps from step `step` on.

@@ -41,7 +41,7 @@ computer where `dyne run` was typed.
 4. **Direct connections between the computers that exchange values**, no broker. The computer with the plan only connects
    and never listens, so the others need one open port each and it needs none.
 5. **The plan's files go over the same connection**, into a folder of the run that is deleted at the end. Every file is
-   checked by its SHA-256, and only the names that a plan's directory has are taken. In the first version every computer gets
+   checked by its SHA-256, and a name that could mean a place outside that folder is refused. In the first version every computer gets
    the whole model file and reads only its share of the weights from it. *Alternative:* a file per part, which needs less
    disk; later.
 6. **Input values go only to the devices that own or read them**, as in the split.

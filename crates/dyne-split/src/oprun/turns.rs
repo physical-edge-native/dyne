@@ -23,6 +23,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
 use super::*;
+use crate::computers::{gather, Away};
 use crate::engine::{self, Engine};
 use crate::opgraph::Elements;
 
@@ -557,6 +558,10 @@ impl<'g> Held<'g> {
         }
     }
 
+    fn all(&self) -> Vec<f64> {
+        (0..self.len()).map(|e| self.get(e)).collect()
+    }
+
     /// The elements `of`, one after another.
     fn taken(&self, of: &[Stretch]) -> Held<'g> {
         match self {
@@ -662,11 +667,31 @@ fn mine<'g>(g: &OpGraph, trace: Option<&Trace>, d: usize, v: usize, x: &Held<'g>
     y
 }
 
+fn own_of(g: &OpGraph, trace: Option<&Trace>, v: usize, d: usize) -> Vec<Stretch> {
+    trace.map_or_else(|| vec![(0, g.values[v].len())], |t| t.own[v][d].clone())
+}
+
 /// What a caller of [`go`] puts in the runner's way.
 #[derive(Default)]
 pub struct Hooks<'h> {
     /// Per device: what computes its parts in place of Dyne's own arithmetic ([`crate::engine`]). Empty: nothing does.
     pub engines: &'h mut [Option<Box<dyn Engine>>],
+    /// The devices that other computers compute ([`crate::computers`]); `None`: all are threads here.
+    pub away: Option<Away<'h>>,
+}
+
+/// Where a device's messages to another one go.
+enum To<'g, 'a> {
+    Thread(Sender<Message<'g>>),
+    Computer(&'a (dyn Fn(usize, usize, &[f64]) -> SplitResult<()> + Sync)),
+}
+
+/// Where they come from: a computer's in pieces.
+enum From<'g, 'a> {
+    Thread(Receiver<Message<'g>>),
+    Computer(&'a mut Receiver<Vec<f64>>),
+    /// A device that nothing comes from.
+    Nowhere,
 }
 
 struct Worker<'g, 'a> {
@@ -679,8 +704,8 @@ struct Worker<'g, 'a> {
     st: State<'g>,
     /// per set of inputs: the values that are there between two turns
     sets: Vec<BTreeMap<usize, Held<'g>>>,
-    to: Vec<Sender<Message<'g>>>,
-    from: Vec<Receiver<Message<'g>>>,
+    to: Vec<To<'g, 'a>>,
+    from: Vec<From<'g, 'a>>,
     /// per node: the values given back after it
     done: Vec<Vec<usize>>,
     spent: Vec<Spent>,
@@ -696,11 +721,19 @@ impl<'g> Worker<'g, '_> {
         let Some(trace) = self.trace else { return Ok(()) };
         for (_, to, stretches) in trace.sent[v].iter().filter(|x| x.0 == self.d) {
             let numbers = self.st.val[v].taken(stretches);
-            self.to[*to].send(Message { numbers }).map_err(|_| bad("a run in turns", GONE))?;
+            match &self.to[*to] {
+                To::Thread(t) => t.send(Message { numbers }).map_err(|_| bad("a run in turns", GONE))?,
+                To::Computer(send) => send(self.d, *to, &numbers.all())?,
+            }
         }
         for (from, _, stretches) in trace.sent[v].iter().filter(|x| x.1 == self.d) {
             let started = Instant::now();
-            let message = self.from[*from].recv().map_err(|_| bad("a run in turns", GONE))?;
+            let message = match &mut self.from[*from] {
+                From::Thread(f) => f.recv().ok(),
+                From::Computer(f) => gather(f, size(stretches)).map(|x| Message { numbers: Held::Wide(Cow::Owned(x)) }),
+                From::Nowhere => None,
+            };
+            let message = message.ok_or_else(|| bad("a run in turns", GONE))?;
             spent.waiting += started.elapsed().as_secs_f64();
             if self.st.val[v].len() == 0 {
                 self.st.val[v] = Held::zeros(self.st.f, &self.g.values[v]);
@@ -942,24 +975,38 @@ pub fn begin<'g>(g: &'g OpGraph, trace: Option<&Trace>, sets: &[Vec<Tensor>]) ->
 pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usize, usize), sets: &[Vec<Tensor>], live: Live<'g>, hooks: &mut Hooks<'_>) -> SplitResult<(Live<'g>, Vec<Vec<Spent>>)> {
     let nd = trace.map_or(1, |t| t.devices);
     let follow = turns.turns.iter().try_fold(0, |at, t| (t.nodes.0 == at && t.nodes.1 >= at).then_some(t.nodes.1));
-    if follow != Some(g.nodes.len()) || range.0 > range.1 || range.1 > turns.turns.len() || live.devices.len() != nd || live.devices.iter().any(|s| s.len() != sets.len()) {
+    if follow != Some(g.nodes.len()) || range.0 > range.1 || range.1 > turns.turns.len() || live.devices.len() != nd || (0..nd).any(|d| hooks.is_here(d) && live.devices[d].len() != sets.len()) {
         return Err(bad("turns", format!("{:?} are not the model's {} nodes in order, or the values are of another run", turns.turns.iter().map(|t| t.nodes).collect::<Vec<_>>(), g.nodes.len())));
     }
     if !hooks.engines.is_empty() && hooks.engines.len() != nd {
         return Err(bad("engines", format!("{} for {nd} devices", hooks.engines.len())));
     }
+    let is_here: Vec<bool> = (0..nd).map(|d| hooks.is_here(d)).collect();
+    let is_here = &is_here;
     let engines = hooks.engines.iter_mut().map(Option::as_mut).chain(std::iter::repeat_with(|| None)).take(nd);
-    // a channel for every ordered pair of devices
-    let (mut to, mut from): (Vec<Vec<Sender<Message<'g>>>>, Vec<Vec<Receiver<Message<'g>>>>) = ((0..nd).map(|_| Vec::new()).collect(), (0..nd).map(|_| Vec::new()).collect());
-    for out in to.iter_mut() {
-        for arrive in from.iter_mut() {
+    // a channel for every ordered pair of devices, or a connection to a device elsewhere
+    let (send, mut receive) = match &mut hooks.away {
+        Some(a) => (Some(a.send), a.receive.iter_mut().map(|(k, r)| (*k, r)).collect::<BTreeMap<_, _>>()),
+        None => (None, BTreeMap::new()),
+    };
+    let (mut to, mut from): (Vec<Vec<To<'g, '_>>>, Vec<Vec<From<'g, '_>>>) = ((0..nd).map(|_| Vec::new()).collect(), (0..nd).map(|_| Vec::new()).collect());
+    for (a, out) in to.iter_mut().enumerate() {
+        for (b, arrive) in from.iter_mut().enumerate() {
+            if let (Some(send), true) = (send, is_here[a] != is_here[b]) {
+                out.push(To::Computer(send));
+                arrive.push(receive.remove(&(a, b)).map_or(From::Nowhere, From::Computer));
+                continue;
+            }
             let (tx, rx) = std::sync::mpsc::channel();
-            out.push(tx);
-            arrive.push(rx);
+            out.push(To::Thread(tx));
+            arrive.push(From::Thread(rx));
         }
     }
     let done = &last_readers(g);
-    let work = move |d: usize, mine, to, from, engine| -> SplitResult<(Vec<BTreeMap<usize, Held<'g>>>, Vec<Spent>)> {
+    let work = move |d: usize, mine, to: Vec<To<'g, '_>>, from: Vec<From<'g, '_>>, engine| -> SplitResult<(Vec<BTreeMap<usize, Held<'g>>>, Vec<Spent>)> {
+        if !is_here[d] {
+            return Ok((mine, vec![Spent::default(); range.1 - range.0]));
+        }
         let mut st = prepare(g, &sets[0], None, None, false)?;
         st.piece = turns.piece;
         g.inputs.iter().for_each(|&v| st.val[v] = Held::NONE);
@@ -1014,7 +1061,82 @@ pub fn end(g: &OpGraph, trace: Option<&Trace>, sets: &[Vec<Tensor>], mut live: L
     Ok(outputs)
 }
 
+impl Hooks<'_> {
+    fn is_here(&self, d: usize) -> bool {
+        self.away.as_ref().is_none_or(|a| a.here.contains(&d))
+    }
+}
+
+/// The given and computed values that the model's outputs are made of.
+#[cold]
+pub fn output_values(g: &OpGraph) -> Vec<usize> {
+    let mut out = BTreeSet::new();
+    g.outputs.iter().for_each(|&v| roots_of(g, v, &mut |r| {
+        if matches!(g.values[r].kind, Kind::Node(_)) {
+            out.insert(r);
+        }
+    }));
+    out.into_iter().collect()
+}
+
+/// Inputs of the model's shapes whose numbers are all 0: for a computer that is sent its elements.
+#[cold]
+pub fn blank(g: &OpGraph) -> SplitResult<Vec<Tensor>> {
+    let of = |v: &usize| {
+        let value = &g.values[*v];
+        let dtype = if value.int { crate::onnx_run::Dtype::I64 } else if g.format == Format::F32 { crate::onnx_run::Dtype::F32 } else { crate::onnx_run::Dtype::F64 };
+        Tensor::new(dtype, value.dims.clone(), vec![0.0; value.len()])
+    };
+    g.inputs.iter().map(of).collect()
+}
+
 impl<'g> Live<'g> {
+    /// Nothing for any device.
+    #[cold]
+    pub fn none(trace: Option<&Trace>) -> Live<'g> {
+        Live { devices: (0..trace.map_or(1, |t| t.devices)).map(|_| Vec::new()).collect() }
+    }
+
+    /// Device `d`'s own elements of the values `of`, set after set: what [`Live::put`] takes.
+    #[cold]
+    pub fn of_device(&self, g: &OpGraph, trace: Option<&Trace>, d: usize, of: &[usize]) -> Vec<f64> {
+        let mut out = Vec::new();
+        for set in &self.devices[d] {
+            for &v in of {
+                let own = own_of(g, trace, v, d);
+                if let Some(x) = set.get(&v).filter(|_| !own.is_empty()) {
+                    out.extend(own.iter().flat_map(|s| s.0..s.1).map(|e| x.get(e)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Device `d` has its own elements of the values `of` for `sets` sets of inputs, and nothing else.
+    #[cold]
+    pub fn put(&mut self, g: &'g OpGraph, trace: Option<&Trace>, d: usize, of: &[usize], sets: usize, x: &[f64]) -> SplitResult<()> {
+        let each: usize = of.iter().map(|&v| size(&own_of(g, trace, v, d))).sum();
+        if x.len() != each * sets {
+            return Err(bad("values", format!("{} came and {} were expected", x.len(), each * sets)));
+        }
+        let mut at = 0;
+        self.devices[d] = (0..sets)
+            .map(|_| {
+                let mut set = BTreeMap::new();
+                for &v in of {
+                    let own = own_of(g, trace, v, d);
+                    let n = size(&own);
+                    let mut y = Held::zeros(g.format, &g.values[v]);
+                    y.give(&own, &Held::Wide(Cow::Borrowed(&x[at..at + n])));
+                    at += n;
+                    set.insert(v, y);
+                }
+                set
+            })
+            .collect();
+        Ok(())
+    }
+
     /// Writes the values as 64-bit words, which [`Live::read`] reads.
     pub fn write(&self, to: &mut crate::saves::Part) -> SplitResult<()> {
         let words = |to: &mut crate::saves::Part, x: &[u64]| to.write(&x.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
