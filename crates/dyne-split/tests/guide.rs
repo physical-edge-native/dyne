@@ -1,6 +1,7 @@
-//! The guide docs/2026-12-31-split-with-dyne.md, carried out: its files are written, its commands run, and what they print is
+//! The guide docs/en/split-with-dyne.md, carried out: its files are written, its commands run, and what they print is
 //! compared with what the guide quotes (`...` in a quoted line stands for anything). The same for the example in
-//! README.md and README.ja.md.
+//! README.md and README.ja.md, and for the pages Quickstart and Modes of the documentation site in both languages (the
+//! commands there that need a model made with Python are run by scripts/docs_modes_check.py).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -18,6 +19,8 @@ fn carry_out(path: &str, dir: &std::path::Path) -> (usize, usize) {
     let text = std::fs::read_to_string(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).join(path)).unwrap().replace("\r\n", "\n");
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
+    // the small network the documentation has the reader copy
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../split-actor/models/test-67-48-48-8.dynm"), dir.join("policy.dynm")).unwrap();
     let (mut files, mut commands) = (0, 0);
     // every second piece between the fences is a block: its first line says what it is
     for block in text.split("\n```").skip(1).step_by(2) {
@@ -48,7 +51,7 @@ fn folder(name: &str) -> std::path::PathBuf {
 #[test]
 fn the_guides_commands_print_what_it_quotes() {
     let dir = folder("guide");
-    assert_eq!(carry_out("docs/2026-12-31-split-with-dyne.md", &dir), (4, 5), "files and commands of the guide");
+    assert_eq!(carry_out("docs/en/split-with-dyne.md", &dir), (4, 5), "files and commands of the guide");
     for name in ["plan.json", "parts", "resource.yaml", "graph.dcg", "problem.toml", "device.yaml"] {
         assert!(dir.join("out").join(name).exists(), "{name}");
     }
@@ -62,4 +65,19 @@ fn the_example_of_the_readme_prints_what_it_quotes_in_both_languages() {
         assert_eq!(carry_out(path, &dir), (2, 2), "files and commands of {path}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+#[test]
+fn the_commands_of_the_documentation_site_print_what_it_quotes_in_both_languages() {
+    std::thread::scope(|threads| {
+        for (page, counts) in [("quickstart", (4, 3)), ("modes", (4, 22))] {
+            for language in ["", ".ja"] {
+                threads.spawn(move || {
+                    let dir = folder(&format!("{page}{language}"));
+                    assert_eq!(carry_out(&format!("docs-site/{page}{language}.md"), &dir), counts, "files and commands of {page}{language}");
+                    std::fs::remove_dir_all(&dir).unwrap();
+                });
+            }
+        }
+    });
 }

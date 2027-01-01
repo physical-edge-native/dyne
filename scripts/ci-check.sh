@@ -408,6 +408,9 @@
 #      builds hold the cells they say in 1, 2 and 4 pages; and `dyne partition`, `verify`, `run --verify-single`
 #  99. the unit tests of the actors outside the workspace that no other step runs: heat1d-pinn-actor,
 #      heat2d-mlp-actor, imu-fusion-actor and swarm-agent-actor (issue #561)
+#  100. the commands with an ONNX model on the documentation's page "Modes" (issue #578): scripts/docs_modes_check.py makes
+#      the two small models of examples/structure-native, runs the commands in both languages and compares what they
+#      print. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
 set -euo pipefail
 
 EXE=""
@@ -2056,6 +2059,16 @@ for c in heat1d-pinn-actor heat2d-mlp-actor imu-fusion-actor swarm-agent-actor; 
     cat "target/ci-$c.log"; echo "$c FAIL (unit tests; issue #561)"; fail=1
   fi
 done
+
+echo "== [100] the documentation's commands with an ONNX model (issue #578) =="
+cargo build -q --release -p dyne-split --bin dyne
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+  "$PY" scripts/docs_modes_check.py "target/release/dyne${EXE}" || { echo "docs-modes FAIL (issue #578)"; fail=1; }
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "docs-modes FAIL (needs: pip install numpy onnx)"; fail=1
+else
+  echo "docs-modes SKIP (numpy or onnx not installed)"
+fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"
