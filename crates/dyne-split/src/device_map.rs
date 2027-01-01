@@ -111,6 +111,9 @@ pub struct DeviceDecl {
     /// The runtimes besides Dyne's own that the device can run a part with (the word `onnxruntime` is the one
     /// in use). Blank: decided by the device's class where it is asked ([`crate::device_graph::GraphDevice::runs`]).
     pub runtimes: Option<Vec<String>>,
+    /// How fast the device reads its storage (a disk, a flash memory), in bytes per second: for parts that are computed
+    /// one after another ([`crate::schedule`]). Blank: a round figure by class, where it is needed.
+    pub storage_bytes_per_s: Option<Rational>,
     pub location: Option<Location>,
 }
 
@@ -458,6 +461,13 @@ pub(crate) fn yaml_error(e: yaml::YamlError) -> SplitError {
     bad_input("", Some(e.line), e.reason)
 }
 
+pub(crate) fn storage(x: Option<Rational>, place: &str) -> Result<Option<Rational>, SplitError> {
+    match x {
+        Some(x) if x.is_zero() => Err(bad_input(&format!("{place}.storage_bytes_per_s"), None, "must be positive")),
+        x => Ok(x),
+    }
+}
+
 /// The version of the `device.yaml` and `resource.yaml` formats this crate reads and writes.
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -507,6 +517,7 @@ impl DeviceMap {
                 zone: f.string("zone")?,
                 sensors: f.strings("sensors")?,
                 runtimes: f.strings("runtimes")?,
+                storage_bytes_per_s: storage(f.number("storage_bytes_per_s")?, &place)?,
                 location: f.word("location", Location::from_name, "`site`, `robot` or `cloud`")?,
             };
             f.finish()?;
@@ -576,6 +587,7 @@ impl DeviceMap {
                 zone: None,
                 sensors: None,
                 runtimes: None,
+                storage_bytes_per_s: None,
                 location: None,
             })
             .collect();
@@ -640,6 +652,9 @@ impl DeviceMap {
             }
             if let Some(v) = &d.runtimes {
                 s.push_str(&format!("    runtimes: {}\n", yaml_list(v.iter().map(|x| yaml_str(x)))));
+            }
+            if let Some(v) = d.storage_bytes_per_s {
+                s.push_str(&format!("    storage_bytes_per_s: {}\n", decimal(v)));
             }
             if let Some(v) = d.location {
                 s.push_str(&format!("    location: {}\n", v.name()));

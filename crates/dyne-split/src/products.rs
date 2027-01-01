@@ -9,11 +9,17 @@
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
 use core::ops::{Add, Mul};
+use std::vec::Vec;
 
 /// A number of one of the two formats.
 pub(crate) trait Real: Copy + Default + Add<Output = Self> + Mul<Output = Self> + Into<f64> {
     /// The number, if the format holds it (or it is not a number).
     fn of(x: f64) -> Option<Self>;
+    /// Adds 32-bit numbers, which both formats hold.
+    fn narrow(x: &[f32], into: &mut Vec<Self>);
+    /// 32-bit, or 64-bit, numbers as they are, if they are of this format.
+    fn same32(x: &[f32]) -> Option<&[Self]>;
+    fn same64(x: &[f64]) -> Option<&[Self]>;
 }
 
 impl Real for f32 {
@@ -22,11 +28,31 @@ impl Real for f32 {
         let y = x as f32;
         (f64::from(y) == x || x.is_nan()).then_some(y)
     }
+    #[inline]
+    fn narrow(x: &[f32], into: &mut Vec<f32>) {
+        into.extend_from_slice(x);
+    }
+    fn same32(x: &[f32]) -> Option<&[f32]> {
+        Some(x)
+    }
+    fn same64(_: &[f64]) -> Option<&[f32]> {
+        None
+    }
 }
 
 impl Real for f64 {
     #[inline]
     fn of(x: f64) -> Option<f64> {
+        Some(x)
+    }
+    #[inline]
+    fn narrow(x: &[f32], into: &mut Vec<f64>) {
+        into.extend(x.iter().map(|&x| f64::from(x)));
+    }
+    fn same32(_: &[f32]) -> Option<&[f64]> {
+        None
+    }
+    fn same64(x: &[f64]) -> Option<&[f64]> {
         Some(x)
     }
 }

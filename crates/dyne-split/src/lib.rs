@@ -121,6 +121,8 @@ pub mod resource;
 pub mod sha256;
 #[cfg(feature = "std")]
 pub mod sn;
+#[cfg(feature = "std")]
+pub mod schedule;
 pub mod solver_choice;
 pub mod solvers;
 pub(crate) mod yaml;

@@ -17,7 +17,8 @@ values as in a parallel run, and what later turns need is kept. A parallel run i
 
 ### Neural networks
 
-1. The division over the devices is the matcher's, as for a parallel run, with the devices' memory left out.
+1. The devices share every operator: its result is cut into consecutive pieces by the devices' speeds, along the first
+   dimension, the last one or the rows. The estimate decides which. (Changed on the same day, see below.)
 2. The model's operators, in the order in which they are computed, are cut into turns. In each turn, the weights a device
    reads and the values it holds must fit in its memory. Values flow from a turn to later turns only, so every part is
    loaded once per inference.
@@ -27,6 +28,11 @@ values as in a parallel run, and what later turns need is kept. A parallel run i
 *Other way considered:* let the matcher place units on `devices x turns` imaginary devices. It cuts a layer into rows or
 columns as readily as it cuts between layers. Two parts that need each other's values in every layer would then have to be
 loaded again for every layer.
+
+*Changed after the first runs:* the division was to be the matcher's, as for a plan. The matcher divides a model as a
+whole, and for a transformer on two devices it gave the first layers to one and the last to the other. That sends little,
+but one inference goes through the layers one after another, so one device always waited: two devices took as long as one.
+Sharing every operator sends more and lets all devices compute at the same time.
 
 ### Physics
 

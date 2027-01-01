@@ -281,6 +281,15 @@ impl Even {
         }
     }
 
+    /// The elements `first`, `first + apart`, ... (`count` of them) if they are one column of a matrix with rows of `apart`:
+    /// `(the first, distance)`.
+    pub(crate) fn column(&self, first: usize, apart: usize, count: usize) -> Option<(usize, isize)> {
+        match (&self.dims[..], &self.steps[..]) {
+            (&[rows, cols], &[step, _]) if cols == apart && first / apart + count <= rows => Some((self.at(first), step)),
+            _ => None,
+        }
+    }
+
     /// Whether these are all of `len` elements, each once, in some order of the dimensions: a tensor that is only
     /// transposed or reshaped.
     fn is_all_of(&self, len: usize) -> bool {

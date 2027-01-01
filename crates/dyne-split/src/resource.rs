@@ -141,6 +141,8 @@ pub struct ResourceDevice {
     /// `None` (nothing in the file): by the device's class. The item is written to `resource.yaml` only when it
     /// was given, so a device map without it gives the same file as before the item existed.
     pub runtimes: Option<Vec<String>>,
+    /// Bytes per second from the device's storage, if the `device.yaml` stated it; written only then.
+    pub storage_bytes_per_s: Option<Rational>,
     pub location: Location,
     /// The names of the items that were blank and hold a default, in the order of the file's keys. `pos` and `zone`
     /// have no default: a blank one stays `null`.
@@ -246,6 +248,7 @@ impl Resource {
                         r.dedup();
                         r
                     }),
+                    storage_bytes_per_s: x.storage_bytes_per_s,
                     location: x.location.unwrap_or(Location::Site),
                     defaulted: DEVICE_ITEMS.into_iter().zip(blanks).filter(|(_, b)| *b).map(|(k, _)| k).collect(),
                     observed: Observed { alive: true, last_heartbeat_s: None, pos: None, zone: None },
@@ -356,6 +359,9 @@ impl Resource {
             s.push_str(&format!("    sensors: {}\n", yaml_list(d.sensors.iter().map(|x| yaml_str(x)))));
             if let Some(r) = &d.runtimes {
                 s.push_str(&format!("    runtimes: {}\n", yaml_list(r.iter().map(|x| yaml_str(x)))));
+            }
+            if let Some(v) = d.storage_bytes_per_s {
+                s.push_str(&format!("    storage_bytes_per_s: {}\n", decimal(v)));
             }
             s.push_str(&format!("    location: {}\n", d.location.name()));
             s.push_str(&format!("    defaulted: {}\n", yaml_list(d.defaulted.iter().map(|k| k.to_string()))));
@@ -519,6 +525,7 @@ impl Resource {
                 zone: f.string("zone")?,
                 sensors: f.strings("sensors")?.unwrap_or_default(),
                 runtimes: f.strings("runtimes")?,
+                storage_bytes_per_s: crate::device_map::storage(f.number("storage_bytes_per_s")?, &place)?,
                 location: need(f.word("location", Location::from_name, "`site`, `robot` or `cloud`")?, &place, "location")?,
                 defaulted: marks(f.strings("defaulted")?.unwrap_or_default(), &DEVICE_ITEMS, &format!("{place}.defaulted"))?,
                 observed,
