@@ -92,7 +92,7 @@ Research prototype (v0.x): interfaces change without notice. Splitting for a map
 
 - **GPU runtime: in progress.** A model or a simulation can be split for GPUs; the parts cannot be computed on a GPU yet.
 - **Microcontroller runtime: in progress.** Earlier solvers of this repository ran on ESP32 boards, split over up to 16 of them with the same bits as on a PC. The parts that the `dyne` command writes have not run on a board yet, and neither has a small model of a Structure-Native Model.
-- **Several computers: not tested yet.** All runs of a split by the `dyne` command so far were on one PC, in threads or one part after another in one process.
+- **Several computers: not tested yet.** All runs of a split by the `dyne` command so far were on one PC, in threads or one part after another in one process. For models from ONNX files, the parts were not yet computed separately: one computation ran, and what each device would hold and send was counted (in progress, [#636](https://github.com/physical-edge-native/dyne/issues/636)).
 - **More parts than devices (running parts from a queue), alone or combined with running in parallel: planned.** Today there is one part per device.
 - **Numerical stability is guaranteed only within limits.** For physics simulations with a known condition on the time step, in the synchronous mode, `dyne` checks the condition before the run and refuses a step that breaks it. In the realtime mode, in which no device waits for late values, stability is not guaranteed in general. The plan of every split states what holds for it.
 
