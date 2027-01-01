@@ -575,6 +575,18 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
         assert!(!plan.traffic.total.summary.is_zero());
     }
     assert_eq!(std::fs::read(dir.join("res/10/output_0.pb")).unwrap(), std::fs::read(dir.join("output_0.pb")).unwrap());
+    // the realtime mode: the inputs in the folders are those of the steps; the first step waits for everybody
+    let live = dir.join("live");
+    main(&["partition", &s(&path), "--devices", "4", "--ai-mode", "structure-native", "--representatives", "18", "--places-file", &s(&places), "--mode", "realtime", "--rate-hz", "10", "-o", &s(&live)]).unwrap();
+    main(&["verify", &s(&live)]).unwrap();
+    let plan = std::fs::read_to_string(live.join("plan.json")).unwrap();
+    assert!(plan.contains("\"mode\":\"realtime\"") && plan.contains("\"status\":\"not_applicable\"") && plan.contains("are about the synchronous mode"), "{plan}");
+    let printed = main(&["run", &s(&live), "--inputs", &s(&dir.join("sets")), "--outputs", &s(&dir.join("live-res"))]).unwrap();
+    assert!(printed.contains("2 steps, 10 per second") && printed.contains("largest 0e0"), "{printed}");
+    assert_eq!(Tensor::from_file(dir.join("live-res/output_0.pb")).unwrap().data, Tensor::from_file(dir.join("output_0.pb")).unwrap().data);
+    std::fs::write(dir.join("runtime.yaml"), "message_delay_s: 0.15\n").unwrap();
+    let printed = main(&["run", &s(&live), "--runtime", &s(&dir.join("runtime.yaml"))]).unwrap();
+    assert!(printed.contains("32 steps") && printed.contains("up to 1 steps old") && !printed.contains("mean 0e0"), "{printed}");
     // the parts compute with the model's own weights: there is nothing to put another solver for
     for option in [["--solver", "heat.toml"], ["--solver", "net.dynm"], ["--artifact", "part.json"]] {
         let e = main(&["replace", &s(&out), "--part", "0", option[0], option[1]]).unwrap_err();

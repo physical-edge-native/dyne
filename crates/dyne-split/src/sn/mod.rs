@@ -1162,6 +1162,12 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     if settings.allow_unverified {
         stability::allow(&mut part.plan.guarantees.stability);
     }
+    if settings.matcher.mode == crate::matching::Mode::Realtime {
+        part.plan.analysis.notes.push(stability::LATE_NOTE.to_string());
+        if settings.recurrent || settings.problem {
+            part.plan.guarantees.stability = stability::late(&part.plan.guarantees.stability);
+        }
+    }
     // small models trained on data are networks, whatever the original was
     if !direct && settings.solver == "classical" {
         part.plan.parts.iter_mut().for_each(|p| p.solver = "neural".to_string());

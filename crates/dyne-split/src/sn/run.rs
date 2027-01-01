@@ -644,6 +644,9 @@ pub(crate) fn traffic_on(resource: &crate::resource::Resource, plan: &PartitionP
 
 /// `dyne run out/` for the output of a conversion; `None` for any other directory.
 pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<Option<RunReport>> {
+    if crate::sn::realtime::runs(dir)? {
+        return crate::sn::realtime::run_dir(dir, settings, &crate::sn::realtime::Trouble::default()).map(Some);
+    }
     if crate::sn::inherit::is_inherited(dir) {
         return crate::sn::inherit::run_dir(dir, settings).map(Some);
     }
