@@ -1038,6 +1038,8 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         }
         let Input::Operators { grain, made, .. } = input else { unreachable!("matched above") };
         let mut tried: Vec<(Grain, SplitError)> = Vec::new();
+        // a split that is out of balance because a network carries no more (real-time mode): other units may do better
+        let mut narrow: Option<(Grain, Partitioned)> = None;
         let candidates = crate::opgrain::candidates(graph, *grain)?;
         if candidates.len() > 1 && crate::opgrain::readings(graph) > crate::opgrain::SLOW_READINGS {
             // making the units of such a model takes minutes for each candidate: first what no units can change
@@ -1060,6 +1062,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             for (g, e) in &tried {
                 notes.push(format!("units along {} were tried before: {} ({})", crate::opgrain::name(*g), e.code.as_str(), e.message));
             }
+            if let Some((g, _)) = &narrow {
+                notes.push(format!("units along {} were tried before: with them the networks carry only a split out of balance", crate::opgrain::name(*g)));
+            }
             let provenance = Provenance { notes, ..Provenance::default() };
             let plan_options = PlanOptions { model_dtype: Some(dtype_of(graph)), ..options("neural") };
             // parts of the model run by another runtime: each is one unit, placed where that runtime is, and the
@@ -1080,12 +1085,23 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
                         part.plan.guarantees.training = Some(settings.train_guarantee.clone().unwrap_or_else(|| "bit_exact".to_string()));
                     }
                     part.operators = Some(units);
+                    if part.matching.objective.excess > 0 && crate::matching::bandwidth_in_the_way(&part.demand, &part.supply, &matcher, &part.matching.device) {
+                        if narrow.as_ref().is_none_or(|(_, n)| part.matching.objective.excess < n.matching.objective.excess) {
+                            narrow = Some((grain, part));
+                        }
+                        continue;
+                    }
                     return Ok(part);
                 }
                 // what other units could change
                 Err(e) if matches!(e.code, E::InfeasibleMemory | E::InfeasibleCompute | E::InfeasibleLatency | E::InfeasibleBandwidth | E::InfeasiblePower | E::ConstraintTooLarge) => tried.push((grain, e)),
+                // (with a split at hand, other units that cannot be split are no reason to stop)
+                Err(_) if narrow.is_some() => {}
                 Err(e) => return Err(e),
             }
+        }
+        if let Some((_, part)) = narrow {
+            return Ok(part);
         }
         let mut e = crate::opgrain::none_fits(tried);
         if let (Some(t), crate::error::ErrorCode::InfeasibleMemory) = (training, e.code) {
