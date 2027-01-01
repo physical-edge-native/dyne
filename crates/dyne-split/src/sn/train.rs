@@ -20,7 +20,7 @@
 //! by which the global model reads the inputs without a place (a word's number can be 30,000) start and step in
 //! inverse proportion to the input's deviation ([`free_deviations`]); an input that never changes gets weight zero.
 //!
-//! **A bound of the influence** ([`Bound`], `--max-influence`). For a model that reads its own output in the real-time mode the influence of
+//! **A bound of the influence** (`Bound`, `--max-influence`). For a model that reads its own output in the real-time mode the influence of
 //! the values on a new one can be kept below a limit, so that late and lost values are shown to do no harm
 //! ([`crate::sn::late`]). The bound is the sum over all ways through the network of the products of the weights' magnitudes. In every
 //! step its gradient is added to the objective's, times a factor that grows while the limit is exceeded and shrinks while it is
