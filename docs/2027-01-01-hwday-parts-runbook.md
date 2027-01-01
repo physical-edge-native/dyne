@@ -51,7 +51,7 @@ python scripts\dyne_mqtt_lite.py broker --host 0.0.0.0 --port 1883
 
 期待する出力: `dyne_mqtt_lite broker listening on 0.0.0.0:1883`。Windows が通信の許可を聞いたら「許可」を押す。
 
-- 出ないとき(ポートが使用中): mosquitto が動いている。それを使えばよいので、この窓は閉じて次へ。
+- `port 1883 cannot be used` と出たとき(ポートが使用中): mosquitto が動いている。それを使えばよいので、この窓は閉じて次へ。
 
 ## 4. 3台にファームを入れる(約 15 分)
 
@@ -70,6 +70,8 @@ python scripts\hwday_parts.py --broker <PC> --nodes 11,12,13 --check
 
 期待する出力: `ready: boards [11, 12, 13] are online, this PC is <PC>`。
 
+- `port ... is in use by another program, or Windows has reserved it: using port ... instead` と出ても、そのまま続けてよい
+  (別のポートを自動で使う)。Windows が通信の許可を聞いたら「許可」を押す。
 - `NOT READY: boards [...] are not online` のとき: そのボードの電源を入れ直し、30 秒待って、もう一度。
 - それでもだめなとき: `sdkconfig.local` の Wi-Fi とブローカーのアドレスを見直して、手順 2 から。
 
