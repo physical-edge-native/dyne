@@ -81,7 +81,7 @@ fn slabs_have_the_bits_of_the_plain_run() {
                 let layers = *pf.instance.grid.last().unwrap() as usize;
                 for (devices, turns, block, ahead) in [(1, 1, 1, false), (1, 3, 1, false), (1, 4, 3, true), (2, 2, 2, true), (3, 1, 7, false), (1, 9, 4, true)] {
                     let of = slabs(layers, devices, turns, block, ahead);
-                    let r = run(&pf, arithmetic, &of, steps, &dir.0, usize::MAX, &mut |_| Ok(())).unwrap();
+                    let r = run(&pf, arithmetic, &of, steps, &dir.0, usize::MAX, None).unwrap();
                     let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                     assert_eq!(bits(r.values.as_ref().unwrap()), bits(&plain), "{kind} on {grid}, {boundary}, walls: {walls}, {arithmetic:?}, {of:?}");
                     assert_eq!(r.rounds, if devices * turns == 1 { 0 } else { steps.div_ceil(block) });
@@ -96,7 +96,7 @@ fn slabs_have_the_bits_of_the_plain_run() {
 fn what_devices_send_is_their_border() {
     let dir = Folder::new("sent");
     let pf = problem("heat", "6, 12", "insulated", 4);
-    let r = run(&pf, Arithmetic::F64, &slabs(12, 2, 2, 2, false), 4, &dir.0, 0, &mut |_| Ok(())).unwrap();
+    let r = run(&pf, Arithmetic::F64, &slabs(12, 2, 2, 2, false), 4, &dir.0, 0, None).unwrap();
     // two rounds, two layers of six numbers each way
     assert_eq!(r.bytes, [0, 2 * 2 * 6 * 8, 2 * 2 * 6 * 8, 0]);
     assert!(r.values.is_none());

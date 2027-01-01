@@ -60,9 +60,24 @@ period: `--mode realtime`, `--recurrent`, and `--periodic`, with which the user 
 
 ### Resuming
 
-`dyne run --save DIR` writes the state after turns (inference, physics) or steps (training); `--resume DIR` goes on from it.
-A save is written beside the last one and takes its place only when complete. It names the SHA-256 of the plan, the model and
-the inputs, and of its own contents.
+`dyne run --save DIR` writes the state from time to time; `dyne run --resume DIR` goes on from it, or begins if there is none,
+and saves there too. Training takes the same options (`dyne train`, and `dyne run` on a split made for training).
+
+- **What is saved.** Inference: the computed values that later turns need, and the outputs of the inputs that are done.
+  Physics: the grid's state. It does not depend on the slabs, so a run may go on in another way, for example on a computer
+  with more memory. Training: the parameters, the optimizer's state and the losses so far.
+- **Killed at any moment.** A save is a folder that is written under another name, forced to the disk and then renamed; the
+  save before it is removed after that. So there is always a whole save.
+- **Which run.** A save names the run: hashes of the schedule or problem and of the inputs, and a checksum of the weights.
+  Another run, and a damaged file, are refused. The run does not begin again by itself: that could throw away a night's work
+  unnoticed.
+- **How often.** `--save-every N` turns or steps; without it, when the time since the last save is twenty times what that save
+  took, so that saving takes about a twentieth of the time.
+- **Not together with `--verify-single` in training:** the run that is compared with is not saved.
+
+*Other way considered* for physics: use the two state files themselves, as `dyne-native-flow3d` does. Then every round would
+have to be forced to the disk, because the next round overwrites the file that the one before left. A copy now and then costs
+less time and takes the room of one more state while it is written.
 
 ## Pass conditions
 

@@ -26,7 +26,8 @@ use crate::json::Value;
 use crate::matching::Supply;
 use crate::plan::J;
 use crate::problem_file::ProblemFile;
-use crate::schedule::{machines, message_seconds, seconds, Estimate, Machine, Wish, FILE};
+use crate::saves::{Identity, Saves};
+use crate::schedule::{machines, message_seconds, resumed, seconds, Estimate, Machine, Wish, FILE};
 
 /// How a problem is computed in turns, and what that is expected to take.
 #[derive(Clone, Debug, PartialEq)]
@@ -476,8 +477,15 @@ pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&
     // a folder of its own, so that two runs of one directory do not meet
     let state = StateFolder(dir.join(format!("state-{}", std::process::id())));
     std::fs::create_dir(&state.0).map_err(|e| SplitError::io(&state.0, &e))?;
+    // (the state does not depend on the slabs: a save can be gone on from in another way)
+    let identity = || -> SplitResult<Identity> {
+        let text = std::fs::read(dir.join("problem.toml")).map_err(|e| SplitError::io(dir, &e))?;
+        Ok(vec![("problem", crate::sha256::sha256_hex(&text)), ("number format", s.arithmetic.name().to_string())])
+    };
+    let mut saves = settings.save.as_ref().map(|wish| Saves::open(wish, identity()?)).transpose()?;
+    let before = saves.as_ref().and_then(|s| s.1.as_ref()).map_or(0, |f| f.done);
     let started = Instant::now();
-    let r = crate::grid_turns::run(&pf, s.arithmetic, &s.slabs, steps, &state.0, KEPT_VALUES, &mut |_| Ok(()))?;
+    let r = crate::grid_turns::run(&pf, s.arithmetic, &s.slabs, steps, &state.0, KEPT_VALUES, saves.as_mut().map(|(s, found)| (&mut *s, found.take())))?;
     let wall = started.elapsed().as_secs_f64();
     drop(state);
     let nd = s.devices.len();
@@ -494,7 +502,11 @@ pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&
     }
     let total = |f: &dyn Fn(&crate::oprun::turns::Spent) -> f64| (0..nd).map(|d| r.spent.iter().map(|t| f(&t[d])).sum::<f64>()).fold(0.0, f64::max);
     text += &format!("measured time: {} (computing {}, waiting for parts to load and store {}; the busiest device's)\n", seconds(wall), seconds(total(&|s| s.computing)), seconds(total(&|s| s.exchanging)));
-    let expected = (s.estimate.total - s.estimate.network) * steps as f64 / s.steps.max(1) as f64;
+    if let Some((s, _)) = &saves {
+        text += &resumed(before, steps, "steps");
+        text += &s.text();
+    }
+    let expected = (s.estimate.total - s.estimate.network) * (steps - before) as f64 / s.steps.max(1) as f64;
     text += &format!("the estimate{} was {:.2} times the measured time\n", if nd > 1 { " without the network, which a run inside one computer does not have," } else { "" }, expected / wall);
     text += &format!("largest absolute value: {:?}{}\n", r.largest, if r.finite { "" } else { ": the run did not stay finite" });
     let mut equal = None;
@@ -507,7 +519,7 @@ pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&
             crate::commands::digest(states.last().expect("a step"))
         } else {
             let whole = Slabs { slabs: vec![vec![(0, p.layers)]], block: 1, ahead: false };
-            crate::grid_turns::run(&pf, s.arithmetic, &whole, steps, dir, 0, &mut |_| Ok(()))?.values_sha256
+            crate::grid_turns::run(&pf, s.arithmetic, &whole, steps, dir, 0, None)?.values_sha256
         };
         let same = r.finite && reference == r.values_sha256;
         equal = Some(same);

@@ -14,6 +14,9 @@
 //! With [`Turns::ahead`] a device loads the stored numbers of its next turn while it computes, which takes room for
 //! both.
 //!
+//! Between two turns the computed values ([`Live`]) are all a run needs to go on: [`run`] is [`begin`], [`go`] and [`end`],
+//! and [`go`] may stop after any turn.
+//!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 
 use std::sync::mpsc::{Receiver, Sender};
@@ -663,6 +666,8 @@ struct Worker<'g, 'a> {
     d: usize,
     trace: Option<&'a Trace>,
     turns: &'a Turns,
+    /// the turns to compute, `.0 .. .1`
+    range: (usize, usize),
     st: State<'g>,
     /// per set of inputs: the values that are there between two turns
     sets: Vec<BTreeMap<usize, Held<'g>>>,
@@ -731,7 +736,8 @@ impl<'g> Worker<'g, '_> {
         }
         let mut here: BTreeSet<usize> = BTreeSet::new();
         let mut coming: Option<(Vec<(usize, Held<'g>)>, u64, f64)> = None;
-        for (t, turn) in turns.turns.iter().enumerate() {
+        for t in self.range.0..self.range.1 {
+            let turn = &turns.turns[t];
             let mut spent = Spent::default();
             let started = Instant::now();
             let needed = wanted(g, trace, d, turn);
@@ -750,7 +756,7 @@ impl<'g> Worker<'g, '_> {
                 self.st.stored[v] = None;
             }
             here = needed;
-            let next: Option<Vec<usize>> = turns.turns.get(t + 1).filter(|_| turns.ahead).map(|next| wanted(g, trace, d, next).difference(&here).copied().collect());
+            let next: Option<Vec<usize>> = turns.turns.get(t + 1).filter(|_| turns.ahead && t + 1 < self.range.1).map(|next| wanted(g, trace, d, next).difference(&here).copied().collect());
             spent.exchanging = started.elapsed().as_secs_f64();
             let arrived = std::thread::scope(|scope| -> SplitResult<Option<_>> {
                 let loader = next.map(|values| scope.spawn(move || load(g, trace, d, &values)));
@@ -782,27 +788,40 @@ impl<'g> Worker<'g, '_> {
     }
 }
 
-/// Runs the model for every set of inputs in `sets`, in turns; the stored numbers of a turn are loaded once for all of
-/// them. `trace`: the devices ([`trace()`]); `None`: one. The outputs have the bits of [`super::infer`].
-///
-/// A model with parts that another runtime runs is refused.
+/// The computed values that are there between two turns: by device and by set of inputs. What a run that was stopped there
+/// needs to go on, besides the model.
+pub struct Live<'g> {
+    devices: Vec<Vec<BTreeMap<usize, Held<'g>>>>,
+}
+
+/// The values before the first turn: every device has its own elements of the inputs.
 #[cold]
-pub fn run(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor>]) -> SplitResult<TurnsRun> {
+pub fn begin<'g>(g: &'g OpGraph, trace: Option<&Trace>, sets: &[Vec<Tensor>]) -> SplitResult<Live<'g>> {
     if !g.fallback.is_empty() {
         return Err(SplitError::mode_unsupported("parts in turns", "the model has operators that another runtime runs, and those are not computed in turns"));
     }
-    let nd = trace.map_or(1, |t| t.devices);
-    let follow = turns.turns.iter().try_fold(0, |at, t| (t.nodes.0 == at && t.nodes.1 >= at).then_some(t.nodes.1));
-    if follow != Some(g.nodes.len()) || sets.is_empty() {
-        return Err(bad("turns", format!("{:?} are not the model's {} nodes in order, or there is no input", turns.turns.iter().map(|t| t.nodes).collect::<Vec<_>>(), g.nodes.len())));
+    if sets.is_empty() {
+        return Err(bad("inputs", "there are none"));
     }
-    let mut given: Vec<BTreeMap<usize, Held<'_>>> = Vec::new();
+    let mut given: Vec<BTreeMap<usize, Held<'g>>> = Vec::new();
     for inputs in sets {
         let mut st = prepare(g, inputs, None, None, false)?;
         given.push(g.inputs.iter().map(|&v| (v, std::mem::replace(&mut st.val[v], Held::NONE))).collect());
     }
+    Ok(Live { devices: (0..trace.map_or(1, |t| t.devices)).map(|d| given.iter().map(|of| of.iter().map(|(&v, x)| (v, mine(g, trace, d, v, x))).collect()).collect()).collect() })
+}
+
+/// Computes the turns `range.0 .. range.1` from the values `live`, and gives the values after them and the times
+/// `[turn][device]`.
+#[cold]
+pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usize, usize), sets: &[Vec<Tensor>], live: Live<'g>) -> SplitResult<(Live<'g>, Vec<Vec<Spent>>)> {
+    let nd = trace.map_or(1, |t| t.devices);
+    let follow = turns.turns.iter().try_fold(0, |at, t| (t.nodes.0 == at && t.nodes.1 >= at).then_some(t.nodes.1));
+    if follow != Some(g.nodes.len()) || range.0 > range.1 || range.1 > turns.turns.len() || live.devices.len() != nd || live.devices.iter().any(|s| s.len() != sets.len()) {
+        return Err(bad("turns", format!("{:?} are not the model's {} nodes in order, or the values are of another run", turns.turns.iter().map(|t| t.nodes).collect::<Vec<_>>(), g.nodes.len())));
+    }
     // a channel for every ordered pair of devices
-    let (mut to, mut from): (Vec<Vec<Sender<Message<'_>>>>, Vec<Vec<Receiver<Message<'_>>>>) = ((0..nd).map(|_| Vec::new()).collect(), (0..nd).map(|_| Vec::new()).collect());
+    let (mut to, mut from): (Vec<Vec<Sender<Message<'g>>>>, Vec<Vec<Receiver<Message<'g>>>>) = ((0..nd).map(|_| Vec::new()).collect(), (0..nd).map(|_| Vec::new()).collect());
     for out in to.iter_mut() {
         for arrive in from.iter_mut() {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -810,27 +829,21 @@ pub fn run(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor
             arrive.push(rx);
         }
     }
-    let done = last_readers(g);
-    let (given_ref, done_ref) = (&given, &done);
-    let work = move |d: usize, to, from| -> SplitResult<(Vec<BTreeMap<usize, Held<'_>>>, Vec<Spent>)> {
+    let done = &last_readers(g);
+    let work = move |d: usize, mine, to, from| -> SplitResult<(Vec<BTreeMap<usize, Held<'g>>>, Vec<Spent>)> {
         let mut st = prepare(g, &sets[0], None, None, false)?;
-        (st.piece, st.runner) = (turns.piece, None);
+        st.piece = turns.piece;
         g.inputs.iter().for_each(|&v| st.val[v] = Held::NONE);
-        let sets = given_ref
-            .iter()
-            .map(|of| {
-                of.iter().map(|(&v, x)| (v, mine(g, trace, d, v, x))).collect()
-            })
-            .collect();
-        let mut w = Worker { g, d, trace, turns, st, sets, to, from, done: done_ref.clone(), spent: Vec::new() };
+        let mut w = Worker { g, d, trace, turns, range, st, sets: mine, to, from, done: done.clone(), spent: Vec::new() };
         w.run()?;
         Ok((w.sets, w.spent))
     };
+    let each = live.devices.into_iter().zip(to).zip(from).enumerate();
     let results: Vec<SplitResult<_>> = if nd == 1 {
-        vec![work(0, to.remove(0), from.remove(0))]
+        each.map(|(d, ((mine, to), from))| work(d, mine, to, from)).collect()
     } else {
         std::thread::scope(|scope| {
-            let threads: Vec<_> = to.into_iter().zip(from).enumerate().map(|(d, (to, from))| scope.spawn(move || work(d, to, from))).collect();
+            let threads: Vec<_> = each.map(|(d, ((mine, to), from))| scope.spawn(move || work(d, mine, to, from))).collect();
             threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         })
     };
@@ -839,17 +852,27 @@ pub fn run(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor
     if let Some(e) = first {
         return Err(e);
     }
-    let mut results: Vec<(Vec<BTreeMap<usize, Held<'_>>>, Vec<Spent>)> = results.into_iter().map(|r| r.expect("no error")).collect();
+    let (mut devices, mut spent) = (Vec::new(), vec![Vec::new(); range.1 - range.0]);
+    for (values, times) in results.into_iter().map(|r| r.expect("no error")) {
+        devices.push(values);
+        spent.iter_mut().zip(times).for_each(|(of, t): (&mut Vec<Spent>, Spent)| of.push(t));
+    }
+    Ok((Live { devices }, spent))
+}
+
+/// The model's outputs, per set of inputs, from the values after the last turn.
+#[cold]
+pub fn end(g: &OpGraph, trace: Option<&Trace>, sets: &[Vec<Tensor>], mut live: Live<'_>) -> SplitResult<Vec<Vec<Tensor>>> {
     let mut outputs = Vec::new();
     for (s, inputs) in sets.iter().enumerate() {
         let mut st = prepare(g, inputs, None, None, false)?;
         let roots: BTreeSet<usize> = g.outputs.iter().flat_map(|&v| st.roots(v)).filter(|&r| matches!(g.values[r].kind, Kind::Node(_))).collect();
         for r in roots {
             match trace {
-                None => st.val[r] = results[0].0[s].remove(&r).expect("an output is kept"),
+                None => st.val[r] = live.devices[0][s].remove(&r).ok_or_else(|| bad("turns", "an output was not computed"))?,
                 Some(t) => {
                     st.val[r] = Held::zeros(g.format, &g.values[r]);
-                    for (d, (values, _)) in results.iter().enumerate() {
+                    for (d, values) in live.devices.iter().enumerate() {
                         if let Some(x) = values[s].get(&r) {
                             st.val[r].give(&t.own[r][d], &x.taken(&t.own[r][d]));
                         }
@@ -859,9 +882,88 @@ pub fn run(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor
         }
         outputs.push(st.outputs());
     }
-    let spent = (0..turns.turns.len()).map(|t| results.iter().map(|r| r.1[t]).collect()).collect();
-    let bytes = trace.map_or(vec![0], |t| t.bytes(g)).into_iter().map(|b| b * sets.len() as u64).collect();
-    Ok(TurnsRun { outputs, bytes, spent })
+    Ok(outputs)
+}
+
+impl<'g> Live<'g> {
+    /// Writes the values as 64-bit words, which [`Live::read`] reads.
+    pub fn write(&self, to: &mut crate::saves::Part) -> SplitResult<()> {
+        let words = |to: &mut crate::saves::Part, x: &[u64]| to.write(&x.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        words(to, &[self.devices.len() as u64, self.devices.first().map_or(0, Vec::len) as u64])?;
+        for values in self.devices.iter().flatten() {
+            words(to, &[values.len() as u64])?;
+            for (&v, x) in values {
+                words(to, &[v as u64, x.len() as u64, u64::from(matches!(x, Held::Narrow(_)))])?;
+                match x {
+                    Held::Wide(x) => to.numbers(x.iter().copied())?,
+                    // (two numbers of 32 bits in a word)
+                    Held::Narrow(x) => {
+                        for piece in x.chunks(1 << 14) {
+                            let mut bytes: Vec<u8> = piece.iter().flat_map(|n| n.to_le_bytes()).collect();
+                            bytes.resize(bytes.len().next_multiple_of(8), 0);
+                            to.write(&bytes)?;
+                        }
+                    }
+                    Held::Columns { .. } => unreachable!("stored numbers are not among the values"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The values that [`Live::write`] wrote for the model `g`.
+    pub fn read(g: &'g OpGraph, bytes: &[u8]) -> SplitResult<Live<'g>> {
+        let wrong = || bad("saved values", "they are not values of this model");
+        let mut at = 0usize;
+        let mut take = |n: usize| -> SplitResult<&[u8]> {
+            let end = at.checked_add(n).filter(|&e| e <= bytes.len()).ok_or_else(wrong)?;
+            at = end;
+            Ok(&bytes[end - n..end])
+        };
+        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("eight bytes")) as usize;
+        let (nd, sets) = (word(take(8)?), word(take(8)?));
+        let mut devices = Vec::new();
+        for _ in 0..nd {
+            let mut of_device = Vec::new();
+            for _ in 0..sets {
+                let mut values = BTreeMap::new();
+                for _ in 0..word(take(8)?) {
+                    let (v, len, narrow) = (word(take(8)?), word(take(8)?), word(take(8)?) == 1);
+                    let value = g.values.get(v).filter(|x| x.len() == len && Held::narrow(g.format, x) == narrow).ok_or_else(wrong)?;
+                    let x = if narrow {
+                        let numbers = take((4 * value.len()).next_multiple_of(8))?;
+                        Held::Narrow(Cow::Owned(numbers.chunks_exact(4).take(len).map(|b| f32::from_le_bytes(b.try_into().expect("four bytes"))).collect()))
+                    } else {
+                        Held::Wide(Cow::Owned(take(8 * len)?.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("eight bytes"))).collect()))
+                    };
+                    values.insert(v, x);
+                }
+                of_device.push(values);
+            }
+            devices.push(of_device);
+        }
+        if at != bytes.len() {
+            return Err(wrong());
+        }
+        Ok(Live { devices })
+    }
+}
+
+/// Runs the model for every set of inputs in `sets`, in turns; the stored numbers of a turn are loaded once for all of
+/// them. `trace`: the devices ([`trace()`]); `None`: one. The outputs have the bits of [`super::infer`].
+///
+/// A model with parts that another runtime runs is refused.
+#[cold]
+pub fn run(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor>]) -> SplitResult<TurnsRun> {
+    let live = begin(g, trace, sets)?;
+    let (live, spent) = go(g, trace, turns, (0, turns.turns.len()), sets, live)?;
+    Ok(TurnsRun { outputs: end(g, trace, sets, live)?, bytes: bytes_of(g, trace, sets.len()), spent })
+}
+
+/// The bytes the devices send each other for `sets` inferences.
+#[cold]
+pub fn bytes_of(g: &OpGraph, trace: Option<&Trace>, sets: usize) -> Vec<u64> {
+    trace.map_or(vec![0], |t| t.bytes(g)).into_iter().map(|b| b * sets as u64).collect()
 }
 
 #[cfg(test)]

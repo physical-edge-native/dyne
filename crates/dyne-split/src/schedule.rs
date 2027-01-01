@@ -45,6 +45,7 @@ use crate::oprun::turns::{columns_of, loaded_by, near_together, number_bytes, si
 use crate::oprun::Devices;
 use crate::plan::J;
 use crate::run_list::RunList;
+use crate::saves::{Checksum, Identity, Saves};
 
 /// The file of an output directory that holds a schedule in place of a plan.
 pub const FILE: &str = "schedule.json";
@@ -988,6 +989,7 @@ fn checked(dir: &Path) -> SplitResult<Checked> {
 }
 
 /// The text of a directory's schedule if it is one of a physics problem ([`crate::grid_schedule`]).
+#[cold]
 fn of_grid(dir: &Path) -> SplitResult<Option<Value>> {
     let path = dir.join(FILE);
     let text = std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))?;
@@ -1031,24 +1033,76 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
     };
     let inputs: Vec<_> = sets.iter().map(|s| s.1.clone()).collect();
     let nd = schedule.devices.len();
-    let (mut outputs, mut bytes) = (Vec::new(), vec![0u64; nd * nd]);
     let mut spent = vec![vec![crate::oprun::turns::Spent::default(); nd]; schedule.turns.turns.len()];
+    let identity = || -> SplitResult<Identity> {
+        let text = |e: std::io::Error| SplitError::io(dir, &e);
+        let mut numbers = Checksum::new();
+        inputs.iter().flatten().for_each(|t| t.data.chunks(1 << 13).for_each(|c| numbers.update(&c.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())));
+        // (the stored numbers, which the schedule's hash of the model does not cover)
+        let model = crate::commands::onnx_of(dir)?.expect("the model was read");
+        let mut files = vec![model.clone()];
+        files.extend(OpGraph::external_files_of(&model)?.into_iter().map(|f| model.with_file_name(f)));
+        let weights = files.iter().map(|f| crate::saves::checksum_of(f).map(|c| format!("{c:016x}"))).collect::<SplitResult<Vec<_>>>()?.join(" ");
+        Ok(vec![("schedule", crate::sha256::sha256_hex(&std::fs::read(dir.join(FILE)).map_err(text)?)), ("model", weights), ("inputs", format!("{} sets, {:016x}", inputs.len(), numbers.finish()))])
+    };
+    let mut saves = settings.save.as_ref().map(|wish| Saves::open(wish, identity()?)).transpose()?;
     let started = Instant::now();
-    for group in inputs.chunks(schedule.together as usize) {
-        let r = crate::oprun::turns::run(&g, traced.as_ref(), &schedule.turns, group)?;
-        outputs.extend(r.outputs);
-        bytes.iter_mut().zip(&r.bytes).for_each(|(a, b)| *a += b);
-        for (all, now) in spent.iter_mut().flatten().zip(r.spent.iter().flatten()) {
-            all.loading += now.loading;
-            all.exchanging += now.exchanging;
-            all.computing += now.computing;
-            all.waiting += now.waiting;
-            all.loaded_bytes += now.loaded_bytes;
+    let count = schedule.turns.turns.len();
+    // what is done is counted in turns, those of every group of inputs that shares the loading after the one before
+    let groups: Vec<_> = inputs.chunks(schedule.together as usize).collect();
+    let before = saves.as_ref().and_then(|s| s.1.as_ref()).map_or(0, |f| f.done);
+    let mut done = before;
+    let mut values: Vec<f64> = Vec::new();
+    let mut live = None;
+    if let Some(found) = saves.as_mut().and_then(|s| s.1.take()) {
+        values = found.numbers("outputs")?;
+        if done as usize % count > 0 {
+            live = Some(crate::oprun::turns::Live::read(&g, &found.read("values")?)?);
         }
     }
+    while (done as usize) < groups.len() * count {
+        let (group, mut t) = (groups[done as usize / count], done as usize % count);
+        let mut now = match live.take() {
+            Some(l) => l,
+            None => crate::oprun::turns::begin(&g, traced.as_ref(), group)?,
+        };
+        let mut next = if saves.is_some() { 1 } else { count };
+        while t < count {
+            let range = (t, (t + next).min(count));
+            let from = Instant::now();
+            let (after, times) = crate::oprun::turns::go(&g, traced.as_ref(), &schedule.turns, range, group, now)?;
+            let took = from.elapsed();
+            now = after;
+            for (all, now) in spent[range.0..range.1].iter_mut().flatten().zip(times.iter().flatten()) {
+                all.loading += now.loading;
+                all.exchanging += now.exchanging;
+                all.computing += now.computing;
+                all.waiting += now.waiting;
+                all.loaded_bytes += now.loaded_bytes;
+            }
+            done += (range.1 - range.0) as u64;
+            t = range.1;
+            if let Some((s, _)) = &mut saves {
+                // (after the last turn of a group its outputs are saved instead, below)
+                if t < count && s.due(done) {
+                    s.save(done, |file| {
+                        file("values", &mut |part| now.write(part))?;
+                        file("outputs", &mut |part| part.numbers(values.iter().copied()))
+                    })?;
+                }
+                next = s.until_due(done, (range.1 - range.0) as u64, took) as usize;
+            }
+        }
+        values.extend(crate::oprun::turns::end(&g, traced.as_ref(), group, now)?.into_iter().flatten().flat_map(|t| t.data));
+        if let Some((s, _)) = saves.as_mut().filter(|(s, _)| s.due(done)) {
+            s.save(done, |file| file("outputs", &mut |part| part.numbers(values.iter().copied())))?;
+        }
+    }
+    let bytes = crate::oprun::turns::bytes_of(&g, traced.as_ref(), inputs.len());
+    // the outputs as tensors again, in the order they were computed
+    let outputs = outputs_of(&g, &values, inputs.len())?;
     let wall = started.elapsed().as_secs_f64();
     let mut text = format!("model: {} inferences ({} points, {} outputs)\n{held}", sets.len(), g.points(), g.outputs.len());
-    let mut values = Vec::new();
     for ((name, _), of) in sets.iter().zip(&outputs) {
         if let Some(folder) = &settings.outputs {
             for (j, t) in of.iter().enumerate() {
@@ -1059,7 +1113,6 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
         if !name.is_empty() {
             text += &format!("inputs {name}: sha256 of the outputs {}\n", crate::commands::digest(&of_set));
         }
-        values.extend(of_set);
     }
     let values_sha256 = crate::commands::digest(&values);
     text += &format!("{} parts ran, {}; sha256 of the final values {values_sha256}\n", schedule.parts(), schedule.form());
@@ -1076,10 +1129,16 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
     let total = |f: &dyn Fn(&crate::oprun::turns::Spent) -> f64| (0..nd).map(|d| spent.iter().map(|t| f(&t[d])).sum::<f64>()).fold(0.0, f64::max);
     let (computing, exchanging) = (total(&|s| s.computing), total(&|s| s.exchanging));
     text += &format!("measured time: {} (computing {}, waiting for parts to load {}; the busiest device's)\n", seconds(wall), seconds(computing), seconds(exchanging));
-    // (the estimate is for the inferences it was made for; messages between threads of one process take no time of a network)
-    let scale = sets.len() as f64 / schedule.inferences as f64;
-    let expected = scale * (schedule.estimate.total - schedule.estimate.network);
-    text += &format!("the estimate{} was {:.2} times the measured time\n", if nd > 1 { " without the network, which a run inside one computer does not have," } else { "" }, expected / wall);
+    if let Some((s, _)) = &saves {
+        text += &resumed(before, (groups.len() * count) as u64, "turns");
+        text += &s.text();
+    }
+    if before == 0 {
+        // (the estimate is for the inferences it was made for; messages between threads of one process take no time of a network)
+        let scale = sets.len() as f64 / schedule.inferences as f64;
+        let expected = scale * (schedule.estimate.total - schedule.estimate.network);
+        text += &format!("the estimate{} was {:.2} times the measured time\n", if nd > 1 { " without the network, which a run inside one computer does not have," } else { "" }, expected / wall);
+    }
     let mut equal = None;
     if settings.verify_single {
         let mut same = true;
@@ -1091,6 +1150,34 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
         text += &format!("equal to one device bit for bit: {}\n", if same { "yes" } else { "NO" });
     }
     Ok(RunReport { values, values_sha256, steps: 1, inferences: Some(sets.len() as u64), measured, equal_to_single: equal, text, ..RunReport::default() })
+}
+
+/// The values of every set's outputs, one after another, as the model's outputs.
+#[cold]
+fn outputs_of(g: &OpGraph, values: &[f64], sets: usize) -> SplitResult<Vec<Vec<crate::onnx_run::Tensor>>> {
+    use crate::onnx_run::{Dtype, Tensor};
+    let of_set: usize = g.outputs.iter().map(|&v| g.values[v].len()).sum();
+    if values.len() != of_set * sets {
+        return Err(SplitError::bad_input("--resume", "the saved outputs are not those of this model"));
+    }
+    let mut at = 0;
+    Ok((0..sets)
+        .map(|_| {
+            let tensor = |&v: &usize| {
+                let value = &g.values[v];
+                let dtype = if value.int { Dtype::I64 } else { crate::model_inputs::float_of(g) };
+                at += value.len();
+                Tensor { name: value.name.clone(), dtype, dims: value.dims.clone(), data: values[at - value.len()..at].to_vec() }
+            };
+            g.outputs.iter().map(tensor).collect()
+        })
+        .collect())
+}
+
+/// For the report of a run that went on from a save.
+#[cold]
+pub(crate) fn resumed(before: u64, all: u64, unit: &str) -> String {
+    if before == 0 { String::new() } else { format!("went on after {before} of {all} {unit}; the times are of the rest\n") }
 }
 
 /// What a split that stopped for lack of memory could be instead, as one sentence for the message of the error; nothing

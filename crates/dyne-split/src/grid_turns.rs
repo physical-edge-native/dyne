@@ -34,6 +34,7 @@ use crate::error::{SplitError, SplitResult};
 use crate::lattice::{Lattice, MOST};
 use crate::oprun::turns::Spent;
 use crate::problem_file::ProblemFile;
+use crate::saves::{Found, Saves};
 use crate::template::{Boundary, ProblemInstance};
 
 /// The problems that can be computed in turns.
@@ -454,9 +455,11 @@ pub struct GridRun {
 }
 
 /// Runs the first `steps` steps of the problem, with the state's files in `dir`, which exists and is the run's own.
-/// `most`: up to how many final values are given back. `progress` is told after every round how many steps are done.
+/// `most`: up to how many final values are given back. `saves`: where the state is saved from time to time (one file,
+/// `state`, as the run's own files have it), and the save to go on from. The slabs may be others than those of the run that
+/// made the save.
 #[cold]
-pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, dir: &Path, most: usize, progress: &mut dyn FnMut(u64) -> SplitResult<()>) -> SplitResult<GridRun> {
+pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, dir: &Path, most: usize, saves: Option<(&mut Saves, Option<Found>)>) -> SplitResult<GridRun> {
     let p = GridProblem::new(pf, arithmetic)?;
     let nd = slabs.slabs.len();
     let follow = slabs.slabs.iter().flatten().try_fold(0, |at, s| (s.0 == at && s.1 > at).then_some(s.1));
@@ -464,28 +467,61 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
         return Err(SplitError::bad_input("slabs", format!("{:?} are not the grid's {} layers in order", slabs.slabs, p.layers)));
     }
     let whole = slabs.whole();
+    let (mut saves, found) = saves.map_or((None, None), |(s, f)| (Some(s), f));
+    let mut done = found.as_ref().map_or(0, |f| f.done);
+    if done > steps {
+        return Err(SplitError::bad_input("--resume", format!("the save is after step {done}, and the run has {steps} steps")));
+    }
     let mut spent = vec![vec![Spent::default(); nd]; slabs.turns()];
     let create = |parity: u64| -> SplitResult<File> {
         let path = state_file(dir, parity);
         File::create(&path).map_err(|e| SplitError::io(&path, &e))
     };
     if whole {
-        let started = Instant::now();
-        let x = p.unpack(0, p.layers, p.start(pf, 0, p.layers));
-        let last = p.advance(x, (0, p.layers), true, 0, steps);
-        spent[0][0].computing = started.elapsed().as_secs_f64();
+        let mut last = match &found {
+            Some(f) => f.numbers("state")?,
+            None => p.start(pf, 0, p.layers),
+        };
+        if last.len() != p.layers * p.layer * p.kept() {
+            return Err(SplitError::bad_input("--resume", "the save's state is of another grid"));
+        }
+        let mut count = if saves.is_some() { 1 } else { steps - done };
+        while done < steps {
+            count = count.min(steps - done);
+            let started = Instant::now();
+            last = p.advance(p.unpack(0, p.layers, last), (0, p.layers), true, done, count);
+            let took = started.elapsed();
+            spent[0][0].computing += took.as_secs_f64();
+            done += count;
+            if let Some(s) = &mut saves {
+                if s.due(done) {
+                    s.save(done, |file| file("state", &mut |part| part.numbers(last.iter().copied())))?;
+                }
+                count = s.until_due(done, count, took);
+            }
+        }
         let mut result = Result_::new(&p, most);
         result.take(&last, 0);
-        progress(steps)?;
         return Ok(result.done(spent, vec![0], 0));
     }
     let mut file = create(0)?;
-    for l in 0..p.layers {
-        write_layers(&p, &mut file, &state_file(dir, 0), l, &p.start(pf, l, l + 1))?;
+    match &found {
+        Some(f) => {
+            let (from, to) = (f.checked("state")?, state_file(dir, 0));
+            if std::fs::metadata(&from).map_err(|e| SplitError::io(&from, &e))?.len() != p.layers as u64 * p.layer_bytes() {
+                return Err(SplitError::bad_input("--resume", "the save's state is of another grid"));
+            }
+            std::fs::copy(&from, &to).map_err(|e| SplitError::io(&to, &e))?;
+        }
+        None => {
+            for l in 0..p.layers {
+                write_layers(&p, &mut file, &state_file(dir, 0), l, &p.start(pf, l, l + 1))?;
+            }
+        }
     }
     drop((file, create(1)?));
     let mut bytes = vec![0u64; nd * nd];
-    let (mut done, mut round) = (0u64, 0u64);
+    let mut round = 0u64;
     while done < steps {
         let count = slabs.block.min(steps - done);
         let (from, to) = (state_file(dir, round % 2), state_file(dir, 1 - round % 2));
@@ -510,7 +546,10 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
         }
         done += count;
         round += 1;
-        progress(done)?;
+        if let Some(s) = saves.as_mut().filter(|s| s.due(done)) {
+            let state = state_file(dir, round % 2);
+            s.save(done, |file| file("state", &mut |part| part.copy(&state)))?;
+        }
     }
     let path = state_file(dir, round % 2);
     let mut file = File::open(&path).map_err(|e| SplitError::io(&path, &e))?;
