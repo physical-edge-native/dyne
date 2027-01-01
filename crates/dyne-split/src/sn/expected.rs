@@ -122,11 +122,11 @@ fn converted(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Setting
         }
         base.guarantees.stability = crate::sn::command::own_step();
     }
-    if said.evidence.iter().any(|(k, _)| k == stability::ALLOWED) {
+    let allowed = said.evidence.iter().any(|(k, _)| k == stability::ALLOWED);
+    if stability::is_late(said) {
+        base.guarantees.stability = stability::late(&base.guarantees.stability, &c.model, allowed);
+    } else if allowed {
         stability::allow(&mut base.guarantees.stability);
-    }
-    if said.method == stability::LATE {
-        base.guarantees.stability = stability::late(&base.guarantees.stability);
     }
     c.plan = base;
     let rate_hz = c.coupling.units().iter().map(|u| u.rate_hz).max().unwrap_or(Rational::ONE);

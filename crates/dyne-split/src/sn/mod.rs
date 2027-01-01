@@ -46,6 +46,7 @@ pub mod expected;
 pub mod feed;
 pub mod inherit;
 pub mod kept;
+pub mod late;
 pub mod limb_net;
 pub mod limb_run;
 pub mod limbs;
@@ -475,6 +476,9 @@ pub struct Settings {
     /// with `E_STABILITY_UNVERIFIED` unless `allow_unverified` is set.
     pub recurrent: bool,
     pub allow_unverified: bool,
+    /// While the small models are trained, the sum of all influences on a new value is kept at most this, a number below 1: then
+    /// late and lost values are shown to do no harm where the model reads its own output ([`late`]). It costs accuracy.
+    pub max_influence: Option<Rational>,
     /// How often the model runs, for the plan's traffic (1 Hz by default).
     pub rate_hz: Rational,
     /// What the plan calls the parts' solver: `neural` (the default), or `classical` when the original is a
@@ -521,6 +525,7 @@ impl Default for Settings {
             target: None,
             recurrent: false,
             allow_unverified: false,
+            max_influence: None,
             rate_hz: Rational::ONE,
             solver: "neural".to_string(),
             matcher: crate::matching::Settings::default(),
@@ -1134,6 +1139,13 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         }
     }
     let direct = local.is_some();
+    let (realtime, feeds) = (settings.matcher.mode == crate::matching::Mode::Realtime, settings.recurrent || settings.problem);
+    if settings.max_influence.is_some_and(|x| x.is_zero() || x >= Rational::ONE) {
+        return Err(SplitError::bad_input("--max-influence", "a number above 0 and below 1"));
+    }
+    if direct && settings.max_influence.is_some() {
+        return Err(SplitError::bad_input("--max-influence", "it is for small models that are trained; here the weights are the coefficients of the original model (--direct-conversion forbid trains)"));
+    }
     let outside = match (&linear, direct) {
         (Some(lin), true) => lin.constant.clone(),
         _ => vec![0.0; n * values_out],
@@ -1193,6 +1205,10 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         if settings.rounds != 1 {
             return Err(SplitError::mode_unsupported("structure-native", "training with more than one round of exchange is not implemented"));
         }
+        // (what nothing would show afterwards is said before the training)
+        if realtime && feeds && !settings.allow_unverified && settings.max_influence.is_none() {
+            return Err(SplitError::stability_unverified("in the realtime mode a model that reads its own output goes on with values that can be late or lost. For a model trained without a limit nothing shows that this is stable: --max-influence X with a number below 1 trains one for which it is shown, at a cost in accuracy; --allow-unverified makes the plan without, which says so"));
+        }
         if settings.share_weights == Some(false) {
             return Err(SplitError::mode_unsupported("structure-native", "trained weights are shared by every place; training one set per place is not implemented"));
         }
@@ -1217,7 +1233,7 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         });
         // a recorded model's outputs come in whatever units it has
         let scale = matches!(original, Original::Recorded { .. }).then(|| train::OutputScale::of(format, &want, n, values_out));
-        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, scale.as_ref(), weight.as_deref(), &mut |m: &Model| {
+        let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, scale.as_ref(), weight.as_deref(), settings.max_influence.map(|x| x.to_f64()), &mut |m: &Model| {
             last = measure(original, &arrangement, &|x| m.run(x), &samples, &groups)?;
             Ok(last.1)
         })?;
@@ -1236,16 +1252,21 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     }
     if settings.recurrent {
         let record = stability::record(&stability::model_gain(&model));
-        stability::require(&record, settings.allow_unverified)?;
+        // (in the realtime mode what is asked for is shown below, for every delay, none among them)
+        if !realtime {
+            stability::require(&record, settings.allow_unverified)?;
+        }
         part.plan.guarantees.stability = record;
     }
     if settings.allow_unverified {
         stability::allow(&mut part.plan.guarantees.stability);
     }
-    if settings.matcher.mode == crate::matching::Mode::Realtime {
+    if realtime {
         part.plan.analysis.notes.push(stability::LATE_NOTE.to_string());
-        if settings.recurrent || settings.problem {
-            part.plan.guarantees.stability = stability::late(&part.plan.guarantees.stability);
+        if feeds {
+            model.neighbors = decided.place.clone();
+            part.plan.guarantees.stability = stability::late(&part.plan.guarantees.stability, &model, settings.allow_unverified);
+            stability::require_late(&part.plan.guarantees.stability, settings.allow_unverified)?;
         }
     }
     // small models trained on data are networks, whatever the original was
@@ -1697,15 +1718,14 @@ impl Converted {
         let rate = self.settings.rate_hz;
         self.plan.input.devices_sha256 = resource.sha256();
         let said = &self.plan.guarantees.stability;
-        if stability::synchronous_method(said) == stability::METHOD {
-            let mut record = stability::record(&stability::model_gain(&self.model));
-            if said.method == stability::LATE {
-                record = stability::late(&record);
-            } else if said.evidence.iter().any(|(k, _)| k == stability::ALLOWED) {
-                stability::allow(&mut record);
-            }
-            self.plan.guarantees.stability = record;
+        let allowed = said.evidence.iter().any(|(k, _)| k == stability::ALLOWED);
+        let mut record = if stability::synchronous_method(said) == stability::METHOD { stability::record(&stability::model_gain(&self.model)) } else { stability::synchronous(said) };
+        if stability::is_late(said) {
+            record = stability::late(&record, &self.model, allowed);
+        } else if allowed {
+            stability::allow(&mut record);
         }
+        self.plan.guarantees.stability = record;
         self.rebuild(resource, &supply, halo, rate, false)?;
         Ok(true)
     }
@@ -1821,17 +1841,22 @@ impl Converted {
         out.equivalence.value = value;
         out.equivalence.by_output = by_output;
         out.measured_with = Some(out.present());
-        if self.settings.recurrent {
-            let record = stability::record(&stability::model_gain(&out.model));
-            stability::require(&record, self.settings.allow_unverified)?;
-            out.plan.guarantees.stability = record;
+        let realtime = stability::is_late(&self.plan.guarantees.stability);
+        let allowed = self.settings.allow_unverified;
+        // (without `recurrent`: what was known of the model before says nothing about this one)
+        let mut record = if self.settings.recurrent { stability::record(&stability::model_gain(&out.model)) } else { crate::plan::Stability::of_network("infer") };
+        if realtime {
+            record = stability::late(&record, &out.model, allowed);
+            stability::require_late(&record, allowed)?;
         } else {
-            // what was known of the model before says nothing about this one
-            out.plan.guarantees.stability = crate::plan::Stability::of_network("infer");
+            if self.settings.recurrent {
+                stability::require(&record, allowed)?;
+            }
+            if allowed {
+                stability::allow(&mut record);
+            }
         }
-        if self.settings.allow_unverified {
-            stability::allow(&mut out.plan.guarantees.stability);
-        }
+        out.plan.guarantees.stability = record;
         let resource = Resource::parse(&self.resource_yaml)?;
         let supply = crate::matching::Supply::from_device_graph(&resource.graph());
         out.rebuild(&resource, &supply, self.settings.halo, self.settings.rate_hz, false)?;

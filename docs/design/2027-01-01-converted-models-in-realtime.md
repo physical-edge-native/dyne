@@ -40,7 +40,8 @@ number that has arrived by now. With every message in time that is the message i
 - The global model answers in every step from the newest summaries.
 
 **What the plan says.** `mode: realtime`, and no equality with one device. A model that reads its own output needs
-`--allow-unverified`: a shown bound for the synchronous run says nothing about a run with late values. A model used once
+`--allow-unverified`, unless something is shown for late values too (since #669; `docs/research/2027-01-01-late-values-stability.md`): a shown
+bound for the synchronous run says nothing about a run with late values. A model used once
 per input needs no such permission, because no error goes round again; the plan notes that late values change the result.
 
 ## Other ways that were not taken
