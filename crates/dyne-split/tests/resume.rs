@@ -48,22 +48,32 @@ fn digest(text: &str) -> String {
     line.rsplit(' ').next().unwrap().to_string()
 }
 
-/// Runs `args` until it ends, killing it `kills` times on the way, and returns what the last process printed. The process is
+/// The number of the newest save in the folder `saves`, 0 if there is none.
+fn newest(saves: &str) -> u64 {
+    std::fs::read_dir(saves).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.strip_prefix("save-")?.parse().ok()).max().unwrap_or(0)
+}
+
+/// Runs `args` until it ends, killing it `kills` times on the way, and returns what the last process printed.
+fn with_kills(args: &[&str], saves: &str, kills: usize) -> (String, usize) {
+    let killed = killed_often(args, saves, kills);
+    (dyne(args).unwrap_or_else(|e| panic!("{e}")), killed)
+}
+
+/// Runs `args` again and again and kills it, `kills` times or until it ends, and returns how often. The process is
 /// killed a while after a save appeared that was not there before, so that every process gets further, at a moment that the
 /// seed draws: also while it writes the next save.
-fn with_kills(args: &[&str], saves: &str, kills: usize) -> (String, usize) {
-    let newest = || -> u64 { std::fs::read_dir(saves).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.strip_prefix("save-")?.parse().ok()).max().unwrap_or(0) };
+fn killed_often(args: &[&str], saves: &str, kills: usize) -> usize {
     let mut killed = 0;
     let mut wait = numbers_in(5, 2 * kills + 2, 0.0, 8.0).into_iter();
     while killed < kills {
-        let before = newest();
+        let before = newest(saves);
         let mut p = Command::new(env!("CARGO_BIN_EXE_dyne")).args(args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
         let started = Instant::now();
         let ended = loop {
             if p.try_wait().unwrap().is_some() {
                 break true;
             }
-            if newest() > before {
+            if newest(saves) > before {
                 std::thread::sleep(Duration::from_micros((1000.0 * wait.next().unwrap_or(1.0)) as u64));
                 break p.try_wait().unwrap().is_some();
             }
@@ -79,7 +89,7 @@ fn with_kills(args: &[&str], saves: &str, kills: usize) -> (String, usize) {
         p.wait().unwrap();
         killed += 1;
     }
-    (dyne(args).unwrap_or_else(|e| panic!("{e}")), killed)
+    killed
 }
 
 fn model(dir: &Folder, layers: usize, width: usize) -> String {
@@ -147,23 +157,26 @@ fn a_training_goes_on_after_it_was_killed() {
     for (optimizer, guarantee, disk) in [("adam", "bit_exact", false), ("momentum", "deterministic", false), ("adam", "bit_exact", true)] {
         let out = dir.path(&format!("out-{optimizer}-{disk}"));
         dyne(&["partition", &input, "--devices", &map, "--task", "train", "--optimizer", optimizer, "--train-guarantee", guarantee, "-o", &out]).unwrap();
-        let steps = ["run", &out, "--steps", "25"];
-        let whole = dyne(&steps).unwrap();
         let saves = format!("{out}-saves");
-        let mut args = [&steps[..], &["--resume", &saves, "--save-every", "1"]].concat();
-        if disk {
-            args.push("--weights-on-disk");
-        }
-        // (the last process must have a step left to do)
-        let (text, killed) = with_kills(&args, &saves, 8);
-        assert!(killed > 0, "the run ended before it was killed once");
-        assert_eq!(digest(&text), digest(&whole), "{optimizer}, {guarantee}, on disk: {disk}, killed {killed} times");
+        let args = |steps| {
+            let mut args = vec!["run", &out, "--steps", steps, "--resume", &saves, "--save-every", "1"];
+            args.extend(disk.then_some("--weights-on-disk"));
+            args
+        };
+        // the killed processes have more steps to do than they can, and the last one has two left: a training with no step
+        // left to do is an error, and how far a process gets before it is killed depends on the computer
+        assert_eq!(killed_often(&args("1000000"), &saves, 8), 8);
+        let last = newest(&saves) + 2;
+        let (last, more_steps, other) = (last.to_string(), (last + 2).to_string(), (last + 5).to_string());
+        let text = dyne(&args(&last)).unwrap();
+        let whole = dyne(&["run", &out, "--steps", &last]).unwrap();
+        assert_eq!(digest(&text), digest(&whole), "{optimizer}, {guarantee}, on disk: {disk}, {last} steps");
         let losses = |t: &str| t.lines().filter(|l| l.contains("loss before the step")).map(str::to_string).collect::<Vec<_>>();
         assert_eq!(losses(&text), losses(&whole), "the losses of the steps before the save are there too");
-        assert!(dyne(&args).unwrap_err().contains("nothing is left to do"));
-        let more = dyne(&["run", &out, "--steps", "27", "--resume", &saves]).unwrap();
-        assert_eq!(digest(&more), digest(&dyne(&["run", &out, "--steps", "27"]).unwrap()));
-        assert!(dyne(&["run", &out, "--steps", "30", "--rate", "1/7", "--resume", &saves]).unwrap_err().contains("its training is not the same"));
+        assert!(dyne(&args(&last)).unwrap_err().contains("nothing is left to do"));
+        let more = dyne(&["run", &out, "--steps", &more_steps, "--resume", &saves]).unwrap();
+        assert_eq!(digest(&more), digest(&dyne(&["run", &out, "--steps", &more_steps]).unwrap()));
+        assert!(dyne(&["run", &out, "--steps", &other, "--rate", "1/7", "--resume", &saves]).unwrap_err().contains("its training is not the same"));
     }
 }
 
