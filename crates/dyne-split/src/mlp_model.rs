@@ -17,7 +17,7 @@ use std::vec::Vec;
 use mlp_core::{activate, clip_value, Mlp};
 
 use crate::build::mlp_offsets;
-use crate::exec::VertexModel;
+use crate::exec::{ExchangeTable, Flow, VertexModel};
 
 /// An mlp-core network and one input vector, vertex by vertex.
 pub struct MlpVertices<'a> {
@@ -25,6 +25,10 @@ pub struct MlpVertices<'a> {
     x: Vec<f64>,
     widths: Vec<usize>,
     off: Vec<usize>,
+    /// Leave out the terms whose weight is exactly zero (they are then not read).
+    prune_zero_weights: bool,
+    /// Compute a layer's rows only in the step in which the layer below is final.
+    once: bool,
 }
 
 impl<'a> MlpVertices<'a> {
@@ -34,7 +38,39 @@ impl<'a> MlpVertices<'a> {
         assert_eq!(x.len(), m.n_in(), "one value per input");
         let widths = Self::widths_of(m);
         let off = mlp_offsets(&widths);
-        MlpVertices { m, x, widths, off }
+        MlpVertices { m, x, widths, off, prune_zero_weights: false, once: false }
+    }
+
+    /// The same network with the terms of weight exactly zero left out of every row's sum: the inputs of those
+    /// terms are not read, so it runs on the coupling graph `entries::mlp_with` makes with `prune_zero_weights`.
+    /// On one device and split it is the same model, so the two give the same bits; against the unpruned network
+    /// the bits can differ only where an input is not finite or a sum's sign of zero matters.
+    pub fn pruned(mut self) -> Self {
+        self.prune_zero_weights = true;
+        self
+    }
+
+    /// The same network with every row computed once, in the step of its layer, instead of in every step from values
+    /// that are not final yet. The values after [`Self::steps`] steps are the same, and with
+    /// [`Self::each_value_once`] every value is sent once.
+    pub fn layer_by_layer(mut self) -> Self {
+        self.once = true;
+        self
+    }
+
+    /// `table` for one inference of [`Self::layer_by_layer`]: every value is sent in the one step in which the layer
+    /// above reads it, so one inference sends what the table sends in one step.
+    pub fn each_value_once(&self, table: &ExchangeTable) -> ExchangeTable {
+        let mut flows = Vec::new();
+        for f in &table.flows {
+            for l in 0..self.widths.len() - 1 {
+                let units: Vec<usize> = f.units.iter().copied().filter(|&u| self.at(u).0 == l).collect();
+                if !units.is_empty() {
+                    flows.push(Flow { units, period_steps: self.steps(), phase_steps: l as u64, ..f.clone() });
+                }
+            }
+        }
+        ExchangeTable { flows, ..table.clone() }
     }
 
     /// The layer widths of `m`, inputs first: the argument of [`crate::build::mlp`] and
@@ -81,16 +117,20 @@ impl VertexModel for MlpVertices<'_> {
     fn value(&self, _v: usize, s: &f64) -> f64 {
         *s
     }
-    fn update(&self, v: usize, _step: u64, own: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
+    fn update(&self, v: usize, step: u64, own: &f64, input: &dyn Fn(usize) -> f64) -> f64 {
         let (l, j) = self.at(v);
-        if l == 0 {
+        if l == 0 || (self.once && l as u64 != step + 1) {
             return *own;
         }
         let ly = self.m.layer(l - 1);
         let w_row = ly.w_off + j * ly.n_in;
         let mut acc = 0.0f64;
         for i in 0..ly.n_in {
-            acc += self.m.param(w_row + i) * input(self.off[l - 1] + i);
+            let w = self.m.param(w_row + i);
+            if self.prune_zero_weights && w == 0.0 {
+                continue;
+            }
+            acc += w * input(self.off[l - 1] + i);
         }
         acc += self.m.param(ly.w_off + ly.n_in * ly.n_out + j);
         let y = activate(ly.act, acc);

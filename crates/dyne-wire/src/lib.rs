@@ -41,6 +41,13 @@
 //! - `RAYS`: count u32, reserved u32, then `count` rays of 40 bytes (see [`Ray`]): rays
 //!   passed to a neighbouring region (room-shape reconstruction).
 //!
+//! ## Long messages of a training step
+//!
+//! No message kind for training exists yet. Whoever adds one must keep to a limit that the plans of `dyne-split` count
+//! on: gradient terms and updated numbers, which the receiver adds to what it holds or puts in its place, are handed
+//! over in their order in pieces of at most 65,536 bytes (`dyne_split::matching::PASSING_PIECE`, the one constant).
+//! A part's memory in a plan has room for one such piece, not for the whole message.
+//!
 //! ## Mailbox framing: fixed-size buffers
 //!
 //! Solvers that exchange messages receive and send them through two fixed-size byte

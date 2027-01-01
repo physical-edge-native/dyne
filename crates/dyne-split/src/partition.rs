@@ -99,6 +99,36 @@ pub enum GridShape<const D: usize> {
     Strips(usize),
 }
 
+/// Equal blocks of a grid of `points`, `parts[a]` along axis `a`: point `k` (axis 0 fastest) is on the block whose
+/// number is its block coordinates read the same way. `n` points in `p` runs give every run `n / p` points and the
+/// first `n % p` runs one more. This module keeps its own copy so that a partitioner depends on no solver's graph
+/// builder; the builders' own equal blocks are the same split.
+fn equal_blocks<const D: usize>(points: [usize; D], parts: [usize; D]) -> Split {
+    let run_of = |n: usize, p: usize, c: usize| -> usize {
+        let (base, extra) = (n / p, n % p);
+        let long = extra * (base + 1);
+        if c < long {
+            c / (base + 1)
+        } else {
+            extra + (c - long) / base.max(1)
+        }
+    };
+    let n: usize = points.iter().product();
+    let device = (0..n)
+        .map(|mut k| {
+            let (mut block, mut stride) = (0, 1);
+            for a in 0..D {
+                let c = k % points[a];
+                k /= points[a];
+                block += run_of(points[a], parts[a], c) * stride;
+                stride *= parts[a];
+            }
+            block
+        })
+        .collect();
+    Split { device }
+}
+
 /// Strips across `axis` of a grid of `points`, sized to `speeds`; `None` if a strip gets fewer than `min_points`
 /// points along `axis`.
 fn grid_strips<const D: usize>(points: [usize; D], axis: usize, speeds: &[f64], min_points: usize) -> Option<Split> {
@@ -138,7 +168,7 @@ pub fn best_grid_split<const D: usize>(
         let mut parts = [1usize; D];
         factorisations(nd, 0, &mut parts, &mut |p| {
             if (0..D).all(|a| points[a] / p[a] >= min_points.max(1)) {
-                cands.push((crate::build::rectangles(points, *p), GridShape::Rectangles(*p)));
+                cands.push((equal_blocks(points, *p), GridShape::Rectangles(*p)));
             }
         });
     }

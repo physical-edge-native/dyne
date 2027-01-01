@@ -12,7 +12,9 @@
 //! models of `dyne_split::evaluate_with` (#361), and the shape each model puts first. A grid point costs
 //! `us-per-point` microseconds of compute (10 operations, as below), a message waits half of `rtt-ms`, and the link
 //! carries `bytes-per-s`. On the hardware day (#340) the measured order of the shapes tells which model the boards
-//! follow.
+//! follow. `--devices` also takes a `device.yaml` (issue #561), from which only the number of devices is used here;
+//! without `--devices`, `--predict` stops with the structured error `E_NO_DEVICE_MAP`. The table without
+//! `--predict` is a fixed study of built-in cases on built-in device sets and takes no device map.
 //!
 //! For every case it splits the problem with each partitioner that applies and evaluates the split with
 //! `dyne_split::evaluate`:
@@ -172,17 +174,19 @@ fn predict(args: &[String]) {
     let get = |name: &str, default: Option<f64>| -> f64 {
         match args.iter().position(|a| a == name) {
             Some(i) => args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or_else(|| {
-                eprintln!("dyne-split-compare: {name} needs a number");
-                std::process::exit(1)
+                dyne_split::error::SplitError::bad_input("command line", format!("{name} needs a number")).exit()
             }),
             None => default.unwrap_or_else(|| {
-                eprintln!("dyne-split-compare --predict: {name} is required");
-                std::process::exit(1)
+                dyne_split::error::SplitError::bad_input("command line", format!("--predict: {name} is required")).exit()
             }),
         }
     };
     let n = get("--grid", None) as usize;
-    let nd = get("--devices", None) as usize;
+    // the device map (issue #561): a device.yaml, or a whole number as the shorthand that generates one. Only the
+    // number of devices is taken from it: the boards' figures come from the options, which hold what was measured.
+    let devices_arg = args.iter().position(|a| a == "--devices").and_then(|i| args.get(i + 1));
+    let map = dyne_split::device_map::DeviceMapInput::from_arg(devices_arg.map(String::as_str)).unwrap_or_else(|e| e.exit());
+    let nd = map.map.devices.len();
     let us = get("--us-per-point", None);
     let rtt_ms = get("--rtt-ms", None);
     let bps = get("--bytes-per-s", Some(1e6));
@@ -243,8 +247,7 @@ fn main() {
         Some(Some("heat2d")) => HEAT2D.per_point,
         Some(Some("wave2d")) => WAVE2D.per_point,
         Some(v) => v.and_then(|v| v.parse().ok()).unwrap_or_else(|| {
-            eprintln!("dyne-split-compare: --ops-per-point needs heat2d, wave2d or a number");
-            std::process::exit(1)
+            dyne_split::error::SplitError::bad_input("command line", "--ops-per-point needs heat2d, wave2d or a number").exit()
         }),
     };
     let point = Vertex { ops, memory: 16, out_bytes: 8, raw_owner: None };

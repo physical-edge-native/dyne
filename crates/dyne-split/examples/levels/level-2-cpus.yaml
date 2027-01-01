@@ -1,0 +1,8 @@
+# Level 2: four CPUs of 8192 bytes each in place of the GPU.
+networks:
+  - {id: net, kind: wired, devices: [cpu0, cpu1, cpu2, cpu3]}
+devices:
+  - {id: cpu0, class: cpu, memory_bytes: 8192}
+  - {id: cpu1, class: cpu, memory_bytes: 8192}
+  - {id: cpu2, class: cpu, memory_bytes: 8192}
+  - {id: cpu3, class: cpu, memory_bytes: 8192}

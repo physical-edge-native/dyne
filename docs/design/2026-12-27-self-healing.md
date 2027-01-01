@@ -1,0 +1,207 @@
+# Self-healing and operation in dyne-split (2026-12-27)
+
+Written by an AI assistant (Claude Code) for issue #561. It records how the crate `dyne-split` prepares for and
+handles the loss of a device, and the choices that the maintainer's instructions left to the implementation.
+Choices marked *provisional* wait for the maintainer.
+
+## What was built
+
+| Part | File | In one sentence |
+|---|---|---|
+| Clock | `src/clock.rs` | Everything that depends on time reads it through the trait `Clock`; tests move a `MockClock` by hand |
+| Fallback plans | `src/heal.rs` | At the split, the ordinary split is made again without each device in turn; the results are written beside the plan |
+| Resource keeper | `src/keeper.rs` | Holds `resource.yaml` as observed: heartbeats, silence, moves, lost messages, and the polling of `device.yaml` |
+| Self-healing run | `src/heal_run.rs` | Simulates the devices of a plan in one process, switches plans at one step number, restores lost state |
+| Record and replay | `src/record.rs` | Keeps what every device received per step and the hashes of the states; computes the run again on one computer |
+| Flow watcher | `src/flow_turn.rs` | Says when the mean direction of a flow has stayed turned and the split is to be made again |
+| Commands | `src/heal_cmd.rs` | What `dyne partition/verify/run/replay/replace` do with the self-healing options |
+
+## Decisions
+
+1. **A fallback plan is the ordinary split, not a patch of the running plan.** The device map is kept as the
+   user wrote it; the lost device is marked `alive: false` in the resource, and the same matcher runs. So a
+   fallback plan satisfies every hard rule by construction, and it equals, in parts and interfaces, the split of
+   a device map that never had the device (tested). *Alternative:* move the lost part to a neighbour. Rejected:
+   it needs its own proof that the hard rules still hold.
+2. **The same path makes plans while running.** `DeviceMapInput` can carry the observed resource; the keeper
+   hands it to the ordinary split. After a switch to a fallback plan the plan is made again and compared: equal
+   parts and interfaces are recorded as `changed: false` and nothing is switched.
+3. **When the remaining devices fall into groups**, the group with the largest total `flops` goes on (for equal
+   totals, the one that holds the smallest id). The devices outside stay alive in `resource.yaml` and are named
+   in the plan's `decisions`.
+4. **Where states are saved.** A part's state goes to the devices its device reaches directly, ordered by the
+   time the state takes to get there and then by id. With `rollback`, a device's own last save and the saves it
+   holds for others are counted against its share of memory. *Provisional:* this is checked after the matcher
+   has chosen; the matcher does not weigh it.
+5. **One switch step for all devices.** `rollback`: the last step for which every state was saved. `reconstruct`
+   in the synchronous mode (`exact`): the step nobody has finished. Realtime mode: the step of the notice plus a margin. `none`:
+   step 0.
+6. **Made-up state** is Laplace's equation between the values the neighbours hold, solved by Gauss-Seidel sweeps
+   in the order of the units, then shifted to the last sum the part reported. On a chain this is the straight
+   line (tested). It is reported (`reconstructed`, `W_DEGRADED`) and the plan says
+   `guarantees.recovery = approximate`.
+7. **A record is at the level of the exchange table**: the values of the units that crossed from one part to
+   another, not the bytes of a wire format. The replay computes each part's step from that part's own values and
+   the values it received, so a part that computed wrongly in the field is the first whose hash differs.
+8. **Ten lost messages in a row halve a network's observed strength.** *Provisional:* the instructions say the
+   strength is lowered, not by how much.
+9. **A new device enters through `device.yaml` or by its own declaration** (2026-12-28). The keeper reads
+   `device.yaml` at once when an unknown device is heard. If the file does not list it, a heartbeat that says what
+   the device is, in the words of `device.yaml`, and which networks it is on, lets it join; one that does not is
+   counted and changes nothing. The user's file is never written, and what it says of a device goes before what
+   the device says of itself; from the first `device.yaml` that lists the device on, only the file decides about it.
+   Such a device must not take a plan away from the others: where none is possible with it (now, or for the next
+   loss), the plan is made without it, and that is reported. *Not taken:* guessing a class for a device that says
+   nothing.
+10. **Fallback plans are made at every split for up to 100 devices** (decided 2026-12-29; before, only with a
+    self-healing option). Without such an option nothing is saved, and a device whose loss leaves no plan is the
+    warning `W_NO_FALLBACK`; with one it is `E_NO_FALLBACK`. The directory gets a `healing.yaml` with
+    `recovery: none`, so that `dyne run` and `dyne verify` need no second way. Above 100 devices, or with
+    `--fallback-plans never`, none are made, and the plan says so; that is no warning, since nobody
+    examined whether a loss could be survived. The price is one more split per device. The default is decided in the
+    library's split (`commands::partition`, settings `heal` and `fallback_plans`); the command passes its options on and
+    writes the same bytes. Every fallback plan is written as soon as it is made, the tables of
+    the first split are given back before, and a model read from a file is split for one loss after the other,
+    so they take no more memory than the split (measured by counting what is allocated: within 1 % for 3 devices; the plan
+    itself is held, 2 MB for 50 devices). For a problem file or a graph several are made side by side where they need no more
+    than 256 MB together, which halves the time; the amount is a constant, not what the machine has free.
+
+11. **Losing the global component's device is degraded operation** (*provisional*). If no other device can hold it,
+    the fallback plan has no global component, lists its units as suspended (reason `global`) and says so in a
+    `W_DEGRADED` decision; the plan's `kind` stays, because it is about the structure. Only an ordinary unit
+    without a place makes the device a single point of failure.
+12. **Values that were made up are part of the record.** They cannot be computed again, so without them a replay
+    across a reconstruction would differ. In the realtime mode the record also keeps when each message arrived.
+
+## Limits
+
+- The self-healing run computes heat problems and coupling graphs given without a model (each unit counts its
+  own steps). Wave, vibration and the lattice Boltzmann method need a built-in run that continues from a given
+  state and step.
+- The run is a simulation in one process. Nothing here was measured on boards; real delays, real radio loss and
+  the cost of sending a save are outside it.
+- Suspended units cover units pinned to a device, units that need a sensor (with their constraint groups and raw-data
+  couplings) and, in the realtime mode, units that no device finishes within the deadline (`deadline`) or that only a
+  cloud device finishes to which the way is too slow (`cloud`). Only for a coupling graph given directly.
+- The loss of the global component's actor alone is run for an iterated solve (`dyne run --runtime` on a poisson
+  problem); the step-by-step run (`HealRun`) only tracks it (`W_DEGRADED` from the notice to the switch).
+- In the realtime mode the built-in solvers (heat, wave, vibration, lattice Boltzmann) use the last value that has
+  arrived, with the latency of each way; a carried quantity (`advection_upwind`) and the stand-in update of a graph
+  still take every message as in time.
+- A problem with a voxel file runs under self-healing with heat, wave, vibration and the lattice Boltzmann method. The
+  record holds the cells of the file, so that a replay needs no other file. The transport by a flow and `poisson` refuse
+  solid cells.
+- One loss at a time is prepared for. After a second loss a plan is made at that moment, which only a coupling graph
+  given directly can do with units left waiting; otherwise the run stops with `E_NO_FALLBACK`.
+
+## Everything placed in the cloud (2026-12-28)
+
+The rule for the global component (go on without it, report `W_DEGRADED`) holds for every unit placed in the cloud.
+When a cloud device is lost and nothing on site can take what ran there in time, those units wait (`suspended`,
+reason `deadline`) and the rest goes on. This is a loss, not a first split, so `--allow-suspended` is not needed, and
+the cloud device is no single point of failure. If the units would fit on site one by one but not together, as few as
+possible wait, the heaviest first.
+
+A cloud device that is up but cannot be reached (the only way to it has the strength 0, or the gateway to it is lost)
+counts as lost for the plan. A group of cloud devices alone is never the group that goes on, whatever its speed.
+
+This needs a graph given directly. The plans of other inputs cannot leave units out yet.
+
+## Many devices (2026-12-28)
+
+A fallback plan is made for every device, so the work grows with their number. A device that holds nothing in the
+plan, is on one network at most and shares it with no cloud device needs no new split: its fallback plan is the plan
+itself, with a decision that says so. Every other fallback plan is a full split, with all reasons (`explain`), since
+it is an ordinary plan.
+
+All changes seen in one round (a robot that leaves takes many devices with it) lead to one new plan. Several losses
+at once, or a loss while the switch for an earlier one is announced, have no prepared plan; one is made then, and
+every lost part is restored at the one switch.
+
+## A solve by iteration (2026-12-28)
+
+A Poisson problem runs under the same self-healing run as the other problems; a step is one iteration there. What
+differs: it goes on while a device is missing, since an iteration reaches the same solution from any values. The
+missing units keep their last values, and there is no correction, because the coarse problem needs a sum from every
+part. The solve does not count as finished in that stretch. The fallback plan has other parts, so another coarse
+problem: after a loss the solution agrees within the tolerance, not bit for bit. Without a loss the bits and the
+number of iterations are those of the ordinary run.
+
+`--record` is refused: a record does not say in which iterations the correction was missing, so a replay could not
+follow it.
+
+## Training (2026-12-28)
+
+A run of training steps is a run under self-healing like any other: a step is one training step, and what is saved is
+the parameters and the optimizer's numbers. The bit-exact step does not depend on the split, so going back to a save
+and running on with another plan ends at the bits of an undisturbed run; tests check that for the three optimizers.
+Under the guarantee `deterministic` the sums depend on the split, so equality is not asked for; every step is also
+taken on one device, and the difference after the last step and the largest of all steps are reported. `reconstruct` is
+refused: parameters cannot be made up from the values at a part's interfaces.
+
+The memory for saves is an upper bound: of everything a unit holds, the share `(1 + s) / (2 + s)` is counted (`s`
+numbers of optimizer state per weight), since the gradient is not state.
+
+## Inference (2026-12-28)
+
+For a network or an ONNX model a step is one inference of an input of its own. An inference needs nothing of the
+ones before it, so nothing is saved, and after a loss the unfinished inference is computed under the fallback plan.
+Every answer has the bits of one device. A directory with a model that has no such run (a joint tree, a converted
+model) is refused; before, it could be taken for a graph given directly, whose units only count their steps.
+
+## A copy of the global component (2026-12-28)
+
+With `--global-replica` a second device gets every part's summary as well. It is the device that carries the component
+in the fallback plan for the loss of the component's device, so the switch that follows moves nothing. Both compute
+the same correction from the same sums; only the first sends it, and after its loss the copy's is used from the next
+step on, without `W_DEGRADED`. If the lost device held a part too, that part's summary is missing, and the run goes on
+without the correction until the switch, as without a copy. The summaries are sent twice, and the plan counts that.
+While running, too few devices for a copy is no error: the run goes on without one.
+*Not taken:* a device chosen anew by the shortest way, which could differ from the one the fallback plan uses.
+
+## What the saves take, in the plan (2026-12-28)
+
+REQ-SP-5 counts what is kept for recovery as a part's memory. With `rollback`, `parts[].memory_bytes` therefore
+includes the saves the part's device holds (its own last one and the copies for others), and
+`parts[].saved_states_bytes` says how much of it that is. `checkpoint` states the interval, the bytes sent for one save
+and what every device holds, because a device can hold saves and no part. The bytes sent are in none of the four
+classes of `traffic`, whose figures stay as they were. A plan without saves has none of these keys. The statistics
+list the bytes sent for every save (`checkpoint_bytes`).
+
+## Converted models (2026-12-28, provisional)
+
+A part of a converted model has trained weights of its own. A split from the start for the remaining devices would give
+other small models and need training, which a running system cannot do. **This departs from REQ-HEAL-5** (a new plan
+equals a split from the start): the part moves with its weights unchanged to a device without a part that has the
+memory, the part's number format and a way to the neighbours (`heal::moves_of_parts`). If there is none it waits, its
+neighbours use its last values, and `W_DEGRADED` is reported. *Not taken:* two parts on one device (a plan has one part
+per device), and one conversion per device that can be lost (the training time times the number of devices, and other
+answers after a loss). 
+`dyne run --runtime` on a converted directory does this (`heal_live`). It does not go through the split at all: the
+keeper sees the changes, `moves_of_parts` chooses the devices, and `sn::live` decides the neighbours again. Every plan
+it puts in place says in its decisions that it is not the plan of a split from the start. A model with an input per
+step only computes the unfinished step again. A model that reads its own outputs goes back to its last save if it was
+converted with `--recovery rollback`. What is saved is every part's own values, not its weights, and the plan counts
+the saves as for any other split. Without a save, or when no device is left that holds a part of it, the run starts
+again from the first values, which every device has; it does not stop, unlike other runs, since nothing is lost but
+time. A part that waits keeps the values the run went back to. A model that keeps nothing between two uses has nothing
+to save, and the options are refused. After `dyne replace` a model may no longer be shown to bear being used again and
+again; then its saves are dropped, and that is said. Comparison
+is with the same model, with the same neighbours, on one device, in every step. Not possible: `--record`, faults, lost
+messages by rate, and models converted with their weights kept.
+
+## What a run can go back to (corrected 2026-12-28)
+
+Whether a rollback is possible was read from the running plan. A plan made between a save and a loss names other
+devices for the saves, so a run could go back to a save that no device left held, and call the result right (the
+simulator has every value). The holders are now kept with the save, and a lost device is struck off them. When a part
+of the last save is held by no device that is left, the run stops with `E_NO_FALLBACK`.
+
+## No copy of `resource.yaml` per fallback plan (2026-12-28)
+
+Every fallback plan came with the `resource.yaml` it was made for. That file lists the ways between all pairs of
+devices, so the copies grew with the cube of the number of devices. The text follows from `device.yaml` and the name
+of the lost device, and the plan has its hash, so `dyne verify --plan` works it out again (from `device.yaml`, since a
+run rewrites `resource.yaml`). In memory a fallback plan no longer keeps the text or the matcher's table of ways.
+Heat on 100 x 100 places, 200 devices, one release build each: 849 MB of files and 3164 MB of memory before, 354 MB
+and 1398 MB after. What remains are the plans (301 MB) and the parts' descriptions; they grow with the square.

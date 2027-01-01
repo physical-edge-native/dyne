@@ -459,6 +459,78 @@ pub mod split {
     /// and `wave2d-actor`: `lap = (W − 2u + E) + (S − 2u + N)`; the first step `u + (ν²/2)·lap`, then
     /// `2u − u_prev + ν²·lap`; the initial field `amp · exp(−((x−x0)² + (y−y0)²) / (2σ²))`, at rest.
     pub const MODEL_WAVE_GRID: u32 = 3;
+    /// Taken: heat conduction as a linear update in fixed point, in development builds of December 2026 only. No
+    /// solver computes it any more; [`MODEL_HEAT_FIXED`] took its place.
+    pub const MODEL_HEAT_LINEAR: u32 = 4;
+    /// The built-in explicit solvers of `dyne_split::builtin_run` in `f64` (heat, wave, vibration; issue #561), bit
+    /// for bit: a face's flux is `r·(u_high − u_low)`, a unit adds per axis its lower face (negated) and its upper
+    /// one, `low + high` on the first axis and `(acc + low) + high` on the others, and `u' = u + acc`; with
+    /// [`CFG_LEAPFROG`] the first step takes half of `r`, and the later ones are `(2u − u_prev) + acc`. Grid,
+    /// boundary, `r` and initial values given with the keys below; no fixed-point format.
+    pub const MODEL_FLUX: u32 = 5;
+    /// [`MODEL_FLUX`] in 32-bit floating point (issue #561): `r`, the initial values and what is received are rounded
+    /// to the nearest `f32`, and every operation is one of `f32`. Values still travel as `f64`, which holds an
+    /// `f32` exactly. A number of its own, so that a solver without it refuses the configuration.
+    pub const MODEL_FLUX_SINGLE: u32 = 6;
+    /// Explicit heat conduction with one flux per face, in fixed point or `f64` per device (issue #561): the step of
+    /// `dyne_split::fixed_run::MixedDiffusion`. Grid, boundary, `r` and initial values as for [`MODEL_FLUX`]. The
+    /// flux `r·(u_high − u_low)` of a face is computed in the coarser format of its two vertices (the larger
+    /// [`CFG_INT_BITS`], the smaller [`CFG_FRAC_BITS`]; fixed point before `f64`): `r` and the two values are
+    /// converted to it, to the nearest (an `r` of at most `1 / (2 × dimensions)`, the limit of a stable step, to one that is not above it either), and the
+    /// product is rounded to the nearest. So a device and its neighbour
+    /// compute the same flux from the same two values. The neighbours' formats are [`CFG_PEER_INT_BITS`] and
+    /// [`CFG_PEER_FRAC_BITS`]. With [`CFG_FRAC_BITS`] above 0 a value is a whole number of units `2^-frac` below
+    /// `2^int`, and a result outside a format ends the run with [`STEP_OUT_OF_RANGE`].
+    pub const MODEL_HEAT_FIXED: u32 = 7;
+    /// Transport by a constant flow, first-order upwind (issue #561), in `f64`: `u' = u − total`, where `total` starts at 0
+    /// and per axis with a [`CFG_COURANT`] other than 0 gains `C·(u − upstream)`, in the order x, y, z. The upstream
+    /// vertex is the lower neighbour, or the upper one with [`CFG_FLOW_NEGATIVE`]; at an insulated edge it is the
+    /// vertex itself, at a fixed one the value 0. Grid, boundary and initial values as for [`MODEL_FLUX`]. The
+    /// operations of `dyne_split::solvers::GridSolver`.
+    pub const MODEL_UPWIND: u32 = 8;
+    /// [`MODEL_UPWIND`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_UPWIND_SINGLE: u32 = 9;
+    /// The lattice Boltzmann method on a 3D grid with nineteen populations per cell (issue #561), in `f64`: the
+    /// operations of `dyne_split::builtin_run` for `lbm`. The solver is `lbm-actor`. Grid and boundary (0 or 2) as for
+    /// [`MODEL_FLUX`], [`CFG_R`] is `omega = 1/tau`, [`CFG_INIT`] a cell's density at rest.
+    pub const MODEL_LBM: u32 = 10;
+    /// [`MODEL_LBM`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_LBM_SINGLE: u32 = 11;
+    /// Configuration key ([`MODEL_LBM`]): calls of `dyne_step` per step of the method, the same on every device. Every
+    /// call carries the next [`LBM_CELLS_PER_MESSAGE`] cells of every link's list, and the last one computes.
+    pub const CFG_SUBSTEPS: u32 = 28;
+    /// Cells in one message ([`MODEL_LBM`]): 152 values, within one datagram of `node-esp32`.
+    pub const LBM_CELLS_PER_MESSAGE: usize = 8;
+    /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2).
+    pub const CFG_COURANT: u32 = 22;
+    /// Configuration key `CFG_FLOW_NEGATIVE + axis` ([`MODEL_UPWIND`]): 1 when the flow runs towards lower indices.
+    pub const CFG_FLOW_NEGATIVE: u32 = 25;
+    /// Configuration key `CFG_PEER_INT_BITS + face` ([`MODEL_HEAT_FIXED`]): [`CFG_INT_BITS`] of the device at the other
+    /// end of the link on `face`.
+    pub const CFG_PEER_INT_BITS: u32 = 150;
+    /// Configuration key `CFG_PEER_FRAC_BITS + face`: its [`CFG_FRAC_BITS`] (0: it computes in `f64`).
+    pub const CFG_PEER_FRAC_BITS: u32 = 160;
+    /// Configuration key ([`MODEL_FLUX`]): 0 one time level (heat), 1 two (wave, vibration; at rest at the start).
+    pub const CFG_LEAPFROG: u32 = 21;
+    /// Configuration key ([`MODEL_FLUX`], [`MODEL_HEAT_FIXED`]): global grid depth.
+    pub const CFG_NZ: u32 = 16;
+    /// Configuration key ([`MODEL_FLUX`], [`MODEL_HEAT_FIXED`]): the grid's number of dimensions, 1 to 3.
+    pub const CFG_NDIM: u32 = 17;
+    /// Configuration key ([`MODEL_FLUX`], [`MODEL_HEAT_FIXED`]): the grid's edge: 0 insulated (no face), 1 fixed (the value 0
+    /// outside), 2 periodic.
+    pub const CFG_BOUNDARY: u32 = 18;
+    /// Configuration key ([`MODEL_FLUX`], [`MODEL_HEAT_FIXED`]): bits before the point.
+    pub const CFG_INT_BITS: u32 = 19;
+    /// Configuration key ([`MODEL_FLUX`], [`MODEL_HEAT_FIXED`]): bits after the point; 0: compute in `f64`. Together with
+    /// [`CFG_INT_BITS`] at most 52, so that every value travels exactly as an `f64`.
+    pub const CFG_FRAC_BITS: u32 = 20;
+    /// Configuration key ([`MODEL_FLUX`], [`MODEL_HEAT_FIXED`]): append the initial value of the device's next vertex.
+    pub const CFG_INIT: u32 = 102;
+    /// Configuration key ([`MODEL_FLUX`], [`MODEL_HEAT_FIXED`]): append the last [`CFG_INIT`] value this many more times.
+    pub const CFG_INIT_REPEAT: u32 = 103;
+    /// `dyne_step` result: a value left the fixed-point format; the state stays that of the step before, and every
+    /// further step returns this.
+    pub const STEP_OUT_OF_RANGE: i32 = 2;
     /// Configuration key base: `CFG_INPUT + i` sets input `i` of the network (on the device that holds it).
     pub const CFG_INPUT: u32 = 1000;
     /// Most network inputs.
