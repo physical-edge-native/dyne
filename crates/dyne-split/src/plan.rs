@@ -154,6 +154,21 @@ pub struct PlanPart {
     /// For a part that is a module of its own (a microcontroller's): what `memory_bytes` is made of. Written only
     /// then.
     pub module: Option<PartModuleMemory>,
+    /// For a part of a model with kept weights whose outputs a solver gives: what it still computes of the network, for the
+    /// other parts ([`crate::sn::strip`]). Written only then.
+    pub strip: Option<PartStrip>,
+}
+
+/// The rest of the network in a part whose outputs a solver gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartStrip {
+    /// The rounds of message passing: the strip is that many edges deep.
+    pub rounds: u64,
+    /// The part's vertices that are computed in at least one round.
+    pub vertices: u64,
+    /// The operations of the network in one use, and what they were without the solver (whose own are not in them).
+    pub work: u64,
+    pub work_before: u64,
 }
 
 /// What a part's module asks of its device, in bytes; the sum is the part's `memory_bytes`, without saved states. The first four fill the
@@ -1317,6 +1332,7 @@ pub fn build_plan_with_means(
                     PartModuleMemory { state, buffers, stack: MODULE_STACK, static_data: linear.saturating_sub(state + buffers + MODULE_STACK), code }
                 })
             },
+            strip: None,
         })
         .collect();
     let mut artifacts = Vec::with_capacity(parts.len());
@@ -2094,6 +2110,10 @@ impl PartitionPlan {
                 }
                 if !p.checkpoint_on.is_empty() {
                     keys.push(("checkpoint_on", J::Arr(p.checkpoint_on.iter().map(|d| J::s(d.clone())).collect())));
+                }
+                if let Some(s) = &p.strip {
+                    let n = |v: u64| J::Num(v as u128);
+                    keys.push(("strip", J::Obj(vec![("rounds", n(s.rounds)), ("vertices", n(s.vertices)), ("work", n(s.work)), ("work_before", n(s.work_before))])));
                 }
                 J::Obj(keys)
             })
@@ -3423,6 +3443,13 @@ impl PartitionPlan {
                     Some(x) => {
                         let n = |key: &'static str| num(x, "parts[].memory", key);
                         Some(PartModuleMemory { state: n("state")?, buffers: n("buffers")?, stack: n("stack")?, static_data: n("static_data")?, code: n("code")? })
+                    }
+                },
+                strip: match p.get("strip") {
+                    None => None,
+                    Some(x) => {
+                        let n = |key: &'static str| num(x, "parts[].strip", key);
+                        Some(PartStrip { rounds: n("rounds")?, vertices: n("vertices")?, work: n("work")?, work_before: n("work_before")? })
                     }
                 },
             });
