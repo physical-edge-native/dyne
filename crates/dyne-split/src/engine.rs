@@ -17,9 +17,14 @@
 use std::string::String;
 use std::vec::Vec;
 
-use crate::error::SplitResult;
+use std::boxed::Box;
+
+use crate::error::{SplitError, SplitResult};
+use crate::num::Format;
 use crate::onnx_run::Tensor;
 use crate::opgraph::{OpGraph, ValueId};
+use crate::rational::Rational;
+use crate::template::Boundary;
 
 /// Elements `.0 .. .1` of a value.
 pub type Run = (usize, usize);
@@ -64,6 +69,10 @@ pub trait Engine: Send {
     /// arithmetic.
     fn plan_name(&self) -> Option<String>;
 
+    /// How far its results may be from those of Dyne's own arithmetic in this format: `|got - cpu| <= t * (1 + |cpu|)`;
+    /// `None` if they are the same bits.
+    fn tolerance(&self, format: Format) -> Option<Rational>;
+
     /// Reads the stored numbers the stretch needs and prepares it.
     fn load(&mut self, g: &OpGraph, stretch: &Stretch) -> SplitResult<Loaded>;
 
@@ -76,6 +85,77 @@ pub trait Engine: Send {
 
     /// Gives back what the stretch takes of the device's memory. Its number is not used again.
     fn unload(&mut self, loaded: Loaded) -> SplitResult<()>;
+}
+
+/// A physics problem on a grid as a [`GridEngine`] needs it: a built-in solver in flux form (heat, wave, vibration) with one
+/// coefficient, on a grid that is cut into slabs along its last axis ([`crate::grid_turns`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grid {
+    pub format: Format,
+    /// The number of axes, 1 to 3, and the points along each that is not cut (1 for one that is not there).
+    pub axes: usize,
+    pub dims: (usize, usize),
+    /// The points along the last axis: the layers.
+    pub layers: usize,
+    pub boundary: Boundary,
+    /// The step's coefficient; a step of wave and vibration needs the values one step before too, except for the first
+    /// step of the run, which takes half the coefficient.
+    pub k: f64,
+    pub leapfrog: bool,
+}
+
+/// Layers of a grid that are loaded, and what is to be computed of them.
+pub struct Slab<'a> {
+    /// The grid's layer that the first one is (below 0 and beyond the end in a periodic grid), and their number.
+    pub first: isize,
+    pub count: usize,
+    /// They are the whole grid. Otherwise there are as many layers on each side of `keep` as steps, or the grid's edge.
+    pub whole: bool,
+    /// The layers to give back, by their number in the slab.
+    pub keep: (usize, usize),
+    /// The values, and for `leapfrog` those one step before (otherwise empty).
+    pub now: &'a [f64],
+    pub before: &'a [f64],
+    /// Per point whether it is solid; empty if none is.
+    pub solid: &'a [bool],
+    /// The number of the first step, and how many.
+    pub step: u64,
+    pub steps: u64,
+}
+
+/// Computes the steps of slabs in place of Dyne's own arithmetic.
+pub trait GridEngine: Send {
+    /// As [`Engine::name`], [`Engine::plan_name`] and [`Engine::tolerance`].
+    fn name(&self) -> String;
+    fn plan_name(&self) -> Option<String>;
+    fn tolerance(&self, format: Format) -> Option<Rational>;
+
+    /// The values of the layers `keep` after the steps, and for `leapfrog` those one step before (otherwise empty).
+    fn advance(&mut self, slab: &Slab<'_>) -> SplitResult<(Vec<f64>, Vec<f64>)>;
+}
+
+/// What makes the engines of a program: from what the user wrote after `--engine`.
+pub trait Engines {
+    /// For the parts of an ONNX model in a format.
+    fn network(&mut self, wanted: &str, format: Format) -> SplitResult<Box<dyn Engine>>;
+    /// For the slabs of a grid.
+    fn grid(&mut self, wanted: &str, grid: &Grid) -> SplitResult<Box<dyn GridEngine>>;
+}
+
+/// A program without engines.
+pub struct NoEngines;
+
+impl Engines for NoEngines {
+    fn network(&mut self, wanted: &str, _format: Format) -> SplitResult<Box<dyn Engine>> {
+        Err(none(wanted))
+    }
+    fn grid(&mut self, wanted: &str, _grid: &Grid) -> SplitResult<Box<dyn GridEngine>> {
+        Err(none(wanted))
+    }
+}
+
+fn none(wanted: &str) -> SplitError {
+    SplitError::bad_input("--engine", std::format!("this program computes with Dyne's own arithmetic only, not with {wanted}: the program `dyne-gpu` (crates/dyne-gpu) takes the same commands and has engines"))
 }
 
 /// The nodes `nodes.0 .. nodes.1` cut after every node of whose value the device receives some elements

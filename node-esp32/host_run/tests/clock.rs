@@ -102,7 +102,7 @@ fn pass_on(ways: &[(UdpSocket, u16)], lost: u32, late: Duration, done: &AtomicBo
 }
 
 /// `n` boards with a port each, and the messages they start with: every board sends to a socket that passes its datagrams on.
-fn prepare(n: usize, steps: u64, limit: u32) -> (Made, Vec<String>, Vec<u16>, Vec<(UdpSocket, u16)>) {
+fn prepare(n: usize, steps: u64, limit: u32) -> (Made, Vec<String>, Vec<u16>, Vec<(UdpSocket, u16)>, u64) {
     let free = || UdpSocket::bind("127.0.0.1:0").unwrap();
     let held: Vec<UdpSocket> = (0..n).map(|_| free()).collect();
     let ports: Vec<u16> = held.iter().map(|s| s.local_addr().unwrap().port()).collect();
@@ -124,14 +124,14 @@ fn prepare(n: usize, steps: u64, limit: u32) -> (Made, Vec<String>, Vec<u16>, Ve
         })
     });
     let messages = messages.collect();
-    (made, messages, ports, ways)
+    (made, messages, ports, ways, clock.t0_us)
 }
 
 #[test]
 fn six_boards_step_by_the_clock_with_messages_lost_and_late_and_a_corner_switched_off() {
     const STEPS: u64 = 60;
     let dir = directory("six");
-    let (made, messages, ports, ways) = prepare(6, STEPS, 700);
+    let (made, messages, ports, ways, t0) = prepare(6, STEPS, 700);
     assert_eq!(ways.len(), 22, "eleven links, both ways");
     let begin = Instant::now();
     let mut boards: Vec<Option<Board>> = (0..6).map(|p| Some(start(&dir, &made, p, &messages[p], ports[p]))).collect();
@@ -140,13 +140,13 @@ fn six_boards_step_by_the_clock_with_messages_lost_and_late_and_a_corner_switche
     std::thread::scope(|scope| {
         let passing = scope.spawn(|| pass_on(&ways, 20, Duration::from_millis(150), &done));
         let over = Over(&done);
-        // off in the middle of a step's rest, about step 20, and on again about step 40
-        let wait_until = |ms: u64| std::thread::sleep(Duration::from_millis(ms).saturating_sub(begin.elapsed()));
-        wait_until(4_550);
+        // off right after step 20 has begun, so that it has sent its cells and not yet said what it took; on again about step 40
+        let wait_until = |us: u64| std::thread::sleep(Duration::from_micros((t0 + us).saturating_sub(now_us())));
+        wait_until(20 * 100_000 + 5_000);
         let mut off = boards[5].take().unwrap();
         off.process.kill().unwrap();
         early = read(off).0;
-        wait_until(6_500);
+        wait_until(39 * 100_000 + 50_000);
         boards[5] = Some(start(&dir, &made, 5, &messages[5], ports[5]));
         let ended: Vec<(Vec<Record>, String)> = boards.iter_mut().map(|b| read(b.take().unwrap())).collect();
         drop(over);
@@ -173,8 +173,8 @@ fn six_boards_step_by_the_clock_with_messages_lost_and_late_and_a_corner_switche
         let r = replay(&made.modules, &records).unwrap();
         println!("computed again: {r:?}");
         assert_eq!(r.different, 0, "{r:?}");
-        // (a message the corner board sent and did not live to record, and what depends on it)
-        assert!(r.equal * 2 > r.equal + r.unknown, "{r:?}");
+        // (also those after the step in which the corner board was switched off)
+        assert!(r.unknown == 0 && r.equal > 300, "{r:?}");
         // records that leave out what a board took are found (those of one step need not change a shift)
         records[1].iter_mut().flat_map(|r| &mut r.took).for_each(Vec::clear);
         let without = replay(&made.modules, &records).unwrap();
