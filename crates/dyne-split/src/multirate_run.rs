@@ -52,6 +52,18 @@ pub struct MultirateRun {
     pub measured: Vec<Measured>,
     /// `substeps[unit]`: the small steps the unit takes within one step.
     pub substeps: Vec<u32>,
+    /// The fluxes sent in the last step.
+    pub fluxes: Vec<SentFlux>,
+}
+
+/// The flux of the face between the places `lo` and `hi`, as the part that computes it sends it to the other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SentFlux {
+    pub from: usize,
+    pub to: usize,
+    pub lo: usize,
+    pub hi: usize,
+    pub value: f64,
 }
 
 /// What both runs compute from the instance: the small steps of every place and the coefficients.
@@ -217,6 +229,18 @@ pub fn run_heat_multirate_single(instance: &ProblemInstance, initial: &[f64], st
 /// does not deliver a value a part needs; `E_MODE_UNSUPPORTED` for an exchange or update period other than every
 /// step.
 pub fn run_heat_multirate(instance: &ProblemInstance, initial: &[f64], table: Option<&ExchangeTable>, steps: u64) -> Result<MultirateRun, SplitError> {
+    run_received(instance, initial, table, steps, None)
+}
+
+/// One step of the parts under `table` from `values`, in which a part that does not compute a face's flux itself uses the one of `received`; one that is
+/// not in it is not a number. For a part that is computed again from what it received: the values of its own units are then its own, and the other parts'
+/// have no meaning.
+pub fn step_heat_multirate_received(instance: &ProblemInstance, values: &[f64], table: &ExchangeTable, received: &[SentFlux]) -> Result<Vec<f64>, SplitError> {
+    let of: BTreeMap<(usize, usize), f64> = received.iter().map(|f| ((f.lo, f.hi), f.value)).collect();
+    Ok(run_received(instance, values, Some(table), 1, Some(&of))?.states.pop().expect("one step"))
+}
+
+fn run_received(instance: &ProblemInstance, initial: &[f64], table: Option<&ExchangeTable>, steps: u64, received: Option<&BTreeMap<(usize, usize), f64>>) -> Result<MultirateRun, SplitError> {
     let s = setup(instance, initial)?;
     let n = initial.len();
     let ndim = instance.grid.len();
@@ -302,7 +326,9 @@ pub fn run_heat_multirate(instance: &ProblemInstance, initial: &[f64], table: Op
     let cut_at: BTreeMap<(usize, usize), usize> = cuts.iter().enumerate().map(|(i, c)| ((c.lo, c.axis), i)).collect();
     let mut cur = initial.to_vec();
     let mut states = Vec::with_capacity(steps as usize);
+    let mut fluxes = Vec::new();
     for _ in 0..steps {
+        fluxes.clear();
         // the values the computing parts need arrive: halo[part][unit]
         let mut halo: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
         for (i, f) in table.flows.iter().enumerate() {
@@ -364,6 +390,7 @@ pub fn run_heat_multirate(instance: &ProblemInstance, initial: &[f64], table: Op
             };
             at[i] = wire[c.flux_flow].len();
             wire[c.flux_flow].extend_from_slice(&f.to_le_bytes());
+            fluxes.push(SentFlux { from: c.computes, to: table.flows[c.flux_flow].to, lo: c.lo, hi: c.hi, value: f });
         }
         // the flux of the upper face of `lo` along `a`, as the slow unit `me` has it
         let flux = |lo: usize, a: usize, hi: usize, me: usize| -> f64 {
@@ -374,8 +401,10 @@ pub fn run_heat_multirate(instance: &ProblemInstance, initial: &[f64], table: Op
                     b.copy_from_slice(&wire[c.flux_flow][at[i]..at[i] + 8]);
                     let sent = f64::from_le_bytes(b);
                     // the computing part uses the value it sent
-                    let _ = me;
-                    sent
+                    match received {
+                        Some(of) if part[me] != c.computes => of.get(&(c.lo, c.hi)).copied().unwrap_or(f64::NAN),
+                        _ => sent,
+                    }
                 }
                 None if fast(lo) != fast(hi) => sum[lo][a],
                 None => k_up[lo][a] * (cur[hi] - cur[lo]),
@@ -404,5 +433,5 @@ pub fn run_heat_multirate(instance: &ProblemInstance, initial: &[f64], table: Op
         cur = next;
         states.push(cur.clone());
     }
-    Ok(MultirateRun { states, measured, substeps: s.sub })
+    Ok(MultirateRun { states, measured, substeps: s.sub, fluxes })
 }

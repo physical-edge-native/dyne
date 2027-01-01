@@ -9,6 +9,9 @@
 //! it should, the replayed states equal the field's bit for bit. If one did not, [`first_difference`] names the
 //! smallest step, and at that step the smallest part, whose hash differs: the device to look at.
 //!
+//! A part is computed without the other parts' values, so a message that is missing in the record shows: as a difference at its step, or as an
+//! error. (Version 1 of the form lacked some of what was sent, and its records are replayed with all values at hand.)
+//!
 //! In the realtime mode a part goes on with the last value that arrived. The record then also keeps the step at which
 //! every message arrived, and the replay runs the parts together with the messages arriving at those steps. Values
 //! that were made up after a loss are in the record too: they cannot be computed again.
@@ -41,6 +44,10 @@ pub struct Message {
     pub values: Vec<f64>,
 }
 
+/// The flux of a face that the part `from` computed and sent, where the receiver cannot work it out from the units' values it got: it is a sum over small
+/// steps ([`crate::multirate_run`]).
+pub use crate::multirate_run::SentFlux;
+
 /// One step of a record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepRecord {
@@ -52,6 +59,8 @@ pub struct StepRecord {
     /// Units that were not computed at this step (their device was down, or they are suspended).
     pub frozen: Vec<usize>,
     pub messages: Vec<Message>,
+    /// The fluxes that were sent in place of values, where values alone do not say them.
+    pub fluxes: Vec<SentFlux>,
     /// The hash of the state after the step.
     pub state_sha256: String,
     /// The same per part of the plan that ran the step.
@@ -104,6 +113,7 @@ impl StepRecord {
             inputs: inputs.to_vec(),
             frozen: frozen.to_vec(),
             messages,
+            fluxes: Vec::new(),
             state_sha256: hash_units(after, width, 0..after.len() / width.max(1)),
             part_sha256: part_hashes(after, width, &table.part, table.parts),
             largest: largest(after, width),
@@ -115,6 +125,9 @@ impl StepRecord {
 /// What a run received, step by step. See the module's description.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
+    /// The version of the form: 2. A record of version 1 can lack what a part received in a step with small steps or after a flow turned round, and is
+    /// replayed with every part seeing the others' values.
+    pub version: u32,
     pub units: usize,
     pub width: usize,
     /// What computes the steps, for a replay from the file alone: `problem` (`problem f32`), with ` walls ` and the
@@ -150,7 +163,7 @@ pub struct Difference {
 impl Record {
     /// An empty record of a run that starts from `initial` under a plan that puts unit `u` on part `part[u]`.
     pub fn new(units: usize, width: usize, initial: &[f64], part: &[usize]) -> Record {
-        Record { units, width, model: String::new(), initial: initial.to_vec(), plans: vec![(0, part.to_vec())], steps: Vec::new(), made_up: Vec::new(), taken_away: Vec::new(), kept_inputs: BTreeMap::new() }
+        Record { version: 2, units, width, model: String::new(), initial: initial.to_vec(), plans: vec![(0, part.to_vec())], steps: Vec::new(), made_up: Vec::new(), taken_away: Vec::new(), kept_inputs: BTreeMap::new() }
     }
 
     /// From step `step` on, unit `u` is on part `part[u]`.
@@ -206,7 +219,7 @@ impl Record {
     pub fn to_text(&self) -> String {
         let hex = |x: &f64| std::format!("{:016x}", x.to_bits());
         let list = |v: &[usize]| v.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-        let mut s = std::format!("dyne-record 1\nunits {}\nwidth {}\n", self.units, self.width);
+        let mut s = std::format!("dyne-record {}\nunits {}\nwidth {}\n", self.version, self.units, self.width);
         if !self.model.is_empty() {
             s += &std::format!("model {}\n", self.model.len());
             s += &self.model;
@@ -233,6 +246,9 @@ impl Record {
             for m in &st.messages {
                 s += &std::format!("message {} {} {} {}\n", m.from, m.to, list(&m.units), m.values.iter().map(hex).collect::<Vec<_>>().join(" "));
             }
+            for f in &st.fluxes {
+                s += &std::format!("flux {} {} {} {} {}\n", f.from, f.to, f.lo, f.hi, hex(&f.value));
+            }
             if !st.arrivals.is_empty() {
                 s += &std::format!("arrivals {}\n", st.arrivals.iter().map(|a| a.map_or("-".to_string(), |x| x.to_string())).collect::<Vec<_>>().join(","));
             }
@@ -248,7 +264,7 @@ impl Record {
     /// Reads [`Record::to_text`]. `E_BAD_INPUT` with the line for anything else.
     pub fn from_text(text: &str) -> Result<Record, SplitError> {
         let bad = |line: usize, why: &str| SplitError::bad_input(std::format!("record line {}", line + 1), why.to_string());
-        let mut r = Record { units: 0, width: 1, model: String::new(), initial: Vec::new(), plans: Vec::new(), steps: Vec::new(), made_up: Vec::new(), taken_away: Vec::new(), kept_inputs: BTreeMap::new() };
+        let mut r = Record { version: 2, units: 0, width: 1, model: String::new(), initial: Vec::new(), plans: Vec::new(), steps: Vec::new(), made_up: Vec::new(), taken_away: Vec::new(), kept_inputs: BTreeMap::new() };
         let mut rest = text;
         let mut n = 0usize;
         let mut first = true;
@@ -265,9 +281,11 @@ impl Record {
                 v.split(',').filter(|x| !x.is_empty()).map(|x| x.parse::<usize>().map_err(|_| bad(n, "a list of whole numbers was expected"))).collect()
             };
             if first {
-                if line != "dyne-record 1" {
-                    return Err(bad(n, "a record starts with the line `dyne-record 1`"));
-                }
+                r.version = match line {
+                    "dyne-record 1" => 1,
+                    "dyne-record 2" => 2,
+                    _ => return Err(bad(n, "a record starts with the line `dyne-record 2` (or 1, from an earlier version of dyne)")),
+                };
                 first = false;
                 n += 1;
                 continue;
@@ -301,7 +319,7 @@ impl Record {
                 }
                 "step" => {
                     let (step, at) = value.split_once(' ').ok_or_else(|| bad(n, "`step <number> <time>`"))?;
-                    r.steps.push(StepRecord { step: num(step)?, at_ns: num(at)?, inputs: Vec::new(), frozen: Vec::new(), messages: Vec::new(), state_sha256: String::new(), part_sha256: Vec::new(), largest: f64::NEG_INFINITY, arrivals: Vec::new() });
+                    r.steps.push(StepRecord { step: num(step)?, at_ns: num(at)?, inputs: Vec::new(), frozen: Vec::new(), messages: Vec::new(), fluxes: Vec::new(), state_sha256: String::new(), part_sha256: Vec::new(), largest: f64::NEG_INFINITY, arrivals: Vec::new() });
                 }
                 _ => {
                     let Some(st) = r.steps.last_mut() else { return Err(bad(n, "a line of a step before any `step` line")) };
@@ -321,6 +339,12 @@ impl Record {
                             st.arrivals = value.split(',').map(|a| if a == "-" { Ok(None) } else { num(a).map(Some) }).collect::<Result<_, _>>()?;
                         }
                         "state" => st.state_sha256 = value.to_string(),
+                        "flux" => {
+                            let f: Vec<&str> = value.split(' ').collect();
+                            let [from, to, lo, hi, x] = f[..] else { return Err(bad(n, "`flux <from> <to> <lower unit> <upper unit> <value>`")) };
+                            let value = *floats(x)?.first().ok_or_else(|| bad(n, "a value was expected"))?;
+                            st.fluxes.push(SentFlux { from: num(from)? as usize, to: num(to)? as usize, lo: num(lo)? as usize, hi: num(hi)? as usize, value });
+                        }
                         "largest" => st.largest = *floats(value)?.first().ok_or_else(|| bad(n, "a value was expected"))?,
                         "part" => {
                             let (_, h) = value.split_once(' ').ok_or_else(|| bad(n, "`part <number> <hash>`"))?;
@@ -393,7 +417,9 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
         }
         for p in (0..parts).filter(|_| st.arrivals.is_empty() && !computed_already) {
             // the part's view: its own values, and what it received
-            let mut view = before.clone();
+            // (the rest is not a number, so that a message that is missing in the record shows)
+            let mine = |i: usize| record.version < 2 || part.get(i / w) == Some(&p);
+            let mut view: Vec<f64> = before.iter().enumerate().map(|(i, &x)| if mine(i) { x } else { f64::NAN }).collect();
             for m in st.messages.iter().filter(|m| m.to == p) {
                 if m.values.len() != m.units.len() * w || m.units.iter().any(|&u| u >= n) {
                     return Err(SplitError::bad_input("record", std::format!("step {}: a message that does not fit its units", st.step)));
@@ -402,7 +428,14 @@ pub fn replay(record: &Record, stepper: &dyn Stepper) -> Result<(Record, Vec<f64
                     view[u * w..(u + 1) * w].copy_from_slice(&m.values[i * w..(i + 1) * w]);
                 }
             }
-            let computed = stepper.step(st.step, &view, &alone)?;
+            let table = || {
+                let flows = st.messages.iter().enumerate().map(|(i, m)| crate::exec::Flow { interface: i, from: m.from, to: m.to, units: m.units.clone(), period_steps: 1, phase_steps: 0 }).collect();
+                ExchangeTable { part: part.to_vec(), parts, flows, interval: vec![1; n] }
+            };
+            let computed = match Some(()).filter(|_| record.version >= 2).and_then(|_| stepper.step_received(&view, &table, &st.fluxes.iter().filter(|f| f.to == p).cloned().collect::<Vec<_>>())) {
+                Some(computed) => computed.map_err(|e| SplitError::bad_input("record", std::format!("step {}: part {p} cannot be computed from what the record holds: {}", st.step, e.message)))?,
+                None => stepper.step(st.step, &view, &alone)?,
+            };
             for u in (0..n).filter(|&u| part[u] == p && !st.frozen.contains(&u)) {
                 after[u * w..(u + 1) * w].copy_from_slice(&computed[u * w..(u + 1) * w]);
             }

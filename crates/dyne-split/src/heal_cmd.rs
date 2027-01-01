@@ -88,6 +88,15 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn delivers(&self) -> bool {
         (**self).delivers()
     }
+    fn other_way(&self, step: u64, state: &[f64], table: &ExchangeTable) -> bool {
+        (**self).other_way(step, state, table)
+    }
+    fn sent_fluxes(&self, state: &[f64], table: &ExchangeTable) -> Result<Vec<crate::multirate_run::SentFlux>, SplitError> {
+        (**self).sent_fluxes(state, table)
+    }
+    fn step_received(&self, view: &[f64], table: &dyn Fn() -> ExchangeTable, received: &[crate::multirate_run::SentFlux]) -> Option<Result<Vec<f64>, SplitError>> {
+        (**self).step_received(view, table, received)
+    }
     fn step_delivering(&self, step: u64, plan: &PartitionPlan, demand: &Demand, table: &ExchangeTable, deliver: crate::oprun::Deliver<'_>) -> Option<Result<Vec<f64>, SplitError>> {
         (**self).step_delivering(step, plan, demand, table, deliver)
     }
@@ -2324,6 +2333,9 @@ pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>) -> Re
     }
     let against = if compare.is_some() { "the record compared with" } else { "the record" };
     let mut text = std::format!("replayed {} steps on one computer\n", replayed.steps.len());
+    if field.version < 2 {
+        text += "the record is of version 1, from an earlier dyne: a message that is missing in it does not show in this replay\n";
+    }
     match &difference {
         None => {
             text += &std::format!("every step's state equals {against} bit for bit\n");

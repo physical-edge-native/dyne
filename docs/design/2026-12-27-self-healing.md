@@ -327,7 +327,7 @@ messages were only counted. Such a run reports the right events and cannot show 
 | sending lost sums and corrections of a global component again (`poisson`; since #663) | yes: without them a round has no correction, and the solve takes other iterations to other bits |
 | the same in the realtime mode | no: there the sums arrive late and are never lost |
 | all devices agree on a loss and on the step of a switch; a save arrives whole | no: assumed |
-| a record holds every message the replay needs | no: in the synchronous mode the replay of a part also sees the other parts' values, so a missing message does not show. The steps are computed again, and a wrong one is found (#672) |
+| a record holds every message the replay needs (since #672) | yes, in the synchronous mode for problem files: a part is replayed from its own values and what it received, and without a message the replay differs or stops |
 | what sending again takes in time (since #663) | modelled: per lost message the latency of its path there and back, for the messages of a step at the same time. The step takes that much longer on the simulated clock, in whole rounds, and the statistics give the sum (`resend_wait_s`) |
 
 **A limit of the comparison.** On a small heat problem a part that holds little of the total can be replaced by zeros and the result stays
@@ -337,3 +337,15 @@ the values received does.
 **What the time of sending again leaves out** (#663): the time the bytes take on the network, a sender that waits longer than one way there and back before
 it sends again, and lost acknowledgements. In an inference and in training the messages of two devices follow each other, and those of different pairs count
 as sent at the same time, so the figure is a lower bound there. In the realtime mode nothing is sent again. With `clock: system` the time is only counted.
+
+## A record is replayed from what it holds (2027-01-01, issue #672)
+
+In the synchronous mode the replay computed every part with the values of all others at hand, so a message missing in a record did not show. Now the others'
+values are not a number there. Two records turned out to lack something, and were completed:
+
+- **After a flow turned round** the run exchanged the way the plan has prepared, and the record (and the simulated losses) went by the old direction. Both go by the
+  exchange of the step now. The plan sends both ways then, so half of these messages are not needed by the step.
+- **Places with small steps** send the sum of a face's flux over the small steps, which the values of the units do not say. The record holds these sums (`flux` lines).
+
+The form of the record is version 2. Version 1 is still read; its replay sees all values, as before, and says so. Older versions of dyne do not read version 2.
+The realtime mode and converted controllers replay from the recorded arrivals on another path, which this does not change.

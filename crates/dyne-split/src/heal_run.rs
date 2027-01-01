@@ -138,6 +138,19 @@ pub trait Stepper {
     /// A device is gone, and with it its share of the state before step `_step`. For a computation that keeps its state itself: it is not used
     /// again, unless it is the save of step `_saved`, which other devices hold.
     fn lost(&self, _step: u64, _saved: u64) {}
+    /// Whether step `_step` exchanges the other way than `_table` says, because a flow turned round: the plan then has the exchange to use.
+    fn other_way(&self, _step: u64, _state: &[f64], _table: &ExchangeTable) -> bool {
+        false
+    }
+    /// What the parts send each other in a step from `_state` that the values of the units do not say, for the record.
+    fn sent_fluxes(&self, _state: &[f64], _table: &ExchangeTable) -> Result<Vec<crate::multirate_run::SentFlux>, SplitError> {
+        Ok(Vec::new())
+    }
+    /// A step of one part again, from its own values and those it received (`_view`, the rest not a number) and the fluxes it received. `None`: the values
+    /// are all there is ([`Stepper::step`]).
+    fn step_received(&self, _view: &[f64], _table: &dyn Fn() -> ExchangeTable, _received: &[crate::multirate_run::SentFlux]) -> Option<Result<Vec<f64>, SplitError>> {
+        None
+    }
     /// Whether no step can be computed without the plan's global component: the run then waits for its device, or for a plan with it on another one.
     /// `false`: the others go on without it, with reduced accuracy.
     fn needs_global(&self) -> bool {
@@ -478,12 +491,9 @@ impl Stepper for AdvectionStepper {
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.one(step, state, table)
     }
-    fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
-        match self.one(step, state, table) {
-            Ok(after) => Ok((after, false)),
-            Err(e) if e.code == crate::error::ErrorCode::PlanInvalid => Ok((self.one(step, state, &plan.exchange_table_both_ways(demand)?)?, true)),
-            Err(e) => Err(e),
-        }
+    fn other_way(&self, step: u64, state: &[f64], table: &ExchangeTable) -> bool {
+        // (the table does not deliver what the step reads)
+        self.schedule != crate::flow_run::FlowSchedule::default() && self.one(step, state, table).is_err_and(|e| e.code == crate::error::ErrorCode::PlanInvalid)
     }
 }
 
@@ -502,6 +512,12 @@ pub struct BuiltinStepper {
 }
 
 impl BuiltinStepper {
+    /// Whether places take small steps of their own ([`crate::multirate_run`]).
+    fn small_steps(&self) -> bool {
+        let template = || crate::entries::builtin_template(&self.kind).expect("a built-in solver");
+        self.kind == "heat" && self.instance.local_time_steps && crate::template::check_stability(&template(), &self.instance, false).is_ok_and(|s| s.max_substeps > 1)
+    }
+
     /// From a problem file: its solver, its values and its initial pattern.
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
         builtin_goes_on(file)?;
@@ -562,6 +578,15 @@ impl Stepper for BuiltinStepper {
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         let (_, after) = crate::builtin_run::run_builtin_from_in(self.arithmetic, &self.kind, &self.instance, &self.unpack(step, state), Some(table), 1)?;
         Ok(self.pack(&after))
+    }
+    fn sent_fluxes(&self, state: &[f64], table: &ExchangeTable) -> Result<Vec<crate::multirate_run::SentFlux>, SplitError> {
+        if !self.small_steps() {
+            return Ok(Vec::new());
+        }
+        Ok(crate::multirate_run::run_heat_multirate(&self.instance, state, Some(table), 1)?.fluxes)
+    }
+    fn step_received(&self, view: &[f64], table: &dyn Fn() -> ExchangeTable, received: &[crate::multirate_run::SentFlux]) -> Option<Result<Vec<f64>, SplitError>> {
+        self.small_steps().then(|| crate::multirate_run::step_heat_multirate_received(&self.instance, view, &table(), received))
     }
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
         Some(self.instance.dt)
@@ -679,8 +704,8 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     saved_on: Vec<Vec<String>>,
     /// The part of every unit at that time.
     saved_part: Vec<usize>,
-    /// Per flow of the table, what its receiver holds of the sender's units: the step it was sent at, and the rows of the state.
-    inbox: Vec<(u64, Vec<f64>)>,
+    /// Per sending and receiving part, what the receiver holds of the sender's units: the step it was sent at, the units, and their rows of the state.
+    inbox: BTreeMap<(usize, usize), (u64, Vec<usize>, Vec<f64>)>,
     /// What the parts got last of the global component's own units.
     from_global: Vec<(usize, Vec<f64>)>,
     /// Devices that joined by their own word and that the last plan was made without, since none was possible with them.
@@ -845,7 +870,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             saved: (0, state.clone()),
             saved_on: holders(&prepared.partitioned.plan),
             saved_part: Vec::new(),
-            inbox: Vec::new(),
+            inbox: BTreeMap::new(),
             from_global: Vec::new(),
             left_out: Vec::new(),
             sums: Vec::new(),
@@ -1054,11 +1079,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let (w, parts) = (self.stepper.width(), &self.plan().parts);
         let there = |d: &String| d != device && self.up.get(d).copied().unwrap_or(false) && !self.blank.contains(d) && !self.cut_off.contains(d);
         let mut out: BTreeMap<usize, (u64, Vec<f64>)> = BTreeMap::new();
-        for (f, (sent, rows)) in self.table.flows.iter().zip(&self.inbox) {
-            if parts.get(f.from).is_none_or(|p| p.device != device) || !parts.get(f.to).is_some_and(|p| there(&p.device)) {
+        for (&(from, to), (sent, units, rows)) in &self.inbox {
+            if parts.get(from).is_none_or(|p| p.device != device) || !parts.get(to).is_some_and(|p| there(&p.device)) {
                 continue;
             }
-            for (u, row) in f.units.iter().zip(rows.chunks(w)) {
+            for (u, row) in units.iter().zip(rows.chunks(w)) {
                 if out.get(u).is_none_or(|(at, _)| at < sent) {
                     out.insert(*u, (*sent, row.to_vec()));
                 }
@@ -1101,7 +1126,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// Every device knows the state (at the start, and when it was handed over at a change of plan).
     fn everybody_knows(&mut self) {
         if !self.stepper.stateless() {
-            self.inbox = (0..self.table.flows.len()).map(|i| (self.step, self.rows_of(i, &self.state))).collect();
+            self.inbox = self.table.flows.iter().enumerate().map(|(i, f)| ((f.from, f.to), (self.step, f.units.clone(), self.rows_of(i, &self.state)))).collect();
             let w = self.stepper.width();
             self.from_global = self.global_units().into_iter().map(|u| (u, self.state[u * w..(u + 1) * w].to_vec())).collect();
         }
@@ -1858,6 +1883,13 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 before[u * w] = self.stepper.plus(before[u * w], v);
             }
         }
+        // (in a step after a flow turned round the parts exchange the other way, which the plan has prepared)
+        let forward = if self.mode != "realtime" && self.stepper.other_way(s, &before, &self.table) {
+            let both = self.plan().exchange_table_both_ways(&self.prepared.partitioned.demand)?;
+            Some(std::mem::replace(&mut self.table, both))
+        } else {
+            None
+        };
         let (missed, arrived) = self.send_messages(s)?;
         // (without every part's sum there is no correction)
         let without_global = match without_global {
@@ -1918,6 +1950,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             (None, None) if self.losing() && self.stepper.delivers() => (self.step_over_losses(s)?, false),
             (None, None) => self.stepper.step_plan(s, &before, arrived.as_ref().unwrap_or(&self.table), without_global.as_ref().unwrap_or(&self.prepared.partitioned.plan), &self.prepared.partitioned.demand)?,
         };
+        let other_way = other_way || forward.is_some();
         if other_way && !self.other_way {
             self.stats.direction_switches.push(s);
         }
@@ -1945,6 +1978,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
         if self.hashes_only {
             (now.inputs, now.arrivals) = Default::default();
+        } else if self.mode != "realtime" {
+            now.fluxes = self.stepper.sent_fluxes(&before, &self.table)?;
         }
         self.record.push(now);
         self.state = after;
@@ -1953,12 +1988,16 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             for i in 0..self.table.flows.len() {
                 let f = &self.table.flows[i];
                 if s % f.period_steps.max(1) == f.phase_steps && sends.get(f.from).copied().unwrap_or(false) && (self.mode != "realtime" || !missed.contains(&i)) {
-                    self.inbox[i] = (s, self.rows_of(i, &before));
+                    let (between, units) = ((f.from, f.to), f.units.clone());
+                    self.inbox.insert(between, (s, units, self.rows_of(i, &before)));
                 }
             }
             if !self.from_global.is_empty() && !self.global_down() {
                 self.from_global.iter_mut().for_each(|(u, row)| row.copy_from_slice(&before[*u * w..(*u + 1) * w]));
             }
+        }
+        if let Some(forward) = forward {
+            self.table = forward;
         }
         let corrected = self.plan().global.is_some() && without_global.is_none() && has_own.unwrap_or_else(|| self.stepper.corrected(s));
         if goes_on {
