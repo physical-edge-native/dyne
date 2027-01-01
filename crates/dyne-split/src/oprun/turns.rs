@@ -443,12 +443,26 @@ impl<'g> State<'g> {
                     let mut room = Vec::new();
                     let left = self.numbers(*a, (ba[t] as usize * rows + r.0) * inner, height * inner, &mut room)?;
                     let mut sum = vec![T::default(); height * width];
-                    let in_place = if width == *cols { self.in_place(*b, bb[t] as usize * inner * cols, inner * cols) } else { None };
+                    let first = bb[t] as usize * inner * cols;
+                    let in_place = if width == *cols { self.in_place(*b, first, inner * cols) } else { self.columns_in_place(*b, first, inner, *cols, col) };
                     if let Some(right) = in_place {
                         add_products(left, inner, 0, right, width, &mut sum, width, 0);
                     }
-                    let step = (self.piece / core::mem::size_of::<T>() / width).clamp(1, inner.max(1));
-                    for q0 in (0..if in_place.is_some() { 0 } else { inner }).step_by(step) {
+                    let most = self.piece / core::mem::size_of::<T>();
+                    let turned = in_place.is_none() && self.lies_turned(*b, first, inner, *cols);
+                    if turned {
+                        let step = (most / inner).clamp(1, width);
+                        for c0 in (col.0..col.1).step_by(step) {
+                            let some = (c0, (c0 + step).min(col.1));
+                            if have != Some((bb[t], some, 0)) {
+                                self.turned_piece(*b, first + c0, (inner, *cols), some.1 - c0, &mut piece)?;
+                                have = Some((bb[t], some, 0));
+                            }
+                            add_products(left, inner, 0, &piece, some.1 - c0, &mut sum, width, c0 - col.0);
+                        }
+                    }
+                    let step = (most / width).clamp(1, inner.max(1));
+                    for q0 in (0..if turned || in_place.is_some() { 0 } else { inner }).step_by(step) {
                         if have != Some((bb[t], col, q0)) {
                             piece.clear();
                             for q in q0..(q0 + step).min(inner) {
@@ -487,26 +501,33 @@ impl<'g> State<'g> {
                 let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
                 let line = cg * ksz;
                 let mut patch: Vec<T> = Vec::new();
-                // (a "batch" here is one group of one input)
+                // (a "batch" here is one group of one input; the output positions of the same channels are taken together)
+                let mut parts: Vec<((usize, Stretch), Vec<usize>)> = Vec::new();
                 for (t, o, s) in blocks(own, per_group, osz) {
+                    match parts.iter_mut().rev().find(|p| p.0 == (t, o)) {
+                        Some(p) => p.1.extend(s.0..s.1),
+                        None => parts.push(((t, o), (s.0..s.1).collect())),
+                    }
+                }
+                let (mut kernels, mut input): (Vec<T>, Vec<T>) = (Vec::new(), Vec::new());
+                let step = (self.piece.min(super::PIECE_BYTES / 8) / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
+                for ((t, o), positions) in parts {
                     let (n, gi) = (t / group, t % group);
-                    let mut kernels: Vec<T> = Vec::new();
+                    kernels.clear();
                     self.copy(*w, (gi * per_group + o.0) * line, (o.1 - o.0) * line, &mut kernels)?;
-                    let mut input: Vec<T> = Vec::new();
+                    input.clear();
                     self.copy(*x, (n * xd[1] + gi * cg) * isz, cg * isz, &mut input)?;
-                    let step = (self.piece / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
-                    for s0 in (s.0..s.1).step_by(step) {
-                        let width = step.min(s.1 - s0);
-                        patches.fill(&mut patch, &input, (cg, isz, ksz), s0, width, false);
-                        let mut sum = vec![T::default(); (o.1 - o.0) * width];
-                        add_products(&kernels, line, 0, &patch, width, &mut sum, width, 0);
+                    for some in positions.chunks(step) {
+                        patches.fill(&mut patch, &input, (cg, isz, ksz), some, false);
+                        let mut sum = vec![T::default(); (o.1 - o.0) * some.len()];
+                        add_products(&kernels, line, 0, &patch, some.len(), &mut sum, some.len(), 0);
                         for (e, y) in sum.into_iter().enumerate() {
-                            let channel = gi * per_group + o.0 + e / width;
+                            let channel = gi * per_group + o.0 + e / some.len();
                             let y = match b {
                                 Some(b) => y + T::of(self.pk(*b, channel))?,
                                 None => y,
                             };
-                            self.val[out].set((n * m + channel) * osz + s0 + e % width, y.into());
+                            self.val[out].set((n * m + channel) * osz + some[e % some.len()], y.into());
                         }
                     }
                 }

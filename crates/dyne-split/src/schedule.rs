@@ -164,8 +164,14 @@ pub fn work(g: &OpGraph, k: usize, own: &[Stretch]) -> f64 {
             let terms: f64 = (0..win.out_len()).map(|sp| { let mut t = 0usize; win.taps(sp, |_, _| t += 1); t as f64 }).sum::<f64>() / win.out_len().max(1) as f64;
             let channels = g.values[*w].dims[1] as f64;
             let share = n / g.values[out].len().max(1) as f64;
+            // (the input around an output position is laid out once for all channels there: a device that has some of the
+            // channels at every position lays all of it out)
+            let positions = win.out_len().max(1);
+            let first = own.first().map_or(0, |s| s.0 / positions);
+            let some: usize = own.iter().take_while(|s| s.0 / positions == first).map(|s| s.1.min((first + 1) * positions) - s.0).sum();
+            let around = (some as f64 / positions as f64).max(share);
             let patches = g.values[*x].dims[0] as f64 * g.values[*x].dims[1] as f64 * win.out_len() as f64 * win.kernel_len() as f64;
-            2.0 * CONVOLUTION * terms * channels * n + COPIED * (share * (patches + g.values[*w].len() as f64) + n)
+            2.0 * CONVOLUTION * terms * channels * n + COPIED * (around * patches + share * g.values[*w].len() as f64 + n)
         }
         // the row's numbers are kept from one element to the next
         Op::Softmax { .. } => n * (ELEMENT + 45.0 * OPERATION),
@@ -347,9 +353,9 @@ impl<'g> Profile<'g> {
             // too large by itself: its stored numbers are read in pieces
             let streamed_peak: Vec<u64> = (0..self.nd).map(|d| self.values(k, d, sets) + self.loads[k].len() as u64 * self.turns.1 as u64).collect();
             if !pieces || self.loads[k].is_empty() || !fits(&BTreeSet::new(), &streamed_peak) {
-                let (need, have) = (0..self.nd).map(|d| (self.always + self.values(k, d, sets) + if pieces { 0 } else { self.stored(&alone, d).0 }, memory[d])).max_by_key(|x| x.0.saturating_sub(x.1)).expect("a device");
+                let (need, have) = (0..self.nd).map(|d| (self.always + if pieces { streamed_peak[d] } else { self.values(k, d, sets) + self.stored(&alone, d).0 }, memory[d])).max_by_key(|x| x.0.saturating_sub(x.1)).expect("a device");
                 let mut e = SplitError::infeasible_memory(need.max(have + 1), have);
-                e.message = format!("operator {k} ({}) needs {need} bytes for the values it reads and computes, and a part may use {have}", self.g.nodes[k].onnx_op);
+                e.message = format!("operator {k} ({}) needs {need} bytes for the values it reads and computes{}, and a part may use {have}", self.g.nodes[k].onnx_op, if pieces { " and the pieces of its weights" } else { " and its weights" });
                 return Err(e);
             }
             let joined: Vec<u64> = (0..self.nd).map(|d| peak[d].max(streamed_peak[d])).collect();
@@ -1010,9 +1016,27 @@ pub fn verify(dir: &Path) -> SplitResult<String> {
     Ok(format!("{}: the schedule is valid: {} parts, {}\n", dir.display(), c.schedule.parts(), c.schedule.form()))
 }
 
+/// Tells the system's allocator (glibc) to give the memory of freed buffers back to the system at once. Otherwise it keeps
+/// what a turn has freed, for every thread apart, and a run with several devices held twice the memory its parts need.
+/// For the whole process, so the command's runs call it and the library's do not.
+#[cold]
+fn give_freed_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn mallopt(parameter: core::ffi::c_int, value: core::ffi::c_int) -> core::ffi::c_int;
+        }
+        const M_MMAP_THRESHOLD: core::ffi::c_int = -3;
+        // (buffers from 256 KiB on are mapped one by one, and a freed one is unmapped)
+        // SAFETY: the C library's own function; it takes two numbers and may be called at any time.
+        unsafe { mallopt(M_MMAP_THRESHOLD, 256 << 10) };
+    }
+}
+
 /// `dyne run` of a directory with a schedule. `said` gets the estimate before anything is computed.
 #[cold]
 pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> SplitResult<RunReport> {
+    give_freed_memory_back();
     if let Some(v) = of_grid(dir)? {
         return crate::grid_schedule::run(dir, &v, settings, said);
     }

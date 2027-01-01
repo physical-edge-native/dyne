@@ -837,15 +837,32 @@ impl Patches {
 
     /// The input's numbers under the kernel for the `width` output positions from `s0` on, zero outside the input: a row per
     /// (input channel, kernel position) and a column per output position, or the other way round (`turned`).
-    fn fill<T: Real>(&self, into: &mut Vec<T>, input: &[T], (channels, isz, ksz): (usize, usize, usize), s0: usize, width: usize, turned: bool) {
+    fn fill<T: Real>(&self, into: &mut Vec<T>, input: &[T], (channels, isz, ksz): (usize, usize, usize), positions: &[usize], turned: bool) {
+        let width = positions.len();
         let line = channels * ksz;
         into.clear();
         into.resize(line * width, T::default());
-        for (s, taps) in self.taps[s0..s0 + width].iter().enumerate() {
+        if !turned {
+            // one kernel position after another, each along the output positions: the numbers of a line of `into` are
+            // next to each other, and nearly so those it takes from the input
+            let mut of_position: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ksz];
+            for (s, &position) in positions.iter().enumerate() {
+                self.taps[position].iter().for_each(|&(kp, at)| of_position[kp as usize].push((s as u32, at)));
+            }
+            for (c, lines) in into.chunks_exact_mut((ksz * width).max(1)).enumerate() {
+                let input = &input[c * isz..(c + 1) * isz];
+                for (to, taps) in lines.chunks_exact_mut(width).zip(&of_position) {
+                    taps.iter().for_each(|&(s, at)| to[s as usize] = input[at as usize]);
+                }
+            }
+            return;
+        }
+        for (s, &position) in positions.iter().enumerate() {
+            let taps = &self.taps[position];
             for c in 0..channels {
                 for &(kp, at) in taps {
                     let q = c * ksz + kp as usize;
-                    into[if turned { s * line + q } else { q * width + s }] = input[c * isz + at as usize];
+                    into[s * line + q] = input[c * isz + at as usize];
                 }
             }
         }
@@ -1775,6 +1792,25 @@ impl<'g> State<'g> {
         }
     }
 
+    /// The columns `some` of a matrix of `lines` x `cols` elements from element `first` of value `v` on, where they are:
+    /// if `v` holds these columns and no others.
+    fn columns_in_place<T: Real>(&self, v: usize, first: usize, lines: usize, cols: usize, some: (usize, usize)) -> Option<&[T]> {
+        if lines == 0 || self.outside.is_some() || self.only_reads {
+            return None;
+        }
+        let (rv, re, step, n) = self.g.root_stretch(v, None, first);
+        let Held::Columns { numbers, period, first: from, width } = &self.val[rv] else { return None };
+        if step != 1 || n < lines * cols || *period != cols || re % cols != 0 || (*from, from + width) != some {
+            return None;
+        }
+        let at = re / cols * width..(re / cols + lines) * width;
+        match &**numbers {
+            Held::Narrow(x) => T::same32(x.get(at)?),
+            Held::Wide(x) => T::same64(x.get(at)?),
+            _ => None,
+        }
+    }
+
     /// [`State::in_place`], or else a copy in `room`.
     fn numbers<'a, T: Real>(&'a self, v: usize, first: usize, count: usize, room: &'a mut Vec<T>) -> Option<&'a [T]> {
         if let Some(x) = self.in_place(v, first, count) {
@@ -1831,6 +1867,34 @@ impl<'g> State<'g> {
     }
 
     /// The sums of [`State::products`], before `alpha` and `c`; `None` if a number is not one of the format `T`.
+    /// Whether the matrix of `inner` x `cols` elements from element `first` of value `v` on lies column after column.
+    fn lies_turned(&self, v: usize, first: usize, inner: usize, cols: usize) -> bool {
+        let at = |q: usize, c: usize| self.g.root(v, first + q * cols + c).1;
+        inner > 1 && cols > 1 && at(0, 0).abs_diff(at(1, 0)) < at(0, 0).abs_diff(at(0, 1))
+    }
+
+    /// `some` columns of a matrix of `inner` x `cols` elements that lies column after column, as `inner` lines of `some`
+    /// numbers in `piece`; `first` is the first element of the first of them.
+    fn turned_piece<T: Real>(&self, v: usize, first: usize, (inner, cols): (usize, usize), some: usize, piece: &mut Vec<T>) -> Option<()> {
+        piece.clear();
+        piece.resize(inner * some, T::default());
+        // blocks of 16 columns are turned at a time: a column's numbers are next to each other
+        let mut line: Vec<T> = Vec::new();
+        for l1 in (0..some).step_by(16) {
+            let now = 16.min(some - l1);
+            line.clear();
+            for l in l1..l1 + now {
+                self.column(v, first + l, cols, inner, &mut line)?;
+            }
+            for q in 0..inner {
+                for (l, x) in piece[q * some + l1..q * some + l1 + now].iter_mut().enumerate() {
+                    *x = line[l * inner + q];
+                }
+            }
+        }
+        Some(())
+    }
+
     fn products_in<T: Real>(&self, k: usize) -> Option<Vec<T>> {
         let g = self.g;
         let Op::MatMul { a, b, rows, inner, cols, ba, bb, .. } = &g.nodes[k].op else { return None };
@@ -1838,8 +1902,7 @@ impl<'g> State<'g> {
         let mut out = Vec::with_capacity(ba.len() * rows * cols);
         // `b` is taken in pieces along the direction its numbers lie in, so that a stored matrix is read once, in
         // the order of the file: columns of a transposed one, else rows
-        let at = |q: usize, c: usize| g.root(*b, bb.first().map_or(0, |&m| m as usize) * inner * cols + q * cols + c);
-        let turned = inner > 1 && cols > 1 && !ba.is_empty() && at(0, 0).1.abs_diff(at(1, 0).1) < at(0, 0).1.abs_diff(at(0, 1).1);
+        let turned = !ba.is_empty() && self.lies_turned(*b, bb.first().map_or(0, |&m| m as usize) * inner * cols, inner, cols);
         let most = (self.piece / core::mem::size_of::<T>()).max(1);
         let (across, along) = if turned { (inner, cols) } else { (cols, inner) };
         let step = (most / across.max(1)).clamp(1, along.max(1));
@@ -1859,24 +1922,10 @@ impl<'g> State<'g> {
                 let lines = step.min(along - l0);
                 let width = if turned { lines } else { cols };
                 if have != Some((mb, l0)) {
-                    piece.clear();
                     if turned {
-                        piece.resize(inner * lines, T::default());
-                        // blocks of 16 lines are turned at a time: a column's numbers are next to each other in `b`
-                        let mut line: Vec<T> = Vec::new();
-                        for l1 in (0..lines).step_by(16) {
-                            let some = 16.min(lines - l1);
-                            line.clear();
-                            for l in l1..l1 + some {
-                                self.column(*b, first_b + l0 + l, cols, inner, &mut line)?;
-                            }
-                            for q in 0..inner {
-                                for (l, x) in piece[q * lines + l1..q * lines + l1 + some].iter_mut().enumerate() {
-                                    *x = line[l * inner + q];
-                                }
-                            }
-                        }
+                        self.turned_piece(*b, first_b + l0, (inner, cols), lines, &mut piece)?;
                     } else {
+                        piece.clear();
                         self.copy(*b, first_b + l0 * cols, lines * cols, &mut piece)?;
                     }
                     have = Some((mb, l0));
@@ -2146,8 +2195,9 @@ impl<'g> State<'g> {
         let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
         let line = cg * ksz;
         let mut result = vec![T::default(); g.values[out].len()];
-        let step = (self.piece / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
+        let step = (self.piece.min(PIECE_BYTES / 8) / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
         let mut patch: Vec<T> = Vec::new();
+        let positions: Vec<usize> = (0..osz).collect();
         for gi in 0..*group {
             let mut kernels: Vec<T> = Vec::with_capacity(per_group * line);
             self.copy(*w, gi * per_group * line, per_group * line, &mut kernels)?;
@@ -2158,7 +2208,7 @@ impl<'g> State<'g> {
                 for s0 in (0..osz).step_by(step) {
                     let width = step.min(osz - s0);
                     // row (channel, kernel position), column (output position)
-                    patches.fill(&mut patch, &input, (cg, isz, ksz), s0, width, false);
+                    patches.fill(&mut patch, &input, (cg, isz, ksz), &positions[s0..s0 + width], false);
                     add_products(&kernels, line, 0, &patch, width, &mut result[first..first + per_group * osz], osz, s0);
                 }
             }
@@ -2284,6 +2334,7 @@ impl<'g> State<'g> {
         }
         let step = (PIECE_BYTES / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
         let mut patch: Vec<T> = Vec::new();
+        let positions: Vec<usize> = (0..osz).collect();
         for n in 0..xd[0] {
             for gi in 0..*group {
                 let (w0, x0, first) = (gi * per_group * line, (n * xd[1] + gi * cg) * isz, (n * m + gi * per_group) * osz);
@@ -2301,7 +2352,7 @@ impl<'g> State<'g> {
                         let input: Vec<T> = (0..cg * isz).map(|e| of(self.pk(*x, x0 + e))).collect();
                         let mut sums: Vec<T> = (0..of_rows.len() * line).map(|e| of(self.error_at(giver, *w, at(e)))).collect();
                         for s0 in (s_first..s_end).step_by(step) {
-                            patches.fill(&mut patch, &input, (cg, isz, ksz), s0, step.min(s_end - s0), true);
+                            patches.fill(&mut patch, &input, (cg, isz, ksz), &positions[s0..s_end.min(s0 + step)], true);
                             add_products(&errors, osz, s0, &patch, line, &mut sums, line, 0);
                         }
                         sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(giver, *w, at(e), v.into()));

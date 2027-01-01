@@ -18,10 +18,34 @@ import resource
 import statistics
 import subprocess
 import sys
+import threading
+import time
 
 import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
+
+
+def peak_of(process):
+    """The peak memory of a running process, in a list that is filled as it runs (Linux; else it stays 0).
+
+    The figure the system gives at the end counts the memory of this script too, which the process had before it began.
+    """
+    peak = [0]
+
+    def watch():
+        try:
+            while True:
+                found = re.search(r"VmHWM:\s+(\d+)", pathlib.Path(f"/proc/{process.pid}/status").read_text())
+                if not found:
+                    return
+                peak[0] = max(peak[0], int(found.group(1)) * 1024)
+                time.sleep(0.002)
+        except OSError:
+            return
+
+    threading.Thread(target=watch, daemon=True).start()
+    return peak
 
 
 class Model:
@@ -103,9 +127,12 @@ MODELS = [
 # name, kind, grid, steps, coefficients, bytes of state per point, and whether the costs in grid_schedule.rs were fitted to it
 PROBLEMS = [
     ("heat, 4096 x 4096, 32 steps", "heat", "4096, 4096", 32, "alpha = 0.2", 8, True),
-    ("heat, 192 x 192 x 400, 32 steps", "heat", "192, 192, 400", 32, "alpha = 0.1", 8, False),
-    ("wave, 2048 x 4096, 32 steps", "wave", "2048, 4096", 32, "c = 0.5", 16, False),
+    ("heat, 192 x 192 x 400, 32 steps", "heat", "192, 192, 400", 32, "alpha = 0.1", 8, True),
+    ("wave, 2048 x 4096, 32 steps", "wave", "2048, 4096", 32, "c = 0.5", 16, True),
+    ("wave, 160 x 192 x 256, 24 steps", "wave", "160, 192, 256", 24, "c = 0.4", 16, False),
+    ("heat, 1500 x 9000, 40 steps", "heat", "1500, 9000", 40, "alpha = 0.15", 8, False),
     ("airflow (lattice Boltzmann), 64 x 64 x 128, 8 steps", "lbm", "64, 64, 128", 8, "tau = 0.8", 152, True),
+    ("airflow, 96 x 80 x 72, 12 steps", "lbm", "96, 80, 72", 12, "tau = 0.7", 152, False),
 ]
 
 
@@ -146,38 +173,47 @@ def main():
             sys.exit(r.stdout + r.stderr)
         return r.stdout
 
-    speeds = dyne("measure", str(models[0][1]) + ".data")
-    print(speeds)
-    lines = "".join(f"    {key}: {value}\n" for key, value in re.findall(r"(flops|storage_bytes_per_s): (\d+)", speeds))
+    def speeds():
+        """The speeds of this computer while as many devices compute on it at the same time as the run has."""
+        several = [subprocess.Popen([a.dyne, "measure", str(models[0][1]) + ".data"], stdout=subprocess.PIPE, text=True) for _ in range(a.devices)]
+        said = [dict(re.findall(r"(flops|storage_bytes_per_s): (\d+)", p.communicate()[0])) for p in several]
+        return {key: min(int(s[key]) for s in said) for key in ("flops", "storage_bytes_per_s")}
+
     cold = forget()
-    print(f"files read from the disk in every run: {'yes' if cold else 'not known'}; {a.runs} runs each, the median\n")
-    print("| model or problem | weights or state | memory of a device | devices x turns | estimated | measured (range) | estimated / measured | waiting for parts | computing | peak memory |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
+    print(f"files read from the disk in every run: {'yes' if cold else 'not known'}; {a.runs} runs each, the median; the speeds are measured before each row, {a.devices} at a time\n")
+    print("| model or problem | speeds: operations, storage | weights or state | memory of a device | devices x turns | estimated | measured (range) | estimated / measured | waiting for parts | computing | peak memory |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
     for name, path, fitted, weights in models:
         memory = weights // 4
+        speed = speeds()
+        lines = "".join(f"    {key}: {value}\n" for key, value in speed.items())
         ids = [f"d{i}" for i in range(a.devices)]
         text = f"networks:\n  - {{id: lan, kind: wired, bandwidth_bps: 1e10, latency_s: 0.00005, devices: [{', '.join(ids)}]}}\ndevices:\n"
         text += "".join(f"  - id: {d}\n    class: cpu\n    memory_bytes: {memory}\n{lines}" for d in ids)
         device_map = a.folder / "device.yaml"
         device_map.write_text(text)
         out = a.folder / (path.stem + "-out")
-        dyne("partition", path, "--devices", device_map, "--parts", "auto", "-o", out)
+        r = subprocess.run([a.dyne, "partition", path, "--devices", device_map, "--parts", "auto", "-o", out], capture_output=True, text=True)
+        if r.returncode:
+            print(f"| {name} | | {weights / 1e6:.0f} MB | {memory / 1e6:.0f} MB | does not run: {json.loads(r.stderr.splitlines()[-1])['message']} |" + " |" * 6, flush=True)
+            continue
         plan = json.loads((out / "schedule.json").read_text())
         estimate = (plan["estimate"]["total_ns"] - plan["estimate"]["network_ns"]) * 1e-9
         runs = []
         for _ in range(a.runs):
             forget()
             r = subprocess.Popen([a.dyne, "run", str(out)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            peak = peak_of(r)
             said = r.stdout.read()
             _, status, used = __import__("os").wait4(r.pid, 0)
             r.returncode = status
             if status:
                 sys.exit(said)
             total, computing, waiting = map(seconds, re.search(r"measured time: (\S+ \S+) \(computing (\S+ \S+), waiting for parts to load(?: and store)? (\S+ [a-z]+)", said).groups())
-            runs.append((total, computing, waiting, used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)))
+            runs.append((total, computing, waiting, peak[0] or used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)))
         total, computing, waiting, peak = (statistics.median(r[i] for r in runs) for i in range(4))
         low, high = min(r[0] for r in runs), max(r[0] for r in runs)
-        print(f"| {name}{' (fitted)' if fitted else ''} | {weights / 1e6:.0f} MB | {memory / 1e6:.0f} MB | {len(plan['devices'])} x {plan['parts'] // len(plan['devices'])}{f", {plan['steps_per_load']} steps per load" if 'steps_per_load' in plan else ''} | {estimate:.2f} s "
+        print(f"| {name}{' (fitted)' if fitted else ''} | {speed['flops'] / 1e9:.0f} G/s, {speed['storage_bytes_per_s'] / 1e9:.1f} GB/s | {weights / 1e6:.0f} MB | {memory / 1e6:.0f} MB | {len(plan['devices'])} x {plan['parts'] // len(plan['devices'])}{f", {plan['steps_per_load']} steps per load" if 'steps_per_load' in plan else ''} | {estimate:.2f} s "
               f"| {total:.2f} s ({low:.2f} to {high:.2f}) | {estimate / total:.2f} | {waiting:.2f} s | {computing:.2f} s | {peak / 1e6:.0f} MB |", flush=True)
 
 
