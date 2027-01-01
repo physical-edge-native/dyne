@@ -55,8 +55,10 @@ void dyne_mqtt_pub_status(dyne_state_t st, const char *extra)
 }
 int dyne_mqtt_pub_bin(const char *sub, const void *d, int len, int qos, int max)
 {
-    (void)sub; (void)d; (void)len; (void)qos; (void)max;
-    return -1;
+    (void)qos; (void)max;
+    printf("%s %.*s\n", sub, len, (const char *)d);
+    fflush(stdout);
+    return 0;
 }
 
 int64_t dyne_time_now_us(void) { return 0; }

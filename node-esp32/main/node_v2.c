@@ -86,6 +86,15 @@
  * another plan's, refuses. S counts steps of the problem; a solver that sends in several pieces per step is called
  * that many times. The pairs go from the section to dyne_cfg one by one, at the start of every run. A step of such a
  * run that does not return 0 ends it with an error.
+ *
+ * 2027-01-01 (issue #608): new input at every use of a small model, beside "part":
+ *     "input":{"live":true, "period_ms":p, "log":true}
+ * At the start of every use (S counts uses) the solver gets the newest values that this board's sensor code
+ * (dyne_input.h) or another device gave, and for places without any the values of the part's file. Another device sends
+ * them to the port after the boards' (V2_INPUT_PORT) in the same envelope: one IFACE_BAND message, src = first place,
+ * count = places, per_point = values per place, t_us = time of sampling on the common clock (0 = not known: when it
+ * came). A use starts at the earliest p ms after the one before. With "log" every use is published at
+ * dyne/node/<idx>/use (dyne_input_record) for `dyne-split-boards --replay`.
  */
 #include <stdio.h>
 #include <stdarg.h>
@@ -113,6 +122,8 @@
 #include "esp_heap_caps.h"  /* 2026-11-26: 記録の領域を PSRAM に取る */
 #include "dyne_member_core.h" /* 2026-11-29: leave and rejoin (issue #143) */
 #include "dyne_part_core.h"   /* 2027-01-01: a part of a split plan (issue #573) */
+#include "dyne_input.h"       /* 2027-01-01: new input at every use (issue #608) */
+#include "dyne_input_core.h"
 
 static const char *TAG = "dyne-v2";
 
@@ -124,6 +135,10 @@ static const char *TAG = "dyne-v2";
 #ifndef V2_DRAIN_MS /* (host_run sets a shorter one) */
 #define V2_DRAIN_MS    3000
 #endif
+#ifndef V2_INPUT_PORT /* 2027-01-01 (issue #608): a socket of its own, so that input never delays the exchange */
+#define V2_INPUT_PORT  (CONFIG_DYNE_UDP_PORT + 1)
+#endif
+#define V2_USE_MAX_OUTBOX 32768 /* no record of a use is added to more than this waiting for the broker */
 #define V2_STALL_DEFAULT_MS 10000 /* 2026-11-15: 1つのステップの待ちがこれを超えたら status に出す (mode.stall_ms) */
 
 /* 面ID・面の種類・戻り値 (crates/dyne-wire/src/abi.rs の field2d と同じ値) */
@@ -161,6 +176,7 @@ static wasm_function_inst_t f_set_face, f_init2d, f_msg_buf, f_msg_cap, f_outbox
     f_step, f_len, f_get, f_cfg, f_dropped, f_rejected, f_missing;
 static wasm_function_inst_t f_imu_push, f_imu_need; /* 2026-11-13: IMU の融合のアクター (任意) */
 static wasm_function_inst_t f_get_aux; /* 2026-11-13: 形のアクター (d・w の読み出し。任意) */
+static wasm_function_inst_t f_input_len, f_input; /* 2027-01-01: new input at every use (optional, issue #608) */
 static int s_faces = V2_DIRECTIONS; /* 2027-01-01 (issue #594): links the loaded solver takes */
 static wasm_function_inst_t f_set_step; /* 2026-11-29: dyne_set_step (a rejoining device; optional, issue #143) */
 
@@ -200,6 +216,8 @@ bool dyne_v2_bind(wasm_module_inst_t inst, wasm_exec_env_t env)
     f_imu_need = wasm_runtime_lookup_function(inst, "dyne_imu_need_until_us");
     f_get_aux = wasm_runtime_lookup_function(inst, "dyne_get_aux");
     f_set_step = wasm_runtime_lookup_function(inst, "dyne_set_step");
+    f_input_len = wasm_runtime_lookup_function(inst, "dyne_input_len");
+    f_input = wasm_runtime_lookup_function(inst, "dyne_input");
     wasm_function_inst_t f_links = wasm_runtime_lookup_function(inst, "dyne_max_links");
     uint32_t links = f_links ? call_u32(f_links) : V2_DIRECTIONS;
     s_faces = links < V2_DIRECTIONS ? V2_DIRECTIONS : links > V2_MAX_IFACES ? V2_MAX_IFACES : (int)links;
@@ -273,6 +291,8 @@ typedef struct {
     int perf_pace_ms;         /* 2026-11-26: 記録のメッセージの間隔 (mode.perf_pace_ms。既定 1000) */
     bool from_part;           /* 2027-01-01: the configuration is the file's section (issue #573) */
     dyne_part_t part;
+    bool live, live_log;      /* 2027-01-01: new input at every use, and its record (issue #608) */
+    int live_period_ms;
 } v2cfg_t;
 static v2cfg_t *s_cp;
 #define s_c (*s_cp)
@@ -451,6 +471,17 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
         s_c.gny = (uint32_t)num_i(f2, "gny", 0);
         if (s_c.nx > 65535 || s_c.ny > 65535 || s_c.ix0 > 65535 || s_c.iy0 > 65535 || s_c.gnx > 65535
             || s_c.gny > 65535) { snprintf(err, errlen, "grid too large for shape msg"); break; }
+        const cJSON *in = cJSON_GetObjectItem(root, "input"); /* 2027-01-01 (issue #608) */
+        if (in) {
+            s_c.live = cJSON_IsTrue(cJSON_GetObjectItem(in, "live"));
+            s_c.live_log = s_c.live && cJSON_IsTrue(cJSON_GetObjectItem(in, "log"));
+            s_c.live_period_ms = num_i(in, "period_ms", 0);
+            if (s_c.live_period_ms < 0) { snprintf(err, errlen, "input.period_ms >= 0"); break; }
+        }
+        if (s_c.live && (!pt || !f_input || !f_input_len)) {
+            snprintf(err, errlen, "live input needs a part whose solver takes it");
+            break;
+        }
         const cJSON *fd = cJSON_GetObjectItem(root, "feed");
         if (fd) {
             s_c.feed_range = cJSON_IsTrue(cJSON_GetObjectItem(fd, "range"));
@@ -1129,6 +1160,136 @@ static void publish_stall(uint64_t step, const v2link_t *links, int nl, int64_t 
 
 static char s_step_err[64]; /* 2027-01-01 (issue #573) */
 
+/* ---- 2027-01-01 (issue #608): new input at every use of a small model. The sensor code and the datagrams fill s_in
+ * (under the lock); the run loop takes all of it at the start of a use ---- */
+static portMUX_TYPE s_in_mux = portMUX_INITIALIZER_UNLOCKED;
+static dyne_input_t s_in;
+static bool s_in_on;
+static struct {
+    double *store, *now;       /* the store's values, and those of the use that runs */
+    int64_t *t_us;
+    uint32_t n;
+    int sock;
+    dyne_input_age_t age;
+    int32_t worst_ms;          /* the oldest value any use took */
+    uint64_t msgs, refused, log_skip;
+} s_live = { .sock = -1 };
+
+int dyne_input_put(uint32_t first, uint32_t places, uint32_t per_place, const double *values, int64_t t_us)
+{
+    int rc = DYNE_INPUT_REFUSED;
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_in_mux);
+    if (s_in_on) rc = dyne_input_store(&s_in, first, places, per_place, values, t_us, now);
+    portEXIT_CRITICAL(&s_in_mux);
+    return rc;
+}
+
+bool dyne_input_wanted(uint32_t *places, uint32_t *per_place)
+{
+    portENTER_CRITICAL(&s_in_mux);
+    bool on = s_in_on;
+    if (on) { *places = s_in.places; *per_place = s_in.per_place; }
+    portEXIT_CRITICAL(&s_in_mux);
+    return on;
+}
+
+static void live_end(void)
+{
+    portENTER_CRITICAL(&s_in_mux);
+    s_in_on = false;
+    portEXIT_CRITICAL(&s_in_mux);
+    if (s_live.sock >= 0) close(s_live.sock);
+    free(s_live.store);
+    free(s_live.now);
+    free(s_live.t_us);
+    memset(&s_live, 0, sizeof(s_live));
+    s_live.sock = -1;
+}
+
+/* After dyne_init2d, when dyne_get gives the input of the part's file. NULL = ready; live_end either way */
+static const char *live_begin(void)
+{
+    memset(&s_live, 0, sizeof(s_live));
+    s_live.sock = -1;
+    uint32_t n = call_u32(f_input_len), places = s_c.part.n_units;
+    if (n == 0 || n % places != 0 || n != call_u32(f_len)) return "the model takes no new input";
+    s_live.n = n;
+    s_live.store = malloc(n * sizeof(double));
+    s_live.now = malloc(n * sizeof(double));
+    s_live.t_us = malloc(places * sizeof(int64_t));
+    if (!s_live.store || !s_live.now || !s_live.t_us) return "no memory for the input";
+    for (uint32_t k = 0; k < n; k++) s_live.store[k] = get_k(k);
+    struct sockaddr_in me = { 0 };
+    me.sin_family = AF_INET;
+    me.sin_addr.s_addr = htonl(INADDR_ANY);
+    me.sin_port = htons(V2_INPUT_PORT);
+    s_live.sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (s_live.sock < 0 || bind(s_live.sock, (struct sockaddr *)&me, sizeof(me)) != 0) return "the input's port is in use";
+    portENTER_CRITICAL(&s_in_mux);
+    dyne_input_init(&s_in, s_live.store, s_live.t_us, places, n / places);
+    s_in_on = true;
+    portEXIT_CRITICAL(&s_in_mux);
+    return NULL;
+}
+
+/* Takes every datagram that has come, without waiting. Called often: lwIP keeps only a few */
+static void live_receive(uint8_t *rb)
+{
+    for (;;) {
+        int rn = recvfrom(s_live.sock, rb, DYNE_ENV_MAX_DATAGRAM + 1, MSG_DONTWAIT, NULL, NULL);
+        if (rn <= 0) return;
+        dyne_env_hdr_t h;
+        const uint8_t *pl, *at;
+        size_t pn;
+        uint32_t first, places, per;
+        int64_t t;
+        double v[DYNE_ENV_MAX_PAYLOAD / 8];
+        if (dyne_env_decode(rb, (size_t)rn, &h, &pl, &pn) != 0
+            || !dyne_input_message(pl, pn, &first, &places, &per, &t, &at)) { s_live.refused++; continue; }
+        memcpy(v, at, (size_t)places * per * 8);
+        int64_t now = esp_timer_get_time(), common = dyne_time_at_local(now);
+        if (dyne_input_put(first, places, per, v, t > 0 && common > 0 ? now - (common - t) : now) < 0) s_live.refused++;
+        else s_live.msgs++;
+    }
+}
+
+/* The input of the use that starts now. NULL = given */
+static const char *live_use(uint8_t *rb)
+{
+    live_receive(rb);
+    portENTER_CRITICAL(&s_in_mux);
+    memcpy(s_live.now, s_live.store, s_live.n * sizeof(double));
+    s_live.age = dyne_input_age(&s_in, esp_timer_get_time());
+    portEXIT_CRITICAL(&s_in_mux);
+    if (s_live.age.oldest_ms > s_live.worst_ms) s_live.worst_ms = s_live.age.oldest_ms;
+    for (uint32_t k = 0; k < s_live.n; k++) {
+        wasm_val_t a[2], r[1];
+        a[0].kind = WASM_I32; a[0].of.i32 = (int32_t)k;
+        a[1].kind = WASM_F64; a[1].of.f64 = s_live.now[k];
+        if (!wasm_runtime_call_wasm_a(s_env, f_input, 1, r, 2, a) || r[0].of.i32 != 0) return "the solver refused its input";
+    }
+    return NULL;
+}
+
+/* After the last call of a use: its record */
+static void live_record(uint64_t use)
+{
+    uint32_t n = call_u32(f_len);
+    size_t cap = dyne_input_record_cap(s_live.n, n);
+    double *v = malloc(n * sizeof(double));
+    char *js = malloc(cap), sub[32];
+    int len = -1;
+    if (v && js) {
+        for (uint32_t k = 0; k < n; k++) v[k] = get_k(k);
+        len = dyne_input_record(js, cap, use, s_c.part.part, &s_live.age, s_live.now, s_live.n, v, n);
+    }
+    snprintf(sub, sizeof(sub), "node/%d/use", g_cfg.idx);
+    if (len < 0 || dyne_mqtt_pub_bin(sub, js, len, 1, V2_USE_MAX_OUTBOX) != 0) s_live.log_skip++;
+    free(v);
+    free(js);
+}
+
 void dyne_v2_run_bsp(void)
 {
     char sub[32], json[256];
@@ -1307,6 +1468,9 @@ void dyne_v2_run_bsp(void)
         imu_rd = 0; /* 開始前の標本は捨てる (t0 より前は区間に入らない) */
         { uint64_t lost; dyne_imu_sample_t tmp[1]; while (dyne_imu_take(tmp, 1, &imu_rd, &lost) > 0) { } }
     }
+    uint32_t calls = s_c.from_part ? s_c.part.substeps : 1; /* 2027-01-01 (issue #608): of dyne_step in one use */
+    if (s_c.live && !aborted) fail = live_begin();
+    int64_t use_at = esp_timer_get_time();
     s_running = true; /* 2026-11-29 (issue #143): leave/join commands are queued from now on */
     for (uint64_t step = first; step < s_c.steps && !aborted && !fail; step++) {
         s_step_now = step; /* issue #466 */
@@ -1315,6 +1479,19 @@ void dyne_v2_run_bsp(void)
             int64_t target = pace0 + (int64_t)(step - first) * s_c.step_period_ms * 1000;
             int64_t now = esp_timer_get_time();
             if (now < target) vTaskDelay(pdMS_TO_TICKS((uint32_t)((target - now) / 1000) + 1));
+        }
+        if (s_c.live && step % calls == 0) { /* 2027-01-01 (issue #608) */
+            int64_t now;
+            while ((now = esp_timer_get_time()) < use_at && !g_stop_req) {
+                live_receive(rb);
+                int64_t left = (use_at - now) / 1000;
+                vTaskDelay(pdMS_TO_TICKS(left > V2_RECV_SLICE_MS ? V2_RECV_SLICE_MS : (uint32_t)left + 1));
+            }
+            if (g_stop_req) { aborted = true; break; }
+            /* a board that fell behind by more than a period does not hurry to catch up: the input would be the same */
+            int64_t period = (int64_t)s_c.live_period_ms * 1000;
+            use_at = (now - use_at > period ? now : use_at) + period;
+            if ((fail = live_use(rb)) != NULL) break;
         }
         int64_t t0 = esp_timer_get_time();
         seq++;
@@ -1342,6 +1519,7 @@ void dyne_v2_run_bsp(void)
             for (int i = 0; i < nl; i++) all &= links[i].got;
             if (all) break;
             if (g_stop_req) { aborted = true; break; }
+            if (s_c.live) live_receive(rb); /* 2027-01-01 (issue #608) */
             /* 返事待ちの上限で再送。2026-11-15 (issue #29): 受信が途切れたときだけでなく毎回確かめる
              * (同じステップの重複への応答で受信が続いても、足りない界面への再送が止まらないように。
              * 再送の間隔は従来と同じ last_send で決まる。dyne-sim2d の待ちの起床も配送とは独立) */
@@ -1446,6 +1624,7 @@ void dyne_v2_run_bsp(void)
         if (s_perf.rec)
             dyne_perf_step(&s_perf, (uint32_t)step, dyne_time_at_local(t0), dyne_time_at_local(t1), dyne_time_at_local(t2));
 
+        if (s_c.live_log && (step + 1) % calls == 0) live_record(step / calls); /* 2027-01-01 (issue #608) */
         w_step += (t2 - t0) / 1000.0;
         w_comp += (t2 - t1) / 1000.0;
         w_n++;
@@ -1489,6 +1668,13 @@ void dyne_v2_run_bsp(void)
         }
     }
     close(sock);
+    char live[160] = ""; /* 2027-01-01 (issue #608) */
+    if (s_c.live) {
+        snprintf(live, sizeof(live), ",\"input\":{\"msgs\":%llu,\"refused\":%llu,\"oldest_ms\":%d,\"from_file\":%u,\"log_skip\":%llu}",
+                 (unsigned long long)s_live.msgs, (unsigned long long)s_live.refused, (int)s_live.worst_ms,
+                 (unsigned)s_live.age.from_file, (unsigned long long)s_live.log_skip);
+        live_end();
+    }
     free(links);
     free(rb);
     free(s_rl_imu);
@@ -1537,6 +1723,7 @@ void dyne_v2_run_bsp(void)
                        (unsigned long long)st_imu_early, (unsigned long long)st_imu_lost,
                        (unsigned long long)st_imu_wait_to);
     if (s_c.from_part) en += snprintf(extra + en, sizeof(extra) - en, ",\"part\":%u", (unsigned)s_c.part.part);
+    en += snprintf(extra + en, sizeof(extra) - en, "%s", live);
     if (s_c.test_drop > 0.0) /* 2026-11-15: 試験用のわざとの損失で捨てた数 */
         en += snprintf(extra + en, sizeof(extra) - en, ",\"test_drop\":%.3f,\"test_dropped\":%llu", s_c.test_drop,
                        (unsigned long long)st_test_drop);
