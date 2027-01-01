@@ -2200,5 +2200,13 @@ else
 fi
 rm -rf "$WJ_TMP"
 
+echo "== [120] constant-velocity prediction of one board's area: six boards against one, the module's bits and instructions (issue #666) =="
+if (cd crates/motion-actor && cargo build --release --quiet --target wasm32-unknown-unknown && cargo test --release -- --nocapture) > target/ci-motion.log 2>&1 \
+     && grep -q '^module: .* memory 65536 bytes' target/ci-motion.log; then
+  echo "motion          PASS ($(grep '^limit 300' target/ci-motion.log | cut -d';' -f1))"
+else
+  tail -n 40 target/ci-motion.log; echo "motion          FAIL (issue #666)"; fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"
