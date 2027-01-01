@@ -555,6 +555,9 @@ pub struct Guarantees {
     pub conversion: Option<String>,
     /// The number format every sum is taken in (`f64`), rounded once to the format of the values. `None` when sums are in the format of the values; written only when present.
     pub sums: Option<String>,
+    /// What computes parts of the model in place of Dyne's own arithmetic (`onnxruntime-cuda`: the crate `dyne-gpu`). The
+    /// equivalence is then a tolerance. `None` otherwise; written only when present.
+    pub backend: Option<String>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
     /// `approximate` when lost state is made up from the neighbours' values instead of restored exactly
@@ -1351,6 +1354,7 @@ pub fn build_plan_with_means(
         task_metric: None,
         conversion: None,
         sums: None,
+        backend: None,
         conservation,
         stability: if realtime && (!interfaces.is_empty() || global.is_some()) { with_late_values(&options.stability) } else { options.stability.clone() },
         recovery: None,
@@ -2225,6 +2229,7 @@ impl PartitionPlan {
                         let mut members = vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))];
                         members.extend(self.guarantees.conversion.as_ref().map(|c| ("conversion", J::s(c.clone()))));
                         members.extend(self.guarantees.sums.as_ref().map(|f| ("sums", J::s(f.clone()))));
+                        members.extend(self.guarantees.backend.as_ref().map(|b| ("backend", J::s(b.clone()))));
                         J::Obj(members)
                     }
                     _ => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
@@ -3559,6 +3564,10 @@ impl PartitionPlan {
             sums: match eq.get("sums") {
                 None => None,
                 Some(_) => Some(text_of(eq, "guarantees.equivalence", "sums")?),
+            },
+            backend: match eq.get("backend") {
+                None => None,
+                Some(_) => Some(text_of(eq, "guarantees.equivalence", "backend")?),
             },
             task_metric: match eq.get("metric") {
                 None => None,

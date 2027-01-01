@@ -408,6 +408,13 @@
 #      builds hold the cells they say in 1, 2 and 4 pages; and `dyne partition`, `verify`, `run --verify-single`
 #  99. the unit tests of the actors outside the workspace that no other step runs: heat1d-pinn-actor,
 #      heat2d-mlp-actor, imu-fusion-actor and swarm-agent-actor (issue #561)
+# 100. the route to a GPU without a GPU (crates/dyne-gpu with its feature onnxruntime, issue #569): the choice of ONNX
+#      Runtime's provider with a stand-in for a GPU, the parts of divided models through its CPU provider within the
+#      tolerance, the error when a GPU is asked for and there is none, and the check command; skipped without numpy
+#      and onnxruntime unless REQUIRE_ONNX=1. That the parts have the bits is in step 1 (tests/parts.rs)
+# 101. the CUDA kernel of heat, wave and vibration without a GPU (crates/dyne-gpu with its feature cuda, issue #585): its
+#      source compiled by a C compiler against the solver on one CPU, bit for bit, whole and in parts; the calls of a GPU
+#      with a stand-in for CuPy; the error when there is no GPU; and the check command. Needs numpy and a C compiler
 set -euo pipefail
 
 EXE=""
@@ -2056,6 +2063,36 @@ for c in heat1d-pinn-actor heat2d-mlp-actor imu-fusion-actor swarm-agent-actor; 
     cat "target/ci-$c.log"; echo "$c FAIL (unit tests; issue #561)"; fail=1
   fi
 done
+
+echo "== [100] the parts of a model computed by ONNX Runtime, the route to a GPU, without a GPU (issue #569) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnxruntime" > /dev/null 2>&1; then
+  if GP_GOT=$("$PY" crates/dyne-gpu/tests/test_ort_worker.py 2>&1) \
+     && GP_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime --test ort --test agreement --test engine 2>&1) \
+     && GP_GOT=$(DYNE_PYTHON="$PY" cargo run -q -p dyne-gpu --features onnxruntime --bin dyne-gpu-check -- --provider cpu --small --repeat 1 2>&1); then
+    echo "gpu-route        PASS (within the tolerance of Dyne's own arithmetic; a GPU that is asked for and missing is an error)"
+  else
+    printf '%s\n' "$GP_GOT"; echo "gpu-route        FAIL (issue #569)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "gpu-route        FAIL (needs: pip install numpy onnxruntime)"; fail=1
+else
+  echo "gpu-route        SKIP (numpy or onnxruntime not installed; the parts' bits are checked by cargo test)"
+fi
+
+echo "== [101] the kernel of the physics solvers for a GPU, without a GPU (issue #585) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if KN_GOT=$("$PY" crates/dyne-gpu/tests/test_kernel_worker.py 2>&1) \
+     && KN_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features cuda --test kernels 2>&1) \
+     && KN_GOT=$(DYNE_PYTHON="$PY" cargo run -q -p dyne-gpu --features cuda --bin dyne-gpu-check-physics -- --target c --small 2>&1); then
+    echo "gpu-kernel       PASS (compiled by a C compiler: the bits of the solver on one CPU; a missing GPU is an error)"
+  else
+    printf '%s\n' "$KN_GOT"; echo "gpu-kernel       FAIL (issue #585)"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "gpu-kernel       FAIL (needs: pip install numpy)"; fail=1
+else
+  echo "gpu-kernel       SKIP (numpy not installed)"
+fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"

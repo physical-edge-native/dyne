@@ -57,6 +57,8 @@ pub mod dense;
 #[cfg(feature = "std")]
 pub mod dense_stream;
 pub mod dcg;
+#[cfg(feature = "std")]
+pub mod engine;
 pub mod entries;
 pub mod error;
 pub mod exec;
