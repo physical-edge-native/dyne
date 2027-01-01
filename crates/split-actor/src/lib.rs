@@ -7,6 +7,15 @@
 //! - [`CFG_MODEL`]: the solver of every vertex: [`MODEL_HEAT_GRID`] (explicit heat equation on a global
 //!   `nx × ny` grid, five-point stencil, fixed values on the grid's outer edge), [`MODEL_WAVE_GRID`] (the 2D wave
 //!   equation on the same grid, edges fixed at 0; issue #350) or [`MODEL_MLP`] (feature `mlp`).
+//! - [`MODEL_HEAT_FIXED`] (issue #561): heat conduction with one flux per face, in fixed point or `f64`, on a grid of
+//!   one to three dimensions with any boundary, from any initial values: [`CFG_NX`], [`CFG_NY`], [`CFG_NZ`],
+//!   [`CFG_NDIM`], [`CFG_BOUNDARY`], [`CFG_R`], [`CFG_INT_BITS`], [`CFG_FRAC_BITS`], the neighbours' formats
+//!   ([`CFG_PEER_INT_BITS`], [`CFG_PEER_FRAC_BITS`]), and one initial value per own vertex with [`CFG_INIT`] and
+//!   [`CFG_INIT_REPEAT`].
+//! - [`MODEL_FLUX`] (issue #561): the built-in heat, wave and vibration solvers of `dyne_split::builtin_run`, with the
+//!   same configuration in `f64`, and [`CFG_LEAPFROG`] for the last two. [`MODEL_FLUX_SINGLE`]: the same in `f32`.
+//! - [`MODEL_UPWIND`] and, in `f32`, [`MODEL_UPWIND_SINGLE`] (issue #561): transport by a constant flow, with
+//!   [`CFG_COURANT`] and [`CFG_FLOW_NEGATIVE`] per axis in place of [`CFG_R`].
 //! - [`CFG_NU2`], [`CFG_H`], [`CFG_GAUSS_X0`] … [`CFG_GAUSS_AMP`]: the wave's `ν²` and its initial Gaussian bump
 //!   (point `(i, j)` at `(i·h, j·h)`).
 //! - [`CFG_NX`], [`CFG_NY`]: the global grid; vertex `v` is point `(v % nx, v / nx)`.
@@ -45,8 +54,11 @@ pub use dyne_wire::abi::split::*;
 
 /// Most vertices one device runs: 2048 for heat and waves, 256 in the build with the network (issue #437: its
 /// network has 171 vertices in all; the smaller arrays bring the device build to 2 pages of linear memory).
-#[cfg(not(feature = "mlp"))]
+#[cfg(not(any(feature = "mlp", feature = "small")))]
 pub const OWN_MAX: usize = 2048;
+/// See above: the build for small parts, one page of linear memory (issue #561).
+#[cfg(all(feature = "small", not(feature = "mlp")))]
+pub const OWN_MAX: usize = 1024;
 /// See above: the build with the network.
 #[cfg(feature = "mlp")]
 pub const OWN_MAX: usize = 256;
@@ -57,8 +69,11 @@ pub const LINK_MAX: usize = 170;
 /// a device holds or receives. A wider range falls back to binary searches. Sized so that the table (2 bytes per
 /// entry) adds no 64 KiB page of linear memory to the device build (8 KiB stack): 8 KiB here, 4 KiB in the build
 /// with the network (whose plans span a few hundred vertices).
-#[cfg(not(feature = "mlp"))]
+#[cfg(not(any(feature = "mlp", feature = "small")))]
 pub const SLOT_MAX: usize = 4096;
+/// See above: the build for small parts.
+#[cfg(all(feature = "small", not(feature = "mlp")))]
+pub const SLOT_MAX: usize = 2048;
 /// See above: the build with the network.
 #[cfg(feature = "mlp")]
 pub const SLOT_MAX: usize = 2048;
@@ -68,6 +83,55 @@ const SLOT_GHOST: u16 = 1 << 15;
 const _: () = assert!(OWN_MAX < 1 << 15 && LINK_MAX <= 1 << 9);
 /// The work area for messages: 4 links × (frame 4 + header 24 + count 8 + 8 per value).
 const SCRATCH_CAP: usize = 4 * (4 + 24 + 8 + 8 * LINK_MAX) + 4;
+
+/// A number format: `q<int>.<frac>`, or `f64` when `frac` is 0.
+#[derive(Clone, Copy, PartialEq)]
+struct Format {
+    int: u32,
+    frac: u32,
+}
+
+impl Format {
+    fn ok(self) -> bool {
+        self.int <= 52 && self.frac <= 52 && self.int + self.frac <= 52
+    }
+
+    /// The whole number of units nearest to `x` (a tie away from zero); `None` outside the format.
+    fn to_fixed(self, x: f64) -> Option<i64> {
+        // scaling by a power of two is exact, and so is rounding to a whole number
+        let k = libm::round(x * (1u64 << self.frac) as f64);
+        (libm::fabs(k) < (1u64 << (self.int + self.frac)) as f64).then_some(k as i64)
+    }
+
+    fn from_fixed(self, k: i64) -> f64 {
+        k as f64 / (1u64 << self.frac) as f64
+    }
+
+    /// `a * d` rounded to the nearest unit (a tie upwards), `d` a difference of two values; `None` outside the format.
+    fn mul(self, a: i64, d: i64) -> Option<i64> {
+        let n = self.frac;
+        let k = if self.int + n <= 31 {
+            // below 2^31 and 2^32: the product fits in 64 bits
+            (a * d + (1i64 << (n - 1))) >> n
+        } else {
+            let k = (a as i128 * d as i128 + (1i128 << (n - 1))) >> n;
+            if k.unsigned_abs() >= 1u128 << 62 {
+                return None;
+            }
+            k as i64
+        };
+        (k.unsigned_abs() < 1u64 << (self.int + n)).then_some(k)
+    }
+
+    /// The format of the flux between two vertices: the coarser one, fixed point before `f64`.
+    fn of_face(self, other: Format) -> Format {
+        match (self.frac, other.frac) {
+            (0, _) => other,
+            (_, 0) => self,
+            _ => Format { int: self.int.max(other.int), frac: self.frac.min(other.frac) },
+        }
+    }
+}
 
 pub struct State {
     model: u32,
@@ -81,6 +145,21 @@ pub struct State {
     nu2: f64,
     h: f64,
     gauss: [f64; 4],
+    /// [`MODEL_HEAT_FIXED`]: depth, dimensions, boundary, the format's bits, the initial values given
+    nz: usize,
+    ndim: usize,
+    boundary: u32,
+    int_bits: u32,
+    frac_bits: u32,
+    /// The formats of the devices at the links' other ends (`frac` 0: `f64`)
+    peer: [Format; 4],
+    /// [`MODEL_UPWIND`], per axis
+    courant: [f64; 3],
+    flow_negative: [bool; 3],
+    n_init: usize,
+    leapfrog: bool,
+    /// A value left the fixed-point format
+    out_of_range: bool,
     inputs: [f64; INPUT_MAX],
     own: [u32; OWN_MAX],
     n_own: usize,
@@ -92,7 +171,7 @@ pub struct State {
     param: [u64; 4],
     u: [f64; OWN_MAX],
     next: [f64; OWN_MAX],
-    /// The previous level `u^{n-1}` (waves only)
+    /// The previous level `u^{n-1}` (waves); the initial values as configured ([`MODEL_HEAT_FIXED`])
     prev: [f64; OWN_MAX],
     ghost: [[f64; LINK_MAX]; 4],
     got: [bool; 4],
@@ -121,6 +200,17 @@ static mut S: State = State {
     nu2: 0.0,
     h: 0.0,
     gauss: [0.0; 4],
+    nz: 0,
+    ndim: 0,
+    boundary: 0,
+    int_bits: 0,
+    frac_bits: 0,
+    peer: [Format { int: 0, frac: 0 }; 4],
+    courant: [0.0; 3],
+    flow_negative: [false; 3],
+    n_init: 0,
+    leapfrog: false,
+    out_of_range: false,
     inputs: [0.0; INPUT_MAX],
     own: [0; OWN_MAX],
     n_own: 0,
@@ -176,6 +266,32 @@ impl State {
             CFG_NU2 => self.nu2 = value,
             CFG_H => self.h = value,
             CFG_GAUSS_X0..=CFG_GAUSS_AMP => self.gauss[(key - CFG_GAUSS_X0) as usize] = value,
+            CFG_NZ => self.nz = v as usize,
+            CFG_NDIM => self.ndim = v as usize,
+            CFG_BOUNDARY => self.boundary = v,
+            CFG_INT_BITS => self.int_bits = v,
+            CFG_FRAC_BITS => self.frac_bits = v,
+            CFG_LEAPFROG => self.leapfrog = v != 0,
+            k if (CFG_COURANT..CFG_COURANT + 3).contains(&k) => self.courant[(k - CFG_COURANT) as usize] = value,
+            k if (CFG_FLOW_NEGATIVE..CFG_FLOW_NEGATIVE + 3).contains(&k) => self.flow_negative[(k - CFG_FLOW_NEGATIVE) as usize] = v != 0,
+            k if (CFG_PEER_INT_BITS..CFG_PEER_INT_BITS + 4).contains(&k) => self.peer[(k - CFG_PEER_INT_BITS) as usize].int = v,
+            k if (CFG_PEER_FRAC_BITS..CFG_PEER_FRAC_BITS + 4).contains(&k) => self.peer[(k - CFG_PEER_FRAC_BITS) as usize].frac = v,
+            CFG_INIT => {
+                if self.n_init < OWN_MAX {
+                    self.prev[self.n_init] = value;
+                }
+                self.n_init += 1;
+            }
+            CFG_INIT_REPEAT => {
+                for _ in 0..v {
+                    if self.n_init == 0 || self.n_init >= OWN_MAX {
+                        self.n_init = OWN_MAX + 1; // malformed: refused by init
+                        break;
+                    }
+                    self.prev[self.n_init] = self.prev[self.n_init - 1];
+                    self.n_init += 1;
+                }
+            }
             CFG_OWN => {
                 if self.n_own < OWN_MAX {
                     self.own[self.n_own] = v;
@@ -217,6 +333,7 @@ impl State {
             k if (CFG_INPUT..CFG_INPUT + INPUT_MAX as u32).contains(&k) => self.inputs[(k - CFG_INPUT) as usize] = value,
             CFG_CLEAR => {
                 self.n_own = 0;
+                self.n_init = 0;
                 self.n_send = [0; 4];
                 self.n_recv = [0; 4];
             }
@@ -230,7 +347,10 @@ impl State {
         self.stepped = false;
         self.step = 0;
         self.got = [false; 4];
+        self.out_of_range = false;
         let n = match self.model {
+            MODEL_HEAT_FIXED if self.grid_ok() && self.peer.iter().all(|p| p.ok()) => self.nx * self.ny * self.nz,
+            MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE if self.grid_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
             MODEL_HEAT_GRID | MODEL_WAVE_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
             #[cfg(feature = "mlp")]
             MODEL_MLP => match mlp::init() {
@@ -258,6 +378,27 @@ impl State {
             if r.iter().any(|&v| v as usize >= n) {
                 return INIT_BAD_PLAN;
             }
+        }
+        if matches!(self.model, MODEL_HEAT_FIXED | MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE) {
+            // one value per own vertex; a leapfrog run has overwritten them, so a new start needs them again
+            if self.n_init != self.n_own {
+                return INIT_BAD_PLAN;
+            }
+            for k in 0..self.n_own {
+                self.u[k] = if self.model == MODEL_FLUX_SINGLE || self.model == MODEL_UPWIND_SINGLE {
+                    self.prev[k] as f32 as f64
+                } else if self.frac_bits == 0 {
+                    self.prev[k]
+                } else {
+                    match self.format().to_fixed(self.prev[k]) {
+                        Some(q) => self.format().from_fixed(q),
+                        None => return INIT_BAD_PLAN,
+                    }
+                };
+            }
+            self.build_slots();
+            self.ready = true;
+            return 0;
         }
         for k in 0..self.n_own {
             let v = self.own[k] as usize;
@@ -427,9 +568,212 @@ impl State {
         f64::NAN
     }
 
+    /// [`MODEL_HEAT_FIXED`]: the grid, the boundary and the format are ones this solver computes.
+    fn grid_ok(&self) -> bool {
+        self.nx >= 1
+            && self.ny >= 1
+            && self.nz >= 1
+            && (1..=3).contains(&self.ndim)
+            && (self.ndim > 1 || self.ny == 1)
+            && (self.ndim > 2 || self.nz == 1)
+            && self.boundary <= 2
+            && self.format().ok()
+    }
+
+    fn format(&self) -> Format {
+        Format { int: self.int_bits, frac: self.frac_bits }
+    }
+
+    /// The format of the device that holds vertex `v`: this one's, or that of the link it arrives on.
+    fn format_of(&self, v: usize) -> Format {
+        if self.own[..self.n_own].binary_search(&(v as u32)).is_ok() {
+            return self.format();
+        }
+        (0..4).find(|&f| self.recv[f][..self.n_recv[f]].binary_search(&(v as u32)).is_ok()).map_or(self.format(), |f| self.peer[f])
+    }
+
+    /// The vertex across the face of `v` along axis `a`; `Err(true)`: a fixed edge, `Err(false)`: no face.
+    fn across(&self, v: usize, a: usize, up: bool) -> Result<usize, bool> {
+        let n = [self.nx, self.ny, self.nz][a];
+        let stride = [1, self.nx, self.nx * self.ny][a];
+        let c = v / stride % n;
+        match (up, if up { c + 1 == n } else { c == 0 }) {
+            (true, false) => Ok(v + stride),
+            (false, false) => Ok(v - stride),
+            _ if self.boundary == 1 => Err(true),
+            (true, true) if self.boundary == 2 && n > 1 => Ok(v - (n - 1) * stride),
+            (false, true) if self.boundary == 2 && n > 1 => Ok(v + (n - 1) * stride),
+            _ => Err(false),
+        }
+    }
+
+    /// The new value of the `k`-th own vertex ([`MODEL_FLUX`]).
+    fn flux_update(&self, k: usize) -> f64 {
+        let (v, u) = (self.own[k] as usize, self.u[k]);
+        let first = self.step == 0;
+        let r = if self.leapfrog && first { 0.5 * self.r } else { self.r };
+        let mut acc = 0.0f64;
+        for a in 0..self.ndim {
+            let low = match self.across(v, a, false) {
+                Ok(w) => -(r * (u - self.value(w))),
+                Err(true) => -(r * (u - 0.0)),
+                Err(false) => 0.0,
+            };
+            let high = match self.across(v, a, true) {
+                Ok(w) => r * (self.value(w) - u),
+                Err(true) => r * (0.0 - u),
+                Err(false) => 0.0,
+            };
+            acc = if a == 0 { low + high } else { (acc + low) + high };
+        }
+        if !self.leapfrog || first {
+            u + acc
+        } else {
+            (2.0 * u - self.prev[k]) + acc
+        }
+    }
+
+    /// The value upstream of vertex `v` along axis `a`, whose own value is `u` ([`MODEL_UPWIND`]).
+    fn upstream(&self, v: usize, a: usize, u: f64) -> f64 {
+        match self.across(v, a, self.flow_negative[a]) {
+            Ok(w) => self.value(w),
+            Err(true) => 0.0,
+            Err(false) => u,
+        }
+    }
+
+    /// The new value of the `k`-th own vertex ([`MODEL_UPWIND`]).
+    fn upwind_update(&self, k: usize) -> f64 {
+        let (v, u) = (self.own[k] as usize, self.u[k]);
+        let mut total = 0.0f64;
+        for a in 0..self.ndim {
+            if self.courant[a] != 0.0 {
+                total += self.courant[a] * (u - self.upstream(v, a, u));
+            }
+        }
+        u - total
+    }
+
+    /// [`State::upwind_update`] in `f32` ([`MODEL_UPWIND_SINGLE`]).
+    fn upwind_update_single(&self, k: usize) -> f32 {
+        let (v, u) = (self.own[k] as usize, self.u[k]);
+        let mut total = 0.0f32;
+        for a in 0..self.ndim {
+            let c = self.courant[a] as f32;
+            if c != 0.0 {
+                total += c * (u as f32 - self.upstream(v, a, u) as f32);
+            }
+        }
+        u as f32 - total
+    }
+
+    /// [`State::flux_update`] in `f32` ([`MODEL_FLUX_SINGLE`]): the state holds `f32` values, kept as `f64`.
+    fn flux_update_single(&self, k: usize) -> f32 {
+        let (v, u) = (self.own[k] as usize, self.u[k] as f32);
+        let first = self.step == 0;
+        let r = if self.leapfrog && first { 0.5 * self.r as f32 } else { self.r as f32 };
+        let mut acc = 0.0f32;
+        for a in 0..self.ndim {
+            let low = match self.across(v, a, false) {
+                Ok(w) => -(r * (u - self.value(w) as f32)),
+                Err(true) => -(r * (u - 0.0)),
+                Err(false) => 0.0,
+            };
+            let high = match self.across(v, a, true) {
+                Ok(w) => r * (self.value(w) as f32 - u),
+                Err(true) => r * (0.0 - u),
+                Err(false) => 0.0,
+            };
+            acc = if a == 0 { low + high } else { (acc + low) + high };
+        }
+        if !self.leapfrog || first {
+            u + acc
+        } else {
+            (2.0 * u - self.prev[k] as f32) + acc
+        }
+    }
+
+    /// The flux from `lo` on the lower side of a face to `hi` on its upper side ([`MODEL_HEAT_FIXED`]).
+    fn fixed_flux(&self, q: Format, lo: f64, hi: f64) -> Option<f64> {
+        if q.frac == 0 {
+            return Some(self.r * (hi - lo));
+        }
+        // the nearest number, but for a stable step not more than the limit of one
+        let (mut r, faces) = (q.to_fixed(self.r)?, 2 * self.ndim as i64);
+        if self.r * faces as f64 <= 1.0 {
+            r = r.min((1i64 << q.frac) / faces);
+        }
+        Some(q.from_fixed(q.mul(r, q.to_fixed(hi)? - q.to_fixed(lo)?)?))
+    }
+
+    /// The new value of the `k`-th own vertex ([`MODEL_HEAT_FIXED`]); `None` if a value left a format.
+    fn fixed_update(&self, k: usize) -> Option<f64> {
+        let (v, u, own) = (self.own[k] as usize, self.u[k], self.format());
+        // in fixed point a sum of whole numbers of units: one large flux can cancel another
+        let units = |x: f64| x * (1u64 << own.frac) as f64;
+        let (mut acc, mut sum) = (0.0f64, units(u) as i128);
+        for a in 0..self.ndim {
+            for up in [false, true] {
+                let gained = match self.across(v, a, up) {
+                    Err(false) => 0.0,
+                    face => {
+                        let (x, q) = match face {
+                            Ok(w) => (self.value(w), own.of_face(self.format_of(w))),
+                            Err(_) => (0.0, own),
+                        };
+                        if up { self.fixed_flux(q, u, x)? } else { -self.fixed_flux(q, x, u)? }
+                    }
+                };
+                acc = if a == 0 && !up { gained } else { acc + gained };
+                if own.frac > 0 {
+                    sum += units(gained) as i128;
+                }
+            }
+        }
+        if own.frac == 0 {
+            return Some(u + acc);
+        }
+        if sum.unsigned_abs() >= 1u128 << (own.int + own.frac) {
+            return None;
+        }
+        Some(own.from_fixed(sum as i64))
+    }
+
     fn step(&mut self) -> i32 {
         if !self.ready {
             return STEP_MISSING_GHOST;
+        }
+        if self.out_of_range {
+            return STEP_OUT_OF_RANGE;
+        }
+        if matches!(self.model, MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE) {
+            for k in 0..self.n_own {
+                self.next[k] = match self.model {
+                    MODEL_FLUX => self.flux_update(k),
+                    MODEL_FLUX_SINGLE => self.flux_update_single(k) as f64,
+                    MODEL_UPWIND => self.upwind_update(k),
+                    _ => self.upwind_update_single(k) as f64,
+                };
+            }
+            if self.leapfrog && self.model != MODEL_UPWIND && self.model != MODEL_UPWIND_SINGLE {
+                self.prev[..self.n_own].copy_from_slice(&self.u[..self.n_own]);
+                self.n_init = 0;
+            }
+            let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
+            return self.finish_step(missing);
+        }
+        if self.model == MODEL_HEAT_FIXED {
+            for k in 0..self.n_own {
+                match self.fixed_update(k) {
+                    Some(x) => self.next[k] = x,
+                    None => {
+                        self.out_of_range = true;
+                        return STEP_OUT_OF_RANGE;
+                    }
+                }
+            }
+            let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
+            return self.finish_step(missing);
         }
         let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
         let (nx, ny, r) = (self.nx, self.ny, self.r);
@@ -468,6 +812,10 @@ impl State {
         if self.model == MODEL_WAVE_GRID {
             self.prev[..self.n_own].copy_from_slice(&self.u[..self.n_own]);
         }
+        self.finish_step(missing)
+    }
+
+    fn finish_step(&mut self, missing: bool) -> i32 {
         self.u[..self.n_own].copy_from_slice(&self.next[..self.n_own]);
         self.got = [false; 4];
         self.step += 1;

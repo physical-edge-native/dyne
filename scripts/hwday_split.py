@@ -141,6 +141,8 @@ def cmd_run(a):
     plan = os.path.join(run_dir, "plan")
     py = sys.executable or "python3"
     plan_cmd = [os.path.join(ROOT, "target", "release", "dyne-split-plan" + EXE), "--out", plan, "--split", a.split,
+                # the boards are the devices: their number is the device map's (issue #561: no silent number)
+                "--devices", str(len(a.nodes.split(","))),
                 "--steps", str(a.steps), "--grid", a.grid, "--check-wasm", a.wasm]
     run_cmd = [py, os.path.join(HERE, "wave2d_cluster.py"), "run", "--broker", a.broker, "--configs", plan,
                "--nodes", a.nodes, "--perf-cap", str(a.perf_cap), "--out", os.path.join(run_dir, "boards")]

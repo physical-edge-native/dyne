@@ -1,0 +1,8 @@
+# Level 1: three GPUs of 12288 bytes each; none can hold the model alone.
+# A GPU computes in f32 unless the map says otherwise; f64 gives the same bits as the other levels.
+networks:
+  - {id: net, kind: wired, devices: [gpu0, gpu1, gpu2]}
+devices:
+  - {id: gpu0, class: gpu, memory_bytes: 12288, numeric: f64}
+  - {id: gpu1, class: gpu, memory_bytes: 12288, numeric: f64}
+  - {id: gpu2, class: gpu, memory_bytes: 12288, numeric: f64}

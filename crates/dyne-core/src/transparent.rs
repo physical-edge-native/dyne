@@ -20,6 +20,8 @@
 //! are reset when a region is handed to another device. Derivation (Japanese):
 //! `docs/2026-09-13-transparent-boundary-derivation.md`.
 
+use alloc::vec::Vec;
+
 /// Step of the trapezoidal rule on the logarithmic axis (M = 32 terms, relative kernel error
 /// 7.7e-4 for the default scenario).
 pub const SOE_H: f64 = 0.6;
@@ -80,6 +82,7 @@ pub fn coefficients_with(alpha: f64, dt: f64, h_soe: f64) -> TransparentCoef {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use super::*;
 
     /// 既定シナリオ (Δt=1e-4) で項数が M=32 (導出 §6 の表の h=0.6 の行) になること

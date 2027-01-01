@@ -393,6 +393,15 @@ impl<B: AsRef<[u8]>> MlpOn<B> {
         self.ready
     }
 
+    /// Bytes of one stored parameter: 4 when the model keeps 32-bit weights, 8 otherwise.
+    pub fn param_bytes(&self) -> usize {
+        if self.f32w {
+            4
+        } else {
+            8
+        }
+    }
+
     pub fn n_in(&self) -> usize {
         if self.ready { self.n_in } else { 0 }
     }

@@ -49,6 +49,7 @@ pub mod flow3d;
 pub mod flow3d_parts;
 pub mod flow3d_push;
 pub mod flow3d_queue;
+pub mod flow3d_split;
 pub mod halo;
 pub mod heat2d_k;
 pub mod a2;
