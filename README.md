@@ -119,10 +119,7 @@ Please ask questions and share ideas in [GitHub Discussions](https://github.com/
 
 ## How this software is developed
 
-Design decisions, experiments and evaluation are made by the author.
-Much of the implementation is written with the help of AI coding assistants
-(Anthropic Claude); every change is reviewed and verified by the author against
-the bit-exact regression suite above.
+What is built, and why, is decided by the author. Much of the implementation is written by AI coding assistants (Anthropic Claude). Every change is checked by the regression tests in CI before it is merged.
 
 ## Articles and talks
 
