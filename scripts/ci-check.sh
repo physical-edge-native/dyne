@@ -606,6 +606,7 @@ if [ -z "$cc_bin" ]; then
   echo "energy           SKIP (no C compiler)"
   echo "part             SKIP (no C compiler)"
   echo "input            SKIP (no C compiler)"
+  echo "buf              SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -624,6 +625,13 @@ else
   host_test part node-esp32/host_test/part_test.c node-esp32/main/dyne_part_core.c
   # issue #608: new input at every use of a small model: the newest per place, its age, the message and the record
   host_test input node-esp32/host_test/input_test.c node-esp32/main/dyne_input_core.c node-esp32/main/dyne_wire2.c
+  # issue #594: text and checksums in pieces stay inside their buffers; with the address sanitizer where there is one
+  asan="-g -fsanitize=address,undefined -fno-sanitize-recover=all"
+  printf 'int main(void) { return 0; }\n' > "$tdir/asan.c"
+  # shellcheck disable=SC2086 # several arguments
+  { $cc_bin $asan "$tdir/asan.c" -o "$tdir/asan${EXE}" && "$tdir/asan${EXE}"; } > /dev/null 2>&1 || asan=""
+  # shellcheck disable=SC2086 # several arguments, or none
+  host_test buf node-esp32/host_test/buf_test.c $asan
   rm -rf "$tdir"
 fi
 

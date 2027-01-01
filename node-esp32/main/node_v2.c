@@ -125,6 +125,7 @@
 #include "dyne_part_core.h"   /* 2027-01-01: a part of a split plan (issue #573) */
 #include "dyne_input.h"       /* 2027-01-01: new input at every use (issue #608) */
 #include "dyne_input_core.h"
+#include "dyne_buf.h"          /* 2027-01-01: text that stays inside its buffer (issue #594) */
 
 static const char *TAG = "dyne-v2";
 
@@ -1153,11 +1154,11 @@ static void feed_imu(uint64_t *rd, uint64_t step)
  * status (state は running のまま) に出す。実行は止めない (止めるのは PC の stop か、ユーザーの判断) */
 static void publish_stall(uint64_t step, const v2link_t *links, int nl, int64_t waited_us)
 {
-    char miss[64], st[400];
-    int mn = snprintf(miss, sizeof(miss), "[");
+    char miss[11 * V2_MAX_IFACES + 3], st[400]; /* a number has up to 10 digits and a comma */
+    size_t mn = dyne_buf_add(miss, sizeof(miss), 0, "[");
     for (int i = 0, c = 0; i < nl; i++)
-        if (!links[i].got) mn += snprintf(miss + mn, sizeof(miss) - mn, "%s%u", c++ ? "," : "", (unsigned)links[i].id);
-    snprintf(miss + mn, sizeof(miss) - mn, "]");
+        if (!links[i].got) mn = dyne_buf_add(miss, sizeof(miss), mn, "%s%u", c++ ? "," : "", (unsigned)links[i].id);
+    dyne_buf_add(miss, sizeof(miss), mn, "]");
     snprintf(st, sizeof(st),
              "\"stall\":true,\"step\":%llu,\"wait_ms\":%lld,\"missing\":%s,\"sent\":%llu,\"resend\":%llu,"
              "\"replay\":%llu,\"echo\":%llu,\"bad_env\":%llu",
@@ -1718,7 +1719,7 @@ void dyne_v2_run_bsp(void)
     publish_summary(s_c.steps - 1);
     if (s_c.shape_every > 0) publish_shape(s_c.steps - 1); /* 最後の場は必ず送る */
     char extra[1024];
-    int en = snprintf(extra, sizeof(extra),
+    size_t en = dyne_buf_add(extra, sizeof(extra), 0,
              "\"wire\":2,\"crc32\":\"0x%08X\",\"sent\":%llu,\"resend\":%llu,\"replay\":%llu,"
              "\"echo\":%llu,\"stall_reports\":%llu,"
              "\"bad_env\":%llu,\"rejected\":%llu,\"missing\":%llu,\"dropped\":%llu",
@@ -1728,27 +1729,27 @@ void dyne_v2_run_bsp(void)
              (unsigned long long)(st_rejected + call_u64(f_rejected)),
              (unsigned long long)(st_missing + call_u64(f_missing)), (unsigned long long)call_u64(f_dropped));
     if (s_c.feed_imu)
-        en += snprintf(extra + en, sizeof(extra) - en, ",\"imu_fused_sent\":%llu,\"imu_t0_us\":%lld,\"imu_late_start_ms\":%lld",
+        en = dyne_buf_add(extra, sizeof(extra), en, ",\"imu_fused_sent\":%llu,\"imu_t0_us\":%lld,\"imu_late_start_ms\":%lld",
                        (unsigned long long)st_fused_sent, (long long)s_imu_t0_run, (long long)s_imu_late_start_ms);
     if (s_c.shape_every > 0)
-        en += snprintf(extra + en, sizeof(extra) - en, ",\"shape_sent\":%llu,\"shape_skip\":%llu",
+        en = dyne_buf_add(extra, sizeof(extra), en, ",\"shape_sent\":%llu,\"shape_skip\":%llu",
                        (unsigned long long)st_shape_sent, (unsigned long long)st_shape_skip);
     if (s_c.feed_range)
-        en += snprintf(extra + en, sizeof(extra) - en, ",\"range_fed\":%llu,\"range_skip\":%llu,\"range_rej\":%llu",
+        en = dyne_buf_add(extra, sizeof(extra), en, ",\"range_fed\":%llu,\"range_skip\":%llu,\"range_rej\":%llu",
                        (unsigned long long)st_rf_fed, (unsigned long long)st_rf_skip, (unsigned long long)st_rf_rej);
     if (s_c.feed_imu)
-        en += snprintf(extra + en, sizeof(extra) - en,
+        en = dyne_buf_add(extra, sizeof(extra), en,
                        ",\"imu_pushed\":%llu,\"imu_late\":%llu,\"imu_early\":%llu,\"imu_lost\":%llu,\"imu_wait_to\":%llu",
                        (unsigned long long)st_imu_pushed, (unsigned long long)st_imu_late,
                        (unsigned long long)st_imu_early, (unsigned long long)st_imu_lost,
                        (unsigned long long)st_imu_wait_to);
-    if (s_c.from_part) en += snprintf(extra + en, sizeof(extra) - en, ",\"part\":%u", (unsigned)s_c.part.part);
-    en += snprintf(extra + en, sizeof(extra) - en, "%s", live);
+    if (s_c.from_part) en = dyne_buf_add(extra, sizeof(extra), en, ",\"part\":%u", (unsigned)s_c.part.part);
+    en = dyne_buf_add(extra, sizeof(extra), en, "%s", live);
     if (s_c.test_drop > 0.0) /* 2026-11-15: 試験用のわざとの損失で捨てた数 */
-        en += snprintf(extra + en, sizeof(extra) - en, ",\"test_drop\":%.3f,\"test_dropped\":%llu", s_c.test_drop,
+        en = dyne_buf_add(extra, sizeof(extra), en, ",\"test_drop\":%.3f,\"test_dropped\":%llu", s_c.test_drop,
                        (unsigned long long)st_test_drop);
     if (s_c.replay_log) /* 2026-11-15: 送らなかった再生の記録 (0 でなければ記録は不完全) */
-        en += snprintf(extra + en, sizeof(extra) - en, ",\"replay_skip\":%llu", (unsigned long long)st_rl_skip);
+        en = dyne_buf_add(extra, sizeof(extra), en, ",\"replay_skip\":%llu", (unsigned long long)st_rl_skip);
     (void)en;
     dyne_mqtt_pub_status(DYNE_ST_DONE, extra);
     ESP_LOGI(TAG, "BSP(v2) done: crc=0x%08X", (unsigned)crc);
