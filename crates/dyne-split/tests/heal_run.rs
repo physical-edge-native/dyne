@@ -458,3 +458,50 @@ fn in_the_realtime_mode_a_part_goes_on_with_the_last_value_that_arrived() {
         assert_eq!(first_difference(&read, &replayed), None);
     }
 }
+
+/// Twenty messages in a row are lost at one point of a run that loses none itself (issue #626): the network's strength is halved twice at once, with a
+/// revision each, and after a hundred arrivals in a row it is the declared one again, with one revision more.
+#[test]
+fn a_networks_strength_falls_with_the_losses_and_returns_after_a_hundred_arrivals() {
+    let rod = dyne_split::problem_file::parse(ROD).unwrap();
+    let input = Input::Problem { file: rod.clone(), text: ROD.to_string() };
+    let heal = HealSettings { recovery: Some(Recovery::None), ..HealSettings::default() };
+    let settings = PartitionSettings::default();
+    let clock = MockClock::new();
+    let devices = DeviceMapInput::from_yaml(THREE).unwrap();
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, BuiltinStepper::from_problem(&rod).unwrap(), clock.clone(), Box::new(|d| partition_alone(&input, d, &settings))).unwrap();
+    let network = run.plan().interfaces[0].networks[0].clone();
+    assert!(run.plan().interfaces.iter().all(|i| i.networks == [network.clone()]));
+    let per_step = run.table().flows.len() as u64;
+    let mut computed = |run: &mut HealRun<MockClock, BuiltinStepper>| loop {
+        let p = run.step().unwrap();
+        clock.advance_ms(10);
+        if let Progress::Computed(_) = p {
+            break;
+        }
+    };
+    let seen = |run: &mut HealRun<MockClock, BuiltinStepper>| {
+        let r = run.keeper().resource();
+        let n = r.networks.iter().find(|n| n.id == network).unwrap();
+        (r.revision, n.observed_strength.map_or(n.strength, |o| o).to_f64() / n.strength.to_f64())
+    };
+    while run.next_step() < 10 {
+        computed(&mut run);
+    }
+    let (revision, strength) = seen(&mut run);
+    assert_eq!(strength, 1.0);
+    run.lose_messages(&network, 20).unwrap();
+    assert_eq!(seen(&mut run), (revision + 2, 0.25));
+    let mut arrived = 0;
+    while arrived + per_step < 100 {
+        computed(&mut run);
+        arrived += per_step;
+        assert_eq!(seen(&mut run), (revision + 2, 0.25), "after {arrived} arrivals");
+    }
+    computed(&mut run);
+    assert_eq!(seen(&mut run), (revision + 3, 1.0));
+    computed(&mut run);
+    let changes = run.stats().rewrites.iter().filter(|r| r.cause.name() == "strength_changed").count();
+    assert_eq!(changes, 3, "{:?}", run.stats().rewrites);
+}
