@@ -31,7 +31,7 @@ use crate::plan::J;
 use crate::problem_file::ProblemFile;
 use crate::saves::{Identity, Saves};
 use crate::oprun::turns::Spent;
-use crate::schedule::{end_text, is_here, job_of, loosest, merged, read_places, spent_of, times_of, Made};
+use crate::schedule::{end_text, is_here, job_of, loosest, merged, read_places, ready_text, spent_of, times_of, Made};
 use crate::schedule::{machines, message_seconds, resumed, seconds, Estimate, Machine, Wish, FILE};
 
 /// How a problem is computed in turns, and what that is expected to take.
@@ -545,6 +545,7 @@ pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&
     let computed_by = crate::schedule::names(by.iter().map(|e| e.as_ref().and_then(|e| e.plan_name())));
     said(&s.estimate_text(steps));
     let mut computers = None;
+    let mut asked = Instant::now();
     if let Some(places) = &places {
         let mut job: Job = vec![("steps".to_string(), steps.to_string())];
         job.extend(wanted_engine.map(|w| ("engine".to_string(), w)));
@@ -554,6 +555,7 @@ pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&
         let (c, answers) = crate::computers::lead(dir, &files, &s.devices, places, &job)?;
         with = merged(with, &answers, s.devices.len())?;
         computers = Some(c);
+        said(&ready_text(&mut asked));
     }
     let tolerance = loosest(&with);
     // a folder of its own, so that two runs of one directory do not meet
@@ -595,8 +597,7 @@ pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&
         text += &resumed(before, steps, "steps");
         text += &s.text();
     }
-    let expected = (s.estimate.total - s.estimate.network) * (steps - before) as f64 / s.steps.max(1) as f64;
-    text += &format!("the estimate{} was {:.2} times the measured time\n", if nd > 1 { " without the network, which a run inside one computer does not have," } else { "" }, expected / wall);
+    text += &s.estimate.beside(places.as_ref(), nd, (steps - before) as f64 / s.steps.max(1) as f64, wall);
     text += &format!("largest absolute value: {:?}{}\n", r.largest, if r.finite { "" } else { ": the run did not stay finite" });
     let mut equal = None;
     if settings.verify_single && steps > 0 {

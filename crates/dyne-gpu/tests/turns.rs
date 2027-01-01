@@ -49,7 +49,7 @@ fn check(onnx: &[u8], agreement: Agreement, with: &[bool], most: usize, new: &mu
             let plain = run_with(&g, of, &turns(&g, 1, false), &sets, &mut Hooks::default()).unwrap();
             for count in [1, 3] {
                 let mut engines: Vec<Option<Box<dyn Engine>>> = (0..nd).map(|d| (nd == 1 || with[d % with.len()]).then(&mut *new)).collect();
-                let r = run_with(&g, of, &turns(&g, count, a % 2 == 0), &sets, &mut Hooks { engines: &mut engines }).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                let r = run_with(&g, of, &turns(&g, count, a % 2 == 0), &sets, &mut Hooks { engines: &mut engines, ..Hooks::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()));
                 for (got, one) in r.outputs.iter().flatten().zip(cpu.iter().flatten()) {
                     assert!(got.dims == one.dims && agreement.holds(&got.data, &one.data), "assignment {a}, {count} turns: {}", dyne_gpu::backend::difference(&got.data, &one.data));
                 }

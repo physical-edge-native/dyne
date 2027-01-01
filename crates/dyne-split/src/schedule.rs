@@ -1027,6 +1027,20 @@ pub(crate) fn on_gpus<E>(devices: &[String], classes: &[DeviceClass], here: &dyn
     classes.iter().enumerate().map(|(d, class)| if *class == DeviceClass::Gpu && here(d) { make().map(Some) } else { Ok(None) }).collect()
 }
 
+impl Estimate {
+    /// This estimate, `scale` times, beside the measured time: with the network if some devices are on other computers.
+    #[cold]
+    pub(crate) fn beside(&self, places: Option<&BTreeMap<String, Place>>, devices: usize, scale: f64, wall: f64) -> String {
+        let apart = places.is_some_and(|p| p.values().any(|at| *at != Place::Here));
+        let (seconds, which) = match (apart, devices) {
+            (true, _) => (self.total, " with the network of the device map"),
+            (_, 1) => (self.total - self.network, ""),
+            _ => (self.total - self.network, " without the network, which a run inside one computer does not have,"),
+        };
+        format!("the estimate{which} was {:.2} times the measured time\n", scale * seconds / wall)
+    }
+}
+
 /// What computes a device's parts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Made {
@@ -1118,6 +1132,14 @@ pub(crate) fn spent_of(x: &[f64]) -> Spent {
 
 pub(crate) fn times_of(s: &Spent) -> [f64; 5] {
     [s.loading, s.exchanging, s.computing, s.waiting, s.loaded_bytes as f64]
+}
+
+/// That the other computers are ready, `started` ago; the run's time begins now.
+#[cold]
+pub(crate) fn ready_text(started: &mut Instant) -> String {
+    let took = started.elapsed().as_secs_f64();
+    *started = Instant::now();
+    format!("the other computers have the plan's files and are ready, after {}\n", seconds(took))
 }
 
 /// What a job says under a name.
@@ -1245,7 +1267,7 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str), engin
         Ok(vec![("schedule", crate::sha256::sha256_hex(&std::fs::read(dir.join(FILE)).map_err(text)?)), ("model", weights), ("inputs", format!("{} sets, {:016x}", inputs.len(), numbers.finish())), ("engines", computed_by.clone())])
     };
     let mut saves = settings.save.as_ref().map(|wish| Saves::open(wish, identity()?)).transpose()?;
-    let started = Instant::now();
+    let mut started = Instant::now();
     let count = schedule.turns.turns.len();
     // what is done is counted in turns, those of every group of inputs that shares the loading after the one before
     let groups: Vec<_> = inputs.chunks(schedule.together as usize).collect();
@@ -1264,6 +1286,7 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str), engin
         let (c, answers) = crate::computers::lead(dir, &files, &schedule.devices, places, &job)?;
         with = merged(with, &answers, nd)?;
         computers = Some(c);
+        said(&ready_text(&mut started));
     }
     let tolerance = loosest(&with);
     if let Some(found) = saves.as_mut().and_then(|s| s.1.take()) {
@@ -1357,8 +1380,7 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str), engin
     if before == 0 {
         // (the estimate is for the inferences it was made for; messages between threads of one process take no time of a network)
         let scale = sets.len() as f64 / schedule.inferences as f64;
-        let expected = scale * (schedule.estimate.total - schedule.estimate.network);
-        text += &format!("the estimate{} was {:.2} times the measured time\n", if nd > 1 { " without the network, which a run inside one computer does not have," } else { "" }, expected / wall);
+        text += &schedule.estimate.beside(places.as_ref(), nd, scale, wall);
     }
     let mut equal = None;
     if settings.verify_single {

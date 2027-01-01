@@ -1180,3 +1180,148 @@ fn work(c: &mut Computers, run: &str, key: &Key, runs: &Mutex<Runs>, folder: &Pa
         t => Err(SplitError::bad_input("computers", format!("{t:?} came instead of `end`"))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::NoEngines;
+
+    #[test]
+    fn hmac_is_that_of_rfc_4231() {
+        let of = |key: &[u8], text: &[u8]| hex(&hmac(key, &[&text[..3], &text[3..]]));
+        assert_eq!(of(&[0x0b; 20], b"Hi There"), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+        assert_eq!(of(b"Jefe", b"what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        assert_eq!(of(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First"), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    }
+
+    #[test]
+    fn names_of_files_stay_below_the_folder() {
+        for good in ["plan.json", "model/a b.onnx", "model/weights/x.bin"] {
+            assert!(below(good).is_some(), "{good}");
+        }
+        for bad in ["", "/etc/passwd", "../x", "model/../../x", "a//b", "C:\\x", "C:x", "a\\b", ".ssh/x", "x.", "x ", "a\nb", "model/"] {
+            assert!(below(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn private_addresses() {
+        for (ip, private) in [("127.0.0.1", true), ("192.168.1.20", true), ("10.1.2.3", true), ("172.31.0.1", true), ("172.32.0.1", false), ("169.254.1.1", true), ("8.8.8.8", false), ("0.0.0.0", false), ("::1", true), ("fd00::1", true), ("fe80::1", true), ("2001:db8::1", false), ("::ffff:8.8.8.8", false), ("::", false)] {
+            assert_eq!(is_private(ip.parse().unwrap()), private, "{ip}");
+        }
+    }
+
+    /// A node as a thread of this test, for one run; its address and key.
+    fn node() -> (SocketAddr, Vec<u8>) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let settings = NodeSettings { listen: "127.0.0.1:0".parse().unwrap(), any_address: false, folder: None, once: true };
+            let _ = serve(&settings, &mut NoEngines, &mut |text| {
+                let _ = tx.send(text.to_string());
+            });
+        });
+        let text = rx.recv().unwrap();
+        let line = |start: &str| text.lines().find_map(|l| l.strip_prefix(start)).unwrap().to_string();
+        (line("listening on ").parse().unwrap(), unhex(&line("key ")).unwrap())
+    }
+
+    fn refused(r: Result<Socket, Refused>) -> String {
+        match r {
+            Err(Refused::Never(e)) => e.message,
+            Err(Refused::Later(e)) => format!("later: {e}"),
+            Ok(_) => "taken".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_node_refuses_other_keys_and_versions() {
+        let (address, key) = node();
+        let hello = |version: &str, from: usize| Hello { version: version.to_string(), run: "ab".repeat(16), from, to: 1, received: 0 };
+        let started = Instant::now();
+        assert!(refused(open(address, &[7; 32], &hello(&version(), 0))).contains("the key is wrong"));
+        assert!(started.elapsed() >= WRONG, "a wrong proof has to wait");
+        let other = refused(open(address, &key, &hello("0.0.1", 0)));
+        assert!(other.contains("both need the same version"), "{other}");
+        // another node of a run that this one was not told of, and a run that it has forgotten
+        assert!(refused(open(address, &key, &hello(&version(), 2))).starts_with("later: "));
+        assert!(refused(open(address, &key, &Hello { received: 3, ..hello(&version(), 0) })).contains("is over there"));
+        assert_eq!(refused(open(address, &key, &hello(&version(), 0))), "taken");
+    }
+
+    #[test]
+    fn what_answers_has_to_know_the_key_too() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.read_exact(&mut [0u8; 43]).unwrap();
+            s.write_all(&[1; 32]).unwrap();
+            s.read_exact(&mut [0u8; 32]).unwrap();
+            read_short(&mut s).unwrap();
+            let mut out = vec![1u8];
+            out.extend_from_slice(&[9; 32]);
+            write_short(&mut out, b"0.3.0 ab 1 0 0");
+            s.write_all(&out).unwrap();
+        });
+        let mine = Hello { version: version(), run: "ab".repeat(16), from: 0, to: 1, received: 0 };
+        assert!(refused(open(address, &[7; 32], &mine)).contains("does not know the key"));
+    }
+
+    /// What a node says to instructions that are not those of a plan.
+    fn said_to(tell: impl Fn(&Computers)) -> String {
+        let (address, key) = node();
+        let mut c = Computers::new();
+        c.divide(0, vec![1]);
+        c.connect(Line::new(1, "d0".to_string()), Way::Call { address, key, run: hex(&random().unwrap()[..16]) });
+        tell(&c);
+        let e = c.hear(1).map(|s| s.0).unwrap_err();
+        drop(c);
+        e.message
+    }
+
+    #[test]
+    fn files_that_did_not_arrive_whole_or_go_elsewhere() {
+        let file = |name: &str, sha: &str| {
+            let (name, sha) = (word(name), sha.to_string());
+            said_to(move |c| {
+                c.tell(1, &format!("file {name}"), &[]);
+                c.tell(1, "piece", b"abc");
+                c.tell(1, &format!("sha256 {sha}"), &[]);
+            })
+        };
+        let e = file("problem.toml", &"0".repeat(64));
+        assert!(e.contains("did not arrive as it was sent"), "{e}");
+        let e = file("../problem.toml", &"0".repeat(64));
+        assert!(e.contains("the file name"), "{e}");
+        let e = said_to(|c| c.tell(1, "format the disk", &[]));
+        assert!(e.contains("make no sense"), "{e}");
+    }
+
+    #[test]
+    fn values_are_taken_only_from_the_computer_that_has_the_device() {
+        let mut c = Computers::new();
+        c.divide(0, vec![0, 1, 2]);
+        for (p, name) in [(1, "one"), (2, "two")] {
+            c.shared.lines.write().unwrap().push(Line::new(p, name.to_string()));
+        }
+        let envelope = |from: u32, to: u32, piece: u32, step: u64| {
+            let iface = to << PIECE_BITS | piece;
+            let mut buffer = vec![0u8; ENV_MAX_DATAGRAM];
+            let n = encode_envelope(&mut buffer, &EnvHeader { sender: from, seq: 1, iface, step }, &framed(iface, step, &[1.5]).unwrap()).unwrap();
+            buffer[..n].to_vec()
+        };
+        assert!(c.shared.arrive(1, b'D', envelope(1, 0, 0, 0)));
+        assert!(!c.shared.arrive(2, b'D', envelope(1, 0, 1, 0)), "device 1 is not of process 2");
+        assert!(!c.shared.arrive(1, b'D', envelope(1, 2, 0, 0)), "device 2 is not here");
+        assert!(!c.shared.arrive(1, b'D', envelope(1, 0, 0, 0)), "a piece comes once");
+        assert!(!c.shared.arrive(1, b'D', envelope(1, 0, 3, 0)), "a piece is missing");
+        let mut damaged = envelope(1, 0, 1, 0);
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(!c.shared.arrive(1, b'D', damaged), "the checksum of the envelope");
+        assert!(c.shared.arrive(1, b'D', envelope(1, 0, 1, 0)) && c.shared.arrive(1, b'D', envelope(1, 0, 0, 1)));
+        let mut two = vec![0.0; 0];
+        let away = c.away();
+        two.extend(gather(&away.receive[&(1, 0)], 2).unwrap());
+        assert_eq!(two, [1.5, 1.5]);
+    }
+}
