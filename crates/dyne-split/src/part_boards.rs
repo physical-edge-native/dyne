@@ -34,6 +34,7 @@ use crate::part_module::{read_part_module, section_of};
 use crate::peer::{take_part, Node, Traffic, Waits};
 use crate::plan::PartitionPlan;
 use crate::sn::boards::{one_device, BoardModels};
+use crate::sn::feed::{replay, Feed, Record, Replayed};
 use crate::sn::run::Loaded;
 
 /// One board's part of a run.
@@ -116,7 +117,7 @@ pub fn part_boards(dir: &Path, addresses: &BTreeMap<String, String>, steps: Opti
             device: part.device.clone(),
             on_board: part.target.0 == "mcu",
             file: file.clone(),
-            message: message(generation, run.steps, i, section_of(&bytes)?, &peers),
+            message: message(generation, run.steps, i, section_of(&bytes)?, &peers, None),
             expected_crc32: crc32(&values),
         });
     }
@@ -124,13 +125,14 @@ pub fn part_boards(dir: &Path, addresses: &BTreeMap<String, String>, steps: Opti
 }
 
 /// The message for the board with part `part`, whose file has the configuration `section`; `peers`: the parts at the
-/// other ends of its links and their addresses.
-fn message(generation: u32, steps: u64, part: usize, section: &[u8], peers: &[(usize, String)]) -> String {
+/// other ends of its links and their addresses; `live`: the boards take new input at every use, and the address of every part.
+fn message(generation: u32, steps: u64, part: usize, section: &[u8], peers: &[(usize, String)], live: Option<(&Feed, &[String])>) -> String {
     let peers: Vec<String> = peers.iter().map(|(q, at)| format!("{{\"part\":{q},\"peer\":\"{at}\"}}")).collect();
     format!(
-        "{{\"gen\":{generation},\"cluster\":{{\"steps\":{steps},\"step_period_ms\":0}},\"node\":{{\"idx\":{part}}},\"part\":{{\"crc32\":{},\"peers\":[{}]}},\"mode\":{{\"field_every\":0,\"rt_every\":100}}}}",
+        "{{\"gen\":{generation},\"cluster\":{{\"steps\":{steps},\"step_period_ms\":0}},\"node\":{{\"idx\":{part}}},\"part\":{{\"crc32\":{},\"peers\":[{}]}}{},\"mode\":{{\"field_every\":0,\"rt_every\":100}}}}",
         dyne_wire::envelope::crc32(section),
-        peers.join(",")
+        peers.join(","),
+        live.map_or(String::new(), |(l, all)| format!(",\"input\":{{\"live\":true,\"period_ms\":{},\"log\":true,\"boards\":[{}]}}", l.period_ms, all.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(",")))
     )
 }
 
@@ -150,21 +152,55 @@ pub struct SharedRun {
     pub free_outputs: Vec<f64>,
     /// The address of every part, then of the global model.
     addresses: Vec<String>,
+    /// The boards take new input at every use; then the checksums are those of one use of the input in the files.
+    pub live: Option<Feed>,
 }
 
 /// The files, messages and expected results for the converted model in `dir`. The input is that of `dyne run` with the same
 /// `settings` (`input_seed` or `inputs`), and `steps` the uses of the model. The results are those of the converted model on
 /// one device, and the files were run here against them.
 pub fn small_model_boards(dir: &Path, addresses: &BTreeMap<String, String>, settings: &RunSettings, generation: u32) -> Result<SharedRun, SplitError> {
+    small_models(dir, addresses, settings, generation, None)
+}
+
+/// [`small_model_boards`] for a run in which every board takes new input at every use ([`crate::sn::feed`]): `live.uses` uses,
+/// for which the input of `settings` is what a place has until it gets its first value. The files were run here for one use
+/// of that input. `E_MODE_UNSUPPORTED` if a part is not on a microcontroller.
+pub fn live_boards(dir: &Path, addresses: &BTreeMap<String, String>, settings: &RunSettings, generation: u32, live: Feed) -> Result<SharedRun, SplitError> {
+    small_models(dir, addresses, settings, generation, Some(live))
+}
+
+/// The records of a run of [`live_boards`] (`text`: a line each), computed again on one device ([`crate::sn::feed::replay`]).
+/// `settings` are those the boards' files were made with.
+pub fn replay_records(dir: &Path, settings: &RunSettings, text: &str) -> Result<Replayed, SplitError> {
+    crate::commands::verify(dir)?;
+    let loaded = Loaded::from_dir(dir)?;
+    let (start, _, _) = crate::sn::run::input(dir, &loaded, settings)?;
+    let records: Vec<Record> = text.lines().filter(|l| !l.trim().is_empty()).map(Record::from_line).collect::<Result<_, _>>()?;
+    replay(&loaded, &start, records)
+}
+
+fn small_models(dir: &Path, addresses: &BTreeMap<String, String>, settings: &RunSettings, generation: u32, live: Option<Feed>) -> Result<SharedRun, SplitError> {
     crate::commands::verify(dir)?;
     let loaded = Loaded::from_dir(dir)?;
     let (x, uses, _) = crate::sn::run::input(dir, &loaded, settings)?;
+    if let Some(l) = &live {
+        if uses != 1 || l.uses == 0 || l.uses > u64::from(u32::MAX) {
+            return Err(SplitError::bad_input("steps", "a run with new input has a number of uses from 1 to 4294967295, and no steps"));
+        }
+        if loaded.plan.parts.len() > 64 {
+            return Err(SplitError::mode_unsupported("exact", "a run with new input has at most 64 boards"));
+        }
+        if let Some(p) = loaded.plan.parts.iter().position(|p| p.target.0 != "mcu") {
+            return Err(SplitError::mode_unsupported("exact", format!("part {p} is on {}, and only microcontrollers take new input at every use", loaded.plan.parts[p].device)));
+        }
+    }
     let (places, free_outputs) = one_device(&loaded, &x, uses)?;
     let models = BoardModels::new(&loaded, &x)?;
     let at = addresses_of(&loaded.plan, addresses)?;
     let co = loaded.parts[0].values_out;
     let want = |p: usize| loaded.parts[p].places_of(p).iter().flat_map(|&i| places[i * co..(i + 1) * co].iter().copied()).collect();
-    shared_run(&loaded.plan, models, at, uses, generation, free_outputs, &want)
+    shared_run(&loaded.plan, models, at, uses, generation, free_outputs, &want, live)
 }
 
 /// The files, messages and expected results for the Poisson problem in `dir` ([`crate::poisson_boards`], issue #575): its parts
@@ -179,7 +215,7 @@ pub fn poisson_run(dir: &Path, addresses: &BTreeMap<String, String>, generation:
     let solve = crate::poisson_boards::PoissonBoards::new(&file, &demand, &plan)?;
     let at = addresses_of(&plan, addresses)?;
     let want = |p: usize| solve.own[p].iter().map(|&v| solve.values[v]).collect();
-    shared_run(&plan, solve.models.clone(), at, solve.iterations, generation, Vec::new(), &want)
+    shared_run(&plan, solve.models.clone(), at, solve.iterations, generation, Vec::new(), &want, None)
 }
 
 /// The address of every part, then of the global model.
@@ -196,9 +232,11 @@ fn addresses_of(plan: &PartitionPlan, addresses: &BTreeMap<String, String>) -> R
 }
 
 /// Runs `models` here and compares every part's values with `want`; then the boards' messages.
-fn shared_run(plan: &PartitionPlan, models: BoardModels, at: Vec<String>, uses: u64, generation: u32, free_outputs: Vec<f64>, want: &dyn Fn(usize) -> Vec<f64>) -> Result<SharedRun, SplitError> {
+#[allow(clippy::too_many_arguments)]
+fn shared_run(plan: &PartitionPlan, models: BoardModels, at: Vec<String>, uses: u64, generation: u32, free_outputs: Vec<f64>, want: &dyn Fn(usize) -> Vec<f64>, live: Option<Feed>) -> Result<SharedRun, SplitError> {
     let parts = &plan.parts;
     let run = models.run(uses)?;
+    let uses = live.as_ref().map_or(uses, |l| l.uses);
     let mut boards = Vec::with_capacity(parts.len());
     for (p, m) in models.modules.iter().enumerate() {
         let want = want(p);
@@ -206,9 +244,9 @@ fn shared_run(plan: &PartitionPlan, models: BoardModels, at: Vec<String>, uses: 
             return Err(SplitError::plan_invalid("REQ-SN-1", format!("parts[{p}]"), "its file does not give the values of the run on one device"));
         }
         let peers: Vec<(usize, String)> = read_part_module(&m.bytes)?.links.iter().map(|&(_, q)| (q, at[q].clone())).collect();
-        boards.push(PartBoard { part: p, device: parts[p].device.clone(), on_board: parts[p].target.0 == "mcu", file: m.path.clone(), message: message(generation, uses, p, section_of(&m.bytes)?, &peers), expected_crc32: crc32(&want) });
+        boards.push(PartBoard { part: p, device: parts[p].device.clone(), on_board: parts[p].target.0 == "mcu", file: m.path.clone(), message: message(generation, uses, p, section_of(&m.bytes)?, &peers, live.as_ref().map(|l| (l, &at[..parts.len()]))), expected_crc32: crc32(&want) });
     }
-    Ok(SharedRun { models, boards, uses, free_outputs, addresses: at })
+    Ok(SharedRun { models, boards, uses, free_outputs, addresses: at, live })
 }
 
 /// Runs a part's `file` on this computer as a board would, by the `message` the board would get, listening on `port`: for
@@ -223,6 +261,9 @@ pub fn run_as_board(file: &[u8], message: &str, port: u16, waits: &Waits) -> Res
     if number(v.get("node").and_then(|n| n.get("idx"))) != Some(config.idx as u64) || number(part.get("crc32")) != Some(u64::from(dyne_wire::envelope::crc32(section_of(file)?))) {
         return Err(bad(&format!("the file holds part {}, or a part of another plan", config.idx)));
     }
+    if v.get("input").is_some() {
+        return Err(bad("new input at every use needs a board, or the firmware's code"));
+    }
     let steps = number(v.get("cluster").and_then(|c| c.get("steps"))).filter(|&s| s > 0).ok_or_else(|| bad("no number of steps"))?;
     let calls = config.cfg.iter().find(|(k, _)| *k == dyne_wire::abi::split::CFG_SUBSTEPS).map_or(1, |x| x.1 as u64);
     let peers = part.get("peers").and_then(Value::as_arr).unwrap_or(&[]);
@@ -232,6 +273,16 @@ pub fn run_as_board(file: &[u8], message: &str, port: u16, waits: &Waits) -> Res
     let mut node = crate::sn::boards::PartNode::new(file)?;
     let traffic = take_part(&mut node, &socket, &links, config.idx as u32, steps.saturating_mul(calls), waits)?;
     Ok(Joined { values: node.values()?, traffic })
+}
+
+impl SharedRun {
+    /// Where part `p`'s board takes new input: its address with the next port (`V2_INPUT_PORT` of the firmware).
+    pub fn input_address(&self, p: usize) -> Result<std::net::SocketAddr, SplitError> {
+        let mut at: std::net::SocketAddr = self.addresses[p].parse().map_err(|e| SplitError::bad_input("addresses", format!("{e}")))?;
+        let port = at.port().checked_add(1).ok_or_else(|| SplitError::bad_input("addresses", "the port after a board's must exist"))?;
+        at.set_port(port);
+        Ok(at)
+    }
 }
 
 /// What a device that [`join`]ed a run did.
@@ -246,6 +297,9 @@ pub struct Joined {
 /// port of its address and returns when the run is done.
 pub fn join(run: &SharedRun, who: Option<usize>, waits: &Waits) -> Result<Joined, SplitError> {
     let me = who.unwrap_or(run.models.global_part);
+    if run.live.is_some() && who.is_some() {
+        return Err(SplitError::bad_input("--join", "only microcontrollers take new input at every use; this computer can be the global model"));
+    }
     let links: Vec<(u32, usize)> = match who {
         Some(p) if p < run.boards.len() => read_part_module(&run.models.modules[p].bytes)?.links,
         Some(p) => return Err(SplitError::bad_input("--join", format!("there is no part {p}"))),

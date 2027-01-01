@@ -112,9 +112,10 @@ class DyneFromPython(unittest.TestCase):
             dyne.partition(self.heat, None, missing)
         self.assertEqual((e.exception.code, e.exception.details), ("E_NO_DEVICE_MAP", {}))
         with self.assertRaises(dyne.DyneError) as e:
-            # a conversion is made in the synchronous mode only
+            # late values in a model that reads its own output: nothing shows that this is stable
             dyne.partition(self.heat, self.map, missing, mode="realtime", ai_mode="structure-native")
-        self.assertEqual((e.exception.code, e.exception.details["mode"]), ("E_MODE_UNSUPPORTED", "structure-native"))
+        self.assertEqual(e.exception.code, "E_STABILITY_UNVERIFIED")
+        self.assertIn("--allow-unverified", e.exception.details["reason"])
         with self.assertRaises(dyne.DyneError) as e:
             dyne.partition(os.path.join(self.dir, "no-such.toml"), 2, missing)
         self.assertEqual(e.exception.code, "E_BAD_INPUT")
