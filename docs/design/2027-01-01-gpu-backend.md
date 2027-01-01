@@ -93,7 +93,7 @@ Choices made on the way:
 
 - Nothing has run on a GPU yet. `scripts/gpu_check.py` does it with one command on a PC that has one (`hands-on`).
 - Through ONNX Runtime's CPU provider, dense layers, an attention layer and convolutions, whole and in two parts, differ
-  from Dyne's own arithmetic by at most 2.6e-6 in 32 bits and 4.9e-15 in 64 bits, in the measure above (without the
+  from Dyne's own arithmetic by at most 4.2e-6 in 32 bits and 5.0e-15 in 64 bits, in the measure above (without the
   64-bit convolution, which that provider lacks).
 
 ## Not in this step
