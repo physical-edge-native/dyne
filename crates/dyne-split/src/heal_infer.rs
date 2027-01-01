@@ -109,7 +109,7 @@ impl InferStepper {
                     None => Ok((all(&crate::oprun::infer(g, &inputs)?), Vec::new())),
                     Some(p) => {
                         let points = coupling.device_of_point(p)?;
-                        crate::oprun::infer_split(g, &points, &inputs).map(|r| (all(&r.outputs), pairs(r.devices, &r.bytes)))
+                        crate::oprun::turns::run_apart(g, &points, &inputs).map(|(outputs, devices, bytes)| (all(&outputs), pairs(devices, &bytes)))
                     }
                 }
             }

@@ -186,6 +186,43 @@ fn prepared(dir: &std::path::Path) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
 
+/// The realtime mode (issue #590): every device goes on with the newest message of each value, and with everything in time it is
+/// the synchronous run.
+#[test]
+fn a_transformer_goes_on_with_late_messages() {
+    use dyne_split::sn::realtime::{distance, moving, Given, Model, Numbers};
+    let dir = scratch("realtime");
+    let mut args = prepared(&dir);
+    // (with a setting that is not the default, which the check of the directory has to find again)
+    args.extend(["--mode", "realtime", "--rate-hz", "10", "--set", "latency_factor=5"].map(str::to_string));
+    dyne(&args.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+    let out = dir.join("out");
+    let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    assert!(plan.mode == "realtime" && plan.analysis.notes.iter().any(|n| n.starts_with("realtime mode: ")));
+    dyne(&["verify", out.to_str().unwrap()]).unwrap();
+
+    let model = dyne_split::sn::tokens::Ready::from_dir(&out, &plan).unwrap();
+    assert_eq!((model.workers(), model.shapes()), (5, vec![vec![1, N, 3]]));
+    let input = |step: u64| -> Numbers { moving(&[3 * N], 3, step).into_iter().map(|x| x.into_iter().map(|v| f64::from(v as f32)).collect()).collect() };
+    // without late messages it is the original model
+    let whole: Numbers = infer(&OpGraph::from_onnx_file(&dir.join("m.onnx"), &[]).unwrap(), &[Tensor::new(dyne_split::onnx_run::Dtype::F32, vec![1, N, 3], input(5).concat()).unwrap()]).unwrap().into_iter().map(|t| t.data).collect();
+    let off = distance(&model.run(&input(5), None).unwrap(), &whole);
+    assert!(off < 1e-5, "{off}");
+    let late = common::late_messages("attention", &model, &Given::Series(&|step| Ok(input(step))));
+    assert!(late.mean_and_most().1 < 1.0, "{:?}", late.mean_and_most());
+
+    // the command: 30 ms in a step of 100 ms are in time for the first exchanges of a use only
+    let run = |file: &str| {
+        std::fs::write(dir.join("runtime.yaml"), file).unwrap();
+        dyne(&["run", out.to_str().unwrap(), "--runtime", dir.join("runtime.yaml").to_str().unwrap(), "--steps", "20"]).unwrap()
+    };
+    let text = run("version: 1\nmessage_delay_s: 0.00001\n");
+    assert!(text.contains("0 lost; an older one was used 0 times") && text.contains("mean 0e0, largest 0e0"), "{text}");
+    let text = run("version: 1\nmessage_delay_s: 0.03\n");
+    assert!(text.contains("up to 1 steps old") && !text.contains("mean 0e0"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn the_command_writes_a_plan_that_is_verified_and_run() {
     let dir = scratch("command");

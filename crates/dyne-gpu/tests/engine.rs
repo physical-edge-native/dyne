@@ -59,7 +59,9 @@ fn in_turns(g: &OpGraph, devices: &[usize], turns: usize, new: &mut dyn FnMut() 
     let mut has: Vec<BTreeMap<(usize, usize), f64>> = vec![BTreeMap::new(); nd];
     for (t, &v) in inputs(g).iter().zip(&g.inputs) {
         for (e, &x) in t.data.iter().enumerate() {
-            (0..nd).filter(|&d| owners[v][e] as usize == d || read[d].get(&v).is_some_and(|r| r.contains(&e))).for_each(|d| drop(has[d].insert((v, e), x)));
+            (0..nd).filter(|&d| owners[v][e] as usize == d || read[d].get(&v).is_some_and(|r| r.contains(&e))).for_each(|d| {
+                has[d].insert((v, e), x);
+            });
         }
     }
     let n = g.nodes.len();
@@ -96,7 +98,9 @@ fn in_turns(g: &OpGraph, devices: &[usize], turns: usize, new: &mut dyn FnMut() 
                 for (share, t) in s.gives.iter().zip(got) {
                     assert_eq!(share.len(), t.data.len());
                     for (e, x) in share.elements.iter().flat_map(|r| r.0..r.1).zip(t.data) {
-                        (0..nd).filter(|&to| to == d || read[to].get(&share.value).is_some_and(|r| r.contains(&e))).for_each(|to| drop(has[to].insert((share.value, e), x)));
+                        (0..nd).filter(|&to| to == d || read[to].get(&share.value).is_some_and(|r| r.contains(&e))).for_each(|to| {
+                            has[to].insert((share.value, e), x);
+                        });
                     }
                 }
                 at[d] += 1;

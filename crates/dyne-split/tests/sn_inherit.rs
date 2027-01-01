@@ -546,6 +546,13 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     let main = |a: &[&str]| dyne_split::commands::main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
     main(&["partition", &s(&path), "--devices", &s(&map), "--ai-mode", "structure-native", "--representatives", "18", "--places-file", &s(&places), "-o", &s(&in_row)]).unwrap();
     main(&["verify", &s(&in_row)]).unwrap();
+    // what a device's sensor says of a vertex that another device computes is counted, 11 bytes in one of the inferences
+    let (owner, other) = (plan.parts[part[500]].device.clone(), plan.parts[(part[500] + 1) % 4].device.clone());
+    std::fs::write(&places, format!("{}reads 500 {other} 11\nreads 500 {owner} 90\n", std::fs::read_to_string(&places).unwrap())).unwrap();
+    let seen = dir.join("seen");
+    let printed = main(&["partition", &s(&path), "--devices", "4", "--ai-mode", "structure-native", "--representatives", "18", "--places-file", &s(&places), "--rate-hz", "1", "-o", &s(&seen)]).unwrap();
+    assert!(printed.contains("places seen: 11 bytes per second"), "{printed}");
+    main(&["verify", &s(&seen)]).unwrap();
     // a place in no part and a device twice are found
     let good = std::fs::read_to_string(out.join("plan.json")).unwrap();
     for change in [|p: &mut dyne_split::plan::PartitionPlan| p.parts[0].units[0].0 += 1, |p: &mut dyne_split::plan::PartitionPlan| p.parts[1].device = p.parts[0].device.clone()] {
@@ -604,8 +611,11 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     std::fs::write(dir.join("runtime.yaml"), "message_delay_s: 0.15\n").unwrap();
     let printed = main(&["run", &s(&live), "--runtime", &s(&dir.join("runtime.yaml"))]).unwrap();
     assert!(printed.contains("32 steps") && printed.contains("up to 1 steps old") && !printed.contains("mean 0e0"), "{printed}");
-    // the parts compute with the model's own weights: there is nothing to put another solver for
-    for option in [["--solver", "heat.toml"], ["--solver", "net.dynm"], ["--artifact", "part.json"]] {
+    // the parts compute with the model's own weights: only a physics solver can give a part's outputs (tests/sn_strip.rs), and it
+    // needs to know which number is which value
+    let e = main(&["replace", &s(&out), "--part", "0", "--solver", "heat.toml"]).unwrap_err();
+    assert!(e.code.as_str() == "E_BAD_INPUT" && e.message.contains("--values"), "{}", e.message);
+    for option in [["--solver", "net.dynm"], ["--artifact", "part.json"]] {
         let e = main(&["replace", &s(&out), "--part", "0", option[0], option[1]]).unwrap_err();
         assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("inherit"), "{}", e.message);
     }

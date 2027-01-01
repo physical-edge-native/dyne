@@ -17,7 +17,8 @@ values as in a parallel run, and what later turns need is kept. A parallel run i
 
 ### Neural networks
 
-1. The division over the devices is the matcher's, as for a parallel run, with the devices' memory left out.
+1. The devices share every operator: its result is cut into consecutive pieces by the devices' speeds, along the first
+   dimension, the last one or the rows. The estimate decides which. (Changed on the same day, see below.)
 2. The model's operators, in the order in which they are computed, are cut into turns. In each turn, the weights a device
    reads and the values it holds must fit in its memory. Values flow from a turn to later turns only, so every part is
    loaded once per inference.
@@ -28,12 +29,20 @@ values as in a parallel run, and what later turns need is kept. A parallel run i
 columns as readily as it cuts between layers. Two parts that need each other's values in every layer would then have to be
 loaded again for every layer.
 
+*Changed after the first runs:* the division was to be the matcher's, as for a plan. The matcher divides a model as a
+whole, and for a transformer on two devices it gave the first layers to one and the last to the other. That sends little,
+but one inference goes through the layers one after another, so one device always waited: two devices took as long as one.
+Sharing every operator sends more and lets all devices compute at the same time.
+
 ### Physics
 
-The grid is cut into regions. A turn loads a region with a border of `k` points, computes `k` steps, and stores the region
-without the border; after the first step one layer of the border is no longer right, after `k` steps all of it. The values
-are those of `k` single steps, and the border is computed twice. `k` is chosen by the estimate. `dyne-native-flow3d` already
-does this for the airflow (#487); here it is for the built-in solvers that `dyne` runs.
+The grid is cut along its last axis into slabs. The state is in two files; a round of `k` steps reads one and writes the
+other. A turn loads a slab with a border of `k` layers, computes `k` steps, and stores the slab without the border; after the
+first step one layer of the border is no longer right, after `k` steps all of it. The values are those of `k` single steps,
+and the border is computed twice. `k` is chosen by the estimate. `dyne-native-flow3d` already does this for the airflow with
+boxes (#487); here it is for the built-in solvers that `dyne` runs (heat, wave, vibration, lattice Boltzmann). Slabs were
+taken over boxes because their borders lie together in the file; the price is that a slab holds whole layers, so a device
+needs memory for a few of them.
 
 ### The estimate and the proposal
 
@@ -51,9 +60,24 @@ period: `--mode realtime`, `--recurrent`, and `--periodic`, with which the user 
 
 ### Resuming
 
-`dyne run --save DIR` writes the state after turns (inference, physics) or steps (training); `--resume DIR` goes on from it.
-A save is written beside the last one and takes its place only when complete. It names the SHA-256 of the plan, the model and
-the inputs, and of its own contents.
+`dyne run --save DIR` writes the state from time to time; `dyne run --resume DIR` goes on from it, or begins if there is none,
+and saves there too. Training takes the same options (`dyne train`, and `dyne run` on a split made for training).
+
+- **What is saved.** Inference: the computed values that later turns need, and the outputs of the inputs that are done.
+  Physics: the grid's state. It does not depend on the slabs, so a run may go on in another way, for example on a computer
+  with more memory. Training: the parameters, the optimizer's state and the losses so far.
+- **Killed at any moment.** A save is a folder that is written under another name, forced to the disk and then renamed; the
+  save before it is removed after that. So there is always a whole save.
+- **Which run.** A save names the run: hashes of the schedule or problem and of the inputs, and a checksum of the weights.
+  Another run, and a damaged file, are refused. The run does not begin again by itself: that could throw away a night's work
+  unnoticed.
+- **How often.** `--save-every N` turns or steps; without it, when the time since the last save is twenty times what that save
+  took, so that saving takes about a twentieth of the time.
+- **Not together with `--verify-single` in training:** the run that is compared with is not saved.
+
+*Other way considered* for physics: use the two state files themselves, as `dyne-native-flow3d` does. Then every round would
+have to be forced to the disk, because the next round overwrites the file that the one before left. A copy now and then costs
+less time and takes the room of one more state while it is written.
 
 ## Pass conditions
 
@@ -71,6 +95,8 @@ Fixed before measuring. A condition that is not met is reported as not met.
 Not covered by these: real networks (the devices of a mixed run are threads of one process, and the time on the network is
 computed from the device map), GPUs, and microcontrollers. On a microcontroller weights can be read from flash again and
 again, but values that change must stay in RAM, because flash wears out with writing.
+
+Measured the same day: [2027-01-01-parts-in-turns-measured.md](../research/2027-01-01-parts-in-turns-measured.md). P4 is not met.
 
 ## Order of work
 

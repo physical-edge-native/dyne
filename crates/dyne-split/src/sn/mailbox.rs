@@ -57,6 +57,25 @@ struct Receiver<T> {
     counts: Counts,
 }
 
+/// Which messages are lost.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Loss {
+    /// The share of all messages, drawn from the seed.
+    Drawn { share: f64, seed: u64 },
+    /// Those of the steps `first` to before `first + steps`: all of them, or only message `number` from one worker to
+    /// another, `(from, to, number)`.
+    InARow { first: u64, steps: u64, only: Option<(usize, usize, u32)> },
+}
+
+impl Loss {
+    fn takes(&self, from: usize, to: usize, number: u32, step: u64) -> bool {
+        match *self {
+            Loss::Drawn { share, seed } => share > 0.0 && drawn(seed, [from as u64, to as u64, number.into()], step) < share,
+            Loss::InARow { first, steps, only } => (first..first + steps).contains(&step) && only.is_none_or(|o| o == (from, to, number)),
+        }
+    }
+}
+
 /// The mailboxes of all workers (the small models, and last the global model). Every worker touches its own only, so the workers can
 /// be threads, in any order.
 #[derive(Debug)]
@@ -64,8 +83,7 @@ pub struct Mailboxes<T> {
     step: u64,
     /// `ways[from][to]`; `None`: on one device, always in time.
     ways: Vec<Vec<Option<Way>>>,
-    loss: f64,
-    seed: u64,
+    loss: Loss,
     of: Vec<Mutex<Receiver<T>>>,
 }
 
@@ -89,8 +107,13 @@ pub fn drawn(seed: u64, message: [u64; 3], step: u64) -> f64 {
 impl<T: Clone> Mailboxes<T> {
     /// Before the first use. `loss`: the share of the messages that is lost, drawn from `seed`.
     pub fn new(ways: Vec<Vec<Option<Way>>>, loss: f64, seed: u64) -> Mailboxes<T> {
+        Mailboxes::losing(ways, Loss::Drawn { share: loss, seed })
+    }
+
+    /// The same with the messages that are lost given another way.
+    pub fn losing(ways: Vec<Vec<Option<Way>>>, loss: Loss) -> Mailboxes<T> {
         let of = ways.iter().map(|_| Mutex::new(Receiver { slots: BTreeMap::new(), counts: Counts::default() })).collect();
-        Mailboxes { step: 0, ways, loss, seed, of }
+        Mailboxes { step: 0, ways, loss, of }
     }
 
     /// The step of the use that is running, from 0.
@@ -116,7 +139,7 @@ impl<T: Clone> Mailboxes<T> {
         }
         // (a message that the first use did not have is waited for as that use's are)
         let slot = slots.entry((from, which.number)).or_insert_with(|| Slot { newest: (step, message.clone()), under_way: Vec::new() });
-        if self.loss > 0.0 && drawn(self.seed, [from as u64, to as u64, which.number.into()], step) < self.loss {
+        if self.loss.takes(from, to, which.number, step) {
             counts.lost += 1;
         } else {
             slot.under_way.push((step.saturating_add(steps_late(way, which.exchange)), step, message));
@@ -130,6 +153,12 @@ impl<T: Clone> Mailboxes<T> {
         counts.older += u64::from(age > 0);
         counts.oldest = counts.oldest.max(age);
         slot.newest.1.clone()
+    }
+
+    /// The messages that there are, `(from, to, number)`, after the first use.
+    pub fn messages(&self) -> Vec<(usize, usize, u32)> {
+        let of = |to: usize| self.of[to].lock().unwrap_or_else(|e| e.into_inner()).slots.keys().map(|&(from, number)| (from, to, number)).collect::<Vec<_>>();
+        (0..self.of.len()).flat_map(of).collect()
     }
 
     /// Whether every message used since `before` was counted was the one of its step.
@@ -187,6 +216,23 @@ mod tests {
         assert_eq!(received(all_late(2, 0), 0.3, 1000).0, some);
         // on one device nothing is late or lost
         assert_eq!(received(vec![vec![None; 2]; 2], 1.0, 3), (vec![0, 1, 2], Counts::default()));
+    }
+
+    #[test]
+    fn some_steps_in_a_row_can_be_lost() {
+        let run = |only| -> Vec<[u64; 2]> {
+            let mut m = Mailboxes::losing(all_late(2, 0), Loss::InARow { first: 2, steps: 2, only });
+            let one = |s: u64| {
+                let got = [0, 1].map(|number| m.exchange(0, 1, Which { number, exchange: 1 }, vec![s])[0]);
+                m.next_step();
+                got
+            };
+            let got = (0..5).map(one).collect();
+            assert_eq!(m.messages(), [(0, 1, 0), (0, 1, 1)]);
+            got
+        };
+        assert_eq!(run(None), [[0, 0], [1, 1], [1, 1], [1, 1], [4, 4]]);
+        assert_eq!(run(Some((0, 1, 1))), [[0, 0], [1, 1], [2, 1], [3, 1], [4, 4]]);
     }
 
     #[test]

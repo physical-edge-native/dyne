@@ -56,6 +56,7 @@ use alloc::vec::Vec;
 pub use crate::coupling::{Kind, Reach};
 mod lists;
 mod memory;
+mod narrow;
 mod packing;
 mod step_time;
 
@@ -222,6 +223,9 @@ pub struct Demand {
     /// needs room for the largest set of them (and of the values it receives, held as long as the unit that sends
     /// them holds its own) alive at one time. Empty: every value is in its unit's `memory` and there all the time.
     pub held: Vec<DemandHeld>,
+    /// What devices' sensors say about the units' places, in increasing order of unit and device. The data go over the
+    /// network when another device computes the unit.
+    pub deliveries: Vec<DemandDelivery>,
     /// The units' `memory` already holds what they receive of values listed in `sends` (the gradient terms of a
     /// training step): a device then needs room for one value per sending unit, not for all of them. `false`: a
     /// device needs room for everything it is sent.
@@ -252,6 +256,18 @@ pub struct DemandHeld {
     pub bytes: u64,
     pub first: u32,
     pub last: u32,
+}
+
+/// Data a unit reads that the device `device` of the map makes from what its sensor sees ([`crate::coupling::Delivery`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DemandDelivery {
+    pub unit: usize,
+    /// The identifier of the device whose sensor sees the unit's place.
+    pub device: String,
+    /// Bytes per update of the unit, and the updates per second. (Not the unit's own rate: where a solve takes several
+    /// rounds in one step, a unit's rate counts all of them, and a sensor is read once.)
+    pub bytes: u64,
+    pub rate_hz: Ratio,
 }
 
 /// Some of the values one unit sends: those that exactly `readers` read.
@@ -337,6 +353,18 @@ impl Demand {
             return None;
         }
         Some(own.iter().filter(|x| x.readers.iter().any(|&(a, b)| (a..=b).any(|u| place(u) == to))).map(|x| x.bytes).sum())
+    }
+
+    /// What one value of each unit takes on its way to each part that reads it, `(unit, part) -> bytes`, for the units
+    /// without entries in `sends`: the largest of its couplings into that part, as the matcher counts it. (One into another
+    /// part, or within the unit's own, can be larger.) `reads` leaves out the couplings to units it is false for.
+    pub(crate) fn largest_into(&self, part: &[usize], reads: &dyn Fn(usize) -> bool) -> alloc::collections::BTreeMap<(usize, usize), u64> {
+        let mut out = alloc::collections::BTreeMap::new();
+        for e in self.edges.iter().filter(|e| part[e.src] != part[e.dst] && reads(e.dst)) {
+            let largest = out.entry((e.src, part[e.dst])).or_insert(0);
+            *largest = e.bytes.max(*largest);
+        }
+        out
     }
 
     /// How many of the bytes of [`Demand::listed_bytes`] go from `to` to the unit.
@@ -454,6 +482,11 @@ impl ModuleSizes {
 }
 
 impl Supply {
+    /// The fastest device that is there, the first of several.
+    pub(crate) fn fastest(&self) -> Option<usize> {
+        (0..self.devices.len()).filter(|&d| self.devices[d].alive).max_by_key(|&d| (self.devices[d].flops, core::cmp::Reverse(d)))
+    }
+
     /// What the part on device `d` asks for as a module, if it is one and a build holds `units` units.
     pub fn module(&self, d: usize, units: u64) -> Option<(u64, u64, u64)> {
         self.modules.get(d)?.as_ref()?.of(units)
@@ -482,6 +515,18 @@ impl Supply {
             e.message = format!("none of the devices named for the global model ({}) is there and can be reached by every part", self.global_model.join(", "));
             e
         })
+    }
+
+    /// For a device in the cloud: the latency in nanoseconds of the way to the nearest device on site that is there,
+    /// whether that device gets a part or not (a plan with the cloud alone is no nearer to the site). When the map
+    /// has devices on site and none of them is there or can be reached, there is no such way: `u128::MAX`, which no
+    /// time scale tolerates. Losing them does not move the site into the cloud. 0 for a map without a device on site:
+    /// then the cloud is the site.
+    fn way_to_site(&self, c: usize) -> u128 {
+        let on_site = || (0..self.devices.len()).filter(|&d| !self.devices[d].cloud);
+        let ways = on_site().filter(|&d| self.devices[d].alive).filter_map(|d| self.paths[c][d].as_ref());
+        let nearest = ways.map(|p| p.networks.iter().map(|&n| self.networks[n].latency_ns as u128).sum()).min();
+        nearest.unwrap_or(if on_site().next().is_none() { 0 } else { u128::MAX })
     }
 
     /// Whether device `d` may have the global model, where `named` is what [`Supply::named_global`] gave.
@@ -1099,6 +1144,9 @@ struct Ctx<'a> {
     /// `edge_start[u]..edge_start[u + 1]`: the edges whose source is unit `u` (edges are sorted by src)
     edge_start: Vec<usize>,
     limit: u64,
+    /// what devices' sensors say about the units' places ([`Demand::deliveries`]): the block, the device of the sensor,
+    /// the bytes of one reading, and the steps between two
+    deliveries: Vec<(usize, usize, u64, u64)>,
     /// every unit's update interval in steps, and the least common multiple of them all
     interval: Vec<u64>,
     interval_lcm: u64,
@@ -1522,6 +1570,14 @@ impl<'a> Ctx<'a> {
             }
             self.count_sent(src, ds, dev_of_block, &mut seen, exchanged, &mut mem);
         }
+        // what a sensor says about a place goes to the device that computes it, if that is another one. (A device that is
+        // lost says nothing; the units' `memory` counts what they read.)
+        for &(b, from, bytes, every) in &self.deliveries {
+            let to = dev_of_block[b];
+            if to != from && (s.devices[from].alive || s.paths[from][to].is_some()) {
+                exchanged.add(nd, from, to, bytes, bytes as u128 * (self.interval_lcm / every) as u128);
+            }
+        }
         let mem: Vec<u64> = (0..nd).map(|d| mem.most_with(d, &self.spans)).collect();
         for &d in &self.used {
             if mem[d] > self.mem_limit[d] {
@@ -1834,12 +1890,7 @@ pub fn units_out_of_time(graph: &crate::coupling::CouplingGraph, supply: &Supply
         return out;
     }
     let alive: Vec<usize> = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive).collect();
-    // for a cloud device: the latency of the way to the nearest device that is not in the cloud
-    let way = |c: usize| -> u128 {
-        let ways = alive.iter().filter(|&&d| !supply.devices[d].cloud).filter_map(|&d| supply.paths[c][d].as_ref());
-        ways.map(|p| p.networks.iter().map(|&n| supply.networks[n].latency_ns as u128).sum()).min().unwrap_or(0)
-    };
-    let ways: Vec<u128> = (0..supply.devices.len()).map(|d| if supply.devices[d].cloud && supply.devices[d].alive { way(d) } else { 0 }).collect();
+    let ways: Vec<u128> = (0..supply.devices.len()).map(|d| if supply.devices[d].cloud && supply.devices[d].alive { supply.way_to_site(d) } else { 0 }).collect();
     let k = settings.latency_factor.max(1) as u128;
     let mut tolerates = vec![u128::MAX; graph.len()];
     for c in graph.couplings() {
@@ -1872,6 +1923,57 @@ pub fn units_out_of_time(graph: &crate::coupling::CouplingGraph, supply: &Supply
         });
     }
     out
+}
+
+/// The rules about where a unit may be, checked on a finished split against the whole device map, without the
+/// tables of the search: every part is on a device of its own that takes parts, within its memory; a fixed unit is on
+/// its device; raw sensor data is not cut; a device in the cloud has only what is slow against the way to the site
+/// (REQ-MAP-10); and a network leads from every unit to those that read it. One pass over the units and the edges,
+/// with nothing kept but a table per pair of parts.
+///
+/// The search looks at a device map that is cut down in several ways (one number format, one group of devices), and a
+/// rule that is right there can be wrong on the whole map (issue #579). `E_PLAN_INVALID` with the rule is an error
+/// of Dyne, not of the input; `dyne verify` would find the same in the output.
+pub(crate) fn check_placed(demand: &Demand, supply: &Supply, settings: &Settings, m: &Matching) -> Result<(), SplitError> {
+    let broken = |rule: &str, place: String, why: String| Err(SplitError::plan_invalid(rule, place, format!("{why} (the split that was found breaks this rule: an error in Dyne, and nothing is written)")));
+    let name = |d: usize| &supply.devices[d].id;
+    let mut has_part = vec![false; supply.devices.len()];
+    for p in &m.parts {
+        let d = &supply.devices[p.device];
+        if !d.takes_parts() {
+            return broken("REQ-MAP-1", format!("parts[{}].device", p.id), format!("{} takes no part", d.id));
+        }
+        if core::mem::replace(&mut has_part[p.device], true) {
+            return broken("REQ-SP-7", format!("parts[{}].device", p.id), format!("{} has two parts", d.id));
+        }
+        if p.memory_bytes as u128 * settings.memory_share.1.max(1) as u128 > d.memory_bytes as u128 * settings.memory_share.0 as u128 {
+            return broken("REQ-SP-5", format!("parts[{}].memory_bytes", p.id), format!("{} bytes are too many for {}", p.memory_bytes, d.id));
+        }
+    }
+    for (u, x) in demand.units.iter().enumerate() {
+        if x.pin.as_ref().is_some_and(|pin| pin != name(m.device[u])) {
+            return broken("REQ-SP-6", format!("unit {u}"), format!("it is fixed to another device than {}", name(m.device[u])));
+        }
+    }
+    let way: Vec<u128> = (0..supply.devices.len()).map(|d| if has_part[d] && supply.devices[d].cloud { supply.way_to_site(d) } else { 0 }).collect();
+    let in_cloud = way.iter().any(|&w| w > 0);
+    let k = settings.latency_factor.max(1) as u128;
+    for e in &demand.edges {
+        let (a, b) = (m.device[e.src], m.device[e.dst]);
+        if a != b && e.raw {
+            return broken("REQ-MAP-9", format!("unit {}", e.src), format!("its raw sensor data is read on {}", name(b)));
+        }
+        if a != b && supply.paths[a][b].is_none() {
+            return broken("REQ-SP-5", format!("unit {}", e.src), format!("no network leads from {} to {}", name(a), name(b)));
+        }
+        if let (true, Timescale::Seconds(t)) = (in_cloud, e.timescale_s) {
+            let tolerates = t.num().saturating_mul(1_000_000_000) / (t.den().saturating_mul(k)).max(1);
+            if let Some((u, d)) = [(e.src, a), (e.dst, b)].into_iter().find(|&(_, d)| way[d] > tolerates) {
+                return broken("REQ-MAP-10", format!("unit {u}"), format!("it is on {}: that device is in the cloud, and the unit's couplings are too fast for the way there", name(d)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The groups of devices that no network joins, as lists of device identifiers.
@@ -2906,9 +3008,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     if used.iter().any(|&d| supply.devices[d].cloud) {
         block_tolerates.resize(nb, u128::MAX);
         for &c in used.iter().filter(|&&d| supply.devices[d].cloud) {
-            // (the nearest device on site, in use or not: a plan with the cloud alone is no nearer to the site)
-            let ways = (0..nd_all).filter(|&d| supply.devices[d].alive && !supply.devices[d].cloud && supply.paths[c][d].is_some()).map(|d| pair_lat[c * nd_all + d]);
-            cloud_lat[c] = ways.min().unwrap_or(0);
+            cloud_lat[c] = supply.way_to_site(c);
         }
         for e in &demand.edges {
             if let Timescale::Seconds(t) = e.timescale_s {
@@ -2965,9 +3065,9 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
     let step_rate = demand.units.iter().map(|u| u.rate_hz).fold(Ratio::ZERO, |m, r| if r > m { r } else { m });
     let mut interval = Vec::with_capacity(n);
     let mut interval_lcm: u64 = 1;
-    for (u, x) in demand.units.iter().enumerate() {
+    // (the sensors' rates after the units')
+    for (u, r) in demand.units.iter().map(|x| x.rate_hz).enumerate().chain(demand.deliveries.iter().map(|d| (d.unit, d.rate_hz))) {
         // step rate / the unit's rate, which must be a whole number of steps
-        let r = x.rate_hz;
         let (num, den) = (step_rate.num() * r.den(), step_rate.den() * r.num());
         if den == 0 || num % den != 0 || num / den > 1_000_000 {
             return Err(bad(
@@ -2981,6 +3081,11 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         if interval_lcm > 1_000_000_000 {
             return Err(bad(&format!("graph.units[{u}].rate_hz"), "the update rates have no common period below 10^9 steps".to_string()));
         }
+    }
+    let mut deliveries = Vec::with_capacity(demand.deliveries.len());
+    for (d, every) in demand.deliveries.iter().zip(interval.split_off(n)) {
+        let from = supply.devices.iter().position(|x| x.id == d.device).ok_or_else(|| bad(&format!("deliveries of unit {}", d.unit), format!("`{}` is not a device of the device map", d.device)))?;
+        deliveries.push((block_of[d.unit], from, d.bytes, every));
     }
     for (b, us) in blocks.iter().enumerate() {
         for &u in us {
@@ -3132,6 +3237,7 @@ fn context<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings, used
         alike,
         edge_start,
         limit: settings.exhaustive_limit,
+        deliveries,
         interval,
         interval_lcm,
         step_rate,
@@ -3598,6 +3704,12 @@ fn search(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, MatchError> 
             sort_candidates(ctx, &mut cands);
         }
     }
+    let too_narrow = ctx.furthest.borrow().as_ref().is_some_and(|(_, e)| e.code == crate::error::ErrorCode::InfeasibleBandwidth);
+    if cands.is_empty() && ctx.all_used && ctx.balance.is_some() && too_narrow {
+        // the bandwidth comes before the balance: splits out of balance that the networks carry
+        cands = narrow::candidates(ctx, &orders, &chain);
+        improve(ctx, settings, &mut cands);
+    }
     if cands.is_empty() {
         // Say why. Every assignment tried so far left its first broken rule behind; two more are tried that
         // look only at the memory (largest groups first, each on the allowed device with the most room left, or
@@ -3752,6 +3864,8 @@ fn sort_candidates(ctx: &Ctx, cands: &mut [Candidate]) {
 /// Improves the best candidates by exchanging devices and moving single groups, and sorts them all, best first.
 fn improve(ctx: &Ctx, settings: &Settings, cands: &mut Vec<Candidate>) {
     sort_candidates(ctx, cands);
+    // where devices say something about the units: every part to the device whose sensor sees most of it
+    to_who_sees(ctx, cands);
     // the same parts on other devices: which device holds which part is tried pair by pair (devices that
     // are alike on their networks differ in where they stand, and parts in whom they exchange with)
     swap_devices(ctx, cands);
@@ -3780,6 +3894,13 @@ fn improve(ctx: &Ctx, settings: &Settings, cands: &mut Vec<Candidate>) {
         }
     }
     sort_candidates(ctx, cands);
+    // single moves change whom the parts exchange with and where they lie: where the distance between units and devices
+    // decides among equals, another choice of device for the parts can now be the better one
+    if ctx.block_dist.is_some() {
+        swap_devices(ctx, cands);
+        sort_candidates(ctx, cands);
+        keep_best(ctx, cands, SHOWN);
+    }
 }
 
 /// [`search`] for a model whose memory is the difficulty: the devices are filled by memory ([`packing`]), and the
@@ -3858,7 +3979,8 @@ pub fn match_one_format(demand: &Demand, supply: &Supply, settings: &Settings) -
     let mut best: Option<Matching> = None;
     for g in &groups {
         let mut only = supply.clone();
-        only.devices.iter_mut().enumerate().for_each(|(d, x)| x.alive = g.contains(&d));
+        // (the others get no part, and are still there: a way to the site may lead to one of them)
+        only.devices.iter_mut().enumerate().for_each(|(d, x)| x.parts &= g.contains(&d));
         let Ok(mut m) = match_split(demand, &only, settings) else { continue };
         m.other_format_devices = groups.iter().filter(|o| *o != g).flatten().copied().collect();
         m.other_format_devices.sort_unstable();
@@ -4317,6 +4439,59 @@ fn match_within<'a>(demand: &'a Demand, supply: &'a Supply, settings: &Settings,
     Ok(m)
 }
 
+/// For the best candidates, when something is known of what the devices' sensors see ([`Demand::deliveries`]): the same
+/// parts, each on the device that delivers most of what is read there. All devices change at once: two at a time
+/// ([`swap_devices`]) would often pass through a worse split, as where every board looks at the other side of a room and
+/// only neighbours have a link. New assignments are added to `cands`, which is sorted again.
+fn to_who_sees(ctx: &Ctx, cands: &mut Vec<Candidate>) {
+    if ctx.deliveries.is_empty() || ctx.used.len() < 2 {
+        return;
+    }
+    let nd = ctx.supply.devices.len();
+    let mut found: Vec<Candidate> = Vec::new();
+    for c in cands.iter().take(4) {
+        // what every device delivers into every part, per `interval_lcm` steps; a part has the number of its device
+        let mut seen = vec![0u128; nd * nd];
+        for &(b, from, bytes, every) in &ctx.deliveries {
+            seen[c.assign[b] * nd + from] += bytes as u128 * (ctx.interval_lcm / every) as u128;
+        }
+        // the largest first, then exchanges of two as long as more is delivered without a network
+        let mut pairs: Vec<(core::cmp::Reverse<u128>, usize, usize)> = ctx.used.iter().flat_map(|&p| ctx.used.iter().map(move |&d| (p, d))).map(|(p, d)| (core::cmp::Reverse(seen[p * nd + d]), p, d)).collect();
+        pairs.sort_unstable();
+        let (mut to, mut taken) = (vec![usize::MAX; nd], vec![false; nd]);
+        for (_, p, d) in pairs {
+            if to[p] == usize::MAX && !taken[d] {
+                (to[p], taken[d]) = (d, true);
+            }
+        }
+        let mut moved = true;
+        while moved {
+            moved = false;
+            for (i, &p) in ctx.used.iter().enumerate() {
+                for &q in &ctx.used[i + 1..] {
+                    if seen[p * nd + to[q]] + seen[q * nd + to[p]] > seen[p * nd + to[p]] + seen[q * nd + to[q]] {
+                        to.swap(p, q);
+                        moved = true;
+                    }
+                }
+            }
+        }
+        let a: Vec<usize> = c.assign.iter().map(|&p| to[p]).collect();
+        if a == c.assign || !(0..a.len()).all(|b| ctx.allowed(b, a[b])) {
+            continue;
+        }
+        if let Some(o) = ctx.key(&a) {
+            found.push(Candidate { label: format!("{}, every part on the device whose sensor sees most of it", c.label), assign: a, objective: o });
+        }
+    }
+    for c in found {
+        if !cands.iter().any(|x| x.assign == c.assign) {
+            cands.push(c);
+        }
+    }
+    sort_candidates(ctx, cands);
+}
+
 /// For the best candidates: exchanges the devices of two parts as long as that is better, pair after pair in
 /// device order, with a bounded number of evaluations. New assignments are added to `cands`.
 fn swap_devices(ctx: &Ctx, cands: &mut Vec<Candidate>) {
@@ -4642,6 +4817,16 @@ fn describe(ctx: &Ctx, cands: &[Candidate]) -> Result<Matching, MatchError> {
             base_range: x.base,
         });
     }
+    // what sensors say about the places goes over the networks as well: it is between devices, and no interface of two parts
+    for &(b, from, bytes, every) in &ctx.deliveries {
+        let to = parts[part[ctx.blocks[b][0]]].device;
+        if let Some(path) = supply.paths[from][to].as_ref().filter(|_| from != to) {
+            let add = ratio(bytes as u128 * 8 * step_rate.num(), step_rate.den() * every as u128);
+            for &nw in &path.networks {
+                net_bits[nw] = net_bits[nw].checked_add(add).expect("a network's load fits");
+            }
+        }
+    }
     // a part that is a module takes what the module asks for: the units' values and what arrives are inside it
     for p in parts.iter_mut() {
         let units = p.units.iter().map(|&(a, b)| (b - a + 1) as u64).sum();
@@ -4791,6 +4976,7 @@ impl Demand {
             shared: graph.shared().iter().map(|w| DemandShared { bytes: w.bytes, units: w.units.iter().map(|&(a, b)| (a as usize, b as usize)).collect() }).collect(),
             held: graph.held().iter().map(|h| DemandHeld { unit: h.unit as usize, bytes: h.bytes, first: h.first, last: h.last }).collect(),
             sends: graph.sends().iter().map(|x| DemandSends { src: x.src as usize, bytes: x.bytes, readers: x.readers.iter().map(|&(a, b)| (a as usize, b as usize)).collect(), passing: x.passing, returned: x.returned }).collect(),
+            deliveries: graph.deliveries().iter().map(|d| DemandDelivery { unit: d.unit as usize, device: d.device.clone(), bytes: d.bytes, rate_hz: graph.unit(d.unit).rate_hz }).collect(),
             received_in_units: false,
             values_in_device_format: false,
         }
@@ -4929,6 +5115,12 @@ pub fn describe_assignment(demand: &Demand, supply: &Supply, settings: &Settings
     })
 }
 
+/// Whether the bandwidth of a network is what keeps the split `device` (per unit) from a better balance, in the real-time
+/// mode: moving one group of units to a neighbour's device would be closer to the shares, and a network would not carry it.
+pub(crate) fn bandwidth_in_the_way(demand: &Demand, supply: &Supply, settings: &Settings, device: &[usize]) -> bool {
+    settings.mode == Mode::Realtime && with_assignment(demand, supply, settings, device, |ctx, assign| Ok(narrow::in_the_way(ctx, &assign))).unwrap_or(false)
+}
+
 /// Calls `f` with the assignment (`device[u]`: the device of unit `u`) as one device per block of units.
 fn with_assignment<T>(demand: &Demand, supply: &Supply, settings: &Settings, device: &[usize], f: impl FnOnce(&Ctx, Vec<usize>) -> Result<T, SplitError>) -> Result<T, SplitError> {
     if device.len() != demand.units.len() || device.iter().any(|&d| d >= supply.devices.len()) {
@@ -4969,7 +5161,7 @@ mod tests {
     fn path(n: usize) -> Demand {
         let units = (0..n).map(|u| DemandUnit { field: 0, compute: 1_000 + (u as u64 * 7_919) % 4_001, memory: 16, rate_hz: ratio(if u % 5 == 0 { 500 } else { 1000 }, 1), pin: None, group: None, sensor: None, zone: None, pos: None }).collect();
         let field = DemandField { id: 0, name: "u".to_string(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None, flux_form: false };
-        let mut d = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false, units, edges: Default::default(), fields: vec![field] };
+        let mut d = Demand { shared: vec![], sends: vec![], held: vec![], deliveries: vec![], received_in_units: false, values_in_device_format: false, units, edges: Default::default(), fields: vec![field] };
         for u in 0..n - 1 {
             let strength = ratio(1, 2 + (u as u128 * 5) % 7);
             for (src, dst) in [(u, u + 1), (u + 1, u)] {
@@ -4982,6 +5174,39 @@ mod tests {
 
     /// Cuts that lose by their compute alone are not evaluated: the best cut is the one that evaluating all of them
     /// gives, and nothing is called worse that is not.
+    /// A split that breaks a rule about where a unit may be is found on its way out of the search.
+    #[test]
+    fn a_finished_split_is_checked_against_the_whole_map() {
+        let mut demand = path(8);
+        demand.edges.edit(|e| e.timescale_s = Timescale::Seconds(ratio(1, 1000)));
+        let mut supply = Supply::uniform(2, 1_000_000_000, 1 << 20, 100_000_000, 200_000);
+        let settings = Settings::default();
+        let found = match_split(&demand, &supply, &settings).unwrap();
+        assert_eq!(found.parts.len(), 2);
+        let rule = |demand: &Demand, supply: &Supply, m: &Matching| check_placed(demand, supply, &settings, m).err().map(|e| e.to_json());
+        assert_eq!(rule(&demand, &supply, &found), None);
+        let says = |said: Option<String>, rule: &str| assert!(said.as_ref().is_some_and(|s| s.contains(rule)), "{rule}: {said:?}");
+        // a way of 0.2 ms to the site, and couplings of 1 ms that ask for a tenth of it
+        supply.devices[1].cloud = true;
+        says(rule(&demand, &supply, &found), "REQ-MAP-10");
+        demand.edges.edit(|e| e.timescale_s = Timescale::Seconds(ratio(1, 100)));
+        assert_eq!(rule(&demand, &supply, &found), None);
+        // the site is lost: no way there is short enough, and the lost device has a part
+        supply.devices[0].alive = false;
+        says(rule(&demand, &supply, &found), "REQ-MAP-1\"");
+        let alone = Matching { device: vec![1; 8], parts: vec![PartInfo { device: 1, ..found.parts[1].clone() }], ..found.clone() };
+        says(rule(&demand, &supply, &alone), "REQ-MAP-10");
+        supply.devices[0].alive = true;
+        demand.units[0].pin = Some("node1".to_string());
+        says(rule(&demand, &supply, &found), "REQ-SP-6");
+        demand.units[0].pin = None;
+        supply.devices[0].memory_bytes = 8;
+        says(rule(&demand, &supply, &found), "REQ-SP-5");
+        supply.devices[0].memory_bytes = 1 << 20;
+        supply.paths[0][1] = None;
+        says(rule(&demand, &supply, &found), "REQ-SP-5");
+    }
+
     #[test]
     fn the_cuts_that_are_not_evaluated_are_not_the_best() {
         let (mut skipped, mut slowest) = (0, 0);
