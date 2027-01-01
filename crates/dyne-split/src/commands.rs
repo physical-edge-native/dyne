@@ -2856,7 +2856,8 @@ fn summary_arrival(both: &[[(Rational, Rational); 2]]) -> impl Fn(usize, crate::
 
 /// Adds what a balancing global model and the parts sent each other to a report's traffic.
 fn count_balance(report: &mut RunReport, plan: &PartitionPlan, balance: Option<&crate::balance::Balance>, supply: &crate::matching::Supply, rate: Rational) -> Result<(), SplitError> {
-    if let (Some(b), Some(t)) = (balance, report.traffic.take()) {
+    let Some(b) = balance else { return Ok(()) };
+    if let Some(t) = report.traffic.take() {
         report.traffic = Some(with_balance(t, plan, b, report.steps, supply, rate)?);
     }
     Ok(())

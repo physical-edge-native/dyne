@@ -36,8 +36,8 @@ extern crate std;
 use alloc::vec;
 use alloc::vec::Vec;
 
-#[cfg(feature = "std")]
 pub mod balance;
+#[cfg(feature = "std")]
 pub mod board;
 #[cfg(feature = "std")]
 pub mod boards_sim;
