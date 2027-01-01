@@ -2652,6 +2652,10 @@ pub fn infer_with(g: &OpGraph, inputs: &[Tensor], runner: &dyn Runner) -> SplitR
     Ok(st.outputs())
 }
 
+/// What a run says before it compares a split with one device, where both are one computation: [`infer_split`] and the
+/// training step go through the model once and count what every device would hold and send (issue #636).
+pub const ONE_COMPUTATION: &str = "one computation stood for all parts: what follows holds by construction and was not measured by a divided run\n";
+
 /// The result of [`infer_split`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SplitRun {
@@ -2678,7 +2682,8 @@ fn memory(g: &OpGraph, s: &Split<'_>) -> Vec<u64> {
 }
 
 /// Runs the model with its points spread over devices: `device_of_point[p]` is the device of point `p`
-/// ([`OpGraph::point_ranges`]). The outputs have the bits of [`infer`] for every assignment.
+/// ([`OpGraph::point_ranges`]). The outputs have the bits of [`infer`] for every assignment, by construction: it is one
+/// computation that counts what the devices would hold and send. [`turns::run_apart`] runs them apart.
 pub fn infer_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor]) -> SplitResult<SplitRun> {
     infer_split_with(g, device_of_point, inputs, &crate::fallback::NoRunner)
 }

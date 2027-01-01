@@ -52,7 +52,7 @@
 //! Dyne's table stops with `E_UNSUPPORTED_OP`, which lists them all; an input whose shape the model leaves open
 //! stops with `E_DYNAMIC_SHAPE` unless `--input-shape` fixes it (`--input-shape NAME=N,N,...` per input, or the
 //! bare `N,N,...` for the model's first input); `run` does one inference of inputs drawn from `--input-seed` on
-//! the plan's split ([`crate::oprun::infer_split`]) and, with `--verify-single`, compares every output with
+//! the plan's split, each part by itself with its own and received values ([`crate::oprun::turns::run_apart`]), and, with `--verify-single`, compares every output with
 //! [`crate::oprun::infer`] bit for bit. With `--task train` the graph that is split counts a training step
 //! ([`crate::optrain::training_coupling`]); `dyne train` runs the steps ([`crate::operator_train`]).
 //! The model's own inputs: `dyne run out/ --inputs FOLDER` reads `input_<i>.pb` (ONNX tensor files, in the order
@@ -1060,6 +1060,7 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             }
             if train {
                 notes.push(crate::operator_train::trained_note(graph));
+                notes.push(crate::operator_train::ONE_COMPUTATION_NOTE.to_string());
             }
             for (g, e) in &tried {
                 notes.push(format!("units along {} were tried before: {} ({})", crate::opgrain::name(*g), e.code.as_str(), e.message));
@@ -2329,8 +2330,8 @@ impl Drop for BlockRunner {
     }
 }
 
-/// One inference of an operator graph on the split a plan states ([`crate::oprun::infer_split`]): each point on
-/// the device of its part; the inputs are the folder's or drawn from the seed ([`crate::model_inputs`]), in
+/// One inference of an operator graph on the split a plan states ([`crate::oprun::turns::run_apart`]): each point on
+/// the device of its part, and each part a thread with its own and received values; the inputs are the folder's or drawn from the seed ([`crate::model_inputs`]), in
 /// the order of the model's inputs. `unit_of_point`: the plan's unit of every point (`None`: point
 /// `p` is unit `p`); `model` is the model's file, which a runner of fallback blocks reads.
 fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_point: Option<&RunList<u64>>, model: &Path, settings: &RunSettings) -> Result<RunReport, SplitError> {
@@ -2373,11 +2374,19 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
     let mut values: Vec<f64> = Vec::new();
     let mut bytes = vec![0u64; devices * devices];
     let mut equal = settings.verify_single.then_some(true);
+    let apart = g.fallback.is_empty();
     for (name, inputs) in &sets {
-        let split = crate::oprun::infer_split_with(g, &part_of_point, inputs, &*blocks.runner)?;
-        for a in 0..split.devices.min(devices) {
-            for b in 0..split.devices.min(devices) {
-                bytes[a * devices + b] += split.bytes[a * split.devices + b];
+        // every part by itself; a model with parts that another runtime runs, in one computation that counts what the
+        // parts would send
+        let (outputs, ran, sent) = if apart {
+            crate::oprun::turns::run_apart(g, &part_of_point, inputs)?
+        } else {
+            let split = crate::oprun::infer_split_with(g, &part_of_point, inputs, &*blocks.runner)?;
+            (split.outputs, split.devices, split.bytes)
+        };
+        for a in 0..ran.min(devices) {
+            for b in 0..ran.min(devices) {
+                bytes[a * devices + b] += sent[a * ran + b];
             }
         }
         if settings.verify_single {
@@ -2388,22 +2397,22 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
                 x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits() || (a - b).abs() <= t * (1.0 + a.abs()))
             };
             let equal_data = |x: &[f64], y: &[f64]| if g.fallback.is_empty() { same_bits(x, y) } else { near(x, y) };
-            let same = single.len() == split.outputs.len() && single.iter().zip(&split.outputs).all(|(x, y)| x.dims == y.dims && equal_data(&x.data, &y.data));
+            let same = single.len() == outputs.len() && single.iter().zip(&outputs).all(|(x, y)| x.dims == y.dims && equal_data(&x.data, &y.data));
             equal = Some(equal == Some(true) && same);
         }
         if let Some(folder) = &settings.outputs {
-            for (j, t) in split.outputs.iter().enumerate() {
+            for (j, t) in outputs.iter().enumerate() {
                 crate::error::write_file_atomic(&folder.join(name).join(format!("output_{j}.pb")), &t.to_bytes())?;
             }
         }
-        let set_values: Vec<f64> = split.outputs.iter().flat_map(|t| t.data.iter().copied()).collect();
+        let set_values: Vec<f64> = outputs.iter().flat_map(|t| t.data.iter().copied()).collect();
         if !name.is_empty() {
             text += &format!("inputs {name}: sha256 of the outputs {}\n", digest(&set_values));
         }
         values.extend(set_values);
     }
     let values_sha256 = digest(&values);
-    text += &format!("{} parts ran 1 step; sha256 of the final values {values_sha256}\n", plan.parts.len());
+    text += &format!("{} parts ran 1 step{}; sha256 of the final values {values_sha256}\n", plan.parts.len(), if apart && devices > 1 { ", each by itself with its own and received values" } else { "" });
     let fallback_runtime = blocks.runner.versions();
     if let Some(runtime) = &fallback_runtime {
         text += &format!("operators without an implementation of Dyne's own were run by {runtime}\n");
@@ -2420,12 +2429,16 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
         }
     }
     if let Some(same) = equal {
+        if !apart && devices > 1 {
+            text += crate::oprun::ONE_COMPUTATION;
+        }
         text += &if g.fallback.is_empty() {
             format!("equal to one device bit for bit: {}\n", yes(same))
         } else {
             format!("equal to one device within {}/{} x (1 + |x|): {}\n", crate::fallback::TOLERANCE.0, crate::fallback::TOLERANCE.1, yes(same))
         };
     }
+    crate::verify_rules::exchanged_as_planned(plan, &measured, &planned_inferences(plan, sets.len() as u64))?;
     Ok(finished(plan, None, RunReport { values, values_sha256, steps: 1, inferences: Some(sets.len() as u64), measured, equal_to_single: equal, text, fallback_runtime, ..RunReport::default() }))
 }
 

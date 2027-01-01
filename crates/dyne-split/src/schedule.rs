@@ -41,7 +41,7 @@ use crate::error::{ErrorCode, SplitError, SplitResult};
 use crate::json::Value;
 use crate::matching::Supply;
 use crate::opgraph::{Kind, Op, OpGraph};
-use crate::oprun::turns::{columns_of, loaded_by, near_together, number_bytes, size, trace, Stretch, Trace, Turn, Turns};
+use crate::oprun::turns::{loaded_by, near_together, number_bytes, size, trace, Stretch, Trace, Turn, Turns};
 use crate::oprun::Devices;
 use crate::plan::J;
 use crate::run_list::RunList;
@@ -222,7 +222,7 @@ impl<'g> Profile<'g> {
                         .map(|d| {
                             let read = trace.map_or_else(|| vec![(0, value.len())], |t| t.read[v][d].clone());
                             // (columns of a matrix: all of it is read, and they are kept)
-                            let (kept, from_file) = match columns_of(&read, value.len()) {
+                            let (kept, from_file) = match trace.and_then(|t| t.columns(g, v, d)) {
                                 Some(c) => (value.len() / c.period * c.width, value.len()),
                                 None => {
                                     let n = size(&near_together(&read, 16384));

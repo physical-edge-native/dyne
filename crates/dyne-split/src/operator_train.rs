@@ -241,6 +241,9 @@ fn storage(on_disk: bool, file: &mut Option<NumbersFile>) -> Storage<'_> {
     }
 }
 
+/// The note of a plan for training a model of operators: what its guarantee rests on.
+pub const ONE_COMPUTATION_NOTE: &str = "guarantees.training holds by construction and is not measured by a divided run: a training step of this model is one computation that counts what every part would hold and send";
+
 /// Which stored numbers a training step updates, for the plan's notes.
 pub(crate) fn trained_note(g: &OpGraph) -> String {
     let numbers = |of: &mut dyn Iterator<Item = ValueId>| of.fold((0usize, 0usize), |(n, sum), v| (n + 1, sum + g.values[v].len()));
@@ -613,6 +616,7 @@ fn take_steps(
     }
     verified = verified.map(|v| v && finite.holds());
     if let Some(v) = verified {
+        text += crate::oprun::ONE_COMPUTATION;
         match guarantee {
             TrainGuarantee::BitExact => text += &format!("equal to one device bit for bit (gradients, parameters, optimizer state, every step): {}\n", yes(v)),
             TrainGuarantee::Deterministic => text += &format!("a second split run gave the same bits: {}\n", yes(v)),

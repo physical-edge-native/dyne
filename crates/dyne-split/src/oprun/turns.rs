@@ -58,6 +58,8 @@ pub struct Trace {
     pub sent: Vec<Vec<(usize, usize, Vec<Stretch>)>>,
     /// per stored value and device: the numbers the device reads
     pub read: Vec<Vec<Vec<Stretch>>>,
+    /// the stored values that something else than a matrix product reads
+    read_by_others: BTreeSet<usize>,
 }
 
 pub fn size(stretches: &[Stretch]) -> usize {
@@ -148,7 +150,14 @@ pub fn trace(g: &OpGraph, device_of_point: Devices<'_>) -> SplitResult<Trace> {
     st.only_reads = true;
     let nd = st.split.as_ref().map_or(1, |s| s.nd);
     let count = g.values.len();
-    let mut out = Trace { devices: nd, own: vec![Vec::new(); count], sent: vec![Vec::new(); count], read: vec![Vec::new(); count] };
+    let mut out = Trace { devices: nd, own: vec![Vec::new(); count], sent: vec![Vec::new(); count], read: vec![Vec::new(); count], read_by_others: BTreeSet::new() };
+    for node in g.nodes.iter().filter(|n| !matches!(n.op, Op::MatMul { .. })) {
+        for v in node.op.operands() {
+            roots_of(g, v, &mut |r| {
+                out.read_by_others.insert(r);
+            });
+        }
+    }
     let done = last_readers(g);
     for k in 0..g.nodes.len() {
         st.attend(st.of_node(k));
@@ -232,6 +241,14 @@ impl Trace {
         }
         self.own[v] = own;
         self.sent[v] = sent.into_iter().map(|((a, b), e)| (a, b, e)).collect();
+    }
+
+    /// The columns that device `d` keeps of the stored matrix `v`, if it reads columns and only products read it. (A
+    /// convolution looks at all numbers of its kernels to see whether they are finite, and those it does not compute
+    /// with must be there as 0.)
+    #[cold]
+    pub fn columns(&self, g: &OpGraph, v: usize, d: usize) -> Option<Columns> {
+        columns_of(&self.read[v][d], g.values[v].len()).filter(|_| !self.read_by_others.contains(&v))
     }
 
     /// The bytes every device sends to every other one in one inference, `[from * devices + to]`.
@@ -610,7 +627,7 @@ fn load<'g>(g: &'g OpGraph, trace: Option<&Trace>, d: usize, values: &[usize]) -
         let whole = [(0, value.len())];
         let wanted = near_together(trace.map_or(&whole[..], |t| &t.read[v][d]), 16384);
         let narrow = data.stored_type() == Some(Format::F32);
-        if let Some(c) = trace.and_then(|t| columns_of(&t.read[v][d], value.len())) {
+        if let Some(c) = trace.and_then(|t| t.columns(g, v, d)) {
             // the whole matrix is read, some rows at a time, and its columns are kept
             let rows = ((1 << 20) / (c.period * 8)).max(1) * c.period;
             let kept = value.len() / c.period * c.width;
@@ -979,6 +996,32 @@ pub fn run(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor
     let live = begin(g, trace, sets)?;
     let (live, spent) = go(g, trace, turns, (0, turns.turns.len()), sets, live)?;
     Ok(TurnsRun { outputs: end(g, trace, sets, live)?, bytes: bytes_of(g, trace, sets.len()), spent })
+}
+
+/// One inference with every device by itself: a thread that has its own elements, those it was sent and the stored numbers
+/// it reads from the model's file, and nothing of another device (issue #636). `device_of_point`: as for
+/// [`super::infer_split`], whose devices share one memory and only count what they would send.
+///
+/// A number that a device reads and was not sent is 0 there, so a mistake in who sends what changes the result.
+/// Small stored tensors, which are not left in the file, are in one memory that all devices read.
+/// Gives the outputs and the bytes sent, `[from * devices + to]`.
+#[cold]
+pub fn run_apart<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor]) -> SplitResult<(Vec<Tensor>, usize, Vec<u64>)> {
+    let trace = trace(g, device_of_point.into())?;
+    // the devices are on one computer here: they have the stored numbers of one node at a time, as [`super::infer`] does
+    let (mut turns, mut first, mut loaded) = (Vec::new(), 0, false);
+    for k in 0..g.nodes.len() {
+        let loads = !loaded_by(g, k).is_empty();
+        if loads && loaded {
+            turns.push(Turn { nodes: (first, k), streamed: Vec::new() });
+            first = k;
+        }
+        loaded |= loads;
+    }
+    turns.push(Turn { nodes: (first, g.nodes.len()), streamed: Vec::new() });
+    let turns = Turns { turns, ahead: false, piece: PIECE_BYTES, kept: PIECE_BYTES };
+    let mut r = run(g, Some(&trace), &turns, std::slice::from_ref(&inputs.to_vec()))?;
+    Ok((r.outputs.remove(0), trace.devices, r.bytes))
 }
 
 /// The bytes the devices send each other for `sets` inferences.
