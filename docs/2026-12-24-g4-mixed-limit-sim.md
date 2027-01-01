@@ -137,9 +137,62 @@ LIN-H3 found (#522). It is also why the stationary state is nonzero and a fixed-
 prediction from measurements would have to linearise the warm actor along the chain's own trajectory, a time-varying
 map, rather than one fresh step around zero. That is the next candidate, not done.
 
+## Does the warm actor's linearisation along the trajectory predict the limits? (2026-12-27, #559)
+
+The question was whether linearising the learned actors as they run, with their fitted networks carried from step to
+step, predicts the limits where the fresh-start linearisation (#555) did not. The hypotheses were written on #559
+before the runs.
+
+**The measurement.** `dyne_core::actor::Actor` now keeps the instance's linear memory, with `memory_snapshot` and
+`memory_restore`. A learned actor keeps its whole state (field and network) in linear memory, so a copy of it is a
+complete snapshot. The example `learned_warm_jacobian` (dyne-core) runs each chain in-process as dyne-sim does, for
+W = 2000 steps. It then snapshots the three actors and finite-differences one whole chain step (central,
+ε = 1e-3) against each of the 65 points, restoring the snapshots before every evaluation. The result is the chain's
+one-step map with the learned actors' history frozen at step W, a 65 × 65 matrix, at r = 0.50, 0.51, …, 0.58.
+`theory/guarantee/warm_jacobian.py` reduces each matrix to its spectral radius, pinned in
+`theory/guarantee/warm_jacobian.txt`. The 36 matrices took 10 minutes on 4 cores.
+
+- **WJ-H0 held: the harness is right.** (a) A snapshot restored into a fresh instance continues bit-identically.
+  (b) The in-process chain's field equals dyne-sim's bit for bit after 101 and after 2001 steps (L31 | F3 | L31,
+  r = 0.55).
+- **WJ-H1 refuted.** At r = 0.50, where every chain is stable, the radius is 0.9999, 1.0044, 1.0120 and 1.0199 for
+  k = 3, 4, 5 and 8: below 1 for k = 3 only.
+- **WJ-H2 refuted: no prediction.** In the stable range the radius stays between 0.996 and 1.022, with no trend in r.
+  It crosses 1 at 0.5002 for k = 3 (r_obs 0.5572) and starts above 1 for the other three.
+- **WJ-H3 (reported).** At step 2000 the field is not stationary. At r = 0.50, max|u| is about 0.090 and still falls
+  by 1.1e-4 per step, the slow decay of the sin(πx) mode. Above the limit the field has diverged by step 2000
+  (max|u| above 10, up to 1e191), so those matrices are not used. One case near the limit is odd and not explained:
+  L30 | F4 | L31 at r = 0.54, below its r_obs of 0.5426, has max|u| = 3.45 at step 2000, while the 20 000-step
+  bisection found r = 0.5421 bounded.
+
+| chain | radius at r = 0.50 | 0.51 | 0.52 | 0.53 | 0.54 | 0.55 | 0.56 | r_obs |
+|---|---|---|---|---|---|---|---|---|
+| L31 \| F3 \| L31 | 0.9999 | 1.0032 | 1.0033 | 1.0035 | 1.0044 | 0.9970 | 0.9120 | 0.5572 |
+| L30 \| F4 \| L31 | 1.0044 | 1.0091 | 0.9959 | 1.0144 | 1.0350 | diverged | diverged | 0.5426 |
+| L30 \| F5 \| L30 | 1.0120 | 1.0220 | 1.0020 | 1.0000 | diverged | diverged | diverged | 0.5297 |
+| L28 \| F8 \| L29 | 1.0199 | 1.0061 | diverged | diverged | diverged | diverged | diverged | 0.5132 |
+| the slow mode's exact factor, 1 − 4r sin²(πh/2) | 0.9988 | 0.9988 | 0.9987 | 0.9987 | 0.9987 | 0.9987 | 0.9987 | |
+
+**What this shows.** The dominant eigenvalue of the measured matrix is real or nearly so (an imaginary part of at most 0.01)
+and close to 1. In the stable range that
+is the slow sin(πx) mode, whose exact factor is 0.9987. The measured values scatter around it by up to 0.02, ten
+times more than its distance from 1. So the measurement error decides whether the radius is above or below 1, and
+this finite-difference linearisation cannot resolve a stability margin of 0.001. The error comes from the learned
+step's refit: LIN-H1 (#522) found a fixed-size deviation of about 3e-6 per step; a central difference divides it by 2ε = 2e-3,
+so it can reach about 1.5e-3 in each matrix entry. Holding the network fixed also leaves out the network's own evolution.
+
+Two candidates follow, neither done:
+- a measurement that does not difference one step: run two copies of the chain from snapshots that differ by a small
+  interface-mode perturbation, and measure how fast they separate over many steps (a finite-time growth rate);
+- the same linearisation on the interface mode alone, projected out of the slow mode, with a larger ε.
+
 ## What CI checks
 
 CI step 75 runs `mixed_limit_sim.py bracket` on L31 | F3 | L31 for 2000 steps. It must be bounded at r = 0.55 and unstable at r = 0.58: the bracket the simulator shows, not the predicted one. A change to the learned actor that moves this bracket fails CI.
+
+CI step 101 (#559) checks the warm linearisation's harness (WJ-H0a; WJ-H0b after 101 steps). It recomputes one line,
+L31 | F3 | L31 at r = 0.55 after 2000 steps, which must equal `theory/guarantee/warm_jacobian_line.txt`. It also
+requires the pinned result: WJ-H1 and WJ-H2 refuted.
 
 ## Limits
 
