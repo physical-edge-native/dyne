@@ -9,6 +9,10 @@ places are 32-bit whole numbers.
     start <cuda|c> <float|double> <faces> <leapfrog> <n> + n bytes of source   -> ok <device>
     part <own> <received> + places of the neighbours + coefficients (faces * own each)
     link <from> <to> <at> <n> + n places in the part `from`, whose values go to the part `to` from place `at` on
+    grid <axes> <d0> <d1> <layers> <edge> + one REAL, the coefficient        -> ok
+    slab <first> <count> <whole> <from> <end> <first step> <steps> <solid> + the values, those one step before if the problem
+        is a leapfrog one, a byte per point if <solid> is 1
+        -> ok <seconds of the steps> + the values of the layers from..end, and for leapfrog those one step before
     run <first step> <steps> + for every part: its values, its values one step before
         -> ok <seconds of the steps> + for every part: the same two after the last step
 
@@ -35,7 +39,8 @@ class Cuda:
         if cupy.cuda.runtime.getDeviceCount() == 0:
             raise RuntimeError('there is no NVIDIA GPU')
         # no multiplication joined with an addition: the operations of the CPU
-        self.kernel = cupy.RawModule(code=source, options=('--fmad=false',)).get_function('flux_step')
+        self.module = cupy.RawModule(code=source, options=('--fmad=false',))
+        self.kernel, self.grid = (self.module.get_function(f) for f in ('flux_step', 'grid_step'))
         name = cupy.cuda.runtime.getDeviceProperties(0)['name'].decode()
         memory = cupy.cuda.Device(0).mem_info[1] >> 20
         self.device = f'GPU {name}, {memory} MiB, cupy {cupy.__version__}, CUDA runtime {cupy.cuda.runtime.runtimeGetVersion()}'
@@ -49,9 +54,9 @@ class Cuda:
     def wait(self):
         self.xp.cuda.Stream.null.synchronize()
 
-    def step(self, np, n, *rest):
-        scalars, arrays = [np.int32(x) for x in (n, *rest[:3])], rest[3:]
-        self.kernel(((n + BLOCK - 1) // BLOCK,), (BLOCK,), (*scalars, *arrays))
+    def start(self, np, kernel, n, *rest):
+        # (cupy passes a Python int as 64 bits, and a numpy scalar as it is)
+        kernel(((n + BLOCK - 1) // BLOCK,), (BLOCK,), tuple(np.int32(x) if isinstance(x, int) else x for x in (n, *rest)))
 
 
 class CCompiler:
@@ -71,8 +76,9 @@ class CCompiler:
         done = subprocess.run([compiler, '-std=c99', '-O2', '-ffp-contract=off', '-shared', *([] if os.name == 'nt' else ['-fPIC']), '-o', library, text], capture_output=True, text=True)
         if done.returncode != 0:
             raise RuntimeError(f'{compiler}: {done.stderr}')
-        self.kernel = ctypes.CDLL(library).flux_step
-        self.kernel.restype = None
+        loaded = ctypes.CDLL(library)
+        self.kernel, self.grid = loaded.flux_step, loaded.grid_step
+        self.kernel.restype = self.grid.restype = None
         self.device = f'CPU, the kernel compiled by {os.path.basename(compiler)}'
 
     def array(self, x):
@@ -84,8 +90,9 @@ class CCompiler:
     def wait(self):
         pass
 
-    def step(self, np, *args):
-        self.kernel(*(ctypes.c_int(x) if isinstance(x, int) else ctypes.c_void_p(x.ctypes.data) for x in args))
+    def start(self, np, kernel, *args):
+        kinds = {np.float32: ctypes.c_float, np.float64: ctypes.c_double, int: ctypes.c_int}
+        kernel(*(kinds[type(x)](x) if type(x) in kinds else ctypes.c_void_p(x.ctypes.data) for x in args))
 
 
 class Problem:
@@ -93,7 +100,25 @@ class Problem:
         self.np, self.real = np, np.dtype({'float': '<f4', 'double': '<f8'}[real])
         self.on = {'cuda': Cuda, 'c': CCompiler}[target](source)
         self.faces, self.leapfrog = faces, leapfrog
-        self.parts, self.links = [], []
+        self.parts, self.links, self.grid = [], [], None
+
+    def slab(self, first, count, whole, keep, step, steps, now, before, solid):
+        """The steps of some layers of the grid; gives the layers `keep`, and the seconds."""
+        on, np, (axes, d0, d1, layers, edge, k) = self.on, self.np, self.grid
+        u, old = on.array(now), on.array(before)
+        new, has_solid, solid = on.xp.zeros(len(now), dtype=self.real), int(len(solid) > 0), on.array(solid)
+        on.wait()
+        start = time.perf_counter()
+        for s in range(step, step + steps):
+            # a leapfrog scheme's first step: half the coefficient, and the values before are not read
+            form = 0 if not self.leapfrog else 2 if s == 0 else 1
+            on.start(np, on.grid, len(now), axes, d0, d1, layers, first, count, whole, edge, form, has_solid, k * k.dtype.type(0.5) if form == 2 else k, solid, u, old, new)
+            # (without a step before, its tensor is written over)
+            u, old, new = (new, u, old) if len(old) == len(new) else (new, old, u)
+        on.wait()
+        seconds = time.perf_counter() - start
+        a, b = (x * d0 * d1 for x in keep)
+        return seconds, [on.back(x[a:b]) for x in ([u, old] if self.leapfrog else [u])]
 
     def run(self, first, steps, given):
         """`given`: per part its values and the ones before. Returns the same after the steps, and the seconds."""
@@ -109,7 +134,7 @@ class Problem:
             for a, b, at, sends in self.links:
                 state[b][0][at:at + len(sends)] = state[a][0][sends]
             for (own, _, neighbour, k), (u, old, new) in zip(self.parts, state):
-                on.step(self.np, own, self.faces, self.leapfrog, int(s == 0), neighbour, k, u, old, new)
+                on.start(self.np, on.kernel, own, self.faces, self.leapfrog, int(s == 0), neighbour, k, u, old, new)
             state = [[new, u, old] for u, old, new in state]
         on.wait()
         seconds = time.perf_counter() - start
@@ -142,6 +167,16 @@ def serve(read, write, np):
             sends = numbers(int(words[4]), '<i4')
             problem.links.append((int(words[1]), int(words[2]), int(words[3]), problem.on.array(sends)))
             return '', []
+        if words[0] == 'grid':
+            problem.grid = (*(int(w) for w in words[1:6]), numbers(1, problem.real)[0])
+            return '', []
+        if words[0] == 'slab':
+            first, count, whole, a, b, step, steps, has_solid = (int(w) for w in words[1:])
+            n = count * problem.grid[1] * problem.grid[2]
+            now = numbers(n, problem.real)
+            before = numbers(n if problem.leapfrog else 0, problem.real)
+            seconds, out = problem.slab(first, count, whole, (a, b), step, steps, now, before, numbers(n if has_solid else 0, 'u1'))
+            return repr(seconds), [np.ascontiguousarray(x).tobytes() for x in out]
         if words[0] == 'run':
             given = [(numbers(p[0], problem.real), numbers(p[0], problem.real)) for p in problem.parts]
             seconds, out = problem.run(int(words[1]), int(words[2]), given)

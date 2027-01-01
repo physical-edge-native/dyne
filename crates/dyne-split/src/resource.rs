@@ -141,6 +141,8 @@ pub struct ResourceDevice {
     /// `None` (nothing in the file): by the device's class. The item is written to `resource.yaml` only when it
     /// was given, so a device map without it gives the same file as before the item existed.
     pub runtimes: Option<Vec<String>>,
+    /// Bytes per second from the device's storage, if the `device.yaml` stated it; written only then.
+    pub storage_bytes_per_s: Option<Rational>,
     /// `false`: it gets no part ([`crate::device_map::DeviceDecl::parts`]). Written only when the `device.yaml` says it.
     pub parts: Option<bool>,
     pub location: Location,
@@ -251,6 +253,7 @@ impl Resource {
                         r.dedup();
                         r
                     }),
+                    storage_bytes_per_s: x.storage_bytes_per_s,
                     parts: x.parts,
                     location: x.location.unwrap_or(Location::Site),
                     defaulted: DEVICE_ITEMS.into_iter().zip(blanks).filter(|(_, b)| *b).map(|(k, _)| k).collect(),
@@ -366,6 +369,9 @@ impl Resource {
             s.push_str(&format!("    sensors: {}\n", yaml_list(d.sensors.iter().map(|x| yaml_str(x)))));
             if let Some(r) = &d.runtimes {
                 s.push_str(&format!("    runtimes: {}\n", yaml_list(r.iter().map(|x| yaml_str(x)))));
+            }
+            if let Some(v) = d.storage_bytes_per_s {
+                s.push_str(&format!("    storage_bytes_per_s: {}\n", decimal(v)));
             }
             if let Some(v) = d.parts {
                 s.push_str(&format!("    parts: {v}\n"));
@@ -533,6 +539,7 @@ impl Resource {
                 zone: f.string("zone")?,
                 sensors: f.strings("sensors")?.unwrap_or_default(),
                 runtimes: f.strings("runtimes")?,
+                storage_bytes_per_s: crate::device_map::storage(f.number("storage_bytes_per_s")?, &place)?,
                 parts: f.boolean("parts")?,
                 location: need(f.word("location", Location::from_name, "`site`, `robot` or `cloud`")?, &place, "location")?,
                 defaulted: marks(f.strings("defaulted")?.unwrap_or_default(), &DEVICE_ITEMS, &format!("{place}.defaulted"))?,

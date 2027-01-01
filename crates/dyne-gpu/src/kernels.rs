@@ -10,8 +10,11 @@
 //! `gcc`, `clang`). It is for tests and for computers without a GPU; it is never chosen in place of a GPU.
 
 use dyne_split::builtin_run::BuiltinState;
+use dyne_split::engine::{Grid, GridEngine, Slab};
 use dyne_split::error::{SplitError, SplitResult};
 use dyne_split::num::Format;
+use dyne_split::rational::Rational;
+use dyne_split::template::Boundary;
 
 use crate::stencil::{Divided, Stencil};
 use crate::worker::Worker;
@@ -67,19 +70,11 @@ fn ints(x: &[i32]) -> Vec<u8> {
 impl KernelRunner {
     /// Starts the target, compiles the kernel and loads the tables. A GPU that cannot be used is an error.
     pub fn new(target: Target, s: &Stencil, divided: &Divided) -> SplitResult<KernelRunner> {
-        let python = std::env::var("DYNE_PYTHON").unwrap_or_else(|_| "python3".to_string());
-        KernelRunner::with_python(&python, target, s, divided)
+        KernelRunner::with_python(&python(), target, s, divided)
     }
 
     pub fn with_python(python: &str, target: Target, s: &Stencil, divided: &Divided) -> SplitResult<KernelRunner> {
-        let mut worker = Worker::start(python, PROGRAM, "kernel")?;
-        let real = match s.format {
-            Format::F32 => "float",
-            Format::F64 => "double",
-        };
-        let source = format!("#define REAL {real}\n{KERNEL}");
-        let device = worker.ask(&format!("start {} {real} {} {} {}", target.name(), s.faces, u8::from(s.leapfrog), source.len()), &[source.as_bytes()])?;
-        let device = device.map_err(|e| failed("start", format!("{} cannot be used: {e}{}", if target == Target::Cuda { "a GPU" } else { "a C compiler" }, said(&worker))))?;
+        let (mut worker, device) = start(python, target, s.format, s.faces, s.leapfrog)?;
         for p in &divided.parts {
             let answer = worker.ask(&format!("part {} {}", p.own.len(), p.received), &[&ints(&p.neighbour), &reals(s.format, p.k.iter().copied())])?;
             answer.map_err(|e| failed("load", e))?;
@@ -124,10 +119,7 @@ impl KernelRunner {
         for own in &self.own {
             for k in 0..2 {
                 let raw = self.worker.take(own.len() * self.format.bytes() as usize)?;
-                let x: Vec<f64> = match self.format {
-                    Format::F32 => raw.chunks_exact(4).map(|b| f64::from(f32::from_le_bytes(b.try_into().expect("4 bytes")))).collect(),
-                    Format::F64 => raw.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("8 bytes"))).collect(),
-                };
+                let x = numbers(self.format, &raw);
                 if k == 0 {
                     own.iter().zip(x).for_each(|(&v, x)| next.values[v] = x);
                 } else if self.leapfrog {
@@ -136,6 +128,92 @@ impl KernelRunner {
             }
         }
         Ok(next)
+    }
+}
+
+/// The kernel as an engine of `dyne-split`'s runner of grids in turns ([`dyne_split::grid_turns`]): the slab that is loaded
+/// goes to the GPU, all its steps are computed there, and the layers that are kept come back.
+pub struct GridRunner {
+    worker: Worker,
+    target: Target,
+    device: String,
+    grid: Grid,
+}
+
+impl GridRunner {
+    pub fn new(target: Target, grid: &Grid) -> SplitResult<GridRunner> {
+        let (mut worker, device) = start(&python(), target, grid.format, 2 * grid.axes, grid.leapfrog)?;
+        let edge = match grid.boundary {
+            Boundary::Insulated => 0,
+            Boundary::Fixed => 1,
+            Boundary::Periodic => 2,
+        };
+        let line = format!("grid {} {} {} {} {edge}", grid.axes, grid.dims.0, grid.dims.1, grid.layers);
+        worker.ask(&line, &[&reals(grid.format, [grid.k].into_iter())])?.map_err(|e| failed("load", e))?;
+        Ok(GridRunner { worker, target, device, grid: grid.clone() })
+    }
+}
+
+impl GridEngine for GridRunner {
+    fn name(&self) -> String {
+        self.device.clone()
+    }
+
+    fn plan_name(&self) -> Option<String> {
+        Some(format!("kernel-{}", self.target.name()))
+    }
+
+    fn tolerance(&self, format: Format) -> Option<Rational> {
+        match Agreement::of_another_runtime(format) {
+            Agreement::Within(t) => Some(t),
+            Agreement::BitExact => None,
+        }
+    }
+
+    fn advance(&mut self, s: &Slab<'_>) -> SplitResult<(Vec<f64>, Vec<f64>)> {
+        let (format, layer) = (self.grid.format, self.grid.dims.0 * self.grid.dims.1);
+        let n = s.count * layer;
+        if s.now.len() != n || s.before.len() != if self.grid.leapfrog { n } else { 0 } || !(s.solid.is_empty() || s.solid.len() == n) || s.keep.0 > s.keep.1 || s.keep.1 > s.count {
+            return Err(failed("run", "the slab is not one of the grid"));
+        }
+        if i32::try_from(n).is_err() {
+            return Err(refused_size(n));
+        }
+        let line = format!("slab {} {} {} {} {} {} {} {}", s.first, s.count, u8::from(s.whole), s.keep.0, s.keep.1, s.step, s.steps, u8::from(!s.solid.is_empty()));
+        let solid: Vec<u8> = s.solid.iter().map(|&x| u8::from(x)).collect();
+        let answer = self.worker.ask(&line, &[&reals(format, s.now.iter().copied()), &reals(format, s.before.iter().copied()), &solid])?;
+        answer.map_err(|e| failed("run", format!("{e}{}", said(&self.worker))))?;
+        let kept = (s.keep.1 - s.keep.0) * layer;
+        let mut take = |n: usize| -> SplitResult<Vec<f64>> { Ok(numbers(format, &self.worker.take(n * format.bytes() as usize)?)) };
+        Ok((take(kept)?, take(if self.grid.leapfrog { kept } else { 0 })?))
+    }
+}
+
+fn refused_size(n: usize) -> SplitError {
+    SplitError::mode_unsupported("gpu", format!("a part of {n} points: the kernel numbers the points of a part with 32 bits"))
+}
+
+fn python() -> String {
+    std::env::var("DYNE_PYTHON").unwrap_or_else(|_| "python3".to_string())
+}
+
+/// Starts the program and compiles the kernel; gives the device's name too.
+fn start(python: &str, target: Target, format: Format, faces: usize, leapfrog: bool) -> SplitResult<(Worker, String)> {
+    let mut worker = Worker::start(python, PROGRAM, "kernel")?;
+    let real = match format {
+        Format::F32 => "float",
+        Format::F64 => "double",
+    };
+    let source = format!("#define REAL {real}\n{KERNEL}");
+    let device = worker.ask(&format!("start {} {real} {faces} {} {}", target.name(), u8::from(leapfrog), source.len()), &[source.as_bytes()])?;
+    let device = device.map_err(|e| failed("start", format!("{} cannot be used: {e}{}", if target == Target::Cuda { "a GPU" } else { "a C compiler" }, said(&worker))))?;
+    Ok((worker, device))
+}
+
+fn numbers(format: Format, raw: &[u8]) -> Vec<f64> {
+    match format {
+        Format::F32 => raw.chunks_exact(4).map(|b| f64::from(f32::from_le_bytes(b.try_into().expect("4 bytes")))).collect(),
+        Format::F64 => raw.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("8 bytes"))).collect(),
     }
 }
 

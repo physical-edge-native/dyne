@@ -196,6 +196,60 @@ impl Numbers {
         Ok(hash.finish_hex())
     }
 
+    /// Writes the numbers `first..first + into.len()` into `into`, in 32 bits; a number of 64 bits is rounded. They are read
+    /// from the file in large pieces: the way to bring a whole tensor into memory. Returns the bytes read.
+    pub(crate) fn read_narrow(&self, first: usize, into: &mut [f32]) -> SplitResult<u64> {
+        let n = into.len();
+        let mut at = 0;
+        self.in_pieces(first, n, &mut |dtype, bytes| match dtype {
+            Format::F32 => bytes.chunks_exact(4).for_each(|b| {
+                into[at] = f32::from_le_bytes(b.try_into().expect("four bytes"));
+                at += 1;
+            }),
+            Format::F64 => bytes.chunks_exact(8).for_each(|b| {
+                into[at] = f64::from_le_bytes(b.try_into().expect("eight bytes")) as f32;
+                at += 1;
+            }),
+        })
+    }
+
+    /// [`Numbers::read_narrow`] in 64 bits.
+    pub(crate) fn read_wide(&self, first: usize, into: &mut [f64]) -> SplitResult<u64> {
+        let n = into.len();
+        let mut at = 0;
+        self.in_pieces(first, n, &mut |dtype, bytes| match dtype {
+            Format::F32 => bytes.chunks_exact(4).for_each(|b| {
+                into[at] = f64::from(f32::from_le_bytes(b.try_into().expect("four bytes")));
+                at += 1;
+            }),
+            Format::F64 => bytes.chunks_exact(8).for_each(|b| {
+                into[at] = f64::from_le_bytes(b.try_into().expect("eight bytes"));
+                at += 1;
+            }),
+        })
+    }
+
+    /// Hands over the bytes of `n` numbers from `first` on that are in a file, a mebibyte at a time.
+    fn in_pieces(&self, first: usize, n: usize, take: &mut dyn FnMut(Format, &[u8])) -> SplitResult<u64> {
+        let Numbers::Stored(p) = self else { return Err(SplitError::bad_input("stored numbers", "these are in memory and not in a file")) };
+        if first + n > p.len {
+            return Err(SplitError::bad_input("stored numbers", format!("numbers up to {} of {}", first + n, p.len)));
+        }
+        let io = |e: std::io::Error| SplitError::io(&**p.path, &e);
+        let width = p.dtype.bytes();
+        let mut file = File::open(&**p.path).map_err(io)?;
+        file.seek(SeekFrom::Start(p.offset + first as u64 * width)).map_err(io)?;
+        let mut left = n * width as usize;
+        let mut bytes = vec![0u8; left.min(1 << 20)];
+        while left > 0 {
+            let piece = left.min(bytes.len());
+            file.read_exact(&mut bytes[..piece]).map_err(io)?;
+            take(p.dtype, &bytes[..piece]);
+            left -= piece;
+        }
+        Ok(n as u64 * width)
+    }
+
     /// A reader that keeps at most `cache_bytes` of the file (at least one block). It costs nothing for numbers in
     /// memory.
     pub fn reader(&self, cache_bytes: usize) -> Reader<'_> {
