@@ -1,6 +1,6 @@
 site_name: Dyne documentation
 site_url: https://physical-edge-native.github.io/dyne/
-site_description: Run physics models on a swarm of microcontrollers, keep a digital twin of a real space on them, and hand it to other tools.
+site_description: A Rust library that splits Physical AI models and physics simulations over the GPUs, CPUs and microcontrollers at hand.
 repo_url: https://github.com/physical-edge-native/dyne
 repo_name: physical-edge-native/dyne
 edit_uri: edit/main/docs-site/
@@ -24,8 +24,16 @@ theme:
 markdown_extensions:
   - admonition
   - tables
-  - toc: {permalink: true}
-  - pymdownx.superfences
+  - attr_list
+  - toc:
+      permalink: true
+      # headings in Japanese keep their text in links to them
+      slugify: !!python/object/apply:pymdownx.slugs.slugify {kwds: {case: lower}}
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
   - pymdownx.details
 extra:
   social:
@@ -34,29 +42,58 @@ extra:
       name: Questions and ideas (GitHub Discussions)
 hooks:
   - scripts/mkdocs_hooks.py
+plugins:
+  - search
+  # Pages in Japanese: `name.ja.md` next to `name.md` is served under /ja/; a page without one is shown in English.
+  - i18n:
+      docs_structure: suffix
+      fallback_to_default: true
+      reconfigure_material: true
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: ja
+          name: 日本語
+          build: true
+          nav_translations:
+            Modes: 実行モード
+            Autonomous sites: 現場の自律稼働
+            Guides: 手引き（英語）
+            Reference: リファレンス（英語）
+            How the simulators and the boards work: シミュレータと実機のしくみ（日本語）
+            "Two ESP32 boards": ESP32 の基板2枚で（日本語）
 nav:
   - Home: index.md
-  - Getting started:
-      - Quick start: getting-started.md
-      - Installation: guide/installation.md
-  - How it works: concepts.md
-  - Tutorials:
-      - A room from simulated sensors to USD and OpenFOAM: guide/tutorial-room.md
-      - A real room, end to end: tutorials/real-room.md
-      - The 2D wave equation: tutorials/wave-equation.md
-      - Write your own solver: guide/tutorial.md
-      - Split your own model with dyne-split: guide/split-your-own-model.md
-  - Hardware:
-      - Overview: hardware.md
-      - Hardware guide: guide/hardware.md
-      - "Result: IMU fusion (2026-11-21)": results/imu-2026-11-21.md
-      - "Result: how the room twin grows (simulator)": results/twin-growth.md
-      - "What a room twin costs and how long it takes": results/room-twin-cost.md
-  - Connecting to other tools: connect.md
-  - Verification: verification.md
-  - Theory: theory.md
+  - Install: install.md
+  - Quickstart: quickstart.md
+  - Modes: modes.md
+  - Autonomous sites: autonomous-sites.md
+  - Structure-Native Model: structure-native-model.md
   - Status and limits: status.md
+  - Guides:
+      - Split a problem with the dyne command: guide/split-with-dyne.md
+      - Split your own model written in Rust: guide/split-your-own-model.md
+      - Write your own solver: guide/tutorial.md
+      - The 2D wave equation: tutorials/wave-equation.md
+      - Connecting to other tools: connect.md
+      - Full installation: guide/installation.md
+      - ESP32 boards:
+          - Overview: hardware.md
+          - Two ESP32 boards: getting-started-hardware.md
+          - Hardware guide: guide/hardware.md
+          - "Result: IMU fusion (2026-11-21)": results/imu-2026-11-21.md
   - Reference:
+      - How the simulators and the boards work: concepts.md
+      - Verification: verification.md
+      - Theory: theory.md
       - Solver interface and messages: guide/reference.md
       - Components: components.md
+      - Related work: related-work.md
   - Contributing: contributing.md
+not_in_nav: |
+  /guide/tutorial-room*.md
+  /tutorials/real-room*.md
+  /results/room-twin-cost*.md
+  /results/twin-growth*.md

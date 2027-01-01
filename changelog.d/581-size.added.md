@@ -1,0 +1,1 @@
+`dyne-split-boards --untrained` writes a converted model of a chosen size with untrained weights, to measure what it costs on boards before one is trained; the hardware day's command uses it for the size of the demo's model (#581).

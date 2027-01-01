@@ -142,7 +142,7 @@ fn constraint_edges_and_groups_are_never_cut() {
 /// Two pairs of devices, each pair on its own wired network, joined by a thin wireless network through devices 1
 /// and 2.
 fn two_groups() -> Supply {
-    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
+    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true, parts: true };
     let net = |id: &str, wireless: bool, bps: u64| SupplyNetwork {
         id: id.to_string(),
         wireless,
@@ -343,7 +343,7 @@ fn of_several_broken_rules_the_first_in_their_order_is_reported() {
     assert_eq!(code(&d, &s), ErrorCode::ConstraintTooLarge);
 
     // two devices that no network joins, one with little memory; a chain of four units, its ends fixed to the two
-    let dev = |i: usize, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
+    let dev = |i: usize, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true, parts: true };
     let mut chain = Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false, units: (0..4).map(|_| unit(0)).collect(), edges: Default::default(), fields: vec![field("u")] };
     for i in 0..3 {
         chain.edges.push(edge(i, i + 1, Kind::Flux, (1, 1)));
@@ -439,7 +439,7 @@ fn realtime_mode_cuts_slow_weak_edges_within_deadline_latency_and_bandwidth() {
 #[test]
 fn of_devices_no_network_joins_the_fastest_group_is_used() {
     use dyne_split::error::ErrorCode;
-    let dev = |i: usize, flops: u64, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops, memory_bytes, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
+    let dev = |i: usize, flops: u64, memory_bytes: u64| SupplyDevice { id: format!("d{i}"), flops, memory_bytes, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true, parts: true };
     let net = SupplyNetwork { id: "pair".to_string(), wireless: false, capacity_bps: 100_000_000, latency_ns: 1_000_000, energy_j_per_bit: ratio(1, 1_000_000_000) };
     let d = grid(4, 4, Some((1, 1)), Some((1, 1)), false);
     // d0 alone is faster than any other device, d1 and d2 together are faster than d0
@@ -521,7 +521,7 @@ fn sensor_units_go_to_the_device_of_their_zone_or_the_nearest_one() {
 /// interface can be between the hub and a leaf (REQ-MAP-2).
 #[test]
 fn on_a_star_of_devices_no_interface_is_relayed() {
-    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
+    let dev = |i: usize| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud: false, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true, parts: true };
     let net = |i: usize| SupplyNetwork { id: format!("n{i}"), wireless: false, capacity_bps: 100_000_000, latency_ns: 1_000_000, energy_j_per_bit: ratio(1, 1_000_000_000) };
     let s = Supply::from_networks((0..4).map(dev).collect(), (1..4).map(net).collect(), &[vec![0, 1], vec![0, 2], vec![0, 3]]);
     let d = grid(16, 1, Some((1, 1)), None, false);
@@ -561,7 +561,7 @@ fn equal_splits_are_told_apart_by_the_distance_to_the_devices() {
 /// it is left out and recorded, without an error (REQ-MAP-10).
 #[test]
 fn the_cloud_holds_only_what_is_slow_against_the_way_to_it() {
-    let dev = |i: usize, cloud: bool| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true };
+    let dev = |i: usize, cloud: bool| SupplyDevice { id: format!("d{i}"), flops: 20_000_000, memory_bytes: 1 << 20, cloud, sensors: vec![], class: dyne_split::device_map::DeviceClass::Cpu, numeric: dyne_split::device_map::Numeric::F64, zone: None, pos: None, alive: true, parts: true };
     let net = |id: &str, latency_ns: u64| SupplyNetwork { id: id.to_string(), wireless: false, capacity_bps: 100_000_000, latency_ns, energy_j_per_bit: ratio(1, 1_000_000_000) };
     // two devices on site 1 ms apart; the cloud is 50 ms from the second
     let s = Supply::from_networks(vec![dev(0, false), dev(1, false), dev(2, true)], vec![net("site", 1_000_000), net("wan", 50_000_000)], &[vec![0, 1], vec![1, 2]]);

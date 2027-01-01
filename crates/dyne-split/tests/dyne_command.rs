@@ -223,9 +223,8 @@ fn failures_are_structured_and_leave_nothing() {
     // no device map: nothing is split, whatever else is given
     fails(&["partition", s(&heat), "-o", s(&out)], "E_NO_DEVICE_MAP");
     fails(&["resource", "-o", s(&out)], "E_NO_DEVICE_MAP");
-    // modes that are not implemented
-    // the conversion is made for the synchronous mode only
-    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
+    // a conversion that goes on from its own output is not stable for sure when messages are late: that has to be allowed
+    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_STABILITY_UNVERIFIED").contains("--allow-unverified"));
     // a record that is not there
     fails(&["replay", "record.bin"], "E_BAD_INPUT");
     // wrong command lines and inputs

@@ -1,52 +1,81 @@
 # Status and limits
 
-**Research prototype (v0.x).** Interfaces change without notice. Development records in `docs/` are in Japanese;
-the user documentation (this site) is in English.
+**Research prototype (v0.x).** The library itself is almost complete; interfaces still change without notice. As of 2027-01-01.
 
-## Verified so far
+## What does not work yet
 
-| What | Result | Shown on |
+| What | State |
+|---|---|
+| Runtime for GPUs | **In progress.** Dyne splits AI models and physics simulations for GPUs, but its runtime computes on CPUs. A run for a map of GPUs computes on the CPU of your PC |
+| Runtime for microcontrollers | **In progress** for what the `dyne` command makes: it writes WebAssembly modules for heat, waves, vibration, 3D airflow and transport at a constant speed, checked on simulated microcontrollers only. The earlier runtime of this repository has run on boards ([below](#results-on-boards-with-the-earlier-runtime)) |
+| Several computers | **Not checked yet.** A split runs on one PC, in threads or one part after another in one process. Nothing sends the parts to other computers yet |
+| Small models of a Structure-Native Model on microcontrollers | **Never run yet.** A converted model cannot be written out for microcontrollers |
+| Several parts on one device, computed one after another | **Planned.** Every device has one part. A model that does not fit stops with `E_INFEASIBLE_MEMORY` |
+| Running in parallel and one after another, combined | **Planned** |
+| Going on without a takeover when a device is lost | **Planned** |
+| Numerical stability in the realtime mode | **Hard to guarantee**, see below |
+
+## Numerical stability
+
+What Dyne guarantees depends on the run. `plan.json` states it (`guarantees.stability`).
+
+| Run | What holds |
+|---|---|
+| Physics simulation with a known condition on the time step, synchronous mode | Dyne checks the condition before the run and refuses a step that breaks it (`E_UNSTABLE`). The split run has the bits of the run on one device, so splitting adds no instability |
+| Problem solved by iteration (Poisson), synchronous mode | the run ends when the remaining error is within the tolerance; if it does not get there, it stops with an error |
+| AI model used once per input | the question does not arise: nothing is fed back |
+| AI model that reads its own output again | Dyne refuses it unless a bound can be shown or you accept the risk (`--allow-unverified`) |
+| **Realtime mode** | **no general guarantee.** The condition was checked for values that arrive in time. Dyne warns (`W_STABILITY_UNVERIFIED`), and a run reports how far it is from one device |
+
+What is proven and what is open is on the page [Theory](theory.md).
+
+## When the result equals one device's
+
+| Run | Result |
+|---|---|
+| Exact split, inference and training (default) | the same bits as Dyne's run on one device |
+| Training with `--train-guarantee deterministic` | the same bits every time the same split runs; may differ from one device by rounding |
+| Realtime mode, or lost values estimated from neighbours | approximate; the difference is reported where it can be computed |
+| Operators run by ONNX Runtime | within a stated tolerance |
+| Conversion that keeps the weights | within a stated tolerance, or approximate if distant values are summarised |
+| Conversion by training | another model; judged by a measure on recorded data |
+
+"One device" means Dyne's own runtime. Other runtimes add up in another order and differ by rounding.
+
+## Which modes go together
+
+| Mode | Limits |
+|---|---|
+| Realtime mode | physics simulations, and small dense networks in a `.dynm` file split exactly; of the converted models only robot controllers divided by body parts; not for other ONNX models |
+| Conversion into a Structure-Native Model | inference only |
+| Going on after the loss of a device | not for conversions that keep their weights |
+| Replacing a small model by a solver | the heat solver, in conversions made by training |
+| Parts for microcontrollers | the physics simulations named above; not Poisson |
+
+## Speed
+
+Dyne adds up in one fixed order so that a split has the bits of one device, and its operators are not optimised yet. For the parts of π0 they took 9 to 20 times as long as ONNX Runtime on one thread of a CPU ([record](https://github.com/physical-edge-native/dyne/blob/main/docs/2026-12-31-pi0-by-roles.md)). How much of that comes from the fixed order has not been examined. The step time in a plan is an estimate from the figures in the device map, not a measurement.
+
+## Results on boards, with the earlier runtime
+
+These runs used the firmware and solvers of this repository from before the `dyne` command.
+
+| What | Result | Where |
 |---|---|---|
-| 2D wave equation on 4, 8 and 16 ESP32 devices (81 × 81 grid, 400 steps) | every device's region equals the single-solver solution bit for bit; also with 30 % of received messages dropped | hardware, 2026-11-21 |
-| Room shape from six devices with pan-servo distance sensors (4.0 m × 2.6 m room) | walls within 49 mm on average (max 100 mm), 83 % of visible surfaces; 7.7 mm in the simulator with the same placement | hardware, 2026-11-21 |
-| A device losing power during a room run | neighbours report the silence within about 10 s and wait; after power returns the device reconnects in about 40 s but does not yet rejoin the computation ([#131](https://github.com/physical-edge-native/dyne/issues/131)) | hardware, 2026-11-21 |
-| A device leaving and rejoining a 2D run (the run continues without it; it comes back as a new device) | the split run equals a lockstep run of the same leave and join steps, bit for bit, also with loss and delay ([#142](https://github.com/physical-edge-native/dyne/issues/142)). On the devices the rules are implemented but not yet built or run ([#143](https://github.com/physical-edge-native/dyne/issues/143)). The PC decides that a device is gone (from its MQTT last will) and announces the join step; without the PC a failed device is not dropped, and its neighbours wait | simulator |
-| Seven accelerometer/gyroscope modules on one board ([report](results/imu-2026-11-21.md)) | gyroscopes follow √N; horizontal accelerometer axes too once the module whose sensor was unplugged and replugged is left out; tilt within 0.3° of an angle meter; synchronised timestamps cut the disagreement while rocking to about a third. Analysed on a PC; the fusion solver has run on the record in the simulator only | hardware, 2026-11-21 (fusion: simulator replay) |
-| Room → USD → Isaac Sim | a Unitree Go2 walks in the room computed by the devices (Isaac Lab's pretrained policy, inference only) | hardware + Isaac Sim |
-| Room → OpenFOAM | 912-cell mesh passes `checkMesh`; `scalarTransportFoam` runs (dummy initial temperatures) | hardware + OpenFOAM v2606 |
-| 4 ESP32 devices on batteries with temperature sensors, 4 runs of about 33 min | all completed without restart | hardware |
-| 2 ESP32 devices over Wi-Fi | split solution bit-exact | hardware, 2026-08 |
-| ESP32 WebAssembly interpreter (WAMR) | all digits match the PC | hardware |
-| 1D heat, 2–16 devices; 2D heat up to 4 × 4 | bit-exact, also under loss, delay, partitions, replacement; second-order convergence | simulator, CI |
-| Native wave solvers (2D/3D) | bit-exact across splits and against the WebAssembly solver | CI |
-| Replay of recorded device input | replay matches; a single flipped bit is detected | CI (synthetic records) |
+| 2D wave equation on 4, 8 and 16 ESP32 (81 × 81 grid, 400 steps) | every device's region equals the single-solver solution bit for bit, also with 30 % of received messages dropped | boards, 2026-11-21 |
+| ESP32 losing power during a run | neighbours report the silence within about 10 s and wait; the device does not rejoin the computation yet ([#131](https://github.com/physical-edge-native/dyne/issues/131)) | boards, 2026-11-21 |
+| Seven accelerometer and gyroscope modules ([report](results/imu-2026-11-21.md)) | analysed on a PC; the fusion solver has run on the record in the simulator only | boards, 2026-11-21 |
+| Four ESP32 on batteries with temperature sensors, 4 runs of about 33 minutes | all completed without restart | boards |
+| ESP32 WebAssembly interpreter (WAMR) | all digits match the PC | boards |
+| 1D heat on 2 to 16 devices, 2D heat up to 4 × 4 | the same bits, also under loss, delay, partitions and replacement | simulator, CI |
 
-## Limits stated up front
+The results with a room's digital twin are in [biot](https://github.com/physical-edge-native/biot).
 
-- **A speed limit set by the network.** With neighbour-only exchange, information crosses one region per exchange,
-  so following a field in real time requires region size ÷ exchange delay to exceed the speed at which the physics
-  propagates — a CFL-like condition on the network. With today's radio delays this excludes fast phenomena such as
-  sound and leaves slow fields (indoor heat, CO2, humidity).
-- **Bit-exact under loss, at the cost of delay.** Devices wait for missing border messages.
-- **Only the solver is simulated.** The simulator runs the devices' WebAssembly solver, not their firmware or radio.
-- **Honest devices only.** Guarantees assume only faults (loss, delay, devices leaving). Authentication and checks
-  against implausible border values are future work.
-- **No claim of superiority** over centralised or GPU-based setups, and no attempt to replace CFD packages.
-- **Fluids: flow given from outside, for now.** Airflow is imported (first from OpenFOAM) and the devices assimilate
-  what it carries.
-- **Speed on microcontrollers.** Interpreted WebAssembly with software 64-bit floats: about 0.7–1.0 s per step for
-  the room-shape solver on an ESP32.
-- **Throughput to the PC.** Devices currently publish about one MQTT message per second each, so the dashboard lags
-  the devices by tens of seconds ([#114](https://github.com/physical-edge-native/dyne/issues/114)).
+## Other limits
 
-## Next
+- **A speed limit set by the network.** With exchange between neighbours only, information crosses one region per exchange. Following a field in real time requires region size ÷ exchange delay to exceed the speed at which the physics propagates. With the radio delays measured so far this excludes fast phenomena such as sound.
+- **Losses cost time.** In the synchronous mode devices wait for missing messages, so loss becomes delay and not error.
+- **Honest devices only.** The guarantees assume faults (loss, delay, devices that fail), not attacks. Authentication is future work.
+- **No claim of superiority** over centralised or GPU-based systems, and no attempt to replace packages for computational fluid dynamics.
 
-- A twin of a home room that follows furniture being moved.
-- Training robots inside the twin of any room (Isaac Lab) ([#119](https://github.com/physical-edge-native/dyne/issues/119)).
-- A slow indoor field (temperature, CO2, humidity carried by a given airflow) as the first assimilated 3D field.
-- Forecasting by handing the devices' state to a PC with identical bits.
-- Simulating many devices with their capabilities (speed, memory, radio delay and loss) as parameters.
-- Automatic assignment of regions from device positions.
-- Submission to the Journal of Open Source Software (from 2027-05).
-
-Open issues: [github.com/physical-edge-native/dyne/issues](https://github.com/physical-edge-native/dyne/issues).
+Open work: [issues on GitHub](https://github.com/physical-edge-native/dyne/issues).

@@ -29,6 +29,8 @@ jobs:
         include:
           - board: espr        # ESP32 boards (ESPr Developer, the 2026-11 runs)
             chip: esp32
+          - board: devkitc-ve  # ESP32-DevKitC-VE, with external RAM (issue #581)
+            chip: esp32
           - board: xiao-c5     # Seeed XIAO ESP32C5
             chip: esp32c5
     runs-on: ubuntu-latest

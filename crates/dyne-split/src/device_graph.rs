@@ -55,6 +55,8 @@ pub struct GraphDevice {
     /// names, or the default of its class where it names none ([`crate::resource::ResourceDevice::runtimes_in_force`]).
     pub runtimes: Vec<String>,
     pub location: Location,
+    /// `false`: the device map says `parts: false`. It gets no part of a split, and passes messages on.
+    pub parts: bool,
     /// `false`: observed as not answering. It has no edges and must get no part of the split.
     pub alive: bool,
     /// The networks it is on, in increasing order of index.
@@ -179,6 +181,8 @@ pub struct NetworkLoad {
 pub struct DeviceGraph {
     pub devices: Vec<GraphDevice>,
     pub networks: Vec<GraphNetwork>,
+    /// The devices named for the global model, in order of preference; empty: none is named ([`Resource::global_model`]).
+    pub global_model: Vec<String>,
     /// `routes[a * n + b]`, `None` if `b` cannot be reached from `a`.
     routes: Vec<Option<Route>>,
     /// Per device, the cloud device it reaches best.
@@ -269,13 +273,14 @@ impl DeviceGraph {
                 sensors: d.sensors.clone(),
                 runtimes: d.runtimes_in_force(),
                 location: d.location,
+                parts: d.parts.unwrap_or(true),
                 alive: d.observed.alive,
                 networks,
             })
             .collect();
         let n = devices.len();
         let pairs = if tables { n * n } else { 0 };
-        let mut g = DeviceGraph { devices, networks, routes: vec![None; pairs], cloud: vec![None; n], power_routes: vec![None; pairs] };
+        let mut g = DeviceGraph { devices, networks, global_model: resource.global_model.clone(), routes: vec![None; pairs], cloud: vec![None; n], power_routes: vec![None; pairs] };
         // seconds per bit of each network; None: it carries nothing
         let mut per_bit = Vec::with_capacity(g.networks.len());
         for net in &g.networks {

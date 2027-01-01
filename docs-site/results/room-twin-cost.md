@@ -1,5 +1,9 @@
 # What a room twin costs and how long it takes
 
+!!! warning "Moved to biot"
+    The digital twin of a room moved to its own repository, [biot](https://github.com/physical-edge-native/biot). This
+    page is kept as a record: its commands no longer run in Dyne.
+
 This page gathers in one table what it takes to make a twin of a room usable for robot training: the parts for
 each device, the time until the twin covers most of the room, and the time to export it to a robot simulator.
 Each number says whether it was measured or estimated, and links to its source.
@@ -36,7 +40,7 @@ other ESP32 boards need their own board configuration.
 | Until 50 % of the final surface coverage | about 14–20 s (20 steps) | estimate: simulator steps × 0.7–1.0 s per step measured on an ESP32 | [How the room twin grows](twin-growth.md) |
 | Until 80 % of the final surface coverage | about 25–36 s (36 steps) | estimate, as above | [How the room twin grows](twin-growth.md) |
 | Export to USD (Isaac Sim) and MJCF (MuJoCo), with an HTML view | 1.3 s | measured on 2026-11-27, see below | `scripts/twin_demo.py` |
-| Export to an OpenFOAM case | under 0.2 s | measured on 2026-11-27, see below | `dyne-foam case` ([Connecting to other tools](../connect.md#openfoam)) |
+| Export to an OpenFOAM case | under 0.2 s | measured on 2026-11-27, see below | `dyne-foam case` ([Connecting to other tools](https://github.com/physical-edge-native/biot)) |
 
 The coverage times come from the simulator. The same measurement on hardware needs a published record of the
 2026-11-21 run, which is tracked in [#161](https://github.com/physical-edge-native/dyne/issues/161).

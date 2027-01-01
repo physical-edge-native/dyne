@@ -77,6 +77,15 @@
  * A closed face is set to zero gradient with dyne_set_face (no re-initialisation). Status messages carry
  * "left":{"iface","step"}, "joined":{"iface","step"} and "rejoined":{"step"}; a join step already passed is
  * reported as "err":"join_late" and not applied (the PC must announce a new one to every side).
+ *
+ * 2027-01-01 (issue #573): a part of a split plan. When the solver's file carries the configuration of its part
+ * (custom section "dyne.split.part", dyne_part_core.h), the message names only what belongs to the run:
+ *   { "gen":G, "cluster":{"steps":S,"step_period_ms":p}, "node":{"idx":P},
+ *     "part":{"crc32":C, "peers":[{"part":Q,"peer":"ip:port"}, ...]}, "mode":{...} }
+ * P is the part's number in the plan and C the CRC-32 of the section's content: a board that holds another part, or
+ * another plan's, refuses. S counts steps of the problem; a solver that sends in several pieces per step is called
+ * that many times. The pairs go from the section to dyne_cfg one by one, at the start of every run. A step of such a
+ * run that does not return 0 ends it with an error.
  */
 #include <stdio.h>
 #include <stdarg.h>
@@ -103,14 +112,18 @@
 #include "dyne_perf_core.h" /* 2026-11-26: 協調して動かしたときの記録 (issue #167) */
 #include "esp_heap_caps.h"  /* 2026-11-26: 記録の領域を PSRAM に取る */
 #include "dyne_member_core.h" /* 2026-11-29: leave and rejoin (issue #143) */
+#include "dyne_part_core.h"   /* 2027-01-01: a part of a split plan (issue #573) */
 
 static const char *TAG = "dyne-v2";
 
-#define V2_MAX_IFACES  4      /* 2次元: 東西南北 */
+#define V2_MAX_IFACES  DYNE_PART_MAX_LINKS /* 2027-01-01 (issue #594): eight neighbours and a global model */
+#define V2_DIRECTIONS  4      /* 2次元: 東西南北 (faces 0 to 3; what a solver without dyne_max_links has) */
 #define V2_TIMEOUT_US  100000 /* 返事待ちの上限 (1次元の経路と同じ) */
 #define V2_RESEND_MIN_US 20000
 #define V2_RECV_SLICE_MS 20
+#ifndef V2_DRAIN_MS /* (host_run sets a shorter one) */
 #define V2_DRAIN_MS    3000
+#endif
 #define V2_STALL_DEFAULT_MS 10000 /* 2026-11-15: 1つのステップの待ちがこれを超えたら status に出す (mode.stall_ms) */
 
 /* 面ID・面の種類・戻り値 (crates/dyne-wire/src/abi.rs の field2d と同じ値) */
@@ -148,9 +161,22 @@ static wasm_function_inst_t f_set_face, f_init2d, f_msg_buf, f_msg_cap, f_outbox
     f_step, f_len, f_get, f_cfg, f_dropped, f_rejected, f_missing;
 static wasm_function_inst_t f_imu_push, f_imu_need; /* 2026-11-13: IMU の融合のアクター (任意) */
 static wasm_function_inst_t f_get_aux; /* 2026-11-13: 形のアクター (d・w の読み出し。任意) */
+static int s_faces = V2_DIRECTIONS; /* 2027-01-01 (issue #594): links the loaded solver takes */
 static wasm_function_inst_t f_set_step; /* 2026-11-29: dyne_set_step (a rejoining device; optional, issue #143) */
 
+/* 2027-01-01 (issue #573): the content of the loaded file's section, where it lies (flash or RAM) */
+static const uint8_t *s_part_text;
+static uint32_t s_part_len, s_part_crc;
+
+void dyne_v2_set_part(const uint8_t *text, uint32_t len)
+{
+    s_part_text = text;
+    s_part_len = text ? len : 0;
+    s_part_crc = text ? dyne_env_crc32(text, len) : 0;
+}
+
 static bool alloc_cfg(void);
+static uint32_t call_u32(wasm_function_inst_t f);
 
 bool dyne_v2_bind(wasm_module_inst_t inst, wasm_exec_env_t env)
 {
@@ -174,6 +200,9 @@ bool dyne_v2_bind(wasm_module_inst_t inst, wasm_exec_env_t env)
     f_imu_need = wasm_runtime_lookup_function(inst, "dyne_imu_need_until_us");
     f_get_aux = wasm_runtime_lookup_function(inst, "dyne_get_aux");
     f_set_step = wasm_runtime_lookup_function(inst, "dyne_set_step");
+    wasm_function_inst_t f_links = wasm_runtime_lookup_function(inst, "dyne_max_links");
+    uint32_t links = f_links ? call_u32(f_links) : V2_DIRECTIONS;
+    s_faces = links < V2_DIRECTIONS ? V2_DIRECTIONS : links > V2_MAX_IFACES ? V2_MAX_IFACES : (int)links;
     s_active = f_set_face && f_init2d && f_msg_buf && f_msg_cap && f_step && f_len && f_get;
     if (s_active && !alloc_cfg()) { ESP_LOGE(TAG, "v2 cfg alloc"); s_active = false; }
     if (!s_active) ESP_LOGE(TAG, "mailbox exports incomplete");
@@ -218,8 +247,8 @@ typedef struct {
     double h, alpha, dt;
     uint32_t steps;
     int step_period_ms;
-    int face_kind[4];
-    uint64_t face_param[4];
+    int face_kind[V2_MAX_IFACES];
+    uint64_t face_param[V2_MAX_IFACES];
     int n_cfg;
     uint32_t cfg_key[V2_MAX_ACTOR_CFG];
     double cfg_val[V2_MAX_ACTOR_CFG];
@@ -242,6 +271,8 @@ typedef struct {
     int perf_cap;             /* 2026-11-26: 記録の件数の上限 (mode.perf_cap。0 = 記録しない。issue #167) */
     int perf_batch;           /* 2026-11-26: 1つのメッセージに入れる件数 (mode.perf_batch。既定 20) */
     int perf_pace_ms;         /* 2026-11-26: 記録のメッセージの間隔 (mode.perf_pace_ms。既定 1000) */
+    bool from_part;           /* 2027-01-01: the configuration is the file's section (issue #573) */
+    dyne_part_t part;
 } v2cfg_t;
 static v2cfg_t *s_cp;
 #define s_c (*s_cp)
@@ -263,6 +294,58 @@ static double num_d(const cJSON *o, const char *k, double def)
     return cJSON_IsNumber(v) ? v->valuedouble : def;
 }
 
+static bool parse_peer(const cJSON *v, struct sockaddr_in *p)
+{
+    char ip[24];
+    int port = 0;
+    if (!cJSON_IsString(v) || sscanf(v->valuestring, "%23[^:]:%d", ip, &port) != 2) return false;
+    memset(p, 0, sizeof(*p));
+    p->sin_family = AF_INET;
+    p->sin_port = htons(port);
+    p->sin_addr.s_addr = inet_addr(ip);
+    return true;
+}
+
+/* 2027-01-01 (issue #573): the "part" form of the configuration. Fills what "field2d" and "ifaces" would */
+static bool parse_part(const cJSON *pt, int idx, char *err, size_t errlen)
+{
+    dyne_part_t *q = &s_c.part;
+    if (!s_part_text) { snprintf(err, errlen, "the solver's file holds no part of a plan"); return false; }
+    if (!f_cfg || dyne_part_read(s_part_text, s_part_len, q) != 0) {
+        snprintf(err, errlen, "the part in the solver's file cannot be read");
+        return false;
+    }
+    if (idx < 0 || (uint32_t)idx != q->part || num_d(pt, "crc32", -1.0) != (double)s_part_crc) {
+        snprintf(err, errlen, "this board holds part %u with crc32 %u", (unsigned)q->part, (unsigned)s_part_crc);
+        return false;
+    }
+    if (s_c.steps == 0 || s_c.steps > UINT32_MAX / q->substeps) { snprintf(err, errlen, "bad steps"); return false; }
+    s_c.steps *= q->substeps;
+    s_c.nx = s_c.ny = 1;
+    s_c.h = s_c.alpha = s_c.dt = 1.0;
+    const cJSON *peers = cJSON_GetObjectItem(pt, "peers"), *e;
+    if (q->n_links > s_faces) {
+        snprintf(err, errlen, "the part has %d links and its solver takes %d", q->n_links, s_faces);
+        return false;
+    }
+    for (int f = 0; f < V2_MAX_IFACES; f++) s_c.face_kind[f] = F2_BC_ZERO_GRAD;
+    for (int f = 0; f < q->n_links; f++) {
+        int hit = 0;
+        cJSON_ArrayForEach(e, peers) {
+            if (num_d(e, "part", -1.0) != (double)q->links[f].part) continue;
+            if (!parse_peer(cJSON_GetObjectItem(e, "peer"), &s_c.ifaces[f].peer)) { hit = -1; break; }
+            hit++;
+        }
+        if (hit != 1) { snprintf(err, errlen, "no address for part %u", (unsigned)q->links[f].part); return false; }
+        s_c.ifaces[f].id = q->links[f].id;
+        s_c.face_kind[f] = F2_BC_INTERFACE;
+        s_c.face_param[f] = q->links[f].id;
+    }
+    s_c.n_ifaces = q->n_links;
+    s_c.from_part = true;
+    return true;
+}
+
 static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
                          char *err, size_t errlen)
 {
@@ -276,13 +359,16 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
         const cJSON *f2 = cJSON_GetObjectItem(root, "field2d");
         const cJSON *ifs = cJSON_GetObjectItem(root, "ifaces");
         const cJSON *mo = cJSON_GetObjectItem(root, "mode");
-        if (!cl || !nd || !f2) { snprintf(err, errlen, "cluster/node/field2d missing"); break; }
+        const cJSON *pt = cJSON_GetObjectItem(root, "part"); /* 2027-01-01 (issue #573) */
+        if (!cl || !nd || !f2 == !pt) { snprintf(err, errlen, "cluster, node and one of field2d and part"); break; }
         *gen = (uint32_t)num_d(root, "gen", 0);
         *idx = num_i(nd, "idx", -1);
         s_c.steps = (uint32_t)num_d(cl, "steps", 0);
         s_c.alpha = num_d(cl, "alpha", 1.0);
         s_c.dt = num_d(cl, "dt", 1e-4);
         s_c.step_period_ms = num_i(cl, "step_period_ms", 0);
+        if (pt && !parse_part(pt, *idx, err, errlen)) break;
+        if (f2) { /* (the block keeps its indentation: nothing in it changed) */
         s_c.nx = (uint32_t)num_i(f2, "nx", 0);
         s_c.ny = (uint32_t)num_i(f2, "ny", 0);
         s_c.ix0 = (uint32_t)num_i(f2, "ix0", 0);
@@ -291,7 +377,7 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
         if (s_c.nx == 0 || s_c.ny == 0 || s_c.steps == 0 || !(s_c.h > 0.0)) {
             snprintf(err, errlen, "bad nx/ny/h/steps"); break;
         }
-        for (int f = 0; f < 4; f++) s_c.face_kind[f] = F2_BC_ZERO_GRAD;
+        for (int f = 0; f < V2_MAX_IFACES; f++) s_c.face_kind[f] = F2_BC_ZERO_GRAD;
         const cJSON *faces = cJSON_GetObjectItem(f2, "faces");
         const cJSON *e;
         bool bad = false;
@@ -329,22 +415,14 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
             if (s_c.n_ifaces >= V2_MAX_IFACES) { bad = true; break; }
             const cJSON *id = cJSON_GetObjectItem(e, "id");
             const cJSON *pr = cJSON_GetObjectItem(e, "peer");
-            char ip[24];
-            int port = 0;
-            if (!cJSON_IsNumber(id) || !cJSON_IsString(pr)
-                || sscanf(pr->valuestring, "%23[^:]:%d", ip, &port) != 2) { bad = true; break; }
-            struct sockaddr_in *p = &s_c.ifaces[s_c.n_ifaces].peer;
-            memset(p, 0, sizeof(*p));
-            p->sin_family = AF_INET;
-            p->sin_port = htons(port);
-            p->sin_addr.s_addr = inet_addr(ip);
+            if (!cJSON_IsNumber(id) || !parse_peer(pr, &s_c.ifaces[s_c.n_ifaces].peer)) { bad = true; break; }
             s_c.ifaces[s_c.n_ifaces].id = (uint32_t)id->valueint;
             s_c.n_ifaces++;
         }
         if (bad) { snprintf(err, errlen, "bad iface entry"); break; }
         /* 界面の面と結線の対応: 界面の面ごとに同じIDの結線がちょうど1つ */
         int n_if_faces = 0;
-        for (int f = 0; f < 4; f++) {
+        for (int f = 0; f < V2_DIRECTIONS; f++) {
             if (s_c.face_kind[f] != F2_BC_INTERFACE) continue;
             n_if_faces++;
             int hit = 0;
@@ -352,6 +430,7 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
             if (hit != 1) bad = true;
         }
         if (bad || n_if_faces != s_c.n_ifaces) { snprintf(err, errlen, "iface/face mismatch"); break; }
+        } /* f2 */
         s_c.field_every = mo ? num_i(mo, "field_every", 50) : 50;
         s_c.rt_every = mo ? num_i(mo, "rt_every", 100) : 100;
         s_c.stall_ms = mo ? num_i(mo, "stall_ms", V2_STALL_DEFAULT_MS) : V2_STALL_DEFAULT_MS;
@@ -922,7 +1001,7 @@ static void rl_setup_end(bool publish)
     if (!s_rl_setup) return;
     if (publish) {
         rl_put("],\"faces\":[");
-        for (int f = 0; f < 4; f++)
+        for (int f = 0; f < s_faces; f++)
             rl_put("%s[%d,%llu]", f ? "," : "", s_c.face_kind[f], (unsigned long long)s_c.face_param[f]);
         rl_put("],\"init\":{\"nx\":%u,\"ny\":%u,\"ix0\":%u,\"iy0\":%u,\"h\":%.17g,\"alpha\":%.17g,\"dt\":%.17g}",
                (unsigned)s_c.nx, (unsigned)s_c.ny, (unsigned)s_c.ix0, (unsigned)s_c.iy0, s_c.h, s_c.alpha, s_c.dt);
@@ -1048,6 +1127,8 @@ static void publish_stall(uint64_t step, const v2link_t *links, int nl, int64_t 
     st_stall++;
 }
 
+static char s_step_err[64]; /* 2027-01-01 (issue #573) */
+
 void dyne_v2_run_bsp(void)
 {
     char sub[32], json[256];
@@ -1069,7 +1150,7 @@ void dyne_v2_run_bsp(void)
         dyne_member_face_init(&s_mem[i]);
         s_mem_open[i] = true;
         s_mem_face[i] = 0;
-        for (int f = 0; f < 4; f++)
+        for (int f = 0; f < s_faces; f++)
             if (s_c.face_kind[f] == F2_BC_INTERFACE && (uint32_t)s_c.face_param[f] == links[i].id) s_mem_face[i] = f;
     }
     portENTER_CRITICAL(&s_ann_mux);
@@ -1088,6 +1169,20 @@ void dyne_v2_run_bsp(void)
     rl_setup_begin(); /* 2026-11-15: 再生の記録 (replay.log のときだけ) */
     /* 2026-11-15: 同じ呼び出しを cfg_call に寄せた (再生の記録に載せるため。呼び出しの中身は同じ) */
     for (int j = 0; j < s_c.n_cfg; j++) cfg_call(s_c.cfg_key[j], s_c.cfg_val[j]);
+    if (s_c.from_part) { /* 2027-01-01 (issue #573) */
+        /* the file may lie in flash, and flash can be written between two runs */
+        if (dyne_env_crc32(s_part_text, s_part_len) != s_part_crc) {
+            dyne_mqtt_pub_status(DYNE_ST_ERR, "\"err\":\"the part changed in flash since the start: reboot\"");
+            rl_setup_end(false);
+            free(links); free(rb);
+            return;
+        }
+        cfg_call(DYNE_PART_CFG_CLEAR, 0.0); /* the lists of a run before this one */
+        const uint8_t *at = s_c.part.cfg;
+        uint32_t key;
+        double val;
+        while (dyne_part_next(&s_c.part, &at, &key, &val)) cfg_call(key, val);
+    }
     /* 2026-11-13: IMU の融合の実行: 開始の時刻 t0 と、わざとずらす設定 (PC の設定の後に注入して上書き) */
     s_imu_t0_run = 0;
     s_imu_late_start_ms = 0;
@@ -1126,7 +1221,7 @@ void dyne_v2_run_bsp(void)
             ESP_LOGI(TAG, "sensor id=%u at (%.3f, %.3f) yaw=%.4f rad", (unsigned)id[k], sx[k], sy[k], syaw[k]);
         }
     }
-    for (int f = 0; f < 4; f++) {
+    for (int f = 0; f < s_faces; f++) {
         wasm_val_t a[3];
         a[0].kind = WASM_I32; a[0].of.i32 = f;
         a[1].kind = WASM_I32; a[1].of.i32 = s_c.face_kind[f];
@@ -1335,8 +1430,16 @@ void dyne_v2_run_bsp(void)
         if (s_c.feed_imu) feed_imu(&imu_rd, step);
         /* 4) 計算 */
         wasm_val_t r[1];
-        wasm_runtime_call_wasm_a(s_env, f_step, 1, r, 0, NULL);
-        if (r[0].of.i32 != F2_STEP_OK) st_missing++;
+        if (!wasm_runtime_call_wasm_a(s_env, f_step, 1, r, 0, NULL)) { fail = "the solver stopped in dyne_step"; break; }
+        if (r[0].of.i32 != F2_STEP_OK) {
+            st_missing++;
+            if (s_c.from_part) { /* 2027-01-01 (issue #573): for example a value outside the fixed-point format */
+                snprintf(s_step_err, sizeof(s_step_err), "dyne_step returned %d at call %llu", (int)r[0].of.i32,
+                         (unsigned long long)step);
+                fail = s_step_err;
+                break;
+            }
+        }
         if (f_imu_push) publish_fused(step, &fused_epoch); /* 2026-11-13: 区間の境目ごと */
         member_apply(links, nl, step, false); /* 2026-11-29 (issue #143): announcements between steps */
         int64_t t2 = esp_timer_get_time();
@@ -1433,6 +1536,7 @@ void dyne_v2_run_bsp(void)
                        (unsigned long long)st_imu_pushed, (unsigned long long)st_imu_late,
                        (unsigned long long)st_imu_early, (unsigned long long)st_imu_lost,
                        (unsigned long long)st_imu_wait_to);
+    if (s_c.from_part) en += snprintf(extra + en, sizeof(extra) - en, ",\"part\":%u", (unsigned)s_c.part.part);
     if (s_c.test_drop > 0.0) /* 2026-11-15: 試験用のわざとの損失で捨てた数 */
         en += snprintf(extra + en, sizeof(extra) - en, ",\"test_drop\":%.3f,\"test_dropped\":%llu", s_c.test_drop,
                        (unsigned long long)st_test_drop);

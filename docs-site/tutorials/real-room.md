@@ -1,5 +1,9 @@
 # A real room, end to end
 
+!!! warning "Moved to biot"
+    The digital twin of a room moved to its own repository, [biot](https://github.com/physical-edge-native/biot). This
+    page is kept as a record: its commands no longer run in Dyne.
+
 !!! warning "Needs hardware"
     The measurements need six ESP32 devices with distance sensors. The same steps run in the simulator with a
     made-up room; see the room tutorial in the repository.
