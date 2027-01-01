@@ -31,7 +31,7 @@ const FILES: [(&str, &str); 3] = [("--data", "conversion/data"), ("--places-file
 struct Kept {
     options: Vec<(String, String)>,
     flags: Vec<String>,
-    /// The parts whose solver was replaced, in order, each with the text of the heat problem that gives the solver.
+    /// The parts whose solver was replaced, in order, each with the text of the problem that gives the solver.
     replaced: Vec<(usize, String)>,
     /// The copies of the files the options name.
     copies: Vec<(String, Vec<u8>)>,
@@ -132,24 +132,24 @@ pub fn files_of(options: &[(&str, &str)], flags: &[&str], input: &Input) -> Spli
     Ok(kept.files())
 }
 
-/// One step of the heat problem in `text`, in the number format of `c`.
-fn solver_of(text: &str, place: &str, c: &Converted) -> SplitResult<LinearModel> {
+/// One step of the problem in `text` ([`command::problem_step`]), in the number format of `c`, and the name of its equation.
+fn solver_of(text: &str, place: &str, c: &Converted) -> SplitResult<(LinearModel, String)> {
     let file = crate::problem_file::parse(text).map_err(SplitError::from)?;
-    if file.kind != "heat" || file.voxel.is_some() {
-        return Err(SplitError::mode_unsupported("replace", format!("{place}: the classical solver of a converted model's part is a step of a heat problem without solid cells")));
-    }
-    let mut step = command::heat_step(&file.instance)?;
+    let mut step = command::problem_step(&file).map_err(|mut e| {
+        e.message = format!("{place}: {}", e.message);
+        e
+    })?;
     step.round_to(c.model.format);
-    Ok(step)
+    Ok((step, file.kind))
 }
 
 /// `dyne replace out/ --part N --solver problem.toml` on the output of a conversion: part `N`'s small model is
-/// replaced by one step of the heat problem's solver behind the same interface. See the module's description;
+/// replaced by one step of the problem's solver behind the same interface. See the module's description;
 /// the errors are [`Converted::replace_solver`]'s, `E_BAD_INPUT` for a directory without [`FILE`], and
 /// `E_PLAN_INVALID` when the conversion made again is not the one in the directory. Nothing is changed then.
 pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
     if !dir.join(FILE).exists() {
-        return Err(SplitError::bad_input("--solver", format!("a problem file as the solver is for the output of a conversion (--ai-mode structure-native) of a heat problem or a .dynm network, which has {FILE}; {} has none", dir.display())));
+        return Err(SplitError::bad_input("--solver", format!("a problem file as the solver is for the output of a conversion (--ai-mode structure-native) of a problem or a .dynm network, which has {FILE}; {} has none", dir.display())));
     }
     let mut kept = Kept::read(dir)?;
     let text = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| SplitError::io(&dir.join(name), &e));
@@ -184,13 +184,14 @@ pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
         step.round_to(converted.model.format);
     }
     for (k, (part, problem)) in kept.replaced.iter().enumerate() {
-        converted = converted.replace_solver(*part, &solver_of(problem, &solver_file(k), &converted)?, &original)?;
+        converted = converted.replace_solver(*part, &solver_of(problem, &solver_file(k), &converted)?.0, &original)?;
     }
     if command::with_saves(converted.clone(), &options, &flags, !kept.replaced.is_empty())?.0.plan_json() != text("plan.json")? {
         return Err(SplitError::plan_invalid("REQ-DET-1", "plan.json", format!("converting the model again with the settings in {FILE} gives another plan: this one was changed, or another version of Dyne wrote it. Convert the model again with `dyne partition` into a new directory, and replace the part there")));
     }
     let problem = std::fs::read_to_string(solver).map_err(|e| SplitError::io(solver, &e))?;
-    let after = converted.replace_solver(part, &solver_of(&problem, &solver.display().to_string(), &converted)?, &original)?;
+    let (step, kind) = solver_of(&problem, &solver.display().to_string(), &converted)?;
+    let after = converted.replace_solver(part, &step, &original)?;
     kept.replaced.push((part, problem));
     let (after, healing) = command::with_saves(after, &options, &flags, true)?;
     let unsaved = if command::saving(&options)?.is_some() && healing.is_none() {
@@ -208,7 +209,7 @@ pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
         std::fs::remove_file(&old).map_err(|e| SplitError::io(&old, &e))?;
     }
     Ok(format!(
-        "part {part}: the small model replaced by one step of the heat solver of {}; {} {:?} -> {:?}\n{unsaved}",
+        "part {part}: the small model replaced by one step of the {kind} solver of {}; {} {:?} -> {:?}\n{unsaved}",
         solver.display(),
         after.equivalence.metric,
         converted.equivalence.value,
