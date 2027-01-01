@@ -209,6 +209,14 @@ pub struct Around<'a> {
     pub global_there: bool,
 }
 
+/// Whether what is drawn for `z` happens, with probability `rate` (splitmix64).
+fn chance(mut z: u64, rate: f64) -> bool {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    rate > 0.0 && ((z >> 11) as f64 / (1u64 << 53) as f64) < rate
+}
+
 /// The result of [`Stepper::step_own`].
 pub struct Own {
     pub after: Vec<f64>,
@@ -218,6 +226,8 @@ pub struct Own {
     pub older: Vec<bool>,
     /// The global component answered.
     pub corrected: bool,
+    /// The devices that sent messages to others in this step, and whether one of them arrived or is under way.
+    pub heard: BTreeMap<String, bool>,
 }
 
 /// When a message between a part and the global component arrives: by the part, the way and the step it is sent at.
@@ -672,6 +682,11 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     /// Devices that stopped while they had a part. Up again, such a device sends no heartbeat until the others have noticed
     /// that it was gone: they would take it for one that still holds its part.
     emptied: std::collections::BTreeSet<String>,
+    /// When the devices stopped whose loss was not noticed yet.
+    stopped: BTreeMap<String, u64>,
+    /// With [`HealSettings::messages_count`]: the devices that ran in the last round, and those of which no message of its step arrived.
+    ran: Option<std::collections::BTreeSet<String>>,
+    quiet: std::collections::BTreeSet<String>,
     /// From which step on the units of a device that stopped have stood still.
     standing: BTreeMap<String, u64>,
     drops: Drops,
@@ -820,6 +835,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             cut_off: Vec::new(),
             held: BTreeMap::new(),
             emptied: Default::default(),
+            stopped: Default::default(),
+            ran: None,
+            quiet: Default::default(),
             standing: BTreeMap::new(),
             drops: Drops::default(),
             sent: BTreeMap::new(),
@@ -958,6 +976,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             self.heard.insert(device.to_string(), units);
         }
         self.up.insert(device.to_string(), false);
+        let now = self.keeper.clock().now_ns();
+        self.stopped.entry(device.to_string()).or_insert(now);
         // (also what it held of the others' last save, whether or not anybody notices that it was gone)
         self.saved_on.iter_mut().for_each(|on| on.retain(|d| d != device));
         if self.owner.iter().any(|o| o == device) {
@@ -987,6 +1007,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// they would take it for a device that still holds its part, and wait for the part for ever.
     pub fn bring_back(&mut self, device: &str) {
         self.up.insert(device.to_string(), true);
+        if !self.emptied.contains(device) {
+            // (if nobody noticed yet, nobody will)
+            self.stopped.remove(device);
+        }
     }
 
     /// The state before the next step: `units * width` values.
@@ -1599,8 +1623,15 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let switched_before = self.stats.switches.iter().filter(|s| s.changed).count();
         let mut rewrites = std::mem::take(&mut self.queued);
         let ids: Vec<String> = self.up.iter().filter(|(_, &up)| up).map(|(id, _)| id.clone()).collect();
-        for id in ids {
-            if self.held.get(&id).is_some_and(|&until| now < until) || self.emptied.contains(&id) {
+        let running: Vec<String> = ids.into_iter().filter(|id| !self.emptied.contains(id)).collect();
+        // (a message of the last step is a sign of life, whatever has become of its sender)
+        let last = self.ran.take().filter(|_| self.heal.messages_count).map(|ran| ran.difference(&self.quiet).cloned().collect());
+        if self.heal.messages_count {
+            self.ran = Some(running.iter().cloned().collect());
+            self.quiet.clear();
+        }
+        for id in last.unwrap_or(running) {
+            if self.held.get(&id).is_some_and(|&until| now < until) {
                 continue;
             }
             let due = self.beat_ns.get(&id).is_none_or(|&t| now >= t + interval);
@@ -1610,6 +1641,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         }
         rewrites.extend(self.keeper.tick()?);
+        self.stats.note_losses(&rewrites, &mut self.stopped, self.step);
         // once its loss was noticed a device is like any other that is gone or comes back
         let there: std::collections::BTreeSet<&String> = self.keeper.resource().devices.iter().filter(|d| d.observed.alive).map(|d| &d.id).collect();
         self.emptied.retain(|d| there.contains(d));
@@ -1720,6 +1752,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             realtime = self.stepper.step_realtime_plan(s, &before, self.flight.take(), table, arrivals, &now.plan, &now.demand, &summary).transpose()?;
         }
         self.count_late(s, &arrivals, own.as_ref().map(|o| &o.older[..]));
+        if self.heal.messages_count && self.mode == "realtime" {
+            self.quiet = self.unheard(s, &missed, own.as_ref().map(|o| &o.heard));
+        }
         if realtime.is_none() {
             // (what is computed does not depend on them)
             arrivals.clear();
@@ -1798,6 +1833,33 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     fn sends(&self) -> Vec<bool> {
         let there = |d: &String| self.up.get(d).copied().unwrap_or(false) && !self.cut_off.contains(d);
         self.plan().parts.iter().zip(self.stands()).map(|(p, stands)| !stands && there(&p.device)).collect()
+    }
+
+    /// The devices that run and of which nothing of step `s` arrives: all their messages are lost (`missed`: the flows of the table; `own`:
+    /// what the computation says of its own), or, where they had none to send, their heartbeat.
+    fn unheard(&self, s: u64, missed: &[usize], own: Option<&BTreeMap<String, bool>>) -> std::collections::BTreeSet<String> {
+        let mut heard: BTreeMap<&str, bool> = BTreeMap::new();
+        let plan = self.plan();
+        if let Some(own) = own {
+            heard.extend(own.iter().map(|(d, &h)| (d.as_str(), h)));
+        } else {
+            let sends = self.sends();
+            for (i, f) in self.table.flows.iter().enumerate().filter(|(_, f)| s % f.period_steps.max(1) == f.phase_steps) {
+                // (the units of a global component of the graph are on no part)
+                let Some(p) = plan.parts.get(f.from).filter(|_| sends[f.from]) else { continue };
+                *heard.entry(p.device.as_str()).or_default() |= !missed.contains(&i);
+            }
+            if let Some(g) = plan.global.as_ref().filter(|_| !self.global_down() && self.stepper.corrects(s)) {
+                // (the sums and their corrections all arrive in this simulation)
+                heard.extend(plan.parts.iter().zip(sends).filter(|(p, sends)| *sends && p.device != g.device).map(|(p, _)| (p.device.as_str(), true)));
+                heard.insert(&g.device, true);
+            }
+        }
+        let alone = |id: &str| {
+            let of = id.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3));
+            self.drops.network.is_some() || !chance(self.drops.seed ^ of ^ s.wrapping_mul(0xD1B5_4A32_D192_ED03), self.drops.rate)
+        };
+        self.up.iter().filter(|(id, &up)| up && !heard.get(id.as_str()).copied().unwrap_or_else(|| alone(id))).map(|(id, _)| id.clone()).collect()
     }
 
     /// Counts which parts are behind at step `s`. `arrivals`: the step at which each flow's message of this step arrives;
@@ -1918,14 +1980,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             let k = self.sent.entry(i).or_insert(0);
             *k += 1;
             let nth = self.drops.every_nth.is_some_and(|n| n > 0 && *k % n == 0);
-            let random = self.drops.rate > 0.0 && {
-                // splitmix64 of the seed, the interface and the message's number
-                let mut z = self.drops.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.wrapping_mul(0xD1B5_4A32_D192_ED03);
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                ((z >> 11) as f64 / (1u64 << 53) as f64) < self.drops.rate
-            };
+            // of the seed, the interface and the message's number
+            let random = chance(self.drops.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.wrapping_mul(0xD1B5_4A32_D192_ED03), self.drops.rate);
             let lost = nth || random;
             let entry = match self.stats.interfaces.iter().position(|x| x.0 == i) {
                 Some(e) => e,

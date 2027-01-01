@@ -66,6 +66,11 @@ pub struct LiveRun<C: Clock> {
     /// Devices that stopped while they had a part whose values the next step needs. Up again, such a device has nothing to
     /// go on with: it sends no heartbeat, and computes nothing, until the others have noticed that it was gone.
     emptied: BTreeSet<String>,
+    /// As in [`crate::heal_run::HealRun`]: when the devices stopped whose loss was not noticed yet.
+    stopped: BTreeMap<String, u64>,
+    /// With [`HealSettings::messages_count`]: the devices that ran in the last round.
+    ran: Option<Vec<String>>,
+    messages_count: bool,
     /// Nobody takes over a lost device's part ([`HealSettings::go_on`]).
     go_on: bool,
     /// Then: the global model's device is gone.
@@ -105,7 +110,7 @@ impl<C: Clock> LiveRun<C> {
         if n == out {
             live.set_state(first.clone())?;
         }
-        let (interval_ns, go_on) = (heal.heartbeat_interval_ns, heal.go_on);
+        let (interval_ns, go_on, messages_count) = (heal.heartbeat_interval_ns, heal.go_on, heal.messages_count);
         let keeper = ResourceKeeper::new(devices, heal, clock)?;
         let resource = keeper.resource().clone();
         let up = resource.devices.iter().map(|d| (d.id.clone(), d.observed.alive)).collect();
@@ -127,6 +132,9 @@ impl<C: Clock> LiveRun<C> {
             up,
             held: BTreeMap::new(),
             emptied: BTreeSet::new(),
+            stopped: BTreeMap::new(),
+            ran: None,
+            messages_count,
             go_on,
             without_global: false,
             last_sent: first_sent,
@@ -239,6 +247,8 @@ impl<C: Clock> LiveRun<C> {
     /// gone.
     pub fn lose(&mut self, device: &str) {
         self.up.insert(device.to_string(), false);
+        let now = self.keeper.clock().now_ns();
+        self.stopped.entry(device.to_string()).or_insert(now);
         self.saved.2.iter_mut().for_each(|on| on.retain(|d| d != device));
         if self.recurrent && self.placed.iter().flatten().any(|d| d == device) {
             self.emptied.insert(device.to_string());
@@ -251,6 +261,9 @@ impl<C: Clock> LiveRun<C> {
     /// `device` is up again. Its weights are in its files; the values it had are not.
     pub fn bring_back(&mut self, device: &str) {
         self.up.insert(device.to_string(), true);
+        if !self.emptied.contains(device) {
+            self.stopped.remove(device);
+        }
     }
 
     /// As [`crate::heal_run::HealRun::hold_heartbeats`].
@@ -451,14 +464,18 @@ impl<C: Clock> LiveRun<C> {
         // once its loss was noticed a device is like any other that comes back
         let there: BTreeSet<&String> = self.keeper.resource().devices.iter().filter(|d| d.observed.alive).map(|d| &d.id).collect();
         self.emptied.retain(|d| there.contains(d));
-        for id in ids {
-            let held = self.held.get(&id).is_some_and(|&until| now < until) || self.emptied.contains(&id);
+        let running: Vec<String> = ids.into_iter().filter(|id| !self.emptied.contains(id)).collect();
+        // (a message of the last step is a sign of life, whatever has become of its sender)
+        let last = if self.messages_count { self.ran.replace(running.clone()) } else { None };
+        for id in last.unwrap_or(running) {
+            let held = self.held.get(&id).is_some_and(|&until| now < until);
             if !held && self.beat_ns.get(&id).is_none_or(|&t| now >= t + self.interval_ns) {
                 self.beat_ns.insert(id.clone(), now);
                 rewrites.extend(self.keeper.heartbeat(&id, &Heartbeat::default())?);
             }
         }
         rewrites.extend(self.keeper.tick()?);
+        self.stats.note_losses(&rewrites, &mut self.stopped, self.step);
         for d in &self.keeper.resource().devices {
             self.up.entry(d.id.clone()).or_insert(true);
         }

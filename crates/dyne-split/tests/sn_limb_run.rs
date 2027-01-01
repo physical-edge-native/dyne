@@ -261,3 +261,31 @@ fn a_controller_goes_on_when_the_named_device_of_the_global_model_stops() {
     assert!(back.outputs[59] == ready.single(&x[59], false) && back.outputs[25] == r.outputs[25], "{}", back.stats);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// With `heartbeats: messages` a device that stops is noticed after the steps the setting says, and not after three heartbeats (issue #643). Where
+/// messages get lost, a device that runs can be taken as lost; the run counts that, and the device is back with its next message.
+#[test]
+fn a_device_is_missed_by_its_messages_within_a_few_steps() {
+    let dir = prepared("missed");
+    let (_, bytes) = inputs(60);
+    let taken = "sensors_from_other_devices: true\n";
+    let stop = "sensors_from_other_devices: true\nevents:\n  - {step: 10, stop_device: port}\n";
+    let losses = |r: &Served| r.stats.split("\"losses\":").nth(1).unwrap().split(']').next().unwrap().to_string();
+    let after = |r: &Served| (r.number("after_s"), losses(r).matches("\"device\"").count());
+    // a step is 0.02 s: silent for longer than 0.3 s
+    let own = serve(&dir, stop, &bytes);
+    assert!(after(&own).0 > 0.28 && after(&own).0 <= 0.32 && after(&own).1 == 1, "{}", losses(&own));
+    for n in [1u32, 2, 3, 8] {
+        let r = serve(&dir, &format!("heartbeats: messages\nlost_after_steps: {n}\n{stop}"), &bytes);
+        assert_eq!(after(&r), (0.02 * f64::from(n), 1), "{}", losses(&r));
+        // nothing is sent more often for it
+        assert_eq!(r.outputs[..10], own.outputs[..10]);
+    }
+    let noisy = |n: u32, rate: &str| serve(&dir, &format!("heartbeats: messages\nlost_after_steps: {n}\ndrop_rate: {rate}\nseed: 5\n{taken}"), &bytes);
+    let alarms = |r: &Served| losses(r).matches("\"stopped_at_s\":null").count();
+    let (one, many) = (noisy(1, "0.5"), noisy(8, "0.5"));
+    assert!(alarms(&one) > 0 && one.said.contains(&format!("{} times a device was taken as lost that was running", alarms(&one))), "{} {}", losses(&one), one.said);
+    assert!(one.stats.contains("\"cause\":\"device_returned\""));
+    assert_eq!(alarms(&many), 0, "{}", losses(&many));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

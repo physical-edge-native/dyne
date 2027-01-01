@@ -18,6 +18,8 @@
 //! clock: mock                 # mock (default: time moves by step_s per round) or system
 //! step_s: 0.01                # mock time per round
 //! heartbeat_interval_s: 0.1   # and heartbeat_timeout_s, poll_interval_s, switch_margin_steps, summary_interval
+//! heartbeats: messages        # in place of the line above: every message a device sends counts as its heartbeat (one alone where it has none to send),
+//! lost_after_steps: 3         # and a device of which none came for this many steps is lost (default 3; or heartbeat_timeout_s, a silence longer than that)
 //! move_threshold_m: 1         # a device whose heartbeat says it moved this far has moved: the split is made again
 //! flow_turn_degrees: 45       # a flow: the split is made again when the mean direction stayed this far from
 //! flow_turn_steps: 100        # the direction at the split for this many steps in a row
@@ -613,6 +615,8 @@ struct Runtime {
     receivers: Vec<(String, String, String)>,
     /// `on_loss`, if the file says it: nobody takes over.
     go_on: Option<bool>,
+    /// Messages count as heartbeats, and a device is lost after this many steps without one.
+    lost_after_steps: Option<u64>,
     /// Realtime mode: seconds every message takes more than its way's latency.
     message_delay_s: crate::rational::Rational,
     /// A converted controller: other devices can use the sensors and motors of a lost one.
@@ -622,12 +626,12 @@ struct Runtime {
 }
 
 fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, SplitError> {
-    let mut rt = Runtime { given: Vec::new(), mock: true, step_ns: NS_PER_S / 100, drops: Drops::default(), inputs: Vec::new(), events: Vec::new(), faults: Vec::new(), receivers: Vec::new(), go_on: None, message_delay_s: crate::rational::Rational::ZERO, sensors_reachable: false, global_until: None };
+    let mut rt = Runtime { given: Vec::new(), mock: true, step_ns: NS_PER_S / 100, drops: Drops::default(), inputs: Vec::new(), events: Vec::new(), faults: Vec::new(), receivers: Vec::new(), go_on: None, lost_after_steps: None, message_delay_s: crate::rational::Rational::ZERO, sensors_reachable: false, global_until: None };
     let Some(path) = path else { return Ok(rt) };
     let place = path.display().to_string();
     let root = yaml(path)?;
     let Value::Map(map) = &root.value else { return Err(bad(&place, "a mapping of settings is expected")) };
-    const KNOWN: [&str; 22] = ["on_loss", "message_delay_s", "sensors_from_other_devices", "move_threshold_m", "flow_turn_degrees", "flow_turn_steps", "version", "clock", "step_s", "heartbeat_interval_s", "heartbeat_timeout_s", "poll_interval_s", "switch_margin_steps", "summary_interval", "drop_rate", "seed", "drop_pattern", "n", "drop_network", "inputs", "events", "undelivered_limit"];
+    const KNOWN: [&str; 24] = ["heartbeats", "lost_after_steps", "on_loss", "message_delay_s", "sensors_from_other_devices", "move_threshold_m", "flow_turn_degrees", "flow_turn_steps", "version", "clock", "step_s", "heartbeat_interval_s", "heartbeat_timeout_s", "poll_interval_s", "switch_margin_steps", "summary_interval", "drop_rate", "seed", "drop_pattern", "n", "drop_network", "inputs", "events", "undelivered_limit"];
     if let Some((k, v)) = map.iter().find(|(k, _)| !KNOWN.contains(&k.as_str())) {
         return Err(bad(&std::format!("{place} line {}", v.line), std::format!("unknown setting {k:?}")));
     }
@@ -650,6 +654,29 @@ fn runtime_of(path: Option<&Path>, heal: &mut HealSettings) -> Result<Runtime, S
         heal.heartbeat_interval_ns = ns.max(1);
     }
     heal.heartbeat_timeout_ns = seconds_ns(&root, "heartbeat_timeout_s", &place)?.or(heal.heartbeat_timeout_ns);
+    let given = |k: &str| key(&root, k).is_some();
+    rt.lost_after_steps = match word(&root, "heartbeats", &place)? {
+        None | Some("own") if given("lost_after_steps") => return Err(bad(&std::format!("{place}: lost_after_steps"), "it has no effect without heartbeats: messages; heartbeat_timeout_s is for heartbeats of their own")),
+        None | Some("own") => None,
+        Some("messages") => {
+            if given("heartbeat_interval_s") {
+                return Err(bad(&std::format!("{place}: heartbeat_interval_s"), "it has no effect with heartbeats: messages, which come with every step"));
+            }
+            if given("lost_after_steps") && given("heartbeat_timeout_s") {
+                return Err(bad(&std::format!("{place}: lost_after_steps"), "it and heartbeat_timeout_s say the same: give one of them"));
+            }
+            Some(number::<u64>(&root, "lost_after_steps", &place)?.unwrap_or(3)).filter(|_| !given("heartbeat_timeout_s"))
+        }
+        Some(other) => return Err(bad(&std::format!("{place}: heartbeats"), std::format!("own or messages, not {other:?}"))),
+    };
+    if rt.lost_after_steps == Some(0) {
+        return Err(bad(&std::format!("{place}: lost_after_steps"), "at least 1"));
+    }
+    if let Some(n) = rt.lost_after_steps {
+        heal.count_messages(n, rt.step_ns);
+    } else if word(&root, "heartbeats", &place)? == Some("messages") {
+        (heal.messages_count, heal.heartbeat_interval_ns) = (true, 0);
+    }
     if let Some(ns) = seconds_ns(&root, "poll_interval_s", &place)? {
         heal.poll_interval_ns = ns.max(1);
     }
@@ -905,7 +932,8 @@ fn number_json(x: f64) -> String {
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
 /// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
 /// per network and in total, of the division, beside the plan's computed figure for gathering everything on one device: [`RunStats::traffic`]), `without_effect` (events the run ended before), `strangers` (heartbeats of devices the device map does not list,
-/// by their name), `status[] = {code, step, at_s, message}`, `late_steps[] = {plan, plan_from_step, part, device, not_computed,
+/// by their name), `losses[] = {device, stopped_at_s, noticed_at_s, after_s, step}` (every time a device was taken as lost; `stopped_at_s` is null
+/// where it was running and only nothing was heard from it), `status[] = {code, step, at_s, message}`, `late_steps[] = {plan, plan_from_step, part, device, not_computed,
 /// on_older_values}` ([`crate::heal::LateSteps`]), `exchanged[] = {plan, plan_from_step, interface, from, to, exchanges, bytes}`
 /// ([`crate::heal::Exchanged`]), `single_device_format` (the number format of the one device the run is compared with; null
 /// for a model with a format of its own).
@@ -951,6 +979,11 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out += &std::format!("\"flow_resplits\":{},", stats.switches.iter().filter(|w| w.cause == crate::heal::Cause::FlowTurned).count());
     out += &std::format!("\"traffic\":{},", stats.traffic.as_ref().map_or("null".to_string(), crate::plan::Traffic::to_json));
     out += &std::format!("\"strangers\":{{{}}},", stats.strangers.iter().map(|(id, n)| std::format!("{}:{n}", s(id))).collect::<Vec<_>>().join(","));
+    let losses = stats.losses.iter().map(|l| {
+        let (stopped, after) = l.stopped_ns.map_or(("null".to_string(), "null".to_string()), |t| (secs(t), secs(l.noticed_ns - t)));
+        std::format!("{{\"device\":{},\"stopped_at_s\":{stopped},\"noticed_at_s\":{},\"after_s\":{after},\"step\":{}}}", s(&l.device), secs(l.noticed_ns), l.step)
+    });
+    out += &std::format!("\"losses\":{},", list(losses.collect()));
     out += &std::format!("\"without_effect\":{},", list(stats.without_effect.iter().map(|e| s(e)).collect()));
     let status = stats.warnings.iter().map(|w| std::format!("{{\"code\":{},\"step\":{},\"at_s\":{},\"message\":{}}}", s(&w.code), w.step, secs(w.at_ns), s(&w.message)));
     out += &std::format!("\"status\":{},", list(status.collect()));
@@ -962,10 +995,12 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out
 }
 
-/// The lines about the parts that were behind.
+/// The lines about the parts that were behind, and about devices that were taken as lost though they ran.
 fn late_text(stats: &RunStats) -> String {
+    let running = stats.losses.iter().filter(|l| l.stopped_ns.is_none()).count();
+    let alarms = if running == 0 { String::new() } else { std::format!("{running} times a device was taken as lost that was running: nothing was heard from it in time\n") };
     let late = stats.late_steps.iter().filter(|l| l.not_computed + l.on_older_values > 0);
-    late.map(|l| std::format!("part {} on {}, plan from step {}: {} steps not computed, {} steps on an older value\n", l.part, l.device, l.plan_from_step, l.not_computed, l.on_older_values)).collect()
+    late.map(|l| std::format!("part {} on {}, plan from step {}: {} steps not computed, {} steps on an older value\n", l.part, l.device, l.plan_from_step, l.not_computed, l.on_older_values)).fold(alarms, |a, l| a + &l)
 }
 
 /// How the line about the comparison of a realtime run with one device begins.
@@ -1185,6 +1220,9 @@ fn without_effect<R: Eventful>(events: &[Event], run: &mut R) -> Vec<String> {
 
 /// Refuses the settings of the runtime file that are for a converted controller, which `dyne run --serve` runs.
 fn not_served(rt: Runtime) -> Result<Runtime, SplitError> {
+    if !rt.mock && rt.lost_after_steps.is_some() {
+        return Err(bad("runtime: heartbeats", "with clock: system nothing says how long a step is meant to take: give heartbeat_timeout_s"));
+    }
     match rt.given.iter().find(|k| ["message_delay_s", "sensors_from_other_devices"].contains(&k.as_str())) {
         Some(k) => Err(bad(&std::format!("runtime: {k}"), "it is for a controller converted by parts of the body, run with --serve")),
         None => Ok(rt),
@@ -2107,6 +2145,9 @@ pub fn serve(dir: &Path, args: &RunArgs, from: &mut dyn std::io::Read, to: &mut 
     heal.go_on = rt.go_on == Some(true);
     let moving = crate::sn::limbs::Moving::from_dir(dir, matcher, rt.sensors_reachable)?;
     let step_ns = if rt.given.iter().any(|k| k == "step_s") { rt.step_ns } else { Rational::from_int(NS_PER_S).checked_div(moving.rate_hz).map_or(rt.step_ns, |ns| ns.to_f64() as u64).max(1) };
+    if let Some(n) = rt.lost_after_steps {
+        heal.count_messages(n, step_ns);
+    }
     let step_s = Rational::from_int(step_ns).checked_div(Rational::from_int(NS_PER_S)).expect("not divided by zero");
     let controller = crate::sn::limb_run::Controller::new(moving.net.clone(), step_s, (rt.drops.rate, rt.drops.seed));
     let (order_in, order_out) = moving.order();

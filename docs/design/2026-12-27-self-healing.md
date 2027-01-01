@@ -261,3 +261,33 @@ drawn from `--input-seed`; the use that was not finished is computed again (`hea
 It was tried with 300 drawn cases on a made-up mesh model (2 to 6 devices, in one network or in a row, one or two lost and back
 at random times): 233 ran to the end with every answer within the tolerance, 26 ended with `E_NO_FALLBACK` because the map named
 no other device for the global model, and in 41 the conversion itself was refused for its settings. All of it is simulated on one computer.
+
+## A loss is noticed by the messages of every step (2027-01-01, issue #643)
+
+By default a device is lost when nothing was heard from it for three heartbeat intervals, 0.3 s. A controller that runs 50 times a second goes on
+for 15 steps on a lost device's last values in that time. With `heartbeats: messages` in `runtime.yaml` every message a device sends
+counts as its heartbeat, and the device is lost after `lost_after_steps` steps without one (default 3, so 0.06 s at 50 steps a second).
+
+- **No message is added** for a device that sends something in a step. One that has nothing to send, such as a spare device, sends one heartbeat
+  in that step. In the synchronous mode a device that waits for another one still sends its heartbeat.
+- **A lost message is no sign of life.** In the realtime mode, with `drop_rate`, a device of which every message of a step was lost is silent in that step.
+  Silent for too long, it is taken as lost although it runs, and its next message brings it back. The report counts these false
+  alarms, and the statistics hold every loss with the time it was noticed after (`losses[]`).
+- **The default stays.** The shorter time is not better everywhere: a false alarm costs two switches, and where no other device can take the
+  part over, it ends the run with `E_NO_FALLBACK` (with `on_loss: go_on` it does not).
+- **Not modelled:** a way's latency is not added to the time until a loss is noticed, and all devices are taken to notice it in the same step.
+  The time until the part has been taken over is longer: in the realtime mode of a simulation by `switch_margin_steps`.
+
+False alarms in 5,000 steps with no device lost (one seed, simulated on one computer):
+
+| Computation | Messages lost | 1 step | 2 steps | 3 steps | 4 steps |
+|---|---|---|---|---|---|
+| heat on a line, 4 devices; the two at the ends send 1 message a step | 1% | 99 | 2 | 0 | 0 |
+| | 10% | 980 | 94 | 6 | 0 |
+| | 30% | 2908 | 673 | 184 | 50 |
+| made-up controller of 4 parts; every device sends 3 or more a step | 1% | 0 | 0 | 0 | 0 |
+| | 10% | 8 | 0 | 0 | 0 |
+| | 30% | 246 | 9 | 0 | 0 |
+
+They fit what independent losses give: with the probability `p` of losing a message and `m` messages a step, a device is silent for `n` steps
+in a row with the probability `p^(m n)`. On a real radio losses come in bursts, which makes false alarms more frequent than this.

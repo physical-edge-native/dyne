@@ -91,6 +91,9 @@ pub struct HealSettings {
     /// A device is taken as lost when nothing was heard from it for longer than this. `None`: three heartbeat
     /// intervals.
     pub heartbeat_timeout_ns: Option<u64>,
+    /// Every message a device sends counts as its heartbeat ([`HealSettings::count_messages`]), in place of heartbeats every
+    /// [`HealSettings::heartbeat_interval_ns`].
+    pub messages_count: bool,
     /// The time between two readings of `device.yaml`. Default 1 s.
     pub poll_interval_ns: u64,
     /// A device that is observed this far (in metres) or farther from its recorded position, or in another zone,
@@ -130,6 +133,7 @@ impl Default for HealSettings {
             switch_margin_steps: 3,
             heartbeat_interval_ns: 100 * NS_PER_MS,
             heartbeat_timeout_ns: None,
+            messages_count: false,
             poll_interval_ns: NS_PER_S,
             move_threshold_m: 1.0,
             undelivered_limit: 10,
@@ -172,6 +176,15 @@ impl HealSettings {
             heal.saved_share = (1 + per_weight, 2 + per_weight);
         }
         Ok(heal)
+    }
+
+    /// Every message a device sends counts as its heartbeat, and a device of which none came in `steps` steps of `step_ns` is taken as
+    /// lost. A device that has nothing to send in a step sends one heartbeat in it. The messages of a step are there when the next one begins.
+    pub fn count_messages(&mut self, steps: u64, step_ns: u64) {
+        self.messages_count = true;
+        self.heartbeat_interval_ns = 0;
+        // (a silence longer than this)
+        self.heartbeat_timeout_ns = Some(steps.saturating_mul(step_ns).saturating_sub(1));
     }
 
     /// The silence after which a device is taken as lost.
@@ -383,6 +396,8 @@ pub struct RunStats {
     pub direction_switches: Vec<u64>,
     /// Everything reported while running, in order (`W_DEGRADED`, and `E_BAD_INPUT` as a warning).
     pub warnings: Vec<Report>,
+    /// Every time a device was taken as lost, in order.
+    pub losses: Vec<Loss>,
     /// Heartbeats that came from devices the device map does not list, per sender. They change nothing.
     pub strangers: Vec<(String, u64)>,
     /// Events of the runtime file that changed nothing, because the run ended before they could.
@@ -399,6 +414,29 @@ pub struct RunStats {
     pub exchanged: Vec<Exchanged>,
     /// The number format in which the one device computes that the run is compared with; `None` where the model says it.
     pub single_device_format: Option<String>,
+}
+
+/// A device was taken as lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loss {
+    pub device: String,
+    /// When it stopped; `None`: it was running, and only nothing was heard from it.
+    pub stopped_ns: Option<u64>,
+    pub noticed_ns: u64,
+    /// The next step to compute when it was noticed.
+    pub step: u64,
+}
+
+#[cfg(feature = "std")]
+impl RunStats {
+    /// Keeps the losses among `rewrites`; `stopped`: when the devices stopped whose loss nobody noticed yet.
+    pub(crate) fn note_losses(&mut self, rewrites: &[Rewrite], stopped: &mut alloc::collections::BTreeMap<String, u64>, step: u64) {
+        for r in rewrites {
+            if let Cause::DeviceLost(device) = &r.cause {
+                self.losses.push(Loss { device: device.clone(), stopped_ns: stopped.remove(device), noticed_ns: r.at_ns, step });
+            }
+        }
+    }
 }
 
 /// How often a part was behind under one plan; a step computed again counts again.
