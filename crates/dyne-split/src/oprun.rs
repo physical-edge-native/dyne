@@ -741,6 +741,9 @@ pub(crate) const KEPT_BYTES: usize = 256 << 20;
 /// How much of the right side of a matrix product is copied at one time.
 const PIECE_BYTES: usize = if cfg!(test) { 64 } else { 64 << 20 };
 
+/// Columns of a transposed matrix that are copied at one time.
+const TURNED: usize = 64;
+
 /// The numbers of one value in a run: those of a 32-bit model in 32 bits, as a device holds them; whole numbers, and stored
 /// tensors in inference, in 64 bits.
 #[derive(Clone)]
@@ -812,11 +815,27 @@ impl Patches {
         let line = channels * ksz;
         into.clear();
         into.resize(line * width, T::default());
+        if !turned {
+            // row after row: where each output position finds the number under kernel position `kp`, for every channel
+            let mut under = vec![u32::MAX; ksz * width];
+            for (s, taps) in self.taps[s0..s0 + width].iter().enumerate() {
+                taps.iter().for_each(|&(kp, at)| under[kp as usize * width + s] = at);
+            }
+            for (c, rows) in into.chunks_exact_mut((ksz * width).max(1)).enumerate() {
+                let input = &input[c * isz..(c + 1) * isz];
+                for (to, &at) in rows.iter_mut().zip(&under) {
+                    if at != u32::MAX {
+                        *to = input[at as usize];
+                    }
+                }
+            }
+            return;
+        }
         for (s, taps) in self.taps[s0..s0 + width].iter().enumerate() {
             for c in 0..channels {
                 for &(kp, at) in taps {
                     let q = c * ksz + kp as usize;
-                    into[if turned { s * line + q } else { q * width + s }] = input[c * isz + at as usize];
+                    into[s * line + q] = input[c * isz + at as usize];
                 }
             }
         }
@@ -880,6 +899,38 @@ impl<'g> State<'g> {
         }
         let (rv, re) = self.g.root(v, e);
         self.number(rv, re)
+    }
+
+    /// Adds elements `first..first + count` of value `v` at the end of `into`, without noting a reading: the numbers of
+    /// [`State::pk`], copied in stretches. `None` if one is not a number of the format `T`.
+    fn copy<T: Real>(&self, v: usize, first: usize, count: usize, into: &mut Vec<T>) -> Option<()> {
+        into.reserve(count);
+        if self.outside.is_some() {
+            return (first..first + count).try_for_each(|e| T::of(self.pk(v, e)).map(|x| into.push(x)));
+        }
+        let (mut e, end) = (first, first + count);
+        while e < end {
+            let (rv, re, step, n) = self.g.root_stretch(v, None, e);
+            let n = n.min(end - e);
+            let at = |i: usize| re.wrapping_add_signed(i as isize * step);
+            let done = match (self.stored.get(rv), &self.val[rv]) {
+                (Some(Some(r)), _) => r.borrow_mut().extend(into, re, step, n),
+                (_, Held::Narrow(x)) if step == 1 => T::extend_slice(into, &x[re..re + n]),
+                (_, Held::Narrow(x)) => T::extend_narrow(into, (0..n).map(|i| x[at(i)])),
+                (_, held) => (0..n).all(|i| T::of(held.get(at(i))).map(|x| into.push(x)).is_some()),
+            };
+            if !done {
+                return None;
+            }
+            e += n;
+        }
+        Some(())
+    }
+
+    /// Elements `first..first + count` of value `v` ([`State::copy`]).
+    fn copied<T: Real>(&self, v: usize, first: usize, count: usize) -> Option<Vec<T>> {
+        let mut out = Vec::new();
+        self.copy(v, first, count, &mut out).map(|()| out)
     }
 
     /// Makes room for the error terms of the computed values (and of parameters kept on disk) that `v` is or shows, where
@@ -1017,7 +1068,14 @@ impl<'g> State<'g> {
 
     /// Whether every number of `v` is finite: then a term with a factor of zero changes no sum.
     fn all_finite(&self, v: usize) -> bool {
-        (0..self.g.values[v].len()).all(|e| self.pk(v, e).is_finite())
+        // a piece at a time, in the order of the elements
+        const PIECE: usize = 1 << 14;
+        let mut some: Vec<f64> = Vec::new();
+        let len = self.g.values[v].len();
+        (0..len).step_by(PIECE).all(|first| {
+            some.clear();
+            self.copy(v, first, PIECE.min(len - first), &mut some).is_some() && some.iter().all(|x| x.is_finite())
+        })
     }
 
     fn owner_of(&self, v: usize, e: usize) -> u32 {
@@ -1712,7 +1770,7 @@ impl<'g> State<'g> {
         // the piece of `b` that was read last: batch and first line
         let (mut have, mut piece): (Option<(u32, usize)>, Vec<T>) = (None, Vec::new());
         for (&ma, &mb) in ba.iter().zip(bb) {
-            let left: Vec<T> = (0..rows * inner).map(|e| T::of(self.pk(*a, ma as usize * rows * inner + e))).collect::<Option<_>>()?;
+            let left: Vec<T> = self.copied(*a, ma as usize * rows * inner, rows * inner)?;
             let mut sum = vec![T::default(); rows * cols];
             let first_b = mb as usize * inner * cols;
             for l0 in (0..along).step_by(step) {
@@ -1722,15 +1780,18 @@ impl<'g> State<'g> {
                     piece.clear();
                     if turned {
                         piece.resize(inner * lines, T::default());
-                        for l in 0..lines {
+                        // a few columns at a time: each lies in one stretch, and so few stay in the processor's cache
+                        let mut some: Vec<T> = Vec::new();
+                        for l in (0..lines).step_by(TURNED) {
+                            let n = TURNED.min(lines - l);
                             for q in 0..inner {
-                                piece[q * lines + l] = T::of(self.pk(*b, first_b + q * cols + l0 + l))?;
+                                some.clear();
+                                self.copy(*b, first_b + q * cols + l0 + l, n, &mut some)?;
+                                piece[q * lines + l..][..n].copy_from_slice(&some);
                             }
                         }
                     } else {
-                        for e in l0 * cols..(l0 + lines) * cols {
-                            piece.push(T::of(self.pk(*b, first_b + e))?);
-                        }
+                        self.copy(*b, first_b + l0 * cols, lines * cols, &mut piece)?;
                     }
                     have = Some((mb, l0));
                 }
@@ -1971,7 +2032,7 @@ impl<'g> State<'g> {
         }
         // a position of the kernel over the padding counts as a zero in the products below, which leaves a sum as it is
         // (no sum is -0, since each begins at +0) unless it is multiplied by a number that is not finite
-        if !(0..g.values[*w].len()).all(|e| self.pk(*w, e).is_finite()) {
+        if !self.all_finite(*w) {
             return None;
         }
         let taps = (0..win.out_len())
@@ -2009,9 +2070,9 @@ impl<'g> State<'g> {
         let step = (PIECE_BYTES / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
         let mut patch: Vec<T> = Vec::new();
         for gi in 0..*group {
-            let kernels: Vec<T> = (0..per_group * line).map(|e| T::of(self.pk(*w, gi * per_group * line + e))).collect::<Option<_>>()?;
+            let kernels: Vec<T> = self.copied(*w, gi * per_group * line, per_group * line)?;
             for n in 0..xd[0] {
-                let input: Vec<T> = (0..cg * isz).map(|e| T::of(self.pk(*x, (n * xd[1] + gi * cg) * isz + e))).collect::<Option<_>>()?;
+                let input: Vec<T> = self.copied(*x, (n * xd[1] + gi * cg) * isz, cg * isz)?;
                 let first = (n * m + gi * per_group) * osz;
                 for s0 in (0..osz).step_by(step) {
                     let width = step.min(osz - s0);
