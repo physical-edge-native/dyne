@@ -102,23 +102,6 @@ fn tile<T: Real, const R: usize, const C: usize>(a: [&[T]; R], strip: &[T], sum:
     }
 }
 
-/// [`tile`] where only `w` columns are left: on a copy that is `C` wide, so that the sums of a whole tile, whose size the
-/// compiler knows, can stay in registers.
-#[inline(always)]
-fn tile_of<T: Real, const R: usize, const C: usize>(a: [&[T]; R], strip: &[T], sum: &mut [T], cols: usize, w: usize) {
-    if w == C {
-        return tile::<T, R, C>(a, strip, sum, cols);
-    }
-    let mut wide = [[T::default(); C]; R];
-    for (r, wide) in wide.iter_mut().enumerate() {
-        wide[..w].copy_from_slice(&sum[r * cols..][..w]);
-    }
-    tile::<T, R, C>(a, strip, wide.as_flattened_mut(), C);
-    for (r, wide) in wide.iter().enumerate() {
-        sum[r * cols..][..w].copy_from_slice(&wide[..w]);
-    }
-}
-
 /// The products by tiles of [`ROWS`] rows and `C` columns.
 #[inline(always)]
 fn by_tiles<T: Real, const C: usize>(a: &[T], b: &[T], sum: &mut [T], s: Shape) {
@@ -135,21 +118,23 @@ fn by_tiles<T: Real, const C: usize>(a: &[T], b: &[T], sum: &mut [T], s: Shape) 
                 to[..w].copy_from_slice(&line[c0..c0 + w]);
             }
             let row = |r: usize| &a[r * inner + first + q0..][..n];
-            let mut r = 0;
-            while r < rows {
+            for r in (0..rows).step_by(ROWS) {
                 let sums = &mut sum[r * cols + first_col + c0..];
-                match rows - r {
-                    1 => tile_of::<T, 1, C>([row(r)], strip, sums, cols, w),
-                    2 => tile_of::<T, 2, C>([row(r), row(r + 1)], strip, sums, cols, w),
-                    3 => tile_of::<T, 3, C>([row(r), row(r + 1), row(r + 2)], strip, sums, cols, w),
-                    4 | 5 => tile_of::<T, 4, C>(core::array::from_fn(|i| row(r + i)), strip, sums, cols, w),
-                    _ => tile_of::<T, ROWS, C>(core::array::from_fn(|i| row(r + i)), strip, sums, cols, w),
+                if r + ROWS <= rows && w == C {
+                    tile::<T, ROWS, C>(core::array::from_fn(|i| row(r + i)), strip, sums, cols);
+                    continue;
                 }
-                r += match rows - r {
-                    left @ 1..=3 => left,
-                    4 | 5 => 4,
-                    _ => ROWS,
-                };
+                // what is left of the rows or columns: on a copy as large as a tile, its missing rows the last one again
+                // (one size of tile keeps the program small)
+                let left = ROWS.min(rows - r);
+                let mut whole = [[T::default(); C]; ROWS];
+                for (i, whole) in whole.iter_mut().enumerate().take(left) {
+                    whole[..w].copy_from_slice(&sums[i * cols..][..w]);
+                }
+                tile::<T, ROWS, C>(core::array::from_fn(|i| row(r + i.min(left - 1))), strip, whole.as_flattened_mut(), C);
+                for (i, whole) in whole.iter().enumerate().take(left) {
+                    sums[i * cols..][..w].copy_from_slice(&whole[..w]);
+                }
             }
         }
     }
