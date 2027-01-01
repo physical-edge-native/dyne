@@ -114,6 +114,15 @@ pub trait Stepper {
     fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, _plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
         Ok((self.step(step, state, table)?, false))
     }
+    /// Synchronous mode over networks that lose messages: [`Stepper::step_plan`] by devices that each have only their own values and what they receive,
+    /// with `deliver` saying of every message whether it arrives. `None`: the computation has no such run, and the losses are only counted.
+    fn step_delivering(&self, _step: u64, _plan: &PartitionPlan, _demand: &crate::matching::Demand, _table: &ExchangeTable, _deliver: crate::oprun::Deliver<'_>) -> Option<Result<Vec<f64>, SplitError>> {
+        None
+    }
+    /// Whether [`Stepper::step_delivering`] has a run.
+    fn delivers(&self) -> bool {
+        false
+    }
     /// Whether the computation goes on while a device is missing, in the synchronous mode too: an iteration, which
     /// reaches the same solution from any values. The missing units keep their last values, and the plan given to
     /// [`Stepper::step_plan`] then has no global component (a sum of all parts cannot be formed). `false`: the
@@ -124,6 +133,27 @@ pub trait Stepper {
     /// Whether a step needs nothing of the steps before it (one inference each): after a loss nothing is gone back
     /// to, and the step that was not finished is computed under the new plan.
     fn stateless(&self) -> bool {
+        false
+    }
+    /// A device is gone, and with it its share of the state before step `_step`. For a computation that keeps its state itself: it is not used
+    /// again, unless it is the save of step `_saved`, which other devices hold.
+    fn lost(&self, _step: u64, _saved: u64) {}
+    /// Whether step `_step` exchanges the other way than `_table` says, because a flow turned round: the plan then has the exchange to use.
+    fn other_way(&self, _step: u64, _state: &[f64], _table: &ExchangeTable) -> bool {
+        false
+    }
+    /// What the parts send each other in a step from `_state` that the values of the units do not say, for the record.
+    fn sent_fluxes(&self, _state: &[f64], _table: &ExchangeTable) -> Result<Vec<crate::multirate_run::SentFlux>, SplitError> {
+        Ok(Vec::new())
+    }
+    /// A step of one part again, from its own values and those it received (`_view`, the rest not a number) and the fluxes it received. `None`: the values
+    /// are all there is ([`Stepper::step`]).
+    fn step_received(&self, _view: &[f64], _table: &dyn Fn() -> ExchangeTable, _received: &[crate::multirate_run::SentFlux]) -> Option<Result<Vec<f64>, SplitError>> {
+        None
+    }
+    /// Whether no step can be computed without the plan's global component: the run then waits for its device, or for a plan with it on another one.
+    /// `false`: the others go on without it, with reduced accuracy.
+    fn needs_global(&self) -> bool {
         false
     }
     /// Whether the plan's global component takes part in step `_step`.
@@ -148,6 +178,10 @@ pub trait Stepper {
     /// The state after a recorded step of [`Stepper::step_own`], from the state before it; `None`: no such computation.
     fn replay_own(&self, _step: &StepRecord, _state: &[f64]) -> Option<Result<Vec<f64>, SplitError>> {
         None
+    }
+    /// Whether the realtime mode sends fluxes that one side works out for both. Where that side is lost for good, the other has to do it.
+    fn sends_fluxes(&self) -> bool {
+        false
     }
     /// Whether the plan's global component took part in step `step`, asked after it.
     fn corrected(&self, step: u64) -> bool {
@@ -200,6 +234,17 @@ pub struct Around<'a> {
     pub global_there: bool,
 }
 
+/// So many times a message is sent in the synchronous mode before the run gives up.
+const MOST_SENDS: u64 = 1000;
+
+/// Whether what is drawn for `z` happens, with probability `rate` (splitmix64).
+fn chance(mut z: u64, rate: f64) -> bool {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    rate > 0.0 && ((z >> 11) as f64 / (1u64 << 53) as f64) < rate
+}
+
 /// The result of [`Stepper::step_own`].
 pub struct Own {
     pub after: Vec<f64>,
@@ -209,6 +254,8 @@ pub struct Own {
     pub older: Vec<bool>,
     /// The global component answered.
     pub corrected: bool,
+    /// The devices that sent messages to others in this step, and whether one of them arrived or is under way.
+    pub heard: BTreeMap<String, bool>,
 }
 
 /// When a message between a part and the global component arrives: by the part, the way and the step it is sent at.
@@ -444,12 +491,9 @@ impl Stepper for AdvectionStepper {
     fn step(&self, step: u64, state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
         self.one(step, state, table)
     }
-    fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
-        match self.one(step, state, table) {
-            Ok(after) => Ok((after, false)),
-            Err(e) if e.code == crate::error::ErrorCode::PlanInvalid => Ok((self.one(step, state, &plan.exchange_table_both_ways(demand)?)?, true)),
-            Err(e) => Err(e),
-        }
+    fn other_way(&self, step: u64, state: &[f64], table: &ExchangeTable) -> bool {
+        // (the table does not deliver what the step reads)
+        self.schedule != crate::flow_run::FlowSchedule::default() && self.one(step, state, table).is_err_and(|e| e.code == crate::error::ErrorCode::PlanInvalid)
     }
 }
 
@@ -468,6 +512,12 @@ pub struct BuiltinStepper {
 }
 
 impl BuiltinStepper {
+    /// Whether places take small steps of their own ([`crate::multirate_run`]).
+    fn small_steps(&self) -> bool {
+        let template = || crate::entries::builtin_template(&self.kind).expect("a built-in solver");
+        self.kind == "heat" && self.instance.local_time_steps && crate::template::check_stability(&template(), &self.instance, false).is_ok_and(|s| s.max_substeps > 1)
+    }
+
     /// From a problem file: its solver, its values and its initial pattern.
     pub fn from_problem(file: &crate::problem_file::ProblemFile) -> Result<BuiltinStepper, SplitError> {
         builtin_goes_on(file)?;
@@ -529,8 +579,20 @@ impl Stepper for BuiltinStepper {
         let (_, after) = crate::builtin_run::run_builtin_from_in(self.arithmetic, &self.kind, &self.instance, &self.unpack(step, state), Some(table), 1)?;
         Ok(self.pack(&after))
     }
+    fn sent_fluxes(&self, state: &[f64], table: &ExchangeTable) -> Result<Vec<crate::multirate_run::SentFlux>, SplitError> {
+        if !self.small_steps() {
+            return Ok(Vec::new());
+        }
+        Ok(crate::multirate_run::run_heat_multirate(&self.instance, state, Some(table), 1)?.fluxes)
+    }
+    fn step_received(&self, view: &[f64], table: &dyn Fn() -> ExchangeTable, received: &[crate::multirate_run::SentFlux]) -> Option<Result<Vec<f64>, SplitError>> {
+        self.small_steps().then(|| crate::multirate_run::step_heat_multirate_received(&self.instance, view, &table(), received))
+    }
     fn step_seconds(&self) -> Option<crate::rational::Rational> {
         Some(self.instance.dt)
+    }
+    fn sends_fluxes(&self) -> bool {
+        self.leapfrog()
     }
     fn step_realtime(&self, step: u64, state: &[f64], flight: Option<Flight>, table: &ExchangeTable, arrivals: &[Option<u64>]) -> Option<Result<(Vec<f64>, Flight), SplitError>> {
         let flight = with_state(flight, self.unpack(step, state));
@@ -640,6 +702,12 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     /// Per part of the plan that ran then, the devices that hold its share of `saved`: its own and those with copies.
     /// A lost device is struck off; a part without any cannot go back.
     saved_on: Vec<Vec<String>>,
+    /// The part of every unit at that time.
+    saved_part: Vec<usize>,
+    /// Per sending and receiving part, what the receiver holds of the sender's units: the step it was sent at, the units, and their rows of the state.
+    inbox: BTreeMap<(usize, usize), (u64, Vec<usize>, Vec<f64>)>,
+    /// What the parts got last of the global component's own units.
+    from_global: Vec<(usize, Vec<f64>)>,
     /// Devices that joined by their own word and that the last plan was made without, since none was possible with them.
     left_out: Vec<String>,
     /// The last sum each unit's part reported, as `(step, sum per value of the width)` per part of the running plan.
@@ -660,11 +728,22 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     /// Devices that stopped while they had a part. Up again, such a device sends no heartbeat until the others have noticed
     /// that it was gone: they would take it for one that still holds its part.
     emptied: std::collections::BTreeSet<String>,
+    /// When the devices stopped whose loss was not noticed yet.
+    stopped: BTreeMap<String, u64>,
+    /// With [`HealSettings::messages_count`]: the devices that ran in the last round, and those of which no message of its step arrived.
+    ran: Option<std::collections::BTreeSet<String>>,
+    quiet: std::collections::BTreeSet<String>,
     /// From which step on the units of a device that stopped have stood still.
     standing: BTreeMap<String, u64>,
     drops: Drops,
     /// Messages sent per interface so far, for the every-n-th pattern.
     sent: BTreeMap<usize, u64>,
+    /// The same per ordered pair of parts, for a computation that sends its own messages.
+    sent_by_parts: BTreeMap<(usize, usize), u64>,
+    /// Whether the run waits for messages that are sent again; how long it still has to after the last step; and until when it does.
+    waits: bool,
+    to_wait_ns: u64,
+    busy_until_ns: u64,
     /// Changes of `resource.yaml` that wait for the next round.
     queued: Vec<Rewrite>,
     /// Every plan that was put in place, with the index of its entry in [`RunStats::switches`].
@@ -679,6 +758,13 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     flight: Option<Flight>,
     /// Realtime mode: per flow of the table, the delay of the way between the two devices, in steps.
     delay: Vec<Way>,
+    /// With [`HealSettings::go_on`]: the lost devices of the plan whose parts nobody computes; the last values the others got
+    /// of a device that stopped (`(unit, values)`); and the state before the last step, which is what was sent for it.
+    without: std::collections::BTreeSet<String>,
+    blank: std::collections::BTreeSet<String>,
+    /// The table to compute by while parts are missing that would work out fluxes for others ([`Stepper::sends_fluxes`]): theirs are the highest
+    /// numbers. With the number of every flow in the plan's table.
+    by: Option<(ExchangeTable, Vec<usize>)>,
     /// Realtime mode: seconds that every message takes besides its way's latency.
     message_delay_s: crate::rational::Rational,
     /// The record keeps the states' hashes and not what a step was computed from: it cannot be replayed.
@@ -713,6 +799,9 @@ fn alloc_format(e: &SplitError) -> String {
     std::format!("{}: {}", e.code.as_str(), e.message)
 }
 
+/// The reason of a stretch in which a lost device's parts are computed by nobody ([`HealSettings::go_on`]).
+pub(crate) const NOT_TAKEN_OVER: &str = "not_taken_over";
+
 /// The device of every unit; the empty name for a suspended unit. The units of a global component the graph
 /// names are on the global component's device.
 fn owners(plan: &PartitionPlan, n: usize) -> Result<Vec<String>, SplitError> {
@@ -745,7 +834,10 @@ pub type GraphSplitFn<'a> = Box<dyn Fn(&crate::coupling::CouplingGraph, &DeviceM
 impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// Starts `prepared` (made by [`prepare_with`] with `split` for `devices`) at step 0. `mode` is the plan's
     /// (`exact` or `realtime`).
-    pub fn new(prepared: Prepared, devices: DeviceMapInput, heal: HealSettings, stepper: S, clock: C, split: SplitFn<'a>) -> Result<HealRun<'a, C, S>, SplitError> {
+    pub fn new(mut prepared: Prepared, devices: DeviceMapInput, heal: HealSettings, stepper: S, clock: C, split: SplitFn<'a>) -> Result<HealRun<'a, C, S>, SplitError> {
+        if heal.go_on {
+            (prepared.fallbacks, prepared.single_points, prepared.recovery) = (Vec::new(), Vec::new(), Recovery::None);
+        }
         let plan = &prepared.partitioned.plan;
         stepper.accepts(plan)?;
         let n = stepper.units();
@@ -777,6 +869,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             owner,
             saved: (0, state.clone()),
             saved_on: holders(&prepared.partitioned.plan),
+            saved_part: Vec::new(),
+            inbox: BTreeMap::new(),
+            from_global: Vec::new(),
             left_out: Vec::new(),
             sums: Vec::new(),
             state,
@@ -794,9 +889,16 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             cut_off: Vec::new(),
             held: BTreeMap::new(),
             emptied: Default::default(),
+            stopped: Default::default(),
+            ran: None,
+            quiet: Default::default(),
             standing: BTreeMap::new(),
             drops: Drops::default(),
             sent: BTreeMap::new(),
+            sent_by_parts: BTreeMap::new(),
+            waits: false,
+            to_wait_ns: 0,
+            busy_until_ns: 0,
             queued: Vec::new(),
             installed: Vec::new(),
             suspend: None,
@@ -804,12 +906,16 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             matcher,
             flight: None,
             delay: Vec::new(),
+            without: Default::default(),
+            blank: Default::default(),
+            by: None,
             message_delay_s: crate::rational::Rational::ZERO,
             hashes_only: false,
             summary_delay: Vec::new(),
             prepared,
         };
         run.sums = run.part_sums();
+        run.everybody_knows();
         (run.delay, run.summary_delay) = run.delays();
         run.note_suspended();
         Ok(run)
@@ -889,6 +995,12 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.drops = drops;
     }
 
+    /// Synchronous mode: whether a step that had to send messages again takes longer by that time on the run's clock (`false`, the default: the time is
+    /// only counted, [`RunStats::resend_wait_ns`]). For a simulated clock that whoever steps the run moves on.
+    pub fn wait_for_resends(&mut self, wait: bool) {
+        self.waits = wait;
+    }
+
     /// `count` messages in a row did not arrive on `network`.
     pub fn lose_messages(&mut self, network: &str, count: u64) -> Result<(), SplitError> {
         for _ in 0..count {
@@ -922,8 +1034,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// The simulated device `device` stops: no heartbeats, no computing, its state is gone.
     pub fn lose(&mut self, device: &str) {
         self.up.insert(device.to_string(), false);
+        let now = self.keeper.clock().now_ns();
+        self.stopped.entry(device.to_string()).or_insert(now);
         // (also what it held of the others' last save, whether or not anybody notices that it was gone)
-        self.saved_on.iter_mut().for_each(|on| on.retain(|d| d != device));
+        self.save_lost(&[device.to_string()]);
         if self.owner.iter().any(|o| o == device) {
             self.emptied.insert(device.to_string());
             self.standing.entry(device.to_string()).or_insert(self.step);
@@ -934,6 +1048,108 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         }
         self.copy_goes_on();
+        self.take_away(device);
+    }
+
+    /// The values of the parts of `device` are gone: of its units' rows only those stay that another device received. All else is not a number, so that
+    /// whatever uses it shows.
+    fn take_away(&mut self, device: &str) {
+        if self.stepper.stateless() {
+            return;
+        }
+        if !(0..self.owner.len()).any(|u| self.owner[u] == device && self.frozen[u]) {
+            return;
+        }
+        self.blank.insert(device.to_string());
+        self.stepper.lost(self.step, self.saved.0);
+        // (also what this device held of those that went before it)
+        self.blank.clone().iter().for_each(|d| self.keep_what_others_hold(d));
+    }
+
+    /// The rows of the units of `device`, which has lost its values.
+    fn keep_what_others_hold(&mut self, device: &str) {
+        let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device && self.frozen[u]).collect();
+        let (w, held) = (self.stepper.width(), self.held_by_others(device));
+        let rows: Vec<(usize, Vec<f64>)> = units.iter().map(|&u| (u, held.get(&u).cloned().unwrap_or_default())).collect();
+        for (u, row) in &rows {
+            match row.is_empty() {
+                true => self.state[u * w..(u + 1) * w].fill(f64::NAN),
+                false => self.state[u * w..(u + 1) * w].copy_from_slice(row),
+            }
+        }
+        self.record.taken_away(self.step, rows);
+    }
+
+    /// What devices that are there hold of the units of `device`: the values that reached them last.
+    fn held_by_others(&self, device: &str) -> BTreeMap<usize, Vec<f64>> {
+        let (w, parts) = (self.stepper.width(), &self.plan().parts);
+        let there = |d: &String| d != device && self.up.get(d).copied().unwrap_or(false) && !self.blank.contains(d) && !self.cut_off.contains(d);
+        let mut out: BTreeMap<usize, (u64, Vec<f64>)> = BTreeMap::new();
+        for (&(from, to), (sent, units, rows)) in &self.inbox {
+            if parts.get(from).is_none_or(|p| p.device != device) || !parts.get(to).is_some_and(|p| there(&p.device)) {
+                continue;
+            }
+            for (u, row) in units.iter().zip(rows.chunks(w)) {
+                if out.get(u).is_none_or(|(at, _)| at < sent) {
+                    out.insert(*u, (*sent, row.to_vec()));
+                }
+            }
+        }
+        let mut out: BTreeMap<usize, Vec<f64>> = out.into_iter().map(|(u, (_, row))| (u, row)).collect();
+        // (the parts get the values of the global component's own units as its corrections)
+        if self.plan().global.as_ref().is_some_and(|g| g.device == device) && parts.iter().any(|p| there(&p.device)) {
+            out.extend(self.from_global.iter().cloned());
+        }
+        out
+    }
+
+    /// The units the plan's global component has of its own, with a state.
+    fn global_units(&self) -> Vec<usize> {
+        let units = self.plan().global.iter().flat_map(|g| &g.units).flat_map(|&(a, b)| a as usize..=b as usize);
+        units.filter(|_| !self.stepper.stateless()).collect()
+    }
+
+    /// The global component's own units went with its device: what is left is what the parts got from it last. No save holds them.
+    fn report_global_state(&mut self) {
+        if self.global_down() && !self.global_units().is_empty() {
+            let (w, first) = (self.stepper.width(), self.stepper.initial());
+            for u in self.global_units() {
+                if self.state[u * w..(u + 1) * w].iter().any(|x| x.is_nan()) {
+                    self.state[u * w..(u + 1) * w].copy_from_slice(&first[u * w..(u + 1) * w]);
+                    self.record.made_up(self.step, vec![(u, first[u * w..(u + 1) * w].to_vec())]);
+                }
+            }
+            self.report("W_DEGRADED", std::format!("the state of the global component went with its device at step {}: it goes on from the values the parts got from it last (reconstructed: approximate)", self.step));
+        }
+    }
+
+    /// The rows of `state` that flow `i` carries.
+    fn rows_of(&self, i: usize, state: &[f64]) -> Vec<f64> {
+        let w = self.stepper.width();
+        self.table.flows[i].units.iter().flat_map(|&u| state[u * w..(u + 1) * w].iter().copied()).collect()
+    }
+
+    /// Every device knows the state (at the start, and when it was handed over at a change of plan).
+    fn everybody_knows(&mut self) {
+        if !self.stepper.stateless() {
+            self.inbox = self.table.flows.iter().enumerate().map(|(i, f)| ((f.from, f.to), (self.step, f.units.clone(), self.rows_of(i, &self.state)))).collect();
+            let w = self.stepper.width();
+            self.from_global = self.global_units().into_iter().map(|u| (u, self.state[u * w..(u + 1) * w].to_vec())).collect();
+        }
+    }
+
+    /// The devices `gone` held parts of the last save. Where nobody else did, these values are gone.
+    fn save_lost(&mut self, gone: &[String]) {
+        self.saved_on.iter_mut().for_each(|on| on.retain(|d| !gone.contains(d)));
+        if self.saved.0 == 0 || self.stepper.stateless() {
+            return;
+        }
+        let w = self.stepper.width();
+        for (u, &p) in self.saved_part.iter().enumerate() {
+            if self.saved_on.get(p).is_some_and(Vec::is_empty) {
+                self.saved.1[u * w..(u + 1) * w].fill(f64::NAN);
+            }
+        }
     }
 
     /// A copy of the global component goes on with the component's own units.
@@ -951,11 +1167,20 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// they would take it for a device that still holds its part, and wait for the part for ever.
     pub fn bring_back(&mut self, device: &str) {
         self.up.insert(device.to_string(), true);
+        if !self.emptied.contains(device) {
+            // (if nobody noticed yet, nobody will)
+            self.stopped.remove(device);
+        }
     }
 
     /// The state before the next step: `units * width` values.
     pub fn state(&self) -> &[f64] {
         &self.state
+    }
+
+    /// The last save: the step it was taken before, and its values, `units * width` as [`HealRun::state`]. What no device holds any more is not a number.
+    pub fn saved(&self) -> (u64, &[f64]) {
+        (self.saved.0, &self.saved.1)
     }
 
     /// The next step to compute.
@@ -1004,6 +1229,16 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.plan().global.as_ref().is_some_and(|g| !self.up.get(&g.device).copied().unwrap_or(false)) && !self.replica_there()
     }
 
+    /// With [`HealSettings::go_on`]: the lost devices whose parts nobody computes.
+    pub fn without(&self) -> &std::collections::BTreeSet<String> {
+        &self.without
+    }
+
+    /// Per unit: it is not computed at present.
+    pub fn standing_units(&self) -> &[bool] {
+        &self.frozen
+    }
+
     /// Whether every device the running plan needs is there.
     pub fn complete(&self) -> bool {
         !self.global_down() && !self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty())
@@ -1035,6 +1270,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     }
 
     fn open_degraded(&mut self, reason: &str, units: Vec<u64>) {
+        // (nothing is computed without it, so nothing is less accurate)
+        if reason == "no_global" && self.stepper.needs_global() {
+            return;
+        }
         if self.stats.degraded.iter().any(|d| d.reason == reason && d.until_step.is_none()) {
             return;
         }
@@ -1143,6 +1382,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         (self.delay, self.summary_delay) = self.delays();
         self.other_way = false;
         self.sums = self.part_sums();
+        self.blank.clear();
+        self.everybody_knows();
+        // (but what was handed to a device that is not there is with the others only as far as they use it)
+        let away: std::collections::BTreeSet<String> = self.owner.iter().filter(|d| !d.is_empty() && !self.up.get(*d).copied().unwrap_or(false)).cloned().collect();
+        away.iter().for_each(|d| self.take_away(d));
         self.note_suspended();
         if self.plan().global.is_some() && !self.global_down() {
             let at = self.step;
@@ -1153,15 +1397,20 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
 
     /// Makes up the values of `units` (the part `part` of the plan that is being left) at the current step.
     fn reconstruct(&mut self, units: &[usize], part: usize) {
+        self.make_up(units, part, true);
+    }
+
+    /// [`HealRun::reconstruct`]; `shifted`: to the last sum the part reported.
+    fn make_up(&mut self, units: &[usize], part: usize, shifted: bool) {
         let w = self.stepper.width();
         let lost: BTreeMap<usize, usize> = units.iter().enumerate().map(|(i, &u)| (u, i)).collect();
-        // the values the neighbours hold: those of the units the lost part sent to other parts
-        let mut known = vec![false; units.len()];
-        for f in self.table.flows.iter().filter(|f| f.from == part) {
-            for u in &f.units {
-                if let Some(&i) = lost.get(u) {
-                    known[i] = true;
-                }
+        // the values the neighbours hold: those that reached them last. Of the others nobody knows anything
+        let held = self.plan().parts.get(part).map(|p| p.device.clone()).map_or_else(BTreeMap::new, |d| self.held_by_others(&d));
+        let known: Vec<bool> = units.iter().map(|u| held.contains_key(u)).collect();
+        for u in units {
+            match held.get(u) {
+                Some(row) => self.state[u * w..(u + 1) * w].copy_from_slice(row),
+                None => self.state[u * w..(u + 1) * w].fill(0.0),
             }
         }
         // the lost part's own edges, from the graph
@@ -1176,50 +1425,20 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         }
         let fixed: Vec<Vec<f64>> = units.iter().map(|&u| self.stepper.fixed_boundary(u)).collect();
+        // (where nobody holds a value of the part and nobody was told its sum, it starts again from the first values)
+        if !shifted && !known.contains(&true) {
+            let first = self.stepper.initial();
+            units.iter().for_each(|&u| self.state[u * w..(u + 1) * w].copy_from_slice(&first[u * w..(u + 1) * w]));
+        }
         for k in 0..w {
             let mut x: Vec<f64> = units.iter().map(|&u| self.state[u * w + k]).collect();
-            let any_known = known.iter().any(|&b| b) || fixed.iter().any(|f| !f.is_empty());
+            let any_known = known.iter().any(|&b| b) || (shifted && fixed.iter().any(|f| !f.is_empty()));
             if any_known {
-                let mean = {
-                    let (s, c) = known.iter().zip(&x).filter(|(k, _)| **k).fold((0.0, 0usize), |(s, c), (_, v)| (s + v, c + 1));
-                    if c > 0 {
-                        s / c as f64
-                    } else {
-                        0.0
-                    }
-                };
-                for i in 0..x.len() {
-                    if !known[i] {
-                        x[i] = mean;
-                    }
-                }
-                // Laplace's equation on the unknown units, by sweeps in the order of the units (Gauss-Seidel,
-                // forward then backward) until nothing moves by more than one part in 10^13
-                let scale = x.iter().fold(1.0f64, |m, v| m.max(v.abs()));
-                for _ in 0..200_000 {
-                    let mut change = 0.0f64;
-                    let order: Vec<usize> = (0..x.len()).chain((0..x.len()).rev()).collect();
-                    for i in order {
-                        if known[i] {
-                            continue;
-                        }
-                        let count = nb[i].len() + fixed[i].len();
-                        if count == 0 {
-                            continue;
-                        }
-                        let sum: f64 = nb[i].iter().map(|&j| x[j]).sum::<f64>() + fixed[i].iter().sum::<f64>();
-                        let v = sum / count as f64;
-                        change = change.max((v - x[i]).abs());
-                        x[i] = v;
-                    }
-                    if change <= 1e-13 * scale {
-                        break;
-                    }
-                }
+                crate::heal::fill(&mut x, &known, &nb, &fixed);
             }
             // shifted so that the sum is the last one the part reported
             let sum: f64 = x.iter().sum();
-            let shift = (self.sums[part][k] - sum) / x.len().max(1) as f64;
+            let shift = if shifted && self.sums[part][k].is_finite() { (self.sums[part][k] - sum) / x.len().max(1) as f64 } else { 0.0 };
             for (i, &u) in units.iter().enumerate() {
                 self.state[u * w + k] = self.stepper.round(x[i] + shift);
             }
@@ -1237,6 +1456,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             self.open_degraded("no_global", Vec::new());
         }
         let Some(part) = plan.parts.iter().position(|p| p.device == device) else {
+            self.report_global_state();
             // it held the global component only, and nothing else can hold it: the others go on without it
             if let Some(f) = self.prepared.fallbacks.iter().find(|f| f.failed_device == device && f.partitioned.plan.global_lost()).cloned() {
                 let next = Prepared { partitioned: f.partitioned, fallbacks: Vec::new(), single_points: Vec::new(), recovery: self.prepared.recovery, checkpoint_on: f.checkpoint_on, suspended: Vec::new(), matcher: None };
@@ -1291,6 +1511,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         // a device of the running plan has lost its state, which nobody noticed yet: it cannot hand it over. The plan is made
         // again when its loss is answered, for the devices as they are then
         if !self.emptied.is_empty() {
+            return Ok(());
+        }
+        if !self.without.is_empty() {
+            self.report("W_DEGRADED", std::format!("the plan stays after {}: it is not made again while {} is missing and nobody takes over", cause.name(), self.without.iter().cloned().collect::<Vec<_>>().join(", ")));
             return Ok(());
         }
         let next = match self.prepare_now() {
@@ -1357,7 +1581,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         if self.stepper.stateless() {
             return (self.step, self.state.clone());
         }
-        let (c, state) = if self.prepared.recovery == Recovery::Rollback { self.saved.clone() } else { (0, self.stepper.initial()) };
+        // (the saves are the parts': without the global component's own units only the start is whole)
+        let whole = self.global_units().is_empty() || !self.global_down();
+        let (c, state) = if self.prepared.recovery == Recovery::Rollback && whole { self.saved.clone() } else { (0, self.stepper.initial()) };
         self.stats.rollbacks.push(Rollback { noticed_at_step: self.step, to_step: c });
         (c, state)
     }
@@ -1407,6 +1633,83 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     fn save(&mut self, step: u64) {
         self.saved = (step, self.state.clone());
         self.saved_on = holders(self.plan());
+        self.saved_part.clone_from(&self.table.part);
+    }
+
+    /// With [`HealSettings::go_on`]: the parts of the devices that are gone are computed by nobody, and those of the devices that are
+    /// back by them. The plan changes only for another reason than these, and only while none is missing.
+    fn go_on_without(&mut self, rewrites: &[Rewrite]) -> Result<(), SplitError> {
+        let plan = self.plan();
+        let used: std::collections::BTreeSet<String> = plan.parts.iter().map(|p| &p.device).chain(plan.global.iter().map(|g| &g.device)).cloned().collect();
+        let there: std::collections::BTreeSet<&String> = self.keeper.resource().devices.iter().filter(|d| d.observed.alive && !self.cut_off.contains(&d.id)).map(|d| &d.id).collect();
+        let gone: Vec<String> = used.iter().filter(|d| !there.contains(d) && !self.without.contains(*d)).cloned().collect();
+        let back: Vec<String> = self.without.iter().filter(|d| there.contains(d)).cloned().collect();
+        gone.iter().for_each(|d| self.leave(d));
+        back.iter().for_each(|d| self.rejoin(d));
+        let fluxes = self.stepper.sends_fluxes();
+        if !(gone.is_empty() && back.is_empty()) && (fluxes || self.stepper.goes_on_without_all()) && self.mode == "realtime" {
+            self.by = (fluxes && !self.without.is_empty()).then(|| self.lost_last());
+            // (every part knows the state now: what it holds of the lost ones is the last they sent. In a solve it had corrected that since)
+            self.flight = None;
+            let part = self.by.as_ref().map_or(&self.table.part, |b| &b.0.part).clone();
+            self.record.plan_changed(self.step, &part);
+        }
+        match rewrites.iter().find(|r| !matches!(r.cause, Cause::DeviceLost(_) | Cause::DeviceReturned(_))) {
+            Some(other) => self.rebuild(other.cause.clone(), other.at_ns),
+            None => Ok(()),
+        }
+    }
+
+    /// The plan's table with the parts that are not computed after all others.
+    fn lost_last(&self) -> (ExchangeTable, Vec<usize>) {
+        let stands = self.stands();
+        let order: Vec<usize> = (0..self.table.parts).filter(|&p| !stands[p]).chain((0..self.table.parts).filter(|&p| stands[p])).collect();
+        let number = |p: usize| order.iter().position(|&x| x == p).expect("every part");
+        let mut flows: Vec<(crate::exec::Flow, usize)> = self.table.flows.iter().enumerate().map(|(i, f)| (crate::exec::Flow { from: number(f.from), to: number(f.to), ..f.clone() }, i)).collect();
+        flows.sort_by_key(|(f, _)| (f.from, f.to));
+        let (flows, of) = flows.into_iter().unzip();
+        (ExchangeTable { part: self.table.part.iter().map(|&p| number(p)).collect(), flows, ..self.table.clone() }, of)
+    }
+
+    /// `device` is lost, and nobody takes over.
+    fn leave(&mut self, device: &str) {
+        self.without.insert(device.to_string());
+        let from = self.standing.remove(device).unwrap_or(self.step).min(self.step);
+        let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device).collect();
+        let w = self.stepper.width();
+        // the others know what reached them last, and not what it computed after that. (One that is only out of reach has the rest of its values)
+        let known: Vec<(usize, Vec<f64>)> = self.held_by_others(device).into_iter().collect();
+        known.iter().for_each(|(u, v)| self.state[u * w..(u + 1) * w].copy_from_slice(v));
+        if !known.is_empty() {
+            self.record.made_up(self.step, known);
+        }
+        units.iter().for_each(|&u| self.frozen[u] = true);
+        if self.plan().global.as_ref().is_some_and(|g| g.device == device) && !self.replica_there() {
+            self.open_degraded("no_global", Vec::new());
+        }
+        if let Some(part) = self.plan().parts.iter().find(|p| p.device == device).map(|p| p.id) {
+            let units: Vec<u64> = units.iter().map(|&u| u as u64).collect();
+            self.report("W_DEGRADED", std::format!("running with reduced accuracy from step {from}: part {part} on {device} is not computed and nobody takes it over ({}); its neighbours use its last values", crate::heal::stretches(&units)));
+            self.stats.degraded.push(Degraded { from_step: from, until_step: None, reason: NOT_TAKEN_OVER.to_string(), units });
+        }
+    }
+
+    /// `device` is back and computes its parts again. What it had is gone if it stopped; then its values are made up from those the others still hold.
+    fn rejoin(&mut self, device: &str) {
+        self.without.remove(device);
+        let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device).collect();
+        let part = self.plan().parts.iter().position(|p| p.device == device);
+        if let (true, Some(part)) = (self.blank.remove(device), part) {
+            self.make_up(&units, part, false);
+        }
+        units.iter().for_each(|&u| self.frozen[u] = false);
+        let (at, first) = (self.step, units.first().map(|&u| u as u64));
+        for d in self.stats.degraded.iter_mut().filter(|d| d.reason == NOT_TAKEN_OVER && d.until_step.is_none() && d.units.first().copied() == first) {
+            d.until_step = Some(at);
+        }
+        if self.plan().global.is_some() && !self.global_down() {
+            self.close_degraded("no_global", at);
+        }
     }
 
     /// Handles what changed in one round. However much it was, one new plan is made for all of it.
@@ -1425,8 +1728,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         self.copy_goes_on();
         let mut lost: Vec<String> = rewrites.iter().filter_map(|r| if let Cause::DeviceLost(d) = &r.cause { Some(d.clone()) } else { None }).collect();
         lost.extend(self.cut_off.iter().filter(|d| !lost.contains(d)).cloned().collect::<Vec<_>>());
+        if self.heal.go_on {
+            return self.go_on_without(rewrites);
+        }
         // what a lost device held of the last save is gone
-        self.saved_on.iter_mut().for_each(|on| on.retain(|d| !lost.contains(d)));
+        self.save_lost(&lost);
         let plan = self.plan();
         let used = |d: &String| plan.parts.iter().any(|p| &p.device == d) || plan.global.as_ref().is_some_and(|g| &g.device == d);
         let Some(at) = lost.iter().position(used) else {
@@ -1487,8 +1793,15 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let switched_before = self.stats.switches.iter().filter(|s| s.changed).count();
         let mut rewrites = std::mem::take(&mut self.queued);
         let ids: Vec<String> = self.up.iter().filter(|(_, &up)| up).map(|(id, _)| id.clone()).collect();
-        for id in ids {
-            if self.held.get(&id).is_some_and(|&until| now < until) || self.emptied.contains(&id) {
+        let running: Vec<String> = ids.into_iter().filter(|id| !self.emptied.contains(id)).collect();
+        // (a message of the last step is a sign of life, whatever has become of its sender)
+        let last = self.ran.take().filter(|_| self.heal.messages_count).map(|ran| ran.difference(&self.quiet).cloned().collect());
+        if self.heal.messages_count {
+            self.ran = Some(running.iter().cloned().collect());
+            self.quiet.clear();
+        }
+        for id in last.unwrap_or(running) {
+            if self.held.get(&id).is_some_and(|&until| now < until) {
                 continue;
             }
             let due = self.beat_ns.get(&id).is_none_or(|&t| now >= t + interval);
@@ -1498,6 +1811,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         }
         rewrites.extend(self.keeper.tick()?);
+        self.stats.note_losses(&rewrites, &mut self.stopped, self.step);
         // once its loss was noticed a device is like any other that is gone or comes back
         let there: std::collections::BTreeSet<&String> = self.keeper.resource().devices.iter().filter(|d| d.observed.alive).map(|d| &d.id).collect();
         self.emptied.retain(|d| there.contains(d));
@@ -1531,11 +1845,21 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         if self.stats.switches.iter().filter(|s| s.changed).count() > switched_before {
             return Ok(Progress::Switched(self.step));
         }
+        // (the last step ends when what was sent again has arrived)
+        if self.to_wait_ns > 0 {
+            self.busy_until_ns = now + std::mem::take(&mut self.to_wait_ns);
+        }
+        if now < self.busy_until_ns {
+            return Ok(Progress::Waiting);
+        }
         // the synchronous mode waits for every device of the plan; the realtime mode goes on with the last values
         // (a suspended unit has no device to wait for)
         let missing = self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty());
         let goes_on = self.stepper.goes_on_without_all();
-        if missing && self.mode != "realtime" && !goes_on {
+        // (nor is a device waited for that is known to be gone and that nobody replaces)
+        let waits = missing && self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty() && !self.without.contains(o));
+        let waits = waits && !goes_on || self.stepper.needs_global() && self.global_down();
+        if waits && self.mode != "realtime" {
             return Ok(Progress::Waiting);
         }
         let missing = missing || (goes_on && self.global_down());
@@ -1570,7 +1894,19 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 before[u * w] = self.stepper.plus(before[u * w], v);
             }
         }
-        let missed = self.count_messages(s)?;
+        // (in a step after a flow turned round the parts exchange the other way, which the plan has prepared)
+        let forward = if self.mode != "realtime" && self.stepper.other_way(s, &before, &self.table) {
+            let both = self.plan().exchange_table_both_ways(&self.prepared.partitioned.demand)?;
+            Some(std::mem::replace(&mut self.table, both))
+        } else {
+            None
+        };
+        let (missed, arrived) = self.send_messages(s)?;
+        // (without every part's sum there is no correction)
+        let without_global = match without_global {
+            None if !self.send_sums(s, missing)? => Some(PartitionPlan { global: None, ..self.plan().clone() }),
+            given => given,
+        };
         let mut arrivals = Vec::new();
         let mut realtime = None;
         let mut own = None;
@@ -1597,9 +1933,17 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 Some(arrives(ways[usize::from(way == crate::realtime_run::SummaryWay::Down)], sent))
             };
             let now = &self.prepared.partitioned;
-            realtime = self.stepper.step_realtime_plan(s, &before, self.flight.take(), &self.table, &arrivals, &now.plan, &now.demand, &summary).transpose()?;
+            let ordered: Option<Vec<Option<u64>>> = self.by.as_ref().map(|(_, of)| of.iter().map(|&i| arrivals[i]).collect());
+            let (table, arrivals) = match (&self.by, &ordered) {
+                (Some((table, _)), Some(ordered)) => (table, ordered),
+                _ => (&self.table, &arrivals),
+            };
+            realtime = self.stepper.step_realtime_plan(s, &before, self.flight.take(), table, arrivals, &now.plan, &now.demand, &summary).transpose()?;
         }
         self.count_late(s, &arrivals, own.as_ref().map(|o| &o.older[..]));
+        if self.heal.messages_count && self.mode == "realtime" {
+            self.quiet = self.unheard(s, &missed, own.as_ref().map(|o| &o.heard));
+        }
         if realtime.is_none() {
             // (what is computed does not depend on them)
             arrivals.clear();
@@ -1614,8 +1958,10 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 self.flight = Some(flight);
                 (after, false)
             }
-            (None, None) => self.stepper.step_plan(s, &before, &self.table, without_global.as_ref().unwrap_or(&self.prepared.partitioned.plan), &self.prepared.partitioned.demand)?,
+            (None, None) if self.losing() && self.stepper.delivers() => (self.step_over_losses(s)?, false),
+            (None, None) => self.stepper.step_plan(s, &before, arrived.as_ref().unwrap_or(&self.table), without_global.as_ref().unwrap_or(&self.prepared.partitioned.plan), &self.prepared.partitioned.demand)?,
         };
+        let other_way = other_way || forward.is_some();
         if other_way && !self.other_way {
             self.stats.direction_switches.push(s);
         }
@@ -1632,16 +1978,38 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             };
         }
         let frozen: Vec<usize> = (0..self.frozen.len()).filter(|&u| self.frozen[u]).collect();
-        let mut now = StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, &self.table, w, self.keeper.clock().now_ns()) };
+        let arrivals = match &self.by {
+            Some((_, of)) if !arrivals.is_empty() && has_own.is_none() => of.iter().map(|&i| arrivals[i]).collect(),
+            _ => arrivals,
+        };
+        let mut now = StepRecord { arrivals, ..StepRecord::of(s, &inputs, &frozen, &before, &after, self.by.as_ref().map_or(&self.table, |b| &b.0), w, self.keeper.clock().now_ns()) };
         if has_own.is_some() {
             // (its messages follow from the inputs and from which were used)
             now.messages.clear();
         }
         if self.hashes_only {
             (now.inputs, now.arrivals) = Default::default();
+        } else if self.mode != "realtime" {
+            now.fluxes = self.stepper.sent_fluxes(&before, &self.table)?;
         }
         self.record.push(now);
         self.state = after;
+        if !self.stepper.stateless() {
+            let sends = self.sends();
+            for i in 0..self.table.flows.len() {
+                let f = &self.table.flows[i];
+                if s % f.period_steps.max(1) == f.phase_steps && sends.get(f.from).copied().unwrap_or(false) && (self.mode != "realtime" || !missed.contains(&i)) {
+                    let (between, units) = ((f.from, f.to), f.units.clone());
+                    self.inbox.insert(between, (s, units, self.rows_of(i, &before)));
+                }
+            }
+            if !self.from_global.is_empty() && !self.global_down() {
+                self.from_global.iter_mut().for_each(|(u, row)| row.copy_from_slice(&before[*u * w..(*u + 1) * w]));
+            }
+        }
+        if let Some(forward) = forward {
+            self.table = forward;
+        }
         let corrected = self.plan().global.is_some() && without_global.is_none() && has_own.unwrap_or_else(|| self.stepper.corrected(s));
         if goes_on {
             // an iteration: what its check exchanged is counted by `count_check`
@@ -1671,6 +2039,33 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     fn sends(&self) -> Vec<bool> {
         let there = |d: &String| self.up.get(d).copied().unwrap_or(false) && !self.cut_off.contains(d);
         self.plan().parts.iter().zip(self.stands()).map(|(p, stands)| !stands && there(&p.device)).collect()
+    }
+
+    /// The devices that run and of which nothing of step `s` arrives: all their messages are lost (`missed`: the flows of the table; `own`:
+    /// what the computation says of its own), or, where they had none to send, their heartbeat.
+    fn unheard(&self, s: u64, missed: &[usize], own: Option<&BTreeMap<String, bool>>) -> std::collections::BTreeSet<String> {
+        let mut heard: BTreeMap<&str, bool> = BTreeMap::new();
+        let plan = self.plan();
+        if let Some(own) = own {
+            heard.extend(own.iter().map(|(d, &h)| (d.as_str(), h)));
+        } else {
+            let sends = self.sends();
+            for (i, f) in self.table.flows.iter().enumerate().filter(|(_, f)| s % f.period_steps.max(1) == f.phase_steps) {
+                // (the units of a global component of the graph are on no part)
+                let Some(p) = plan.parts.get(f.from).filter(|_| sends[f.from]) else { continue };
+                *heard.entry(p.device.as_str()).or_default() |= !missed.contains(&i);
+            }
+            if let Some(g) = plan.global.as_ref().filter(|_| !self.global_down() && self.stepper.corrects(s)) {
+                // (the sums and their corrections all arrive in this simulation)
+                heard.extend(plan.parts.iter().zip(sends).filter(|(p, sends)| *sends && p.device != g.device).map(|(p, _)| (p.device.as_str(), true)));
+                heard.insert(&g.device, true);
+            }
+        }
+        let alone = |id: &str| {
+            let of = id.bytes().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3));
+            self.drops.network.is_some() || !chance(self.drops.seed ^ of ^ s.wrapping_mul(0xD1B5_4A32_D192_ED03), self.drops.rate)
+        };
+        self.up.iter().filter(|(id, &up)| up && !heard.get(id.as_str()).copied().unwrap_or_else(|| alone(id))).map(|(id, _)| id.clone()).collect()
     }
 
     /// Counts which parts are behind at step `s`. `arrivals`: the step at which each flow's message of this step arrives;
@@ -1719,7 +2114,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let now = self.sent_under.last_mut().expect("there is always one");
         now.exchanges.resize(self.table.flows.len(), 0);
         for (n, f) in now.exchanges.iter_mut().zip(&self.table.flows) {
-            if s % f.period_steps.max(1) == f.phase_steps && sends.get(f.from).copied().unwrap_or(false) {
+            // (to a device that is known to be gone nothing is sent)
+            let heard = self.without.is_empty() || plan.parts.get(f.to).is_none_or(|p| !self.without.contains(&p.device));
+            if s % f.period_steps.max(1) == f.phase_steps && heard && sends.get(f.from).copied().unwrap_or(false) {
                 *n += match plan.interfaces.get(f.interface).map(|i| i.exchange.per_step) {
                     Some(crate::plan::PerStep::Times(k)) => u64::from(k),
                     _ => 1,
@@ -1772,61 +2169,185 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         out
     }
 
-    /// Counts the step's interface messages that did not arrive at the first try ([`Drops`]): sent again in the
-    /// synchronous mode, missed in the realtime mode; either way the keeper hears of it. Returns the table's flows
-    /// whose message of this step did not arrive at the first try.
-    fn count_messages(&mut self, s: u64) -> Result<Vec<usize>, SplitError> {
-        let mut missed = Vec::new();
-        if self.drops.rate <= 0.0 && self.drops.every_nth.is_none() {
-            return Ok(missed);
+    /// Sends the interface messages of step `s`, of which some get lost ([`Drops`]), and tells the keeper of every one. In the synchronous mode a lost
+    /// one is sent again until it is there, and the second result is the table of what arrived, with which the step is computed (`None`: nothing gets
+    /// lost). In the realtime mode it is sent once; the first result holds the flows whose message was lost.
+    fn send_messages(&mut self, s: u64) -> Result<(Vec<usize>, Option<ExchangeTable>), SplitError> {
+        let losing = self.losing();
+        if losing && self.mode != "realtime" && self.stepper.delivers() {
+            // (its own messages are lost where it sends them)
+            return Ok((Vec::new(), None));
         }
+        // (without losses there is something to count only while a network is weaker than it was declared, or missed messages)
+        if !losing && !self.keeper.counts_deliveries() {
+            return Ok((Vec::new(), None));
+        }
+        let (realtime, sends) = (self.mode == "realtime", self.sends());
         let due: Vec<(usize, usize)> = self.table.flows.iter().enumerate().filter(|(_, f)| s % f.period_steps.max(1) == f.phase_steps).map(|(k, f)| (k, f.interface)).collect();
+        // (the messages of a step are under way at the same time)
+        let mut longest = 0;
+        let mut missed = Vec::new();
+        let mut there: Vec<bool> = self.table.flows.iter().map(|f| s % f.period_steps.max(1) != f.phase_steps).collect();
         for (flow, i) in due {
             let networks = self.plan().interfaces.get(i).map(|x| x.networks.clone()).unwrap_or_default();
-            if self.drops.network.as_ref().is_some_and(|n| !networks.contains(n)) {
+            let can_be_lost = losing && self.drops.network.as_ref().is_none_or(|n| networks.contains(n));
+            if !can_be_lost && !sends.get(self.table.flows[flow].from).copied().unwrap_or(false) {
+                there[flow] = true;
                 continue;
             }
-            let k = self.sent.entry(i).or_insert(0);
-            *k += 1;
-            let nth = self.drops.every_nth.is_some_and(|n| n > 0 && *k % n == 0);
-            let random = self.drops.rate > 0.0 && {
-                // splitmix64 of the seed, the interface and the message's number
-                let mut z = self.drops.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.wrapping_mul(0xD1B5_4A32_D192_ED03);
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
-                ((z >> 11) as f64 / (1u64 << 53) as f64) < self.drops.rate
-            };
-            let lost = nth || random;
-            let entry = match self.stats.interfaces.iter().position(|x| x.0 == i) {
-                Some(e) => e,
-                None => {
-                    self.stats.interfaces.push((i, 0, 0));
-                    self.stats.interfaces.sort();
-                    self.stats.interfaces.iter().position(|x| x.0 == i).expect("just added")
-                }
-            };
-            if lost {
-                missed.push(flow);
-                if self.mode == "realtime" {
-                    self.stats.interfaces[entry].2 += 1;
-                } else {
-                    self.stats.interfaces[entry].1 += 1;
-                }
-            }
-            for n in &networks {
-                if lost {
-                    if let Some(r) = self.keeper.delivery(n, false)? {
+            let mut attempts = 0u64;
+            while !there[flow] {
+                let lost = can_be_lost && self.is_lost(i);
+                there[flow] = !lost;
+                attempts += 1;
+                for n in &networks {
+                    if let Some(r) = self.keeper.delivery(n, !lost)? {
                         self.queued.push(r);
                     }
                 }
-                // in the synchronous mode the message sent again arrives
-                if !lost || self.mode != "realtime" {
-                    self.keeper.delivery(n, true)?;
+                if can_be_lost {
+                    let counted = self.lost_over(i);
+                    *(if realtime { &mut counted.2 } else { &mut counted.1 }) += u64::from(lost);
+                }
+                if lost && realtime {
+                    missed.push(flow);
+                    break;
+                }
+                if lost {
+                    longest = longest.max(attempts.saturating_mul(self.there_and_back_ns(&networks)));
+                }
+                if lost && attempts >= MOST_SENDS {
+                    let f = &self.table.flows[flow];
+                    return Err(SplitError::mode_unsupported("exact", std::format!("the message of step {s} from part {} to part {} did not arrive in {MOST_SENDS} sends; the synchronous mode cannot go on without it", f.from, f.to)));
                 }
             }
         }
-        Ok(missed)
+        self.took_longer(longest);
+        let arrived = (losing && !realtime).then(|| ExchangeTable { flows: self.table.flows.iter().zip(&there).filter(|x| *x.1).map(|x| x.0.clone()).collect(), ..self.table.clone() });
+        Ok((missed, arrived))
+    }
+
+    /// The time from sending a message over `networks` to having its acknowledgement: their latencies, twice.
+    fn there_and_back_ns(&self, networks: &[String]) -> u64 {
+        let all = self.keeper.resource().networks.iter().filter(|n| networks.contains(&n.id));
+        all.map(|n| (2.0 * n.latency_s.to_f64() * crate::clock::NS_PER_S as f64).round() as u64).sum()
+    }
+
+    /// The step that is being computed takes `ns` more than without losses.
+    fn took_longer(&mut self, ns: u64) {
+        self.stats.resend_wait_ns += ns;
+        if self.waits {
+            self.to_wait_ns += ns;
+        }
+    }
+
+    /// Whether messages get lost.
+    fn losing(&self) -> bool {
+        self.drops.rate > 0.0 || self.drops.every_nth.is_some()
+    }
+
+    /// One step of a computation whose devices send their own messages ([`Stepper::step_delivering`]). Each is sent again until it arrives. What gets lost
+    /// goes by the two parts and by how many messages the one has sent the other, whatever the order the devices take turns in.
+    fn step_over_losses(&mut self, s: u64) -> Result<Vec<f64>, SplitError> {
+        use std::sync::{Mutex, PoisonError};
+        let now = &self.prepared.partitioned;
+        let interface = |a: usize, b: usize| now.plan.interfaces.iter().find(|i| (i.a, i.b) == (a.min(b), a.max(b)));
+        // per ordered pair: the sends of earlier steps, and of this one whether each arrived
+        let sends: Mutex<BTreeMap<(usize, usize), (u64, Vec<bool>)>> = Mutex::new(self.sent_by_parts.iter().map(|(&k, &n)| (k, (n, Vec::new()))).collect());
+        let drops = &self.drops;
+        let deliver = |from: usize, to: usize, _number: u64| -> Result<bool, SplitError> {
+            let can_be_lost = interface(from, to).is_some_and(|i| drops.network.as_ref().is_none_or(|n| i.networks.contains(n)));
+            let mut all = sends.lock().unwrap_or_else(PoisonError::into_inner);
+            let (before, of_step) = all.entry((from, to)).or_default();
+            for _ in 0..MOST_SENDS {
+                let k = *before + of_step.len() as u64 + 1;
+                let of = ((from as u64) << 32 | to as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let lost = can_be_lost && (drops.every_nth.is_some_and(|n| n > 0 && k % n == 0) || chance(drops.seed ^ of ^ k.wrapping_mul(0xD1B5_4A32_D192_ED03), drops.rate));
+                of_step.push(!lost);
+                if !lost {
+                    return Ok(true);
+                }
+            }
+            Err(SplitError::mode_unsupported("exact", std::format!("a message of step {s} from part {from} to part {to} did not arrive in {MOST_SENDS} sends; the synchronous mode cannot go on without it")))
+        };
+        let after = self.stepper.step_delivering(s, &now.plan, &now.demand, &self.table, &deliver).unwrap_or_else(|| Err(SplitError::mode_unsupported("exact", "the computation has no run over lost messages")))?;
+        let told: Vec<(Option<usize>, Vec<String>, Vec<bool>)> = sends.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().map(|((from, to), (before, of_step))| {
+            self.sent_by_parts.insert((from, to), before + of_step.len() as u64);
+            interface(from, to).map_or((None, Vec::new(), Vec::new()), |i| (Some(i.id), i.networks.clone(), of_step))
+        }).collect();
+        // (a pair's messages follow each other, those of several pairs are under way at the same time: at least this long)
+        let longest = told.iter().map(|(_, networks, arrived)| arrived.iter().filter(|x| !**x).count() as u64 * self.there_and_back_ns(networks)).max();
+        self.took_longer(longest.unwrap_or(0));
+        for (i, networks, arrived) in told {
+            for &there in &arrived {
+                for n in &networks {
+                    let change = self.keeper.delivery(n, there)?;
+                    self.queued.extend(change);
+                }
+            }
+            if let Some(i) = i.filter(|_| !arrived.is_empty()) {
+                self.lost_over(i).1 += arrived.iter().filter(|x| !**x).count() as u64;
+            }
+        }
+        Ok(after)
+    }
+
+    /// The counts of interface `i`: sent again, missed.
+    fn lost_over(&mut self, i: usize) -> &mut (usize, u64, u64) {
+        let all = &mut self.stats.interfaces;
+        if !all.iter().any(|x| x.0 == i) {
+            all.push((i, 0, 0));
+            all.sort();
+        }
+        all.iter_mut().find(|x| x.0 == i).expect("just added")
+    }
+
+    /// Synchronous mode: the sums of step `s` go to the global component and its corrections back, over networks that lose messages. A lost one is sent
+    /// again until it is there. Whether all arrived.
+    fn send_sums(&mut self, s: u64, missing: bool) -> Result<bool, SplitError> {
+        let losing = self.losing();
+        let Some(g) = self.plan().global.clone().filter(|_| losing && !missing && self.mode != "realtime" && self.stepper.corrects(s)) else { return Ok(true) };
+        let mut all = true;
+        // (the sums of all parts at the same time, then the corrections)
+        let mut longest = [0; 2];
+        let graph = self.keeper.resource().graph();
+        let ways = crate::commands::Ways::of(self.plan(), &graph);
+        // (a part on the global component's device sends nothing)
+        let paths: Vec<(usize, Vec<String>)> = self.plan().parts.iter().enumerate().map(|(p, x)| (p, ways.networks(&x.device, &g.device))).collect();
+        for (p, networks) in paths.iter().filter(|x| !x.1.is_empty()) {
+            let p = *p;
+            if self.drops.network.as_ref().is_some_and(|n| !networks.contains(n)) {
+                continue;
+            }
+            for (way, name) in ["sum", "correction"].into_iter().enumerate() {
+                let (mut there, mut attempts) = (false, 0);
+                while !there {
+                    // (numbered from the end, apart from the interfaces)
+                    there = !self.is_lost(usize::MAX - 2 * p - way);
+                    attempts += 1;
+                    for n in networks {
+                        let change = self.keeper.delivery(n, there)?;
+                        self.queued.extend(change);
+                    }
+                    self.stats.sums_resent += u64::from(!there);
+                    if !there && attempts >= MOST_SENDS {
+                        return Err(SplitError::mode_unsupported("exact", std::format!("the {name} of step {s} of part {p} did not arrive in {MOST_SENDS} sends; the synchronous mode cannot go on without it")));
+                    }
+                }
+                longest[way] = longest[way].max((attempts - 1) * self.there_and_back_ns(networks));
+                all &= there;
+            }
+        }
+        self.took_longer(longest[0] + longest[1]);
+        Ok(all)
+    }
+
+    /// Whether the next message over interface `i` is lost.
+    fn is_lost(&mut self, i: usize) -> bool {
+        let k = self.sent.entry(i).or_insert(0);
+        *k += 1;
+        // of the seed, the interface and the message's number
+        self.drops.every_nth.is_some_and(|n| n > 0 && *k % n == 0) || chance(self.drops.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.wrapping_mul(0xD1B5_4A32_D192_ED03), self.drops.rate)
     }
 
     /// Per flow of the table, and per part to and from the global component: the delay of the way and the sender's computation

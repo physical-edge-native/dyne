@@ -43,6 +43,8 @@ enum Message<'g> {
     Values(Held<'g>),
     Terms(Vec<Term>),
     Sums(Vec<(u32, f64)>),
+    /// It was lost on the way.
+    Lost,
 }
 
 /// The device of every element of a value.
@@ -136,17 +138,26 @@ struct Device<'g, 'a> {
     forward: Vec<u64>,
     backward: Vec<u64>,
     uncounted: u64,
+    deliver: Option<Deliver<'a>>,
+    /// per device: the messages sent to it so far
+    sent: Vec<std::cell::Cell<u64>>,
 }
 
 const GONE: &str = "another device of the step has stopped";
 
 impl<'g> Device<'g, '_> {
     fn send(&self, to: usize, message: Message<'g>) -> SplitResult<()> {
+        let arrives = self.deliver.map_or(Ok(true), |f| f(self.d, to, self.sent[to].get()))?;
+        self.sent[to].set(self.sent[to].get() + 1);
+        let message = if arrives { message } else { Message::Lost };
         self.to[to].send(message).map_err(|_| bad("a divided training step", GONE))
     }
 
     fn receive(&self, from: usize) -> SplitResult<Message<'g>> {
-        self.from[from].recv().map_err(|_| bad("a divided training step", GONE))
+        match self.from[from].recv().map_err(|_| bad("a divided training step", GONE))? {
+            Message::Lost => Err(bad("a divided training step", format!("device {} did not get a message that device {from} sent", self.d))),
+            message => Ok(message),
+        }
     }
 
     fn others(&self) -> impl Iterator<Item = usize> {
@@ -341,7 +352,7 @@ impl<'g> Device<'g, '_> {
 type Given<'g> = (Vec<(u32, u32, f64)>, Vec<Held<'g>>, Vec<u64>, Vec<u64>, u64);
 
 /// The loss and the gradient of every parameter, each number from the device that owns it.
-fn gradients<'g>(g: &'g OpGraph, trace: &Trace, inputs: &[Tensor], targets: &[Tensor], guarantee: TrainGuarantee) -> SplitResult<(f64, Vec<Held<'g>>, Sent)> {
+fn gradients<'g>(g: &'g OpGraph, trace: &Trace, inputs: &[Tensor], targets: &[Tensor], guarantee: TrainGuarantee, deliver: Option<Deliver<'_>>) -> SplitResult<(f64, Vec<Held<'g>>, Sent)> {
     let count = checked_targets(g, targets)?;
     let nd = trace.devices;
     let owners: Arc<Vec<Owner>> = Arc::new(g.values.iter().enumerate().map(|(v, value)| match value.kind {
@@ -377,7 +388,7 @@ fn gradients<'g>(g: &'g OpGraph, trace: &Trace, inputs: &[Tensor], targets: &[Te
     let (owners, alone) = (&owners, &alone[..]);
     let work = move |d: usize, to, from| -> SplitResult<Given<'g>> {
         let st = prepare(g, inputs, None, Some(0), false)?;
-        let mut w = Device { g, trace, owners: owners.clone(), alone, d, st, to, from, forward: vec![0; nd], backward: vec![0; nd], uncounted: 0 };
+        let mut w = Device { g, trace, owners: owners.clone(), alone, d, st, to, from, forward: vec![0; nd], backward: vec![0; nd], uncounted: 0, deliver, sent: vec![std::cell::Cell::new(0); nd] };
         w.keep_own();
         w.compute()?;
         let squares = w.errors(targets, count);
@@ -446,7 +457,7 @@ pub(crate) fn advance_apart(g: &OpGraph, devices: Devices<'_>, inputs: &[Tensor]
     let (rule, powers) = crate::train::Rule::new(kept.optimizer, g.format, rate, hyper, kept.powers)?;
     kept.powers = powers;
     let trace = trace_for(g, devices, Some(inputs))?;
-    let (loss, gradients, sent) = gradients(g, &trace, inputs, targets, guarantee)?;
+    let (loss, gradients, sent) = gradients(g, &trace, inputs, targets, guarantee, None)?;
     let mut st = prepare(g, inputs, None, Some(0), false)?;
     g.params.iter().zip(gradients).for_each(|(&v, x)| st.grad[v] = x);
     let mut ending = Ending { rule, kept, to: Storage::Memory, against: None, first: vec![0; g.params.len()], all: g.params.iter().map(|_| None).collect() };
@@ -455,8 +466,13 @@ pub(crate) fn advance_apart(g: &OpGraph, devices: Devices<'_>, inputs: &[Tensor]
 
 /// [`super::sgd_step_split_in`] with every device by itself, in one segment.
 pub fn sgd_step_apart<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, guarantee: TrainGuarantee) -> SplitResult<(Step, Sent)> {
+    sgd_step_apart_delivering(g, device_of_point, inputs, targets, rate, guarantee, None)
+}
+
+/// [`sgd_step_apart`] with every message, forward and backward, in the hands of `deliver`. The update sends nothing: it is made in one place.
+pub fn sgd_step_apart_delivering<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], targets: &[Tensor], rate: f64, guarantee: TrainGuarantee, deliver: Option<Deliver<'_>>) -> SplitResult<(Step, Sent)> {
     let trace = trace_for(g, device_of_point.into(), Some(inputs))?;
-    let (loss, gradients, sent) = gradients(g, &trace, inputs, targets, guarantee)?;
+    let (loss, gradients, sent) = gradients(g, &trace, inputs, targets, guarantee, deliver)?;
     let mut st = prepare(g, inputs, None, Some(0), false)?;
     g.params.iter().zip(gradients).for_each(|(&v, x)| st.grad[v] = x);
     Ok((finish(&mut st, rate, loss), sent))

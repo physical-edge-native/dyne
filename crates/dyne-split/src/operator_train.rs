@@ -116,6 +116,25 @@ pub fn train_step_split<'a>(
     Ok((split, next))
 }
 
+/// [`train_step_split`] with every device by itself and its messages in the hands of `deliver` ([`crate::oprun::apart::sgd_step_apart_delivering`]): the
+/// step alone, without what was sent.
+#[allow(clippy::too_many_arguments)]
+pub fn train_step_delivering<'a>(
+    g: &OpGraph,
+    device_of_point: impl Into<crate::oprun::Devices<'a>>,
+    inputs: &[Tensor],
+    targets: &[Tensor],
+    rate: f64,
+    hyper: &Hyper,
+    state: &OptimizerState,
+    guarantee: TrainGuarantee,
+    deliver: crate::oprun::Deliver<'_>,
+) -> SplitResult<(Step, OptimizerState)> {
+    let (mut step, _) = crate::oprun::apart::sgd_step_apart_delivering(g, device_of_point, inputs, targets, rate, guarantee, Some(deliver))?;
+    let next = with_optimizer(g, &mut step, rate, hyper, state)?;
+    Ok((step, next))
+}
+
 /// How far `step` is from the step `reference`, which was compared with the updated parameters of `step`
 /// ([`Advance::off`]): the relative difference of the loss and the relative L2 difference of all updated parameters, as
 /// [`crate::train::difference`].

@@ -468,6 +468,19 @@ struct Start<'a> {
 }
 
 fn run_started(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, start: &Start<'_>, table: Option<&ExchangeTable>, steps: u64) -> Result<BuiltinRun, SplitError> {
+    run_delivering(arithmetic, kind, instance, start, table, steps, &mut |_, _| Ok(true))
+}
+
+/// Sends the message of a step over a flow of the table (by its index), and says whether it arrived.
+pub type Deliver<'a> = dyn FnMut(usize, u64) -> Result<bool, SplitError> + 'a;
+
+/// [`run_builtin`] with every message in the hands of `deliver`. A receiver has the values of a message only if that says it arrived: a part that
+/// needs one that did not stops the run with an error.
+pub fn run_builtin_delivering(kind: &str, instance: &ProblemInstance, initial: &[f64], table: &ExchangeTable, steps: u64, deliver: &mut Deliver<'_>) -> Result<BuiltinRun, SplitError> {
+    run_delivering(Arithmetic::F64, kind, instance, &Start { values: initial, previous: None, populations: false, first_step: 0 }, Some(table), steps, deliver)
+}
+
+fn run_delivering(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, start: &Start<'_>, table: Option<&ExchangeTable>, steps: u64, deliver: &mut Deliver<'_>) -> Result<BuiltinRun, SplitError> {
     let initial = start.values;
     if !["heat", "wave", "vibration", "lbm"].contains(&kind) {
         return Err(unsupported(&format!("the solver \"{kind}\"")));
@@ -504,11 +517,11 @@ fn run_started(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance, s
     }
     let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of };
     if kind == "lbm" {
-        run_lbm(arithmetic, instance, &grid, start, table, steps)
+        run_lbm(arithmetic, instance, &grid, start, table, steps, deliver)
     } else {
         let k = arithmetic.coefficients(face_coefficients(kind, instance, &grid, n)?);
         let leapfrog = kind != "heat";
-        run_flux(&FloatRule { arithmetic, k: &k, leapfrog }, &k, leapfrog, instance, &grid, start, table, steps)
+        run_flux(&FloatRule { arithmetic, k: &k, leapfrog }, &k, leapfrog, instance, &grid, start, table, steps, deliver)
     }
 }
 
@@ -526,7 +539,7 @@ pub fn run_heat_fixed(model: &crate::fixed_run::MixedDiffusion, instance: &Probl
     // (a problem with solid cells or a coefficient per place has no such model: the units are the grid points)
     let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of: (0..n).collect() };
     let k = face_coefficients("heat", instance, &grid, n)?;
-    let run = run_flux(model, &k, false, instance, &grid, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps)?;
+    let run = run_flux(model, &k, false, instance, &grid, &Start { values: initial, previous: None, first_step: 0, populations: false }, table, steps, &mut |_, _| Ok(true))?;
     model.check_states(&run.states)?;
     Ok(run)
 }
@@ -681,7 +694,8 @@ pub(crate) fn empty_measured(table: &ExchangeTable) -> Vec<Measured> {
         .collect()
 }
 
-fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
+#[allow(clippy::too_many_arguments)]
+fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64, deliver: &mut Deliver<'_>) -> Result<BuiltinRun, SplitError> {
     let initial = start.values;
     let n = initial.len();
     let ndim = inst.grid.len();
@@ -747,11 +761,13 @@ fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInst
         let first = step == 0;
         // 1. the values the owners need arrive: halo[part][unit]
         let mut halo: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); table.parts];
+        let mut arrived = vec![false; table.flows.len()];
         for (i, f) in table.flows.iter().enumerate() {
             if measured[i].values_per_exchange == 0 {
                 continue;
             }
-            if cuts.iter().any(|c| c.value_flow == i) && !cuts.iter().any(|c| c.flux_flow == i) {
+            arrived[i] = deliver(i, step)?;
+            if arrived[i] && cuts.iter().any(|c| c.value_flow == i) && !cuts.iter().any(|c| c.flux_flow == i) {
                 for &u in &f.units {
                     halo[f.to].insert(u, cur[u]);
                 }
@@ -769,7 +785,7 @@ fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInst
                 if part[u] == c.owner {
                     Ok(cur[u])
                 } else {
-                    halo[c.owner].get(&u).copied().ok_or_else(|| invalid(format!("face ({},{})", c.lo, c.hi), "the owner did not receive the other side's value"))
+                    halo[c.owner].get(&u).copied().ok_or_else(|| invalid(format!("face ({},{})", c.lo, c.hi), "the owner did not receive the other side's value in this step"))
                 }
             };
             let f = rule.face(c.lo, c.axis, c.hi, read(c.lo)?, read(c.hi)?, first);
@@ -790,11 +806,13 @@ fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInst
         let mut received: BTreeMap<(usize, usize), (f64, usize)> = BTreeMap::new();
         let mut offset = vec![0usize; table.flows.len()];
         for (k, c) in cuts.iter().enumerate() {
+            if !arrived[c.flux_flow] {
+                return Err(invalid(format!("face ({},{})", c.lo, c.hi), format!("part {} did not receive the face's flux of step {step} from part {}", c.other, c.owner)));
+            }
             let at = offset[c.flux_flow];
             offset[c.flux_flow] += 8;
             let mut b = [0u8; 8];
             b.copy_from_slice(&wire[c.flux_flow][at..at + 8]);
-            let _ = c.other;
             received.insert((c.lo, c.hi), (f64::from_le_bytes(b), first_record + k));
         }
         let mut applied: Vec<(usize, u64)> = Vec::new();
@@ -842,7 +860,7 @@ fn run_flux<R: FluxRule>(rule: &R, k: &FaceK, leapfrog: bool, inst: &ProblemInst
     Ok(BuiltinRun { states, flux: flux_log, measured })
 }
 
-fn run_lbm(arithmetic: Arithmetic, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64) -> Result<BuiltinRun, SplitError> {
+fn run_lbm(arithmetic: Arithmetic, inst: &ProblemInstance, grid: &Grid<'_>, start: &Start<'_>, table: &ExchangeTable, steps: u64, deliver: &mut Deliver<'_>) -> Result<BuiltinRun, SplitError> {
     let initial = start.values;
     let (lat, tau) = Lattice::of(inst, &unsupported)?;
     let omega = arithmetic.omega(tau);
@@ -862,11 +880,12 @@ fn run_lbm(arithmetic: Arithmetic, inst: &ProblemInstance, grid: &Grid<'_>, star
     }
     let collide = |pop: &Populations| lat.collide(arithmetic, pop, omega);
     let mut states = Vec::with_capacity(steps as usize);
-    for _ in 0..steps {
+    for step in start.first_step..start.first_step + steps {
         // 1. every part receives its neighbours' populations and collides them itself
         let mut halo: Vec<BTreeMap<usize, Populations>> = vec![BTreeMap::new(); table.parts];
         for (i, fl) in table.flows.iter().enumerate() {
-            for &u in &fl.units {
+            let arrived = deliver(i, step)?;
+            for &u in fl.units.iter().filter(|_| arrived) {
                 halo[fl.to].insert(u, collide(&f[u]));
             }
             measured[i].exchanges += 1;

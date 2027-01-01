@@ -188,7 +188,7 @@ time. A part that waits keeps the values the run went back to. A model that keep
 to save, and the options are refused. After `dyne replace` a model may no longer be shown to bear being used again and
 again; then its saves are dropped, and that is said. Comparison
 is with the same model, with the same neighbours, on one device, in every step. Not possible: `--record`, faults, lost
-messages by rate, and models converted with their weights kept.
+messages by rate. Models converted with their weights kept are treated differently since 2027-01-01 (last section).
 
 ## What a run can go back to (corrected 2026-12-28)
 
@@ -205,3 +205,161 @@ of the lost device, and the plan has its hash, so `dyne verify --plan` works it 
 run rewrites `resource.yaml`). In memory a fallback plan no longer keeps the text or the matcher's table of ways.
 Heat on 100 x 100 places, 200 devices, one release build each: 849 MB of files and 3164 MB of memory before, 354 MB
 and 1398 MB after. What remains are the plans (301 MB) and the parts' descriptions; they grow with the square.
+
+## Going on without a takeover (2027-01-01, issue #621)
+
+**Decision (the maintainer's):** whether a lost device's parts are taken over is a setting, since with many
+microcontrollers in a room the others should be able to go on with no more work, memory or traffic than before. It is
+`on_loss: take_over` (the default, as above) or `go_on`, given at the split (`--on-loss go_on`, which then makes no
+fallback plans and saves nothing) or in `runtime.yaml`, which counts for that run.
+
+What `go_on` does was left to the implementation:
+
+- **The plan does not change**, neither at the loss nor at the return. The lost device's parts are not computed; their
+  neighbours use the last values they got, which are those of the step before it stopped. Nothing is sent to it any more.
+- **The synchronous mode** waits for the device until its heartbeats have been missing long enough, like with a
+  takeover, and then goes on without it. From then on the result is no longer that of one device, and
+  `--verify-single` says so. *Alternative:* not to wait at all. Rejected: one late heartbeat would change the result.
+- **The device of the global component or global model** is treated in the same way: no corrections until it is back.
+- **A solve by iteration** ends when the residual of the places that are computed is small, next to the last values of
+  the others, and the report says that.
+- **Heat, waves and airflow** see the missing part as places held at a fixed value. In the realtime mode a wave's fluxes are
+  worked out by one side for both; where that side is missing, the other works them out from the last value. A flux that
+  stays the same for ever would push the wave without end.
+- **A device that is back** computes its own parts again. Its state is made up as above (6), from the values its
+  neighbours still hold, but without the shift to the last sum, which would need the sums to be sent. Where nobody holds
+  a value it starts from the first ones. What happened is in the statistics (`reconstructed`, `degraded` with the reason `not_taken_over`).
+- **Not possible** for an inference of a divided model and for training: every result needs every part. Refused with
+  `E_MODE_UNSUPPORTED`. A converted model and a converted controller can go on.
+- While a device is missing, another reason for a new plan (a changed device map, a turned flow) waits, and that is reported:
+  a new plan would be a takeover.
+
+It was tried with 1,200 drawn runs of five equations in both modes, with devices stopping and coming back at random
+times: all ended, none grew, and every record replayed bit for bit. 384 runs without the setting were the same byte for byte
+as before. All of it is simulated on one computer; how the firmware for boards behaves is not part of this.
+
+## A model converted with its weights kept (2027-01-01, issue #629)
+
+The small models of such a conversion have the weights of the original, and every device has the original's files. So,
+unlike the converted models above, nothing has to be trained for another division, and REQ-HEAL-5 holds: after a loss
+the plan is the conversion from the start for the devices that are left, and when the devices are as they were it is
+the plan of the directory again. `dyne run out/ --runtime …` uses the model `--steps` times, each time with an input
+drawn from `--input-seed`; the use that was not finished is computed again (`heal_rows`).
+
+- **The plan for a loss is made at the loss**, not beforehand for every device, since dividing a large mesh takes longer than using
+  the model. The run stands still meanwhile; in simulated time this is not counted. *Alternative:* plans beforehand as for
+  other models. Left out for now: one search and one pass over all edges per device.
+- **The answers agree with the original's within the conversion's tolerance** (1e-4), not bit for bit: the order in which the
+  edges into a vertex are added up depends on the division. `--verify-single` compares every answer.
+- **The global model is needed for every answer.** If its device is lost, another one of the map's `global_model` list
+  takes it, or any device if the map names none. If the map allows no other, the run waits for the device, and does not go
+  on without corrections as a simulation does. If the lost device had a small model too, or if the loss cuts the others off
+  from the only device named, the run ends with `E_NO_FALLBACK`, as for other computations.
+- **Refused by name:** the realtime mode, `--record`, `on_loss: go_on`, the other forms of conversion with weights kept
+  (Transformers, roles, parts of a body without `--serve`), and given inputs.
+
+It was tried with 300 drawn cases on a made-up mesh model (2 to 6 devices, in one network or in a row, one or two lost and back
+at random times): 233 ran to the end with every answer within the tolerance, 26 ended with `E_NO_FALLBACK` because the map named
+no other device for the global model, and in 41 the conversion itself was refused for its settings. All of it is simulated on one computer.
+
+## A loss is noticed by the messages of every step (2027-01-01, issue #643)
+
+By default a device is lost when nothing was heard from it for three heartbeat intervals, 0.3 s. A controller that runs 50 times a second goes on
+for 15 steps on a lost device's last values in that time. With `heartbeats: messages` in `runtime.yaml` every message a device sends
+counts as its heartbeat, and the device is lost after `lost_after_steps` steps without one (default 3, so 0.06 s at 50 steps a second).
+
+- **No message is added** for a device that sends something in a step. One that has nothing to send, such as a spare device, sends one heartbeat
+  in that step. In the synchronous mode a device that waits for another one still sends its heartbeat.
+- **A lost message is no sign of life.** In the realtime mode, with `drop_rate`, a device of which every message of a step was lost is silent in that step.
+  Silent for too long, it is taken as lost although it runs, and its next message brings it back. The report counts these false
+  alarms, and the statistics hold every loss with the time it was noticed after (`losses[]`).
+- **The default stays.** The shorter time is not better everywhere: a false alarm costs two switches, and where no other device can take the
+  part over, it ends the run with `E_NO_FALLBACK` (with `on_loss: go_on` it does not).
+- **Not modelled:** a way's latency is not added to the time until a loss is noticed, and all devices are taken to notice it in the same step.
+  The time until the part has been taken over is longer: in the realtime mode of a simulation by `switch_margin_steps`.
+
+False alarms in 5,000 steps with no device lost (one seed, simulated on one computer):
+
+| Computation | Messages lost | 1 step | 2 steps | 3 steps | 4 steps |
+|---|---|---|---|---|---|
+| heat on a line, 4 devices; the two at the ends send 1 message a step | 1% | 99 | 2 | 0 | 0 |
+| | 10% | 980 | 94 | 6 | 0 |
+| | 30% | 2908 | 673 | 184 | 50 |
+| made-up controller of 4 parts; every device sends 3 or more a step | 1% | 0 | 0 | 0 | 0 |
+| | 10% | 8 | 0 | 0 | 0 |
+| | 30% | 246 | 9 | 0 | 0 |
+
+They fit what independent losses give: with the probability `p` of losing a message and `m` messages a step, a device is silent for `n` steps
+in a row with the probability `p^(m n)`. On a real radio losses come in bursts, which makes false alarms more frequent than this.
+
+## What is lost is gone in the simulation too (2027-01-01, issue #626)
+
+An independent check found that the runs which simulate losses took nothing away: a lost device's values stayed in place, and lost
+messages were only counted. Such a run reports the right events and cannot show that the recovery works. Since #626:
+
+- **A device that stops takes its values with it.** Its units are not a number from then on, except for the values another
+  device had received from it. What it held of the others' saves is gone too; a part of a save that no device holds any more
+  cannot be gone back to. In training, the parameters before the step at hand are dropped.
+- **A lost message is not at its receiver.** In the synchronous mode it is sent again until it arrives, and a step is computed with the messages
+  that arrived. After 1,000 sends of one message the run stops with `E_MODE_UNSUPPORTED`. `resent` counts every repeated send; before, it counted at most one
+  per message.
+- **The return of a network's strength** to the declared one, after a hundred arrivals in a row, is a change of `resource.yaml` like any other:
+  it is in the statistics, and the plan is made again. Arrivals are counted without `drop_rate`, too.
+
+**What this changed.** Going back to a save and starting again gave the same bits as before. Two things had depended on values that were gone:
+
+- `reconstruct` made up a part from the newest values of its border, which nobody had received. It now uses the last ones sent, which are
+  one step older. The result is approximate, as before, and differs from the earlier one.
+- A global component with units of its own (only in a coupling graph given directly) went on with its state after the loss of its device. No
+  save holds that state. It now goes on from the values the parts got last, which are approximate, and `W_DEGRADED` says so. With
+  `rollback`, when a part is lost with it, the run starts from step 0.
+
+**What a run shows, and what holds by construction** (all in one process on one computer):
+
+| Property | Shown by a run |
+|---|---|
+| going back to a save, or to the start; making up a part (heat, wave, vibration, airflow) | yes: without it the values are not a number, or differ |
+| the same for converted models that read their own outputs, and for training | yes |
+| sending lost messages again (heat, wave, vibration, airflow, `poisson`) | yes: without the message the step cannot be computed |
+| a part computes a synchronous step of a problem file from its own memory | no: the run keeps one array of all values, and checks that the table of messages that arrived brings every value a part reads |
+| sending lost messages again in an inference and in the forward and backward pass of training, for a model of operators (since #663) | yes: every device computes by itself, and without the message it stops with an error |
+| the same for the update of training, which is made in one place and sends nothing in the simulation | no |
+| the same for a dense network (`.dynm`) and for a coupling graph given directly | no: the sends are counted, and the computation does not use them |
+| sending lost sums and corrections of a global component again (`poisson`; since #663) | yes: without them a round has no correction, and the solve takes other iterations to other bits |
+| the same in the realtime mode | no: there the sums arrive late and are never lost |
+| all devices agree on a loss and on the step of a switch; a save arrives whole | no: assumed |
+| a record holds every message the replay needs (since #672) | yes, for problem files in both modes and for converted controllers: without a message, its arrival, or an input the replay differs or stops |
+| what sending again takes in time (since #663) | modelled: per lost message the latency of its path there and back, for the messages of a step at the same time. The step takes that much longer on the simulated clock, in whole rounds, and the statistics give the sum (`resend_wait_s`) |
+
+**A limit of the comparison.** On a small heat problem a part that holds little of the total can be replaced by zeros and the result stays
+within the tolerance of the realtime mode. Such a run does not show how good a reconstruction is; the test that compares it with the straight line between
+the values received does.
+
+**What the time of sending again leaves out** (#663): the time the bytes take on the network, a sender that waits longer than one way there and back before
+it sends again, and lost acknowledgements. In an inference and in training the messages of two devices follow each other, and those of different pairs count
+as sent at the same time, so the figure is a lower bound there. In the realtime mode nothing is sent again. With `clock: system` the time is only counted.
+
+## A record is replayed from what it holds (2027-01-01, issue #672)
+
+In the synchronous mode the replay computed every part with the values of all others at hand, so a message missing in a record did not show. Now the others'
+values are not a number there. Two records turned out to lack something, and were completed:
+
+- **After a flow turned round** the run exchanged the way the plan has prepared, and the record (and the simulated losses) went by the old direction. Both go by the
+  exchange of the step now. The plan sends both ways then, so half of these messages are not needed by the step.
+- **Places with small steps** send the sum of a face's flux over the small steps, which the values of the units do not say. The record holds these sums (`flux` lines).
+
+The form of the record is version 2. Version 1 is still read; its replay sees all values, as before, and says so. Older versions of dyne do not read version 2.
+
+**The realtime mode and converted controllers** replay on paths of their own, which were examined with the same test and had no such gap:
+
+- In the realtime mode the parts are computed together, and the record says when each message arrived. A message taken out of the record makes the
+  replay stop or differ. What was not looked at were the recorded values: a message with another value than its sender had now stops the replay,
+  as long as the states before it are the record's.
+- Of a converted controller the record holds the inputs and of which step every used value is, not the messages. Without one of either, or with another step,
+  the replay stops or differs.
+- A message that brought nothing new (the same numbers as before, or zeros) makes no difference when the record calls it late or lost.
+
+**Simulated losses and several computers (#625) are not mixed** (decided 2027-01-01). Lost messages and their resends are simulated for devices inside one
+computer. Between computers the messages go over TCP, which sends again what the network loses; a broken connection is made again or ends the run.
+`dyne run --on` together with `--runtime` is therefore refused, and so is `oprun::turns::go` with both hooks. *Alternative:* losses simulated on top of TCP; they
+would say nothing about the network that is really there.

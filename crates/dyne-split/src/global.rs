@@ -480,9 +480,14 @@ impl Iteration {
     /// The residuals of `state`: their sum per part of `part` (`parts` parts), whether their 2-norm is within
     /// `tolerance` of the right-hand side's, and the largest magnitude.
     pub fn residual(&self, state: &[f64], part: &[usize], parts: usize, tolerance: f64) -> (Vec<f64>, bool, f64) {
+        self.residual_without(state, part, parts, tolerance, &|_| false)
+    }
+
+    /// [`Iteration::residual`] of the units that are computed: one for which `stands` is true is held at its value, and has none.
+    pub fn residual_without(&self, state: &[f64], part: &[usize], parts: usize, tolerance: f64, stands: &dyn Fn(usize) -> bool) -> (Vec<f64>, bool, f64) {
         let f = self.arithmetic;
         let (mut sums, mut squares, mut largest) = (vec![0.0f64; parts], vec![0.0f64; parts], vec![0.0f64; parts]);
-        for i in 0..self.rhs.len() {
+        for i in (0..self.rhs.len()).filter(|&i| !stands(i)) {
             let r = f.sub(self.sweep_unit(i, |j| state[j]), state[i]);
             sums[part[i]] = f.add(sums[part[i]], r);
             squares[part[i]] = f.add(squares[part[i]], self.measure.square(r));
