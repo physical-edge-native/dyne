@@ -69,7 +69,7 @@ const MISSED: u32 = 3;
 pub const LOST: Duration = Duration::from_secs(10);
 /// The longest a frame may be (files go in pieces of [`CHUNK`]).
 const MOST: usize = 1 << 24;
-const CHUNK: usize = 1 << 20;
+const CHUNK: usize = 1 << 15;
 const OPENING: &[u8; 11] = b"DYNE RUN 1\n";
 
 type Key = [u8; 32];
@@ -339,6 +339,8 @@ impl Line {
         let fail = || {
             broken.store(true, Ordering::SeqCst);
             let _ = stream.shutdown(Shutdown::Both);
+            // (under the lock: whoever looked a moment ago is waiting by now, and is woken)
+            drop(self.lock());
             self.wake.notify_all();
         };
         let _ = stream.set_read_timeout(Some(BEAT * MISSED));
@@ -362,6 +364,7 @@ impl Line {
                                 break;
                             }
                             self.received.fetch_add(1, Ordering::SeqCst);
+                            drop(self.lock());
                             self.wake.notify_all();
                         }
                     }
@@ -573,7 +576,7 @@ impl Shared {
 /// An error that another process sent, with its name.
 fn told(name: &str, json: &str) -> SplitError {
     let message = crate::json::parse(json).ok().and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from)).unwrap_or_else(|| json.to_string());
-    if message.contains("computer") && message.contains("lost") {
+    if message.contains("the computer of ") {
         return SplitError::bad_input("computers", message);
     }
     SplitError::bad_input(name.to_string(), message)
@@ -612,7 +615,8 @@ fn keep(shared: &Shared, line: &Line, way: &Way) {
                 let failed = shared.failed();
                 // (after a failure nobody waits long for the last word)
                 if without.elapsed() > if failed { Duration::from_secs(1) } else { LOST } {
-                    shared.fail(SplitError::bad_input("computers", format!("the computer of {} is lost: no connection for {} s ({e})", line.name, LOST.as_secs())));
+let (name, s) = (&line.name, LOST.as_secs());
+                    shared.fail(SplitError::bad_input("computers", if made { format!("the computer of {name} is lost: no connection for {s} s ({e})") } else { format!("no connection to the computer of {name} within {s} s: {e}") }));
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -859,7 +863,7 @@ pub fn lead(dir: &Path, files: &[PathBuf], devices: &[String], places: &BTreeMap
                 .collect();
             let of: Vec<String> = process_of.iter().map(ToString::to_string).collect();
             let job: Vec<String> = job.iter().map(|(k, v)| format!("{k} {}", word(v))).collect();
-            computers.tell(p, "start", format!("{p}\n{}\n{}\n\n{}\n", of.join(" "), others.join("\n"), job.join("\n")).as_bytes());
+            computers.tell(p, &format!("start {p}"), format!("{}\n{}\n\n{}\n", of.join(" "), others.join("\n"), job.join("\n")).as_bytes());
         }
         let mut answers = BTreeMap::new();
         for p in 1..=nodes.len() {
@@ -895,7 +899,7 @@ fn send_file(c: &Computers, process: usize, dir: &Path, name: &Path) -> SplitRes
         hash.update(&buffer[..n]);
         c.tell(process, "piece", &buffer[..n]);
         // (a large file is not read into the queue faster than it goes out)
-        while c.shared.line(process).is_some_and(|l| l.lock().frames.len() > 16) {
+        while c.shared.line(process).is_some_and(|l| l.lock().frames.len() > 256) {
             if c.shared.failed() {
                 return Err(c.cause());
             }
@@ -981,7 +985,8 @@ fn answer(mut s: TcpStream, key: &[u8], runs: &Mutex<Runs>, begin: &Sender<Begin
             return refuse(&mut s, 2, "the run is not known here yet");
         }
         if known.busy.is_some() {
-            return refuse(&mut s, 0, "another run is going on there");
+            // (it may be about to end)
+            return refuse(&mut s, 2, "another run is going on there");
         }
         if hello.received != 0 {
             return refuse(&mut s, 0, "the run it speaks of is over there");
@@ -1013,6 +1018,15 @@ fn below(name: &str) -> Option<PathBuf> {
 
 /// The folder of a run, which goes with it.
 struct Folder(PathBuf);
+
+impl Folder {
+    /// (only a folder that was made here is deleted; two nodes of one computer have one each)
+    fn new(parent: &Path, run: &str) -> SplitResult<Folder> {
+        let path = parent.join(format!("dyne-node-{}-{run}", std::process::id()));
+        std::fs::create_dir(&path).map_err(|e| SplitError::io(&path, &e))?;
+        Ok(Folder(path))
+    }
+}
 
 impl Drop for Folder {
     fn drop(&mut self) {
@@ -1129,8 +1143,8 @@ fn receive(c: &Computers, folder: &Path) -> SplitResult<(usize, Vec<usize>, Vec<
 fn one_run(b: Begin, key: &Key, runs: &Mutex<Runs>, settings: &NodeSettings, make: &mut dyn Engines) -> SplitResult<String> {
     let mut c = Computers::new();
     c.connect(b.line, Way::Wait(b.sockets));
-    let folder = Folder(settings.folder.clone().unwrap_or_else(std::env::temp_dir).join(format!("dyne-node-{}", b.run)));
-    match work(&mut c, &b.run, key, runs, &folder.0, make) {
+    let parent = settings.folder.clone().unwrap_or_else(std::env::temp_dir);
+    match Folder::new(&parent, &b.run).and_then(|folder| work(&mut c, &b.run, key, runs, &folder.0, make)) {
         Ok(text) => {
             c.finish();
             Ok(text)
@@ -1140,7 +1154,6 @@ fn one_run(b: Begin, key: &Key, runs: &Mutex<Runs>, settings: &NodeSettings, mak
 }
 
 fn work(c: &mut Computers, run: &str, key: &Key, runs: &Mutex<Runs>, folder: &Path, make: &mut dyn Engines) -> SplitResult<String> {
-    std::fs::create_dir(folder).map_err(|e| SplitError::io(folder, &e))?;
     let (me, process_of, others, job) = receive(c, folder)?;
     c.divide(me, process_of);
     // those before it call

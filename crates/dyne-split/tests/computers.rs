@@ -217,12 +217,12 @@ fn c1_processes_have_the_bits_of_one_device() {
         for devices in [2, 3] {
             for turns in [1, 3] {
                 cases.push((dir.model(wide), vec![], devices, turns, format!("onnx, 64 bits: {wide}")));
-                cases.push((dir.heat(if turns == 1 { "periodic" } else { "insulated" }, 25), vec!["--format", if wide { "f64" } else { "f32" }], devices, turns, format!("heat, 64 bits: {wide}")));
+                cases.push((dir.heat(if turns == 1 { "periodic" } else { "insulated" }, 25), if wide { vec![] } else { vec!["--set", "compute_format=f32"] }, devices, turns, format!("heat, 64 bits: {wide}")));
             }
         }
     }
     for (input, more, devices, turns, name) in cases {
-        let memory = if turns == 1 { 1 << 30 } else if input.ends_with("toml") { 12_000 } else { 300 << 10 };
+        let memory = if turns == 1 { 1 << 30 } else if input.ends_with("toml") { 12_000 } else { 600 << 10 };
         let plan = dir.split(&input, &dir.devices(devices, memory), devices * turns, &more, "out");
         assert!(plan.contains(&format!("{devices} devices")), "{name}: {plan}");
         let alone = run(&dir, "out", &["--verify-single"]).unwrap();
@@ -257,16 +257,17 @@ fn c2_broken_connections_change_nothing() {
     let dir = Folder::new("c2");
     let nodes: Vec<Node> = (0..2).map(|_| Node::start(&dir)).collect();
     let direct: Vec<_> = nodes.iter().map(Node::place).collect();
-    for (input, parts, memory) in [(dir.model(false), 9, 300 << 10), (dir.heat("periodic", 200), 6, 12_000)] {
+    for (input, parts, memory, most) in [(dir.model(false), 9, 600 << 10, 100_000), (dir.heat("periodic", 120), 6, 12_000, 12_000)] {
         dir.split(&input, &dir.devices(3, memory), parts, &[], "out");
         let good = run(&dir, "out", &["--on", &dir.list(3, &direct)]).unwrap();
         assert!(good.contains("; 0 connections were made again"), "{good}");
         for seed in 1..4 {
-            let proxies: Vec<Proxy> = nodes.iter().enumerate().map(|(i, n)| Proxy::start(&n.address, seed * 10 + i as u64, 60_000)).collect();
+            let proxies: Vec<Proxy> = nodes.iter().enumerate().map(|(i, n)| Proxy::start(&n.address, seed * 10 + i as u64, most)).collect();
             let through: Vec<_> = nodes.iter().zip(&proxies).map(|(n, p)| (p.address.clone(), n.key.clone())).collect();
             let text = run(&dir, "out", &["--on", &dir.list(3, &through), "--verify-single"]).unwrap();
             let broken: u64 = proxies.iter().map(|p| p.broken.load(Ordering::SeqCst)).sum();
             assert!(broken > 3, "the proxies broke {broken} connections only");
+            println!("{broken} connections broken");
             assert!(text.contains("bit for bit: yes") && digest(&text) == digest(&good), "{text}");
             assert_eq!(sent(&text), sent(&good), "{text}");
             assert!(!text.contains("; 0 connections were made again"), "{text}");
@@ -339,7 +340,7 @@ fn c4_what_is_refused() {
     assert!(fails(&format!("d0 here\nd1 {} 12\n", node.address)).contains("line 2"));
     assert!(fails("d0 here\nd1 somewhere 1234567890123456789012345678901234\n").contains("ip:port"));
     // nobody there
-    assert!(fails(&format!("d0 here\nd1 127.0.0.1:1 {wrong}\n")).contains("is lost"));
+    assert!(fails(&format!("d0 here\nd1 127.0.0.1:1 {wrong}\n")).contains("no connection to the computer of d1"));
     // an address that the whole world may reach
     let e = dyne(&["node", "--listen", "0.0.0.0:0"]).unwrap_err();
     assert!(e.message.contains("--allow-any-address"), "{}", e.message);
