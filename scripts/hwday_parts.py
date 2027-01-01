@@ -75,7 +75,8 @@ def call(cmd, log, what):
     with open(log, "a", encoding="utf-8") as f:
         f.write("$ " + " ".join(cmd) + "\n")
         f.flush()
-        code = subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT)
+        # (Python writes to a file in the PC's own code page, and not every one has the characters these tools print)
+        code = subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     if code != 0:
         tail = open(log, encoding="utf-8", errors="replace").read().strip().splitlines()[-4:]
         raise Stop(f"{what} failed (status {code}): " + " / ".join(tail))

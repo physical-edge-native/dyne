@@ -21,6 +21,12 @@
 //! Every link carries one message per call; where the list above has nothing for it, the message is empty. The output of
 //! one use is the input of the next, for a model with as many outputs as inputs.
 //!
+//! # New input at every use
+//!
+//! Between two uses, and before the first, [`dyne_input`] gives the next use's input in place of that output or of the
+//! configuration's (issue #608): all values, in order. A model with other numbers of outputs than inputs can only be used again
+//! this way.
+//!
 //! # A linear system solved by iteration
 //!
 //! The third form (`FORM_ITERATION`, issue #575) is one part of a system `u_i = c_i + sum_j w_ij u_j`, as a Poisson problem gives
@@ -135,6 +141,8 @@ struct State {
     ready: bool,
     /// A use of the model has ended: `next` holds its output
     computed: bool,
+    /// How many input values [`dyne_input`] gave for the next use
+    fresh: usize,
     step: u64,
     rejected: u64,
     /// What the global model said last: the correction; for an iteration the order, and the corrections of this part and of
@@ -168,6 +176,7 @@ static mut S: State = State {
     got: [false; LINKS_MAX],
     ready: false,
     computed: false,
+    fresh: 0,
     step: 0,
     rejected: 0,
     correction: 0.0,
@@ -383,7 +392,7 @@ impl State {
     }
 
     fn init(&mut self) -> i32 {
-        (self.ready, self.computed, self.step, self.got, self.correction) = (false, false, 0, [false; LINKS_MAX], 0.0);
+        (self.ready, self.computed, self.fresh, self.step, self.got, self.correction) = (false, false, 0, 0, [false; LINKS_MAX], 0.0);
         (self.order, self.beside, self.sums) = (ORDER_STOP, [0.0; LINKS_MAX], [0.0; 2]);
         if self.model != MODEL_SMALL && !self.single() {
             return -2;
@@ -421,6 +430,30 @@ impl State {
         let values = write::<R>(self.values);
         values.fill(R::of(f64::NAN));
         values[..input.len()].copy_from_slice(input);
+    }
+
+    /// How many values [`State::input`] takes: none for an iteration, whose values are its state.
+    fn input_len(&self) -> usize {
+        if !self.ready || self.shape_list()[SHAPE_FORM] == FORM_ITERATION {
+            return 0;
+        }
+        self.lists[LIST_INPUT as usize].len
+    }
+
+    /// Input value `k` of the next use.
+    fn input(&mut self, k: usize, x: f64) -> i32 {
+        let len = self.input_len();
+        if k >= len || self.step % self.substeps != 0 || (k != 0 && k != self.fresh) {
+            return INPUT_REFUSED;
+        }
+        self.fresh = k + 1;
+        let values = Piece { len, ..self.values };
+        if self.single() {
+            write::<f32>(values)[k] = x as f32;
+        } else {
+            write::<f64>(values)[k] = x;
+        }
+        INPUT_OK
     }
 
     /// Which call of a use of the model comes next, whether the neighbours' values travel in it, and whether it computes
@@ -700,7 +733,9 @@ impl State {
         }
         let s = self.shape();
         let (call, _, computes) = self.call();
-        if call == 0 && self.computed && s.ci != s.co {
+        // (either no new input or all of it)
+        let given = self.fresh > 0;
+        if call == 0 && ((given && self.fresh != self.input_len()) || (!given && self.computed && s.ci != s.co)) {
             return STEP_NO_INPUT;
         }
         if s.iteration {
@@ -727,6 +762,7 @@ impl State {
             }
         }
         self.got = [false; LINKS_MAX];
+        self.fresh = 0;
         self.step += 1;
         STEP_OK
     }
@@ -797,6 +833,18 @@ pub extern "C" fn dyne_inbox_write(ptr: u32, len: u32) -> i32 {
         return INBOX_MALFORMED;
     }
     state().inbox_write(len as usize)
+}
+
+/// How many input values one use of the model takes (0 for an iteration).
+#[no_mangle]
+pub extern "C" fn dyne_input_len() -> u32 {
+    state().input_len() as u32
+}
+
+/// Input value `k` of the next use. `INPUT_OK`, or `INPUT_REFUSED` within a use or out of order; then nothing changed.
+#[no_mangle]
+pub extern "C" fn dyne_input(k: u32, value: f64) -> i32 {
+    state().input(k as usize, value)
 }
 
 /// One call of a use of the model. `STEP_MISSING_GHOST` without a message on every link: nothing is computed then.

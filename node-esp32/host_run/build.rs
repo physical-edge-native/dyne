@@ -3,7 +3,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() != Ok("unix") {
         return; // the firmware's code uses POSIX sockets
     }
-    let firmware = ["node_v2.c", "dyne_part_core.c", "dyne_wire2.c", "dyne_sync_core.c", "dyne_member_core.c", "dyne_perf_core.c", "dyne_sense_core.c", "dyne_shape_msg.c"];
+    let firmware = ["node_v2.c", "dyne_part_core.c", "dyne_wire2.c", "dyne_sync_core.c", "dyne_member_core.c", "dyne_input_core.c", "dyne_perf_core.c", "dyne_sense_core.c", "dyne_shape_msg.c"];
     let mut c = cc::Build::new();
     c.std("gnu11").include("stubs").include("../main").include("../../scripts/fw-stubs");
     c.warnings(true).extra_warnings(true).flag_if_supported("-Wno-unused-parameter").flag_if_supported("-Wno-sign-compare");
