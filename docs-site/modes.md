@@ -409,7 +409,7 @@ part 1 on pc1: 63 places
 part 2 on pc2: 66 places
 ```
 
-`global_model: [server, pc0]` names several in order of preference: the next one is for the case that the first is lost. A device with `parts: false` that is not named there gets nothing to compute, for example a PC that only shows the state. Both settings also work for the Poisson equation, and `parts: false` for every split.
+A device with `parts: false` that is not named in `global_model` gets nothing to compute, for example a PC that only shows the state. Both settings also work for the Poisson equation, and `parts: false` for every split.
 
 ### When a device is lost
 

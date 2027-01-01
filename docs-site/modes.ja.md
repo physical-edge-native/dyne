@@ -419,7 +419,7 @@ part 1 on pc1: 63 places
 part 2 on pc2: 66 places
 ```
 
-`global_model: [server, pc0]` のように、優先する順に複数書くこともできます。2番目からは、前の機器が落ちたときのためのものです。`parts: false` と書いて `global_model` に書かない機器には、何も計算させません（状態を表示するだけの PC など）。どちらの設定もポアソン方程式で使えます。`parts: false` は、どの分割でも使えます。
+`parts: false` と書いて `global_model` に書かない機器には、何も計算させません（状態を表示するだけの PC など）。どちらの設定もポアソン方程式で使えます。`parts: false` は、どの分割でも使えます。
 
 ### 機器が落ちたとき
 
