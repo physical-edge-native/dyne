@@ -175,10 +175,11 @@ fn six_boards_step_by_the_clock_with_messages_lost_and_late_and_a_corner_switche
         assert_eq!(r.different, 0, "{r:?}");
         // (a message the corner board sent and did not live to record, and what depends on it)
         assert!(r.equal * 2 > r.equal + r.unknown, "{r:?}");
-        // a record that says something else is found
-        records[1][10].took[0].clear();
-        records[1][10].took[1].clear();
-        assert!(replay(&made.modules, &records).unwrap().different > 0);
+        // records that leave out what a board took are found (those of one step need not change a shift)
+        records[1].iter_mut().flat_map(|r| &mut r.took).for_each(Vec::clear);
+        let without = replay(&made.modules, &records).unwrap();
+        println!("without the messages board 1 took: {without:?}");
+        assert!(without.different > 0);
     });
     std::fs::remove_dir_all(dir).unwrap();
 }
