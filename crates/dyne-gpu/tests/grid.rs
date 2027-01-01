@@ -55,7 +55,7 @@ fn check(kind: &str, grid: &[u32], boundary: Boundary, solid: bool) {
         for slabs in ways(p.layers) {
             let one = run(&pf, arithmetic, &slabs, 7, &dir, usize::MAX, None).unwrap();
             let nd = slabs.slabs.len();
-            let got = run_with(&pf, arithmetic, &slabs, 7, &dir, usize::MAX, None, &mut engines[..nd]).unwrap_or_else(|e| panic!("{}", e.to_json()));
+            let got = run_with(&pf, arithmetic, &slabs, 7, &dir, usize::MAX, None, &mut engines[..nd], None).unwrap_or_else(|e| panic!("{}", e.to_json()));
             assert_eq!(got.values, one.values, "{kind} {grid:?} {boundary:?} {solid} {slabs:?}");
             assert_eq!((got.values_sha256, got.bytes), (one.values_sha256, one.bytes));
         }
