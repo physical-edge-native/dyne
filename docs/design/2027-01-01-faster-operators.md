@@ -115,6 +115,13 @@ varied by up to a factor of 1.6 between sessions (Gelu before: 97 to 155 ms), th
 **Every operator is still slower than ONNX Runtime's.** A model of one operator also pays for turning the input and the result
 into the 64-bit numbers of Dyne's interface, which a large model pays once; the small models overstate what is left.
 
+The table is from before the merge with the work on parts computed in turns (#570). After it, on a busier machine and against the
+same build from before: the layer is as fast (40 ms in both), the product through a `Transpose` slower (3.5 against 2.6 ms) and the
+3x3 convolution a little (7.7 against 7.0 ms), where the code shared with that work was taken. In exchange weights in memory are no
+longer copied, and a part of a split that is computed by itself uses these operators too.
+
+The program `dyne` grew by 2 % (0.28 MB); the peak memory of `dyne partition` on three of these models did not change.
+
 The bits: the results of all 20 models are the same before and after, on x86-64 and on aarch64 (under qemu, not on a real
 aarch64 processor; CI runs macOS on one). CI step 130 pins them. The kernels are tested against plain loops at every width.
 `erf` was compared for every 32-bit number from 0 to 8 and every third one from -8 to 0.
@@ -124,5 +131,5 @@ Not done:
 - The large model was not run again. Its matrix products should gain most; how much is not known, since its weights do not fit
   in any cache and are read from a file.
 - Training: the backward pass got the faster products, but its element-by-element operators are as before.
-- On a split, the numbers are computed side by side, but who reads which number is still noted one by one.
+- When all parts of a split are computed in one process to count what is sent, who reads which number is still noted one by one.
 - Operators on whole numbers and conditions, `Where`, `Pow`, pooling, and a `Softmax` or mean over another axis than the last.
