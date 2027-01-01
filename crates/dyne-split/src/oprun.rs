@@ -62,9 +62,10 @@ use std::vec::Vec;
 use crate::error::{SplitError, SplitResult};
 use crate::numbers::{Numbers, Reader};
 use crate::onnx_run::{Dtype, Tensor};
-use crate::opgraph::{Arith, Binary, Format, Kind, Op, OpGraph, Unary, OPERATORS};
+use crate::opgraph::{Arith, Binary, Even, Format, Kind, Op, OpGraph, Unary, OPERATORS};
 use crate::fallback::Runner;
 use crate::ops::{Operator, Values};
+use crate::lanes::{self, Function, Number, Operation};
 use crate::products::{add_products, Real};
 use crate::run_list::RunList;
 use crate::train::TrainGuarantee;
@@ -902,19 +903,26 @@ impl<'g> State<'g> {
     }
 
     /// Adds elements `first..first + count` of value `v` at the end of `into`, without noting a reading: the numbers of
-    /// [`State::pk`], copied in stretches. `None` if one is not a number of the format `T`.
+    /// [`State::pk`], copied in stretches. `None` if one is not a number of the format `T`, or is not there.
     fn copy<T: Real>(&self, v: usize, first: usize, count: usize, into: &mut Vec<T>) -> Option<()> {
+        self.copy_at(v, None, first, count, into)
+    }
+
+    /// [`State::copy`] of what an element-by-element operator reads of `v` for its output elements `first..first + count`,
+    /// `places` being its places in `v` (`None`: its own).
+    fn copy_at<T: Real>(&self, v: usize, places: Option<&Even>, first: usize, count: usize, into: &mut Vec<T>) -> Option<()> {
         into.reserve(count);
         if self.outside.is_some() {
-            return (first..first + count).try_for_each(|e| T::of(self.pk(v, e)).map(|x| into.push(x)));
+            return (first..first + count).try_for_each(|e| T::of(self.pk(v, places.map_or(e, |p| p.at(e)))).map(|x| into.push(x)));
         }
         let (mut e, end) = (first, first + count);
         while e < end {
-            let (rv, re, step, n) = self.g.root_stretch(v, None, e);
+            let (rv, re, step, n) = self.g.root_stretch(v, places, e);
             let n = n.min(end - e);
             let at = |i: usize| re.wrapping_add_signed(i as isize * step);
             let done = match (self.stored.get(rv), &self.val[rv]) {
                 (Some(Some(r)), _) => r.borrow_mut().extend(into, re, step, n),
+                (_, held) if held.len() <= re.max(at(n - 1)) => false,
                 (_, Held::Narrow(x)) if step == 1 => T::extend_slice(into, &x[re..re + n]),
                 (_, Held::Narrow(x)) => T::extend_narrow(into, (0..n).map(|i| x[at(i)])),
                 (_, held) => (0..n).all(|i| T::of(held.get(at(i))).map(|x| into.push(x)).is_some()),
@@ -1588,6 +1596,9 @@ impl<'g> State<'g> {
         if self.products(k) || self.convolution(k) {
             return self.close_stored(k);
         }
+        if self.side_by_side(k) {
+            return self.close_stored(k);
+        }
         self.val[out] = Held::zeros(self.f, &g.values[out]);
         let checked = has_whole_arithmetic(g, k);
         for i in 0..g.values[out].len() {
@@ -1678,6 +1689,163 @@ impl<'g> State<'g> {
             self.val[v] = Held::NONE;
             if let Some(s) = &mut self.split {
                 s.close(v);
+            }
+        }
+    }
+
+    /// Computes node `k`, if it is one of the operators of [`crate::lanes`] on floating-point numbers, many elements at once,
+    /// with the bits and, on a split, the readings of [`State::forward`] for every element. `false`: the node is to be
+    /// computed element by element.
+    fn side_by_side(&mut self, k: usize) -> bool {
+        let g = self.g;
+        let node = &g.nodes[k];
+        if self.by_element || self.outside.is_some() || node.op.operands().iter().chain([&node.out]).any(|&v| g.values[v].int) && !matches!(node.op, Op::Lookup { .. }) || g.values[node.out].int {
+            return false;
+        }
+        let Some(out) = (match self.f {
+            Format::F32 => self.side_by_side_in::<f32>(k).map(|x| Held::Narrow(Cow::Owned(x))),
+            Format::F64 => self.side_by_side_in::<f64>(k).map(|x| Held::Wide(Cow::Owned(x))),
+        }) else {
+            return false;
+        };
+        debug_assert_eq!(out.len(), g.values[node.out].len());
+        if self.split.is_some() {
+            self.note_readings(k);
+        }
+        self.val[node.out] = out;
+        true
+    }
+
+    /// The numbers of [`State::side_by_side`]; `None` if the node is none for it or a number is not one of the format `T`.
+    fn side_by_side_in<T: Number>(&self, k: usize) -> Option<Vec<T>> {
+        /// Elements handled at one time: they stay in the processor's first cache.
+        const PIECE: usize = 2048;
+        let g = self.g;
+        let node = &g.nodes[k];
+        let len = g.values[node.out].len();
+        let mut out: Vec<T> = Vec::new();
+        let (mut x, mut y, mut less): (Vec<T>, Vec<T>, Vec<T>) = (Vec::new(), Vec::new(), Vec::new());
+        match &node.op {
+            Op::Unary { x: of, f } => {
+                let f = match f {
+                    Unary::Exp => Function::Exp,
+                    Unary::Tanh => Function::Tanh,
+                    Unary::Sigmoid => Function::Sigmoid,
+                    Unary::Erf => Function::Erf,
+                    Unary::Sqrt => Function::Sqrt,
+                    Unary::Neg => Function::Neg,
+                    Unary::Reciprocal => Function::Reciprocal,
+                    _ => return None,
+                };
+                out.reserve_exact(len);
+                for i in (0..len).step_by(PIECE) {
+                    x.clear();
+                    self.copy(*of, i, PIECE.min(len - i), &mut x)?;
+                    lanes::apply(f, &x, &mut out);
+                }
+            }
+            Op::Binary { a, b, f, ia, ib } => {
+                let f = match f {
+                    Binary::Add => Operation::Add,
+                    Binary::Sub => Operation::Sub,
+                    Binary::Mul => Operation::Mul,
+                    Binary::Div => Operation::Div,
+                    _ => return None,
+                };
+                out.reserve_exact(len);
+                for i in (0..len).step_by(PIECE) {
+                    let n = PIECE.min(len - i);
+                    x.clear();
+                    y.clear();
+                    self.copy_at(*a, Some(ia), i, n, &mut x)?;
+                    self.copy_at(*b, Some(ib), i, n, &mut y)?;
+                    lanes::combine(f, &x, &y, &mut out);
+                }
+            }
+            // a row whose elements are one after the other
+            Op::Softmax { x: of, base, offs } => {
+                let n = offs.len();
+                let in_line = |i: usize| base.at(i) == i && base.at(i + n - 1) == i;
+                if n == 0 || len % n != 0 || !offs.iter().enumerate().all(|(j, &o)| j == o as usize) || !(0..len).step_by(n).all(in_line) {
+                    return None;
+                }
+                out.reserve_exact(len);
+                for i in (0..len).step_by(n) {
+                    x.clear();
+                    self.copy(*of, i, n, &mut x)?;
+                    lanes::softmax(&x, &mut y, &mut less, &mut out);
+                }
+            }
+            Op::Reduce { x: of, base, offs, mean } => {
+                let n = offs.len();
+                if n == 0 || !offs.iter().enumerate().all(|(j, &o)| j == o as usize) {
+                    return None;
+                }
+                out.reserve_exact(len);
+                for some in base.chunks((PIECE / n).max(16)) {
+                    x.clear();
+                    some.iter().try_for_each(|&b| self.copy(*of, b as usize, n, &mut x))?;
+                    lanes::row_sums(&x, n, &mut out);
+                }
+                if *mean {
+                    let n = T::rounded(n as f64);
+                    out.iter_mut().for_each(|y| *y = *y / n);
+                }
+            }
+            // whole rows of the table; who reads which is noted element by element on a split
+            Op::Lookup { table, indices, dim, post } if self.split.is_none() && *post > 0 => {
+                let count = g.values[*indices].len();
+                out.reserve_exact(len);
+                for row in 0..len / post {
+                    let raw = self.pk(*indices, row % count) as i64;
+                    let index = if raw < 0 { raw + *dim as i64 } else { raw };
+                    // (the general path says what is wrong)
+                    if index < 0 || index >= *dim as i64 {
+                        return None;
+                    }
+                    self.copy(*table, (row / count * dim + index as usize) * post, *post, &mut out)?;
+                }
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+
+    /// Notes on a split who computes the elements of node `k` and what each reads, as [`State::compute`] and
+    /// [`State::forward`] do element after element, for the operators of [`State::side_by_side_in`].
+    fn note_readings(&mut self, k: usize) {
+        let g = self.g;
+        let node = &g.nodes[k];
+        let elementwise = node.op.is_elementwise();
+        let mut row = None;
+        for i in 0..g.values[node.out].len() {
+            let d = if elementwise {
+                let d = self.elementwise_device(k, i);
+                self.split.as_mut().expect("a split").owner[node.out][i] = d;
+                d
+            } else {
+                self.split.as_ref().expect("a split").owner[node.out][i]
+            };
+            let split = self.split.as_mut().expect("a split");
+            let mut read = |v: usize, e: usize| {
+                let (rv, re) = g.root(v, e);
+                split.read(d, rv, re);
+            };
+            match &node.op {
+                Op::Unary { x, .. } => read(*x, i),
+                Op::Binary { a, b, ia, ib, .. } => {
+                    read(*a, ia.at(i));
+                    read(*b, ib.at(i));
+                }
+                Op::Softmax { x, base, offs } => {
+                    let b = base.at(i);
+                    if row.replace((b, d)) != Some((b, d)) {
+                        offs.iter().for_each(|&o| read(*x, b + o as usize));
+                    }
+                    read(*x, i);
+                }
+                Op::Reduce { x, base, offs, .. } => offs.iter().for_each(|&o| read(*x, base[i] as usize + o as usize)),
+                _ => unreachable!("an operator of `side_by_side_in`"),
             }
         }
     }
