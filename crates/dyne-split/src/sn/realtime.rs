@@ -179,13 +179,12 @@ pub fn runs(dir: &Path) -> SplitResult<bool> {
     Ok(PartitionPlan::from_json(&text)?.mode == "realtime")
 }
 
-/// The ways between the workers of `plan`, in steps of `1 / rate` seconds. (What the global model computes is not in the plan
+/// The ways between the workers of `plan`, in steps of `dt` seconds. (What the global model computes is not in the plan
 /// and counts as no time.) Two parts without an interface send each other nothing.
-pub fn ways(plan: &PartitionPlan, resource: &crate::resource::Resource, rate: Rational, trouble: &Trouble) -> SplitResult<Vec<Vec<Option<Way>>>> {
-    let dt = Rational::ONE.checked_div(rate).ok_or_else(|| SplitError::bad_input("--rate-hz", "the model is never used"))?;
+pub fn ways(plan: &PartitionPlan, resource: &crate::resource::Resource, dt: Rational, trouble: &Trouble) -> SplitResult<Vec<Vec<Option<Way>>>> {
     let graph = resource.graph();
     let ways = crate::commands::Ways::of(plan, &graph);
-    let more = trouble.delay_s.unwrap_or(Rational::ZERO).checked_div(dt).ok_or_else(|| SplitError::bad_input("message_delay_s", "delay / step does not fit an exact 128-bit fraction"))?;
+    let more = trouble.delay_s.unwrap_or(Rational::ZERO).checked_div(dt).ok_or_else(inexact)?;
     let parts = plan.parts.len();
     let mut out = vec![vec![None; parts + 1]; parts + 1];
     let mut put = |a: usize, b: usize, from: &str, to: &str, work: u64| -> SplitResult<()> {
@@ -234,37 +233,56 @@ pub fn run_dir(dir: &Path, settings: &RunSettings, trouble: &Trouble) -> SplitRe
                 with_global: first.with_global.iter().map(|&(p, up, down)| (p, u128::from((up + down) * bytes))).collect(),
             };
             let feeds = a.elements_in == a.elements_out && crate::sn::stability::repeated(&plan.guarantees.stability).is_ok();
-            let sizes = [a.elements_in];
             let start = if feeds { Some(crate::sn::run::input(dir, &model, settings)?) } else { None };
-            report(dir, settings, trouble, &plan, &model, &[vec![a.elements_in]], &sizes, per_use, start)
+            let ways = ways(&plan, &crate::sn::run::resource_of(dir)?, step_of(dir, &plan)?, trouble)?;
+            report(dir, settings, trouble, &plan, &model, ways, &[vec![a.elements_in]], &[None], per_use, start)
         }
         None if !crate::sn::inherit::is_inherited(dir) => Err(SplitError::bad_input("plan.json", "the directory is not the output of a conversion")),
         None => {
             let (_, program, division) = crate::sn::inherit::read_dir(dir)?;
             let model = Rows { program, division };
             let shapes: Vec<Vec<usize>> = (0..model.program.inputs).map(|k| model.shape(k)).collect();
-            let sizes: Vec<usize> = shapes.iter().map(|d| d.iter().product()).collect();
             let sent = rows::planned(&model.program, &model.division)?;
-            let size = model.division.sending.number_bytes();
-            let of = |m: &std::collections::BTreeMap<usize, u64>, p: usize| u128::from(size * m.get(&p).copied().unwrap_or(0));
-            let per_use = PerUse {
-                between: sent.between.iter().map(|(&(a, b), &n)| (a, b, size * n, 1)).collect(),
-                with_global: (0..plan.parts.len()).map(|p| (p, of(&sent.summaries, p) + of(&sent.corrections, p))).collect(),
-            };
-            report(dir, settings, trouble, &plan, &model, &shapes, &sizes, per_use, None)
+            let per_use = per_use(&sent, model.division.sending.number_bytes(), plan.parts.len());
+            let ways = ways(&plan, &crate::sn::run::resource_of(dir)?, step_of(dir, &plan)?, trouble)?;
+            report(dir, settings, trouble, &plan, &model, ways, &shapes, &vec![None; shapes.len()], per_use, None)
+        }
+        Some("roles") => {
+            let model = crate::sn::roles::Ready::from_dir(dir, &plan)?;
+            let (shapes, fixed): (Vec<Vec<usize>>, Vec<Option<Vec<f64>>>) = model.inputs(settings.input_seed)?.into_iter().unzip();
+            let dt = step_of(dir, &plan)?;
+            let more = trouble.delay_s.unwrap_or(Rational::ZERO).checked_div(dt).ok_or_else(inexact)?;
+            let ways = model.ways(&crate::sn::run::resource_of(dir)?.graph(), dt, more)?;
+            report(dir, settings, trouble, &plan, &model, ways, &shapes, &fixed, per_use(&model.sent()?, 4, plan.parts.len()), None)
         }
         Some(other) => Err(SplitError::mode_unsupported("realtime", std::format!("a conversion of the form {other:?} is run in the synchronous mode (`exact`)"))),
     }
 }
 
-/// Runs the model and writes the report. `start`: the first input, the steps and what the input is called, for a model that reads
+fn inexact() -> SplitError {
+    SplitError::bad_input("message_delay_s", "delay / step does not fit an exact 128-bit fraction")
+}
+
+/// The seconds of a step.
+fn step_of(dir: &Path, plan: &PartitionPlan) -> SplitResult<Rational> {
+    Rational::ONE.checked_div(crate::sn::run::rate_of(dir, plan)?).ok_or_else(|| SplitError::bad_input("--rate-hz", "the model is never used"))
+}
+
+fn per_use(sent: &rows::Sent, number_bytes: u64, parts: usize) -> PerUse {
+    let of = |m: &std::collections::BTreeMap<usize, u64>, p: usize| u128::from(number_bytes * m.get(&p).copied().unwrap_or(0));
+    PerUse {
+        between: sent.between.iter().map(|(&(a, b), &n)| (a, b, number_bytes * n, 1)).collect(),
+        with_global: (0..parts).map(|p| (p, of(&sent.summaries, p) + of(&sent.corrections, p))).collect(),
+    }
+}
+
+/// Runs the model and writes the report. `ways`: between the workers. `fixed`: the inputs that stay the same when none are given. `start`: the first input, the steps and what the input is called, for a model that reads
 /// its own output.
 #[allow(clippy::too_many_arguments)]
-fn report<M: Model>(dir: &Path, settings: &RunSettings, trouble: &Trouble, plan: &PartitionPlan, model: &M, shapes: &[Vec<usize>], sizes: &[usize], per_use: PerUse, start: Option<(Vec<f64>, u64, String)>) -> SplitResult<RunReport> {
+fn report<M: Model>(dir: &Path, settings: &RunSettings, trouble: &Trouble, plan: &PartitionPlan, model: &M, mut ways: Vec<Vec<Option<Way>>>, shapes: &[Vec<usize>], fixed: &[Option<Vec<f64>>], per_use: PerUse, start: Option<(Vec<f64>, u64, String)>) -> SplitResult<RunReport> {
     let rate = crate::sn::run::rate_of(dir, plan)?;
-    let resource = crate::sn::run::resource_of(dir)?;
-    let mut ways = ways(plan, &resource, rate, trouble)?;
     ways.truncate(model.workers());
+    let sizes: Vec<usize> = shapes.iter().map(|d| d.iter().product()).collect();
     // the input of every step
     let sets: Vec<(String, Vec<Tensor>)> = match &settings.inputs {
         Some(folder) if start.is_none() => crate::model_inputs::input_sets(folder, shapes.len())?,
@@ -278,7 +296,7 @@ fn report<M: Model>(dir: &Path, settings: &RunSettings, trouble: &Trouble, plan:
     let of = |step: u64| -> SplitResult<Numbers> {
         Ok(match sets.get(step as usize) {
             Some((_, tensors)) => tensors.iter().map(|t| t.data.clone()).collect(),
-            None => moving(sizes, settings.input_seed, step),
+            None => moving(&sizes, settings.input_seed, step).into_iter().zip(fixed).map(|(x, f)| f.clone().unwrap_or(x)).collect(),
         })
     };
     let (given, steps, named) = match start {

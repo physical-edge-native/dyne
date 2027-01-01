@@ -32,8 +32,8 @@
 //! outputs ([`crate::sn::limbs`]). Its small models are 256 wide with summaries of 32 numbers and 2 exchanges unless `--width`,
 //! `--summary-dim`, `--message-dim` and `--rounds` say otherwise; `--resume DIR` goes on with an earlier training and `--max-cpu-hours` limits all of them.
 //!
-//! **`--mode realtime`** makes the plan for the real-time mode ([`crate::sn::realtime`]), for trained small models and for a message-passing
-//! model that keeps its weights. A model that goes on from its own output (a problem, or `--recurrent`) needs `--allow-unverified`
+//! **`--mode realtime`** makes the plan for the real-time mode ([`crate::sn::realtime`]), for trained small models, for a message-passing
+//! model that keeps its weights, and for a conversion by roles. A model that goes on from its own output (a problem, or `--recurrent`) needs `--allow-unverified`
 //! for it. `--rate-hz` matters there: one over it is the time a use of the model has.
 //!
 //! **Which place an element belongs to.** Without `--elements-file` the elements stand place by place. The file
@@ -656,8 +656,7 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         return by_limbs(path, &limbs, options, flags, devices, settings, out).map(Some);
     }
     if mode.as_deref() != Some("train") && (mode.is_some() || option("--roles-file").is_some() || may_pass_messages(path)?) {
-        let edges = option("--roles-file").is_none() && may_pass_messages(path)?;
-        if !edges {
+        if option("--roles-file").is_none() && !may_pass_messages(path)? {
             exact_inference(settings)?;
         }
         let settings = &for_mode(settings, false, flags)?;

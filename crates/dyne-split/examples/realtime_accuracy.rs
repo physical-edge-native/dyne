@@ -2,11 +2,11 @@
 //! `docs/design/2027-01-01-converted-models-in-realtime.md` (issue #590).
 //!
 //! ```text
-//! cargo run --release -p dyne-split --example realtime_accuracy -- DIR [STEPS] [--inputs FOLDER]
+//! cargo run --release -p dyne-split --example realtime_accuracy -- DIR [STEPS] [--inputs FOLDER] [--once]
 //! ```
 //!
 //! `DIR`: what `dyne partition --ai-mode structure-native` wrote (for either mode). Every message takes the same number of whole
-//! steps. The error of a step is `|late - synchronous| / |synchronous|` over all outputs. For a model that is used once per input the
+//! steps. `--once`: a problem's model gets a moving input in every step instead of its own output. The error of a step is `|late - synchronous| / |synchronous|` over all outputs. For a model that is used once per input the
 //! table also gives the error of the whole synchronous answer, as old as the messages are late. For a model that goes on from
 //! its own output it gives the mean error of the last tenth of the steps over that of the tenth before.
 //!
@@ -70,6 +70,14 @@ fn main() -> SplitResult<()> {
     let inputs = args.iter().position(|a| a == "--inputs").map(|k| args[k + 1].clone());
     let dir = Path::new(&args[0]);
     let asked: Option<u64> = args.get(1).and_then(|s| s.parse().ok());
+    if dir.join("roles.txt").exists() {
+        let text = std::fs::read_to_string(dir.join("plan.json")).map_err(|e| dyne_split::error::SplitError::io(&dir.join("plan.json"), &e))?;
+        let model = dyne_split::sn::roles::Ready::from_dir(dir, &dyne_split::plan::PartitionPlan::from_json(&text)?)?;
+        let given = model.inputs(1)?;
+        let sizes: Vec<usize> = given.iter().map(|(d, _)| d.iter().product()).collect();
+        let of = |step: u64| Ok(moving(&sizes, 1, step).into_iter().zip(&given).map(|(x, (_, fixed))| fixed.clone().unwrap_or(x)).collect());
+        return table(&model, &Given::Series(&of), asked.unwrap_or(64));
+    }
     if dir.join("inherit.json").exists() {
         let (_, program, division) = dyne_split::sn::inherit::read_dir(dir)?;
         let model = Rows { program, division };
@@ -84,7 +92,7 @@ fn main() -> SplitResult<()> {
     let model = Loaded::from_dir(dir)?;
     let a = &model.arrangement;
     let problem = dir.join("problem.toml");
-    if problem.exists() {
+    if problem.exists() && !args.iter().any(|a| a == "--once") {
         let file = dyne_split::problem_file::read_file(&problem).map_err(dyne_split::error::SplitError::from)?;
         return table(&model, &Given::First(vec![file.initial_state()?]), asked.unwrap_or(file.steps));
     }

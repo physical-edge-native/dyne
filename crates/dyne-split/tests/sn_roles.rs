@@ -227,3 +227,38 @@ fn a_global_model_too_large_for_a_device_is_cut() {
     assert_eq!(e.code, dyne_split::error::ErrorCode::InfeasibleMemory, "{e:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The realtime mode (issue #590): the action computation goes on with the corrections it has, and with everything in time it is the
+/// synchronous run.
+#[test]
+fn the_action_computation_goes_on_with_older_corrections() {
+    let named = "encoder front images 0 6 on d1\nencoder side images 6 6 on d2\naction x_t on d3\naction time\nloop x_t v_t time 4\n";
+    for memory in [4000u64, 700] {
+        // (with 700 bytes the global model is cut into pieces, which send each other their values)
+        let (dir, mut args) = scratch(&format!("late-{memory}"), named);
+        std::fs::write(dir.join("device.yaml"), map(&[memory; 6])).unwrap();
+        let at = args.iter().position(|a| a == "--devices").unwrap();
+        args[at + 1] = dir.join("device.yaml").to_str().unwrap().to_string();
+        args.extend(["--mode", "realtime", "--rate-hz", "10"].map(str::to_string));
+        dyne(&args).unwrap();
+        on(&dir, "verify", &[]).unwrap();
+        // a way takes a hundredth of a step
+        let calm = on(&dir, "run", &[]).unwrap();
+        assert!(calm.contains("32 steps, 10 per second") && calm.contains("used 0 times") && calm.contains("largest 0e0"), "{calm}");
+        let (file, stats) = (dir.join("runtime.yaml"), dir.join("stats.json"));
+        let late = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let said = on(&dir, "run", &["--runtime", file.to_str().unwrap(), "--stats", stats.to_str().unwrap()]).unwrap();
+            (said, std::fs::read_to_string(&stats).unwrap())
+        };
+        let (said, one) = late("message_delay_s: 0.1\ndrop_rate: 0.1\n");
+        assert!(!said.contains("mean 0e0") && one.contains("\"finite\":true") && !one.contains("\"lost\":0,"), "{said}");
+        assert_eq!(late("message_delay_s: 0.1\ndrop_rate: 0.1\n").1, one);
+        // only losses: a use in which everything came has no error, whatever was before
+        let (_, lost) = late("drop_rate: 0.03\nseed: 3\n");
+        let errors: Vec<f64> = lost.split("\"errors\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|e| e.parse().unwrap()).collect();
+        let first = errors.iter().position(|&e| e > 0.0).unwrap();
+        assert!(errors[first..].contains(&0.0), "{errors:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
