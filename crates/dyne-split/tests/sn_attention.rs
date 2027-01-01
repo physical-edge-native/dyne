@@ -193,7 +193,8 @@ fn a_transformer_goes_on_with_late_messages() {
     use dyne_split::sn::realtime::{distance, moving, Given, Model, Numbers};
     let dir = scratch("realtime");
     let mut args = prepared(&dir);
-    args.extend(["--mode", "realtime", "--rate-hz", "10"].map(str::to_string));
+    // (with a setting that is not the default, which the check of the directory has to find again)
+    args.extend(["--mode", "realtime", "--rate-hz", "10", "--set", "latency_factor=5"].map(str::to_string));
     dyne(&args.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
     let out = dir.join("out");
     let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
