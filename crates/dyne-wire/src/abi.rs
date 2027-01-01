@@ -515,6 +515,13 @@ pub mod split {
     pub const MODEL_DIFFUSION: u32 = 14;
     /// [`MODEL_DIFFUSION`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
     pub const MODEL_DIFFUSION_SINGLE: u32 = 15;
+    /// The fourth-order equation (issue #575), in `f64`: `u' = u − K·((−4d·near + 2·diagonal) + far)` with `K` in [`CFG_R`] and
+    /// `d` dimensions; `near` is the sum over the axes of `(lower − u) + (upper − u)`, `diagonal` and `far` sum `x − u` over
+    /// the diagonal neighbours and those two steps away. Outside the grid as for [`MODEL_DIFFUSION`]. Grid, boundary and initial
+    /// values as for [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`.
+    pub const MODEL_FOURTH_ORDER: u32 = 16;
+    /// [`MODEL_FOURTH_ORDER`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_FOURTH_ORDER_SINGLE: u32 = 17;
     /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2); for
     /// [`MODEL_DIFFUSION`] the axis's `alpha·dt/h²`.
     pub const CFG_COURANT: u32 = 22;

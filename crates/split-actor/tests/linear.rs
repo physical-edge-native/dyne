@@ -373,6 +373,13 @@ fn the_modules_of_diffusion_along_the_axes_give_the_bits_of_the_solver_on_one_de
     as_on_one_device("anisotropic_diffusion", &cases, |k| format!("[coefficients]\n{}", k.split(", ").zip(["x", "y", "z"]).map(|(k, a)| format!("alpha_{a} = {k}\n")).collect::<String>()));
 }
 
+/// The fourth-order equation, which reads diagonal neighbours and those two steps away.
+#[test]
+fn the_modules_of_the_fourth_order_equation_give_the_bits_of_the_solver_on_one_device() {
+    let cases = [("[60]", 60, "0.04"), ("[10, 8]", 80, "0.01"), ("[5, 5, 6]", 150, "0.004"), ("[10, 8]", 80, "0")];
+    as_on_one_device("fourth_order", &cases, |k| format!("[coefficients]\nkappa = {k}\n"));
+}
+
 /// The modules of `kind` in `f64` and in `f32`, over a network that loses messages: the bits of the PC's solver on one
 /// device. `cases`: the grid, its points and what `section` makes the equation's numbers of.
 fn as_on_one_device(kind: &str, cases: &[(&str, usize, &str)], section: impl Fn(&str) -> String) {

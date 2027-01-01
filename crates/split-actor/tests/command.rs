@@ -51,7 +51,7 @@ fn parts_on_microcontrollers_are_modules_that_give_the_runs_values() {
         )
     };
     let (file, devices) = (dir.join("problem.toml"), dir.join("device.yaml"));
-    let cases = [("heat", "alpha = 0.5", ["f64"; 3]), ("wave", "c = 1.0", ["f64"; 3]), ("vibration", "k = 1000\nm = 1", ["f64"; 3]), ("heat", "alpha = 0.5", ["f32"; 3]), ("advection_upwind", "u_x = 1.5\nu_y = 0.5", ["f64"; 3]), ("advection_upwind", "u_x = 1.5\nu_y = 0.5", ["f32"; 3]), ("anisotropic_diffusion", "alpha_x = 0.9\nalpha_y = 0.1", ["f64"; 3]), ("anisotropic_diffusion", "alpha_x = 0.9\nalpha_y = 0", ["f32"; 3]), ("wave", "c = 1.0", ["f32"; 3]), ("vibration", "k = 1000\nm = 1", ["f32"; 3]), ("heat", "alpha = 0.5", ["q15.16", "f64", "q7.24"])];
+    let cases = [("heat", "alpha = 0.5", ["f64"; 3]), ("wave", "c = 1.0", ["f64"; 3]), ("vibration", "k = 1000\nm = 1", ["f64"; 3]), ("heat", "alpha = 0.5", ["f32"; 3]), ("advection_upwind", "u_x = 1.5\nu_y = 0.5", ["f64"; 3]), ("advection_upwind", "u_x = 1.5\nu_y = 0.5", ["f32"; 3]), ("anisotropic_diffusion", "alpha_x = 0.9\nalpha_y = 0.1", ["f64"; 3]), ("anisotropic_diffusion", "alpha_x = 0.9\nalpha_y = 0", ["f32"; 3]), ("fourth_order", "kappa = 0.0005", ["f64"; 3]), ("wave", "c = 1.0", ["f32"; 3]), ("vibration", "k = 1000\nm = 1", ["f32"; 3]), ("heat", "alpha = 0.5", ["q15.16", "f64", "q7.24"])];
     for (n, (kind, coefficients, formats)) in cases.into_iter().enumerate() {
         std::fs::write(&file, problem(kind, coefficients)).unwrap();
         std::fs::write(&devices, map(formats, "mcu")).unwrap();
@@ -115,11 +115,11 @@ fn the_command_brings_its_own_solver_also_for_the_fallback_plans() {
     assert_ne!(shas[0], shas[2]);
     // a problem the solver has no arithmetic for: planned as before, without artifacts, and the plan says why
     let flow = dir.join("flow.toml");
-    std::fs::write(&flow, "[problem]\nkind = \"fourth_order\"\ngrid = [30]\nspacing = 0.1\ndt = 0.0025\nsteps = 20\n[coefficients]\nkappa = 0.001\n").unwrap();
+    std::fs::write(&flow, "[problem]\nkind = \"one_way_pair\"\ngrid = [30]\nspacing = 0.1\ndt = 0.0025\nsteps = 20\n[coefficients]\nalpha = 0.5\nalpha_source = 0.5\ngamma = 1\n").unwrap();
     let out = dir.join("flow");
     let text = ok(&["partition", s(&flow), "--devices", s(&devices), "-o", s(&out)]);
     let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
-    assert!(text.contains("no artifact for part(s) ") && plan.contains("no artifact for part(s) ") && plan.contains("fourth_order"), "{text}{plan}");
+    assert!(text.contains("no artifact for part(s) ") && plan.contains("no artifact for part(s) ") && plan.contains("one_way_pair"), "{text}{plan}");
     assert_eq!(plan.matches("\"artifact\":null").count(), 2, "{plan}");
     ok(&["verify", s(&out)]);
     // f32 beside f64, in the realtime mode: the two sides of a cut would not compute the same flux, so no modules

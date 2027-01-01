@@ -15,7 +15,7 @@
 //! A plan whose parts all compute in `f64`, or all in `f32`, has [`flux_part_modules`] instead: the built-in heat,
 //! wave and vibration solvers ([`crate::builtin_run`]) in their own order of operations and in that format, so the
 //! parts give the bits of the run on one device (REQ-MAP-3 asks this of an `f64` microcontroller). Transport by a
-//! constant flow and diffusion with a coefficient per axis have them too, with the bits of [`crate::solvers::GridSolver`]. A plan that mixes
+//! constant flow, diffusion with a coefficient per axis and the fourth-order equation have them too, with the bits of [`crate::solvers::GridSolver`]. A plan that mixes
 //! `f32` with another format has no modules. In a plan with a part in fixed point
 //! every part computes the flux of a cut face in the coarser of the two sides' formats, so both sides get the same
 //! one ([`crate::fixed_run::face_format`]); each module is told its neighbours' formats.
@@ -165,7 +165,7 @@ pub fn flux_part_modules_in(actor: &[u8], arithmetic: Arithmetic, file: &Problem
 
 fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
     match file.kind.as_str() {
-        "advection_upwind" | "anisotropic_diffusion" => return per_axis_modules(actor, arithmetic, file, split),
+        "advection_upwind" | "anisotropic_diffusion" | "fourth_order" => return per_axis_modules(actor, arithmetic, file, split),
         "lbm" => return lbm_modules(actor, arithmetic, file, split),
         _ => {}
     }
@@ -176,7 +176,7 @@ fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
     };
     let inst = &file.instance;
     if !["heat", "wave", "vibration"].contains(&file.kind.as_str()) {
-        return Err(no(format!("the solver \"{}\" is not one of heat, anisotropic_diffusion, wave, vibration, advection_upwind and lbm", file.kind)));
+        return Err(no(format!("the solver \"{}\" is not one of heat, anisotropic_diffusion, fourth_order, wave, vibration, advection_upwind and lbm", file.kind)));
     }
     if inst.solid.is_some() {
         return Err(no("solid cells".to_string()));
@@ -193,20 +193,20 @@ fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
     }, &|_| None)
 }
 
-/// The modules of transport by a constant flow and of diffusion with a coefficient per axis: the bits of
+/// The modules of transport by a constant flow, of diffusion with a coefficient per axis and of the fourth-order equation: the bits of
 /// [`crate::solvers::GridSolver`]. What a part reads of a flow comes from upstream only, so on most links values go one way.
 fn per_axis_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
-    use dyne_wire::abi::split::{CFG_COURANT, CFG_FLOW_NEGATIVE, CFG_MODEL, MODEL_DIFFUSION, MODEL_DIFFUSION_SINGLE, MODEL_UPWIND, MODEL_UPWIND_SINGLE};
+    use dyne_wire::abi::split::{CFG_COURANT, CFG_FLOW_NEGATIVE, CFG_MODEL, MODEL_DIFFUSION, MODEL_DIFFUSION_SINGLE, MODEL_FOURTH_ORDER, MODEL_FOURTH_ORDER_SINGLE, MODEL_UPWIND, MODEL_UPWIND_SINGLE};
     // (it refuses what it does not compute: a flow that changes, solid cells, a coefficient per place)
     let solver = crate::solvers::GridSolver::new(file)?;
     let (along, negative) = solver.per_axis().ok_or_else(|| no("the equation has no coefficient per axis".to_string()))?;
-    let model = match (file.kind == "advection_upwind", arithmetic) {
-        (true, Arithmetic::F64) => MODEL_UPWIND,
-        (true, Arithmetic::F32) => MODEL_UPWIND_SINGLE,
-        (false, Arithmetic::F64) => MODEL_DIFFUSION,
-        (false, Arithmetic::F32) => MODEL_DIFFUSION_SINGLE,
+    let (wide, single) = match file.kind.as_str() {
+        "advection_upwind" => (MODEL_UPWIND, MODEL_UPWIND_SINGLE),
+        "fourth_order" => (MODEL_FOURTH_ORDER, MODEL_FOURTH_ORDER_SINGLE),
+        _ => (MODEL_DIFFUSION, MODEL_DIFFUSION_SINGLE),
     };
-    let grid = crate::fixed_run::grid_only(&file.instance, file.initial_state()?, 0.0);
+    let model = if arithmetic == Arithmetic::F32 { single } else { wide };
+    let grid = crate::fixed_run::grid_only(&file.instance, file.initial_state()?, along[0]);
     let problem = file.graph().map_err(SplitError::from)?.graph.to_problem();
     modules(actor, &problem, split, &|own| {
         let mut values = grid.actor_values(own);
@@ -636,7 +636,7 @@ pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crat
     let inst = &file.instance;
     let steady_flow = file.kind == "advection_upwind" && file.velocity_schedule.entries.is_empty();
     let fluid = file.kind == "lbm" && fluid_not_computed(file).is_none();
-    let computed = (fluid || steady_flow || ["heat", "anisotropic_diffusion", "wave", "vibration"].contains(&file.kind.as_str())) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
+    let computed = (fluid || steady_flow || ["heat", "anisotropic_diffusion", "fourth_order", "wave", "vibration"].contains(&file.kind.as_str())) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && crate::template::whole_steps_only(&file.template(), inst).is_ok();
     if !computed {
         return Ok(None);
     }

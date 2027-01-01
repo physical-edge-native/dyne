@@ -174,11 +174,11 @@ impl GridSolver {
         self
     }
 
-    /// The coefficients per axis, `C_a` of a flow or `r_a` of diffusion, and whether the flow runs towards lower indices;
+    /// The coefficients per axis, `C_a` of a flow, `r_a` of diffusion or the fourth-order step's `K` on each, and whether the flow runs towards lower indices;
     /// `None` for the other equations.
     #[cfg(feature = "std")]
     pub(crate) fn per_axis(&self) -> Option<([f64; 3], [bool; 3])> {
-        matches!(self.step, Step::Upwind | Step::Diffusion).then_some((self.k, self.flow_negative))
+        matches!(self.step, Step::Upwind | Step::Diffusion | Step::FourthOrder).then_some((self.k, self.flow_negative))
     }
 
     /// Grid points of one field.

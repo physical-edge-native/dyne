@@ -17,7 +17,7 @@
 //! - [`MODEL_UPWIND`] and, in `f32`, [`MODEL_UPWIND_SINGLE`] (issue #561): transport by a constant flow, with
 //!   [`CFG_COURANT`] and [`CFG_FLOW_NEGATIVE`] per axis in place of [`CFG_R`].
 //! - [`MODEL_DIFFUSION`] and, in `f32`, [`MODEL_DIFFUSION_SINGLE`] (issue #575): diffusion with a coefficient per axis
-//!   ([`CFG_COURANT`]).
+//!   ([`CFG_COURANT`]). [`MODEL_FOURTH_ORDER`] and [`MODEL_FOURTH_ORDER_SINGLE`]: the fourth-order equation ([`CFG_R`]).
 //! - [`CFG_NU2`], [`CFG_H`], [`CFG_GAUSS_X0`] … [`CFG_GAUSS_AMP`]: the wave's `ν²` and its initial Gaussian bump
 //!   (point `(i, j)` at `(i·h, j·h)`).
 //! - [`CFG_NX`], [`CFG_NY`]: the global grid; vertex `v` is point `(v % nx, v / nx)`.
@@ -417,7 +417,7 @@ impl State {
                 return INIT_BAD_PLAN;
             }
             for k in 0..self.n_own {
-                self.u[k] = if matches!(self.model, MODEL_FLUX_SINGLE | MODEL_UPWIND_SINGLE | MODEL_DIFFUSION_SINGLE) {
+                self.u[k] = if matches!(self.model, MODEL_FLUX_SINGLE | MODEL_UPWIND_SINGLE | MODEL_DIFFUSION_SINGLE | MODEL_FOURTH_ORDER_SINGLE) {
                     self.prev[k] as f32 as f64
                 } else if self.frac_bits == 0 {
                     self.prev[k]
@@ -569,6 +569,9 @@ impl State {
         self.slot_len = len;
     }
 
+    // (Two functions, neither inlined: with the search inside, and the compiler free to choose, the heat step took half as many
+    // instructions again, and more or fewer with every new caller)
+    #[inline(never)]
     fn value(&self, v: usize) -> f64 {
         if self.slot_len > 0 {
             let e = match v.checked_sub(self.slot_lo) {
@@ -587,6 +590,12 @@ impl State {
                 unsafe { *self.ghost.get_unchecked(k) }
             };
         }
+        self.searched(v)
+    }
+
+    /// [`State::value`] without the table.
+    #[inline(never)]
+    fn searched(&self, v: usize) -> f64 {
         if let Ok(k) = self.own[..self.n_own].binary_search(&(v as u32)) {
             return self.u[k];
         }
@@ -665,7 +674,7 @@ impl State {
 
     /// The models computed in one floating-point format on a grid, from one value per own vertex.
     fn on_a_grid(model: u32) -> bool {
-        matches!(model, MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE | MODEL_DIFFUSION | MODEL_DIFFUSION_SINGLE)
+        matches!(model, MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE | MODEL_DIFFUSION | MODEL_DIFFUSION_SINGLE | MODEL_FOURTH_ORDER | MODEL_FOURTH_ORDER_SINGLE)
     }
 
     /// The value across the face of vertex `v` along axis `a`, whose own value is `u`.
@@ -726,6 +735,55 @@ impl State {
             }
         }
         u + total
+    }
+
+    /// The value at `steps` along the axes from vertex `v`, whose own value is `u`.
+    #[inline(never)]
+    fn at(&self, v: usize, steps: &[(usize, isize)], u: f64) -> f64 {
+        let mut w = v;
+        for &(a, by) in steps {
+            for _ in 0..by.unsigned_abs() {
+                w = match self.across(w, a, by > 0) {
+                    Ok(x) => x,
+                    Err(true) => return 0.0,
+                    Err(false) if self.boundary == 2 => w, // (an axis of one point)
+                    Err(false) => return u,
+                };
+            }
+        }
+        if w == v { u } else { self.value(w) }
+    }
+
+    /// The new value of the `k`-th own vertex ([`MODEL_FOURTH_ORDER`]; in `f32` every result is rounded to it, which gives the
+    /// operations of `f32`).
+    #[inline(never)]
+    fn fourth_order_update(&self, k: usize) -> f64 {
+        let (v, u) = (self.own[k] as usize, self.u[k]);
+        let single = self.model == MODEL_FOURTH_ORDER_SINGLE;
+        let n = |x: f64| if single { x as f32 as f64 } else { x };
+        let r = n(self.r);
+        if r == 0.0 {
+            return u;
+        }
+        let (mut near, mut diagonal, mut far) = (0.0f64, 0.0f64, 0.0f64);
+        for a in 0..self.ndim {
+            let [lower, upper] = [-1, 1].map(|s| n(self.at(v, &[(a, s)], u) - u));
+            near = n(near + n(lower + upper));
+        }
+        for a in 0..self.ndim {
+            for b in a + 1..self.ndim {
+                for (s, t) in [(-1, -1), (-1, 1), (1, -1), (1, 1)] {
+                    diagonal = n(diagonal + n(self.at(v, &[(a, s), (b, t)], u) - u));
+                }
+            }
+        }
+        for a in 0..self.ndim {
+            for s in [-2, 2] {
+                far = n(far + n(self.at(v, &[(a, s)], u) - u));
+            }
+        }
+        let sum = n(n(n(-4.0 * self.ndim as f64 * near) + n(2.0 * diagonal)) + far);
+        n(u - n(r * sum))
     }
 
     /// [`State::flux_update`] in `f32` ([`MODEL_FLUX_SINGLE`]): the state holds `f32` values, kept as `f64`.
@@ -815,7 +873,8 @@ impl State {
                     MODEL_UPWIND => self.upwind_update(k),
                     MODEL_UPWIND_SINGLE => self.upwind_update_single(k) as f64,
                     MODEL_DIFFUSION => self.diffusion_update(k),
-                    _ => self.diffusion_update_single(k) as f64,
+                    MODEL_DIFFUSION_SINGLE => self.diffusion_update_single(k) as f64,
+                    _ => self.fourth_order_update(k),
                 };
             }
             if self.leapfrog && matches!(self.model, MODEL_FLUX | MODEL_FLUX_SINGLE) {
