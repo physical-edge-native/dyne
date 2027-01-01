@@ -907,8 +907,8 @@ pub struct PlanOptions {
     /// is more than [`PlanOptions::max_exchanges`] ([`rounds_allowed`]): for a user who has set no number.
     pub rounds_from_condition: bool,
     /// The largest sum of the neighbours' weights, for a problem whose every new value is a weighted mean of the unit's own
-    /// value and its neighbours' ([`neighbour_weights`]; [`partition_instance`] sets it). With values exchanged none of them can
-    /// then leave the range of the first ones, also in realtime mode, and a realtime split is verified ([`late_values`]).
+    /// value and its neighbours' (`neighbour_weights` in this file; [`partition_instance`] sets it). With values exchanged none of them can
+    /// then leave the range of the first ones, also in realtime mode, and a realtime split is verified (`late_values`).
     pub neighbour_weights: Option<crate::rational::Rational>,
     /// For a field solved by iteration: the rounds of one step that the load, the deadline, the power and the traffic are
     /// counted for. `None`: one.

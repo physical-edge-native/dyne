@@ -115,7 +115,7 @@ pub enum Weights {
     Air(AirWeights),
 }
 
-/// One step of airflow over all places ([`AirWeights`]), as [`LinearModel`] is one of a linear equation.
+/// One step of airflow over all places ([`AirWeights`]), as [`LinearModel`](crate::sn::LinearModel) is one of a linear equation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AirModel {
     pub format: Format,
