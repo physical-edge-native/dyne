@@ -167,6 +167,13 @@ pub fn without(graph: &CouplingGraph, suspended: &[Suspended]) -> Result<(Coupli
     Ok((reduced, old))
 }
 
+/// `e`, an error of splitting the graph that [`without`] gave, with the units' numbers in `graph`: `old` is what `without`
+/// gave beside it.
+pub(crate) fn numbered(e: SplitError, graph: &CouplingGraph, old: &[u64]) -> SplitError {
+    let groups = graph.groups();
+    e.with_unit_numbers(old, |g| groups.contains_key(&g))
+}
+
 pub(crate) fn ranges(mut units: Vec<u64>) -> Vec<(u64, u64)> {
     units.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::new();

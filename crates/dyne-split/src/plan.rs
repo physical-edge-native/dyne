@@ -1923,7 +1923,10 @@ fn decisions(
         // of them, the units themselves are too coarse for the shares
         let bound = demand.units.iter().any(|u| u.pin.is_some() || u.sensor.is_some() || u.group.is_some());
         let memory = m.capacity_dependent == Some(true);
-        let (source, why) = if memory || bound {
+        let (source, why) = if crate::matching::bandwidth_in_the_way(demand, supply, settings, &m.device) {
+            // (the bandwidth is a mandatory rule in the real-time mode, and comes before the balance)
+            (vec!["capacity".to_string()], "No split was found that the networks carry (their bandwidth is a limit in the real-time mode) and that leaves")
+        } else if memory || bound {
             let mut source = Vec::new();
             if bound {
                 source.push("equation".to_string());
@@ -3104,7 +3107,8 @@ fn partition_with_global_units(
 ) -> Result<Partitioned, SplitError> {
     let leave: Vec<crate::heal::Suspended> = global_units.iter().map(|&u| crate::heal::Suspended { unit: u, reason: "global".to_string(), text: String::new() }).collect();
     let (rest, old) = crate::suspend::without(graph, &leave)?;
-    let mut out = partition_graph(&rest, devices, settings, provenance, options)?;
+    // (an error names the units by their numbers in the graph that was given)
+    let mut out = partition_graph(&rest, devices, settings, provenance, options).map_err(|e| crate::suspend::numbered(e, graph, &old))?;
     crate::suspend::lift_plan(&mut out.plan, &old, &[], graph);
     let supply = &out.supply;
     let nparts = out.plan.parts.len();
