@@ -15,8 +15,10 @@ Dyneは以下を提供するRustライブラリです。
 
 ## もしあなたが：
 
-1. **学習や推論に高価なGPUを要求するPhysical AI モデルや物理シミュレーションを、手元の機器で学習・推論・計算実行し、正確な結果を得たいユーザーなら：** ドキュメントの [Quickstart](https://physical-edge-native.github.io/dyne/ja/quickstart/) タブを参照してください。
-2. **Physical AI モデルを、性能をできるだけ落とさずに現場のCPU/マイコン/既存IoTデバイスに配布できるサイズへ分割したい/Physical AI 実機を、あなたが住んでいる部屋や職場へ進入させ、最終的には現場を自律稼働させたいユーザーなら：** [現場の自律稼働](https://physical-edge-native.github.io/dyne/ja/autonomous-sites/) タブを参照してください。こちらは現在このプロジェクトの中核として開発を進めていますが、まだ途上にあります。Physical AI を可能な限り低コストで現場に導入し現場を自律稼働させるために提案するPhysical-Edge Native Architectureと、それに対応するPhysical AI モデルアーキテクチャ（[Structure-Native Model](https://physical-edge-native.github.io/dyne/ja/structure-native-model/)）を説明し、私たちがどのような段階にあるかをクリアに説明します。
+次の2種類のユーザーに向けたドキュメントのページは、準備中です。
+
+1. **学習や推論に高価なGPUを要求するPhysical AI モデルや物理シミュレーションを、手元の機器で学習・推論・計算実行し、正確な結果を得たいユーザーなら：** 下の「[インストール](#インストール)」と「[短い例](#短い例)」から始めて、次に [`dyne` コマンドの手引き](docs/2026-12-31-split-with-dyne.md)（英語）を参照してください。
+2. **Physical AI モデルを、性能をできるだけ落とさずに現場のCPU/マイコン/既存IoTデバイスに配布できるサイズへ分割したい/Physical AI 実機を、あなたが住んでいる部屋や職場へ進入させ、最終的には現場を自律稼働させたいユーザーなら：** こちらは現在このプロジェクトの中核として開発を進めていますが、まだ途上にあります。このユーザー向けのページでは、Physical AI を可能な限り低コストで現場に導入し現場を自律稼働させるために提案するPhysical-Edge Native Architectureと、それに対応するPhysical AI モデルアーキテクチャ（Structure-Native Model）を説明し、私たちがどのような段階にあるかをクリアに説明します。
 
 ## インストール
 
@@ -29,7 +31,7 @@ cd dyne
 cargo install --path crates/dyne-split --bin dyne
 ```
 
-ビルドには数分かかります。`dyne` というコマンドが1つ入ります。詳しくは [Install](https://physical-edge-native.github.io/dyne/ja/install/) タブへ。
+ビルドには数分かかります。`dyne` というコマンドが1つ入ります。
 
 ## 短い例
 
@@ -96,18 +98,16 @@ equal to one device bit for bit: yes
 - **機器の数より多い部分への分割（キュー実行）と、並列実行との組み合わせ：実装予定。** いまは、1台の機器に1つの部分を割り当てます。
 - **数値計算上の安定性の保証は、限定的です。** 時間刻みの条件がわかっている物理シミュレーションを同期モードで動かす場合は、実行の前に条件を確かめ、満たさない時間刻みを受け付けません。遅れた値を待たないリアルタイムモードでは、一般には安定性を保証できません。分割ごとに何が保証されるかは、出力される計画（`plan.json`）に書かれます。
 
-詳しくは [Status and limits](https://physical-edge-native.github.io/dyne/ja/status/) タブへ。多数の機器に分割して動かすほうが、中央の計算機や GPU より優れている、という主張はしません。
+多数の機器に分割して動かすほうが、中央の計算機や GPU より優れている、という主張はしません。
 
 ## ドキュメント
 
-<https://physical-edge-native.github.io/dyne/ja/>（日本語・英語）：
-[Install](https://physical-edge-native.github.io/dyne/ja/install/) ・
-[Quickstart](https://physical-edge-native.github.io/dyne/ja/quickstart/) ・
-[実行モード](https://physical-edge-native.github.io/dyne/ja/modes/) ・
-[現場の自律稼働](https://physical-edge-native.github.io/dyne/ja/autonomous-sites/) ・
-[Structure-Native Model](https://physical-edge-native.github.io/dyne/ja/structure-native-model/) ・
-[Status and limits](https://physical-edge-native.github.io/dyne/ja/status/) ・
-[Contributing](https://physical-edge-native.github.io/dyne/ja/contributing/)
+いまあるものは英語です。
+
+- [`dyne` コマンドの手引き](docs/2026-12-31-split-with-dyne.md)：小さなファイル2つで問題を分割する、マイコンに置く部分を作る、実行中に機器が落ちる、ニューラルネットワークの分割、エラーの一覧
+- [自分のモデルを分割する手引き](docs/en/split-your-own-model.md)（Rust で書いたモデル）
+- [自分のソルバーを書くチュートリアル](docs/en/tutorial.md)
+- [ハードウェアの手引き](docs/en/hardware.md)（ESP32、以前のソルバー）
 
 質問やアイデアは [GitHub Discussions](https://github.com/physical-edge-native/dyne/discussions) へどうぞ。
 

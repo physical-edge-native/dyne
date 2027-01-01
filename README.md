@@ -15,8 +15,10 @@ What works today and what does not is listed under [Status](#status).
 
 ## Which user are you?
 
-1. **You want to train, run or compute, on the devices you have, a Physical AI model or a physics simulation that asks for an expensive GPU, and you want exact results:** see the [Quickstart](https://physical-edge-native.github.io/dyne/quickstart/) tab of the documentation.
-2. **You want to split a Physical AI model into pieces small enough for the CPUs, microcontrollers and existing IoT devices on site, losing as little performance as possible; or you want to bring a Physical AI robot into the room you live in or the place you work in, and in the end have the site run autonomously:** see the [Autonomous sites](https://physical-edge-native.github.io/dyne/autonomous-sites/) tab. This is the core of the project's development now, and it is still on the way. The tab explains the Physical-Edge Native Architecture, which we propose for bringing Physical AI on site and running the site autonomously at the lowest possible cost, and the Physical AI model architecture that goes with it ([Structure-Native Model](https://physical-edge-native.github.io/dyne/structure-native-model/)), and says clearly which stage we have reached.
+The documentation pages for these two kinds of user are being prepared.
+
+1. **You want to train, run or compute, on the devices you have, a Physical AI model or a physics simulation that asks for an expensive GPU, and you want exact results:** start with [Install](#install) and the [short example](#a-short-example) below, then the [guide to the `dyne` command](docs/2026-12-31-split-with-dyne.md).
+2. **You want to split a Physical AI model into pieces small enough for the CPUs, microcontrollers and existing IoT devices on site, losing as little performance as possible; or you want to bring a Physical AI robot into the room you live in or the place you work in, and in the end have the site run autonomously:** this is the core of the project's development now, and it is still on the way. Its page will explain the Physical-Edge Native Architecture, which we propose for bringing Physical AI on site and running the site autonomously at the lowest possible cost, and the Physical AI model architecture that goes with it (Structure-Native Model), and say clearly which stage we have reached.
 
 ## Install
 
@@ -29,7 +31,7 @@ cd dyne
 cargo install --path crates/dyne-split --bin dyne
 ```
 
-The build takes a few minutes. It installs one command, `dyne`. More: the [Install](https://physical-edge-native.github.io/dyne/install/) tab.
+The build takes a few minutes. It installs one command, `dyne`.
 
 ## A short example
 
@@ -96,18 +98,14 @@ Research prototype (v0.x): interfaces change without notice. Splitting for a map
 - **More parts than devices (running parts from a queue), alone or combined with running in parallel: planned.** Today there is one part per device.
 - **Numerical stability is guaranteed only within limits.** For physics simulations with a known condition on the time step, in the synchronous mode, `dyne` checks the condition before the run and refuses a step that breaks it. In the realtime mode, in which no device waits for late values, stability is not guaranteed in general. The plan of every split states what holds for it.
 
-Details: the [Status and limits](https://physical-edge-native.github.io/dyne/status/) tab. We do not claim that running split over many devices is better than a central computer or a GPU.
+We do not claim that running split over many devices is better than a central computer or a GPU.
 
 ## Documentation
 
-<https://physical-edge-native.github.io/dyne/>, in English and Japanese:
-[Install](https://physical-edge-native.github.io/dyne/install/) ·
-[Quickstart](https://physical-edge-native.github.io/dyne/quickstart/) ·
-[Modes](https://physical-edge-native.github.io/dyne/modes/) ·
-[Autonomous sites](https://physical-edge-native.github.io/dyne/autonomous-sites/) ·
-[Structure-Native Model](https://physical-edge-native.github.io/dyne/structure-native-model/) ·
-[Status and limits](https://physical-edge-native.github.io/dyne/status/) ·
-[Contributing](https://physical-edge-native.github.io/dyne/contributing/)
+- [Guide to the `dyne` command](docs/2026-12-31-split-with-dyne.md): splitting a problem in two small files, a part for a microcontroller, a device that fails during the run, neural networks, error messages
+- [Guide: split your own model](docs/en/split-your-own-model.md) written in Rust
+- [Tutorial: write your own solver](docs/en/tutorial.md)
+- [Hardware guide](docs/en/hardware.md) for ESP32 boards, with the earlier solvers
 
 Questions and ideas: [GitHub Discussions](https://github.com/physical-edge-native/dyne/discussions).
 
@@ -124,7 +122,7 @@ Please ask questions and share ideas in [GitHub Discussions](https://github.com/
 Design decisions, experiments and evaluation are made by the author.
 Much of the implementation is written with the help of AI coding assistants
 (Anthropic Claude); every change is reviewed and verified by the author against
-the bit-exact regression suite (`scripts/ci-check.sh`).
+the bit-exact regression suite above.
 
 ## Articles and talks
 
