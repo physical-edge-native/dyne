@@ -507,7 +507,16 @@ pub mod split {
     pub const CFG_SUBSTEPS: u32 = 28;
     /// Cells in one message ([`MODEL_LBM`]): 152 values, within one datagram of `node-esp32`.
     pub const LBM_CELLS_PER_MESSAGE: usize = 8;
-    /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2).
+    /// Diffusion with a coefficient per axis (issue #575), in `f64`: `u' = u + total`, where `total` starts at 0 and per axis
+    /// with a [`CFG_COURANT`] other than 0, here `alpha·dt/h²` of that axis, gains `r·((lower − u) + (upper − u))`, in the
+    /// order x, y, z. At an insulated edge the value outside is the vertex's own, at a fixed one 0. Grid, boundary and
+    /// initial values as for [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`, and not those of
+    /// [`MODEL_FLUX`], whose sums run in another order. (12 and 13 are `small_model::MODEL_SMALL` and its `f32` form.)
+    pub const MODEL_DIFFUSION: u32 = 14;
+    /// [`MODEL_DIFFUSION`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_DIFFUSION_SINGLE: u32 = 15;
+    /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2); for
+    /// [`MODEL_DIFFUSION`] the axis's `alpha·dt/h²`.
     pub const CFG_COURANT: u32 = 22;
     /// Configuration key `CFG_FLOW_NEGATIVE + axis` ([`MODEL_UPWIND`]): 1 when the flow runs towards lower indices.
     pub const CFG_FLOW_NEGATIVE: u32 = 25;

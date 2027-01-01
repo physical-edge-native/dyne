@@ -16,6 +16,8 @@
 //!   same configuration in `f64`, and [`CFG_LEAPFROG`] for the last two. [`MODEL_FLUX_SINGLE`]: the same in `f32`.
 //! - [`MODEL_UPWIND`] and, in `f32`, [`MODEL_UPWIND_SINGLE`] (issue #561): transport by a constant flow, with
 //!   [`CFG_COURANT`] and [`CFG_FLOW_NEGATIVE`] per axis in place of [`CFG_R`].
+//! - [`MODEL_DIFFUSION`] and, in `f32`, [`MODEL_DIFFUSION_SINGLE`] (issue #575): diffusion with a coefficient per axis
+//!   ([`CFG_COURANT`]).
 //! - [`CFG_NU2`], [`CFG_H`], [`CFG_GAUSS_X0`] … [`CFG_GAUSS_AMP`]: the wave's `ν²` and its initial Gaussian bump
 //!   (point `(i, j)` at `(i·h, j·h)`).
 //! - [`CFG_NX`], [`CFG_NY`]: the global grid; vertex `v` is point `(v % nx, v / nx)`.
@@ -194,7 +196,7 @@ pub struct State {
     frac_bits: u32,
     /// The formats of the devices at the links' other ends (`frac` 0: `f64`)
     peer: [Format; LINKS_MAX],
-    /// [`MODEL_UPWIND`], per axis
+    /// [`MODEL_UPWIND`] and [`MODEL_DIFFUSION`], per axis
     courant: [f64; 3],
     flow_negative: [bool; 3],
     n_init: usize,
@@ -380,7 +382,7 @@ impl State {
         self.out_of_range = false;
         let n = match self.model {
             MODEL_HEAT_FIXED if self.grid_ok() && self.peer.iter().all(|p| p.ok()) => self.nx * self.ny * self.nz,
-            MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE if self.grid_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
+            m if Self::on_a_grid(m) && self.grid_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
             MODEL_HEAT_GRID | MODEL_WAVE_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
             #[cfg(feature = "mlp")]
             MODEL_MLP => match mlp::init() {
@@ -409,13 +411,13 @@ impl State {
                 return INIT_BAD_PLAN;
             }
         }
-        if matches!(self.model, MODEL_HEAT_FIXED | MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE) {
+        if self.model == MODEL_HEAT_FIXED || Self::on_a_grid(self.model) {
             // one value per own vertex; a leapfrog run has overwritten them, so a new start needs them again
             if self.n_init != self.n_own {
                 return INIT_BAD_PLAN;
             }
             for k in 0..self.n_own {
-                self.u[k] = if self.model == MODEL_FLUX_SINGLE || self.model == MODEL_UPWIND_SINGLE {
+                self.u[k] = if matches!(self.model, MODEL_FLUX_SINGLE | MODEL_UPWIND_SINGLE | MODEL_DIFFUSION_SINGLE) {
                     self.prev[k] as f32 as f64
                 } else if self.frac_bits == 0 {
                     self.prev[k]
@@ -661,9 +663,14 @@ impl State {
         }
     }
 
-    /// The value upstream of vertex `v` along axis `a`, whose own value is `u` ([`MODEL_UPWIND`]).
-    fn upstream(&self, v: usize, a: usize, u: f64) -> f64 {
-        match self.across(v, a, self.flow_negative[a]) {
+    /// The models computed in one floating-point format on a grid, from one value per own vertex.
+    fn on_a_grid(model: u32) -> bool {
+        matches!(model, MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE | MODEL_DIFFUSION | MODEL_DIFFUSION_SINGLE)
+    }
+
+    /// The value across the face of vertex `v` along axis `a`, whose own value is `u`.
+    fn beside(&self, v: usize, a: usize, up: bool, u: f64) -> f64 {
+        match self.across(v, a, up) {
             Ok(w) => self.value(w),
             Err(true) => 0.0,
             Err(false) => u,
@@ -676,7 +683,7 @@ impl State {
         let mut total = 0.0f64;
         for a in 0..self.ndim {
             if self.courant[a] != 0.0 {
-                total += self.courant[a] * (u - self.upstream(v, a, u));
+                total += self.courant[a] * (u - self.beside(v, a, self.flow_negative[a], u));
             }
         }
         u - total
@@ -689,10 +696,36 @@ impl State {
         for a in 0..self.ndim {
             let c = self.courant[a] as f32;
             if c != 0.0 {
-                total += c * (u as f32 - self.upstream(v, a, u) as f32);
+                total += c * (u as f32 - self.beside(v, a, self.flow_negative[a], u) as f32);
             }
         }
         u as f32 - total
+    }
+
+    /// The new value of the `k`-th own vertex ([`MODEL_DIFFUSION`]).
+    fn diffusion_update(&self, k: usize) -> f64 {
+        let (v, u) = (self.own[k] as usize, self.u[k]);
+        let mut total = 0.0f64;
+        for a in 0..self.ndim {
+            if self.courant[a] != 0.0 {
+                total += self.courant[a] * ((self.beside(v, a, false, u) - u) + (self.beside(v, a, true, u) - u));
+            }
+        }
+        u + total
+    }
+
+    /// [`State::diffusion_update`] in `f32` ([`MODEL_DIFFUSION_SINGLE`]).
+    fn diffusion_update_single(&self, k: usize) -> f32 {
+        let (v, wide) = (self.own[k] as usize, self.u[k]);
+        let u = wide as f32;
+        let mut total = 0.0f32;
+        for a in 0..self.ndim {
+            let r = self.courant[a] as f32;
+            if r != 0.0 {
+                total += r * ((self.beside(v, a, false, wide) as f32 - u) + (self.beside(v, a, true, wide) as f32 - u));
+            }
+        }
+        u + total
     }
 
     /// [`State::flux_update`] in `f32` ([`MODEL_FLUX_SINGLE`]): the state holds `f32` values, kept as `f64`.
@@ -774,16 +807,18 @@ impl State {
         if self.out_of_range {
             return STEP_OUT_OF_RANGE;
         }
-        if matches!(self.model, MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE) {
+        if Self::on_a_grid(self.model) {
             for k in 0..self.n_own {
                 self.next[k] = match self.model {
                     MODEL_FLUX => self.flux_update(k),
                     MODEL_FLUX_SINGLE => self.flux_update_single(k) as f64,
                     MODEL_UPWIND => self.upwind_update(k),
-                    _ => self.upwind_update_single(k) as f64,
+                    MODEL_UPWIND_SINGLE => self.upwind_update_single(k) as f64,
+                    MODEL_DIFFUSION => self.diffusion_update(k),
+                    _ => self.diffusion_update_single(k) as f64,
                 };
             }
-            if self.leapfrog && self.model != MODEL_UPWIND && self.model != MODEL_UPWIND_SINGLE {
+            if self.leapfrog && matches!(self.model, MODEL_FLUX | MODEL_FLUX_SINGLE) {
                 self.prev[..self.n_own].copy_from_slice(&self.u[..self.n_own]);
                 self.n_init = 0;
             }
