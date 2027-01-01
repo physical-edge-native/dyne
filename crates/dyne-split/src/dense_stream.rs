@@ -1019,6 +1019,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
         }
     }
     let found = crate::matching::match_split(&coarse, &supply, settings)?;
+    crate::matching::check_placed(&coarse, &supply, settings, &found)?;
     let matching = expand(&found, &coarse, &run_first, &run_len, &of_pair, value_bytes, graph.blocks());
     drop((coarse, of_pair));
     let rows = rows_of_graph();
