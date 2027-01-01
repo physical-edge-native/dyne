@@ -86,7 +86,7 @@ fn seen() -> Vec<Delivery> {
 }
 
 #[test]
-fn what_sensors_say_is_counted_on_its_way_and_changes_nothing_else() {
+fn what_sensors_say_is_counted_on_its_way() {
     let (without, with) = (graph(10, vec![], false), graph(10, seen(), false));
     let (old, new) = (plan(&without, MAP, &PlanOptions::default()).unwrap(), plan(&with, MAP, &PlanOptions::default()).unwrap());
     // without a declaration the plan does not mention it
@@ -188,13 +188,84 @@ fn a_converted_model_counts_it_and_its_directory_is_checked() {
     let _ = std::fs::remove_dir_all(&dir);
     sn::command::write_files(&dir, &devices, &c, &[]).unwrap();
     dyne_split::commands::verify(&dir).unwrap();
-    // everything else is as without the declaration
+    // without the declaration the plan has no such figure
     let plain = sn::convert(&step, &Places { reads: vec![], ..places.clone() }, &devices, &settings).unwrap();
     assert!(!plain.plan_json().contains("sensor_input"));
-    assert_eq!((&plain.plan.parts, &plain.plan.interfaces, plain.plan.traffic.total.interface), (&c.plan.parts, &c.plan.interfaces, c.plan.traffic.total.interface));
     let mut wrong = c.plan.clone();
     wrong.traffic.total.sensor_input = None;
     std::fs::write(dir.join("plan.json"), wrong.to_json()).unwrap();
     assert!(dyne_split::commands::verify(&dir).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A room of 14 × 9 patches of 0.3 m with six boards, three along each long wall, like the one in the issue (not the
+/// same: the counts of its simulation are not at hand). Each board has a distance sensor that looks across with 8 rays
+/// and says one byte for every cell of 0.1 m a ray passes, from cell row `from` on: 0 for all, 12 for a sensor
+/// whose board says something only about the other half. Whole numbers only.
+fn room(from: i64) -> Vec<Delivery> {
+    let mut seen = std::collections::BTreeMap::new();
+    for (k, board) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+        let at = [7, 21, 35][k % 3];
+        let cells: std::collections::BTreeSet<(i64, i64)> = (0..8).flat_map(|ray| (from..27).map(move |row| ((34 * at + (2 * ray - 7) * (2 * row + 1)).div_euclid(34), if k < 3 { row } else { 26 - row }))).collect();
+        for (x, y) in cells.into_iter().filter(|c| (0..42).contains(&c.0)) {
+            *seen.entry((x / 3 + 14 * (y / 3), board)).or_insert(0) += 1;
+        }
+    }
+    seen.into_iter().map(|((place, board), bytes)| read(place as u64, board, bytes)).collect()
+}
+
+/// What is declared decides with the rest where a place is computed: 3 numbers of 4 bytes per place, all boards on one
+/// network or a link for every pair that may talk. The best known totals were found apart from this library, by
+/// exchanging places between the devices from many starts, or are the least one of its plans had.
+#[test]
+fn a_rooms_places_go_where_they_are_seen() {
+    let places = Places::grid([14, 9, 1], 0.3).unwrap();
+    let boards = [("a", 0.7, 0.0), ("b", 2.1, 0.0), ("c", 3.5, 0.0), ("d", 0.7, 2.7), ("e", 2.1, 2.7), ("f", 3.5, 2.7)];
+    let devices: String = boards.iter().map(|(id, x, y)| format!("  - {{id: {id}, class: mcu, pos: [{x}, {y}, 0]}}\n")).collect();
+    let one = format!("networks:\n  - {{id: air, kind: wireless, devices: [a, b, c, d, e, f]}}\ndevices:\n{devices}");
+    let links: String = ["ab", "bc", "de", "ef", "ad", "be", "cf"].iter().map(|l| format!("  - {{id: {l}, kind: wireless, devices: [{}, {}]}}\n", &l[..1], &l[1..])).collect();
+    let pairs = format!("networks:\n{links}devices:\n{devices}");
+    let adjacent = |i: usize| places.edges.iter().filter_map(move |&(a, b)| if a == i { Some(b) } else if b == i { Some(a) } else { None });
+    let rows = (0..3 * 126).map(|o| {
+        let mut r: Vec<(usize, f64)> = adjacent(o / 3).chain([o / 3]).map(|j| (3 * j + o % 3, 0.2)).collect();
+        r.sort_by_key(|x| x.0);
+        r
+    });
+    // (where a place's neighbour is out of reach the weights are trained: one step, for it is the division that counts here)
+    let step = Original::Linear(LinearModel { format: Format::F32, inputs: 3 * 126, rows: rows.collect(), constant: vec![0.0; 3 * 126] });
+    let settings = sn::Settings { recurrent: true, allow_unverified: true, metric_threshold: None, rate_hz: int(1), hidden: 2, max_steps: 1, data: sn::Data::generated(1, 8, sn::Distribution::Uniform), ..sn::Settings::default() };
+    for (from, [best_one, best_pairs]) in [(0, [1285, 1350]), (12, [894, 904])] {
+        let reads = room(from);
+        for (map, best, neighbours) in [(&one, best_one, 5), (&pairs, best_pairs, 3)] {
+            let convert = |reads: &[Delivery]| sn::convert(&step, &Places { reads: reads.to_vec(), ..places.clone() }, &DeviceMapInput::from_yaml(map).unwrap(), &settings).unwrap();
+            let (c, unsaid) = (convert(&reads), convert(&[]));
+            let t = &c.plan.traffic.total;
+            assert_eq!(t.sensor_input, Some(int(by_hand(&c.plan, &reads).0)));
+            let without = unsaid.plan.traffic.total.interface.checked_add(int(by_hand(&unsaid.plan, &reads).0)).unwrap();
+            let sent = t.interface.checked_add(t.sensor_input.unwrap()).unwrap();
+            println!("from {from}, at most {neighbours} neighbours: {} bytes, {} if nothing is declared", sent.text(), without.text());
+            assert!(sent < without, "{} bytes", sent.text());
+            assert!(sent.checked_mul(int(10)).unwrap() <= int(11 * best), "{} bytes, best known {best}", sent.text());
+            assert_eq!(t.raw_sensor, Rational::ZERO);
+            let most = (0..c.plan.parts.len()).map(|p| c.plan.interfaces.iter().filter(|i| i.a == p || i.b == p).count()).max().unwrap();
+            assert!(most <= neighbours, "{most}");
+        }
+    }
+}
+
+/// In the real-time mode a network has to carry it, and a split whose network cannot is refused.
+#[test]
+fn a_network_has_to_carry_it_in_realtime_mode() {
+    let map = MAP.replace("kind: wireless,", "kind: wireless, bandwidth_bps: 200000,");
+    let settings = Settings { mode: dyne_split::matching::Mode::Realtime, ..Settings::default() };
+    let split = |bytes: u64| {
+        // every board sees every place: two of three deliveries go over the radio
+        let reads = (0..24).flat_map(|p| ["a", "b", "c"].map(|d| read(p, d, bytes))).collect();
+        partition_graph(&graph(10, reads, false), &DeviceMapInput::from_yaml(&map).unwrap(), &settings, &Provenance::default(), &PlanOptions::default())
+    };
+    let p = split(10).unwrap().plan;
+    assert_eq!(p.traffic.total.sensor_input, Some(int(10 * 48 * 10)));
+    assert!(p.networks[0].load_bps <= 200_000);
+    let e = split(100).unwrap_err();
+    assert_eq!(e.code.as_str(), "E_INFEASIBLE_BANDWIDTH", "{}", e.message);
 }
