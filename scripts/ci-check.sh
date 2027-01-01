@@ -415,6 +415,9 @@
 #      run on one device. And the small models of a converted model (crates/sn-actor, issue #574) on such boards, with the
 #      global model and one small model on a computer that takes part over the same messages; and a Poisson problem with its
 #      global component there (issue #575). Linux and macOS
+# 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
+#      boards over MQTT that run the firmware's C code of step 100: its six cases pass, and a wrong checksum, a board
+#      that refuses and one that is off are told apart. Linux and macOS
 set -euo pipefail
 
 EXE=""
@@ -2074,6 +2077,20 @@ elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.lo
   echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device)"
 else
   cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
+fi
+
+echo "== [101] the hardware day's command for the parts of a plan, rehearsed on fake boards (issue #581) =="
+if [ -n "$EXE" ]; then
+  echo "hwday-parts      SKIP (Windows: needs the boards' program of step 100)"
+elif [ -z "$PY" ]; then
+  echo "hwday-parts      FAIL (no Python 3.8+ found)"; fail=1
+elif (cd node-esp32/host_run && cargo build --quiet) > target/ci-hwday-parts.log 2>&1 \
+     && cargo build --release --quiet -p dyne-split --bins >> target/ci-hwday-parts.log 2>&1 \
+     && "$PY" scripts/tests/check_hwday_parts.py node-esp32/host_run/target/debug/board target/release target/ci-hwday-parts \
+          >> target/ci-hwday-parts.log 2>&1; then
+  echo "hwday-parts      PASS ($(tail -n 1 target/ci-hwday-parts.log))"
+else
+  cat target/ci-hwday-parts.log; echo "hwday-parts      FAIL (issue #581)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

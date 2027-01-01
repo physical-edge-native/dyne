@@ -69,6 +69,8 @@ fn run(args: &[String]) -> Result<String, SplitError> {
     if let Some(who) = who {
         let models = models.ok_or_else(|| bad("--join", "only a converted model and a Poisson problem have devices that are not boards"))?;
         let part = if who == GLOBAL { None } else { Some(models.boards.iter().find(|b| b.device == who).map(|b| b.part).ok_or_else(|| bad("--join", "no part is on this device"))?) };
+        // (the plan is read and the files are made: from here on this computer answers at once)
+        println!("ready to take part as {who}");
         let joined = join(&models, part, &Waits::default())?;
         let t = joined.traffic;
         let mut said = format!("took part as {who} in {} uses of the model (or iterations of the solve): {} messages, {} bytes, {} sent again\n", models.uses, t.sent, t.sent_bytes, t.resent);
