@@ -81,6 +81,11 @@ impl InferStepper {
     /// The answer to the input of `step`, on the parts `part` or on one device, and what every pair of parts sent.
     #[allow(clippy::type_complexity)]
     pub fn infer(&self, step: u64, part: Option<&[usize]>) -> Result<(Vec<f64>, Vec<(usize, usize, u64)>), SplitError> {
+        self.infer_delivering(step, part, None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn infer_delivering(&self, step: u64, part: Option<&[usize]>, deliver: Option<crate::oprun::Deliver<'_>>) -> Result<(Vec<f64>, Vec<(usize, usize, u64)>), SplitError> {
         let seed = self.seed_of(step);
         let pairs = |devices: usize, bytes: &[u64]| {
             let both = |a: usize, b: usize| bytes[a * devices + b] + bytes[b * devices + a];
@@ -109,15 +114,15 @@ impl InferStepper {
                     None => Ok((all(&crate::oprun::infer(g, &inputs)?), Vec::new())),
                     Some(p) => {
                         let points = coupling.device_of_point(p)?;
-                        crate::oprun::infer_split(g, &points, &inputs).map(|r| (all(&r.outputs), pairs(r.devices, &r.bytes)))
+                        crate::oprun::turns::run_apart_delivering(g, &points, &inputs, deliver).map(|(outputs, devices, bytes)| (all(&outputs), pairs(devices, &bytes)))
                     }
                 }
             }
         }
     }
 
-    fn compute(&self, step: u64, table: &ExchangeTable, plan: Option<(&PartitionPlan, &Demand)>) -> Result<Vec<f64>, SplitError> {
-        let (answer, sent) = self.infer(step, Some(&table.part))?;
+    fn compute(&self, step: u64, table: &ExchangeTable, plan: Option<(&PartitionPlan, &Demand)>, deliver: Option<crate::oprun::Deliver<'_>>) -> Result<Vec<f64>, SplitError> {
+        let (answer, sent) = self.infer_delivering(step, Some(&table.part), deliver)?;
         self.answers.borrow_mut().insert(step, answer);
         if let Some((plan, demand)) = plan {
             crate::heal_train::add_traffic(&mut self.sent.borrow_mut(), plan, demand, &sent)?;
@@ -146,11 +151,17 @@ impl Stepper for Rc<InferStepper> {
     fn stateless(&self) -> bool {
         true
     }
+    fn delivers(&self) -> bool {
+        matches!(self.model, Model::Operators(..))
+    }
+    fn step_delivering(&self, step: u64, plan: &PartitionPlan, demand: &Demand, table: &ExchangeTable, deliver: crate::oprun::Deliver<'_>) -> Option<Result<Vec<f64>, SplitError>> {
+        self.delivers().then(|| self.compute(step, table, Some((plan, demand)), Some(deliver)))
+    }
     fn step(&self, step: u64, _state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
-        self.compute(step, table, None)
+        self.compute(step, table, None, None)
     }
     fn step_plan(&self, step: u64, _state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, demand: &Demand) -> Result<(Vec<f64>, bool), SplitError> {
-        Ok((self.compute(step, table, Some((plan, demand)))?, false))
+        Ok((self.compute(step, table, Some((plan, demand)), None)?, false))
     }
 }
 

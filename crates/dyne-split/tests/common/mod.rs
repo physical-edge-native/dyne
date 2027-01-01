@@ -323,7 +323,8 @@ pub fn assignments(points: usize) -> Vec<Vec<usize>> {
 /// Checks, for every assignment of [`assignments`], that the split inference and the split training step have
 /// the bits of one device, and that one device sends nothing. Returns the single-device outputs.
 pub fn check_split(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor]) -> Vec<Tensor> {
-    use dyne_split::oprun::{infer, infer_split, sgd_step, sgd_step_split};
+    use dyne_split::oprun::{infer, infer_split, sgd_step, sgd_step_split, sgd_step_split_in};
+    use dyne_split::train::TrainGuarantee;
     let single = infer(g, inputs).unwrap();
     let step = sgd_step(g, inputs, targets, 0.05).unwrap();
     assert!(step.loss.is_finite() && step.gradients.iter().all(|t| t.data.iter().all(|v| v.is_finite())), "the step has numbers that are not finite");
@@ -333,6 +334,16 @@ pub fn check_split(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor]) -> Vec<Te
         let split = sgd_step_split(g, assign, inputs, targets, 0.05).unwrap();
         assert!(split.step.same_bits(&step), "the training step differs, assignment {a}");
         assert_eq!(split.forward_bytes, run.bytes, "a training step sends forward what inference sends");
+        // every device by itself: the same values, and what they really send is what the split step counts
+        let (outputs, _, bytes) = dyne_split::oprun::turns::run_apart(g, assign, inputs).unwrap();
+        assert!(same_bits(&outputs, &single) && bytes == run.bytes, "divided inference differs, assignment {a}");
+        let (apart, sent) = dyne_split::oprun::apart::sgd_step_apart(g, assign, inputs, targets, 0.05, TrainGuarantee::BitExact).unwrap();
+        assert!(apart.same_bits(&step), "the divided training step differs, assignment {a}: {:?}", g.nodes.iter().map(|n| n.onnx_op.to_string()).collect::<Vec<_>>());
+        assert_eq!((&sent.forward_bytes, &sent.backward_bytes), (&split.forward_bytes, &split.backward_bytes), "assignment {a}");
+        let sums = sgd_step_split_in(g, assign, inputs, targets, 0.05, 0, TrainGuarantee::Deterministic).unwrap();
+        let (apart, sent) = dyne_split::oprun::apart::sgd_step_apart(g, assign, inputs, targets, 0.05, TrainGuarantee::Deterministic).unwrap();
+        assert!(apart.same_bits(&sums.step), "the divided training step with sums differs, assignment {a}");
+        assert_eq!((&sent.forward_bytes, &sent.backward_bytes), (&sums.forward_bytes, &sums.backward_bytes), "sums, assignment {a}");
         if a == 0 {
             assert!(run.bytes.iter().chain(&split.backward_bytes).chain(&split.update_bytes).all(|&b| b == 0), "one device sends nothing");
         } else if g.nodes.iter().any(|n| !n.op.is_elementwise()) {

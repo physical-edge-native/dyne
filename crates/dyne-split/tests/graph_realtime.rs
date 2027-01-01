@@ -176,3 +176,30 @@ fn one_part_without_summaries_holds_the_global_component_back() {
     let run = run_graph_realtime_with_global(&p.plan, &p.demand, steps, &in_time, &never).unwrap();
     assert_eq!(run.values[13], 0.0);
 }
+
+/// Two fields on one device, whose units send 8 bytes to the second device, 80 to the third and 800 to each other: a
+/// value takes on its way to a part what the couplings into that part carry, in the plan's interfaces, in its traffic
+/// and in a run.
+#[test]
+fn a_value_takes_what_the_couplings_into_the_reading_part_carry() {
+    let mut units: Vec<Unit> = (0..4).map(|u| Unit::new(u, u as u32, 1000, 100, r(1, 1))).collect();
+    for (unit, device) in units.iter_mut().zip(["a", "a", "b", "c"]) {
+        unit.pin = Some(device.to_string());
+    }
+    let sizes = [(0, 1, 800), (1, 0, 800), (0, 2, 8), (1, 2, 8), (0, 3, 80), (1, 3, 80)];
+    let couplings = sizes.map(|(s, d, bytes)| Coupling::new(s, d, Rational::ONE, Timescale::Seconds(r(10, 1)), Kind::Info, bytes)).to_vec();
+    let fields = (0..4).map(|f| Field::new(f, Reach::Finite { hops: 1 })).collect();
+    let graph = CouplingGraph::new(fields, units, couplings).unwrap();
+    let map = DeviceMapInput::from_yaml("version: 1\nnetworks:\n  - {id: n, kind: wired, devices: [a, b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n  - {id: c, class: cpu}\n").unwrap();
+    let settings = Settings { mode: Mode::Realtime, ..Settings::default() };
+    let p = partition_graph(&graph, &map, &settings, &Provenance::direct(), &PlanOptions::default()).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let table = p.plan.exchange_table(&p.demand).unwrap();
+    // the two fields' values go in messages of their own
+    assert_eq!(table.flows.len(), 4);
+    assert_eq!(p.plan.interfaces.iter().map(|i| i.bytes).sum::<u64>(), 2 * (8 + 80));
+    assert_eq!(p.plan.traffic.total.interface, r(2 * (8 + 80), 1));
+    let run = run_graph_realtime(&p.plan, &p.demand, 3, &|_, s| Some(s)).unwrap();
+    let measured: Vec<_> = run.measured.iter().map(|m| (m.interface, m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
+    assert_eq!(measured, p.plan.expected_exchange(&p.demand, &table, 3));
+    assert_eq!(run.measured.iter().map(|m| m.bytes).sum::<u64>(), 3 * 2 * (8 + 80));
+}

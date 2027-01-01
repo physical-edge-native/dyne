@@ -339,6 +339,18 @@ impl Demand {
         Some(own.iter().filter(|x| x.readers.iter().any(|&(a, b)| (a..=b).any(|u| place(u) == to))).map(|x| x.bytes).sum())
     }
 
+    /// What one value of each unit takes on its way to each part that reads it, `(unit, part) -> bytes`, for the units
+    /// without entries in `sends`: the largest of its couplings into that part, as the matcher counts it. (One into another
+    /// part, or within the unit's own, can be larger.) `reads` leaves out the couplings to units it is false for.
+    pub(crate) fn largest_into(&self, part: &[usize], reads: &dyn Fn(usize) -> bool) -> alloc::collections::BTreeMap<(usize, usize), u64> {
+        let mut out = alloc::collections::BTreeMap::new();
+        for e in self.edges.iter().filter(|e| part[e.src] != part[e.dst] && reads(e.dst)) {
+            let largest = out.entry((e.src, part[e.dst])).or_insert(0);
+            *largest = e.bytes.max(*largest);
+        }
+        out
+    }
+
     /// How many of the bytes of [`Demand::listed_bytes`] go from `to` to the unit.
     fn returned_bytes(&self, src: usize, to: usize, place: &dyn Fn(usize) -> usize) -> u64 {
         let own = self.entries(src).iter().filter(|x| x.returned > 0);

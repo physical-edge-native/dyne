@@ -114,6 +114,15 @@ pub trait Stepper {
     fn step_plan(&self, step: u64, state: &[f64], table: &ExchangeTable, _plan: &PartitionPlan, _demand: &crate::matching::Demand) -> Result<(Vec<f64>, bool), SplitError> {
         Ok((self.step(step, state, table)?, false))
     }
+    /// Synchronous mode over networks that lose messages: [`Stepper::step_plan`] by devices that each have only their own values and what they receive,
+    /// with `deliver` saying of every message whether it arrives. `None`: the computation has no such run, and the losses are only counted.
+    fn step_delivering(&self, _step: u64, _plan: &PartitionPlan, _demand: &crate::matching::Demand, _table: &ExchangeTable, _deliver: crate::oprun::Deliver<'_>) -> Option<Result<Vec<f64>, SplitError>> {
+        None
+    }
+    /// Whether [`Stepper::step_delivering`] has a run.
+    fn delivers(&self) -> bool {
+        false
+    }
     /// Whether the computation goes on while a device is missing, in the synchronous mode too: an iteration, which
     /// reaches the same solution from any values. The missing units keep their last values, and the plan given to
     /// [`Stepper::step_plan`] then has no global component (a sum of all parts cannot be formed). `false`: the
@@ -704,6 +713,8 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     drops: Drops,
     /// Messages sent per interface so far, for the every-n-th pattern.
     sent: BTreeMap<usize, u64>,
+    /// The same per ordered pair of parts, for a computation that sends its own messages.
+    sent_by_parts: BTreeMap<(usize, usize), u64>,
     /// Changes of `resource.yaml` that wait for the next round.
     queued: Vec<Rewrite>,
     /// Every plan that was put in place, with the index of its entry in [`RunStats::switches`].
@@ -855,6 +866,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             standing: BTreeMap::new(),
             drops: Drops::default(),
             sent: BTreeMap::new(),
+            sent_by_parts: BTreeMap::new(),
             queued: Vec::new(),
             installed: Vec::new(),
             suspend: None,
@@ -1883,6 +1895,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                 self.flight = Some(flight);
                 (after, false)
             }
+            (None, None) if self.losing() && self.stepper.delivers() => (self.step_over_losses(s)?, false),
             (None, None) => self.stepper.step_plan(s, &before, arrived.as_ref().unwrap_or(&self.table), without_global.as_ref().unwrap_or(&self.prepared.partitioned.plan), &self.prepared.partitioned.demand)?,
         };
         if other_way && !self.other_way {
@@ -2090,7 +2103,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// one is sent again until it is there, and the second result is the table of what arrived, with which the step is computed (`None`: nothing gets
     /// lost). In the realtime mode it is sent once; the first result holds the flows whose message was lost.
     fn send_messages(&mut self, s: u64) -> Result<(Vec<usize>, Option<ExchangeTable>), SplitError> {
-        let losing = self.drops.rate > 0.0 || self.drops.every_nth.is_some();
+        let losing = self.losing();
+        if losing && self.mode != "realtime" && self.stepper.delivers() {
+            // (its own messages are lost where it sends them)
+            return Ok((Vec::new(), None));
+        }
         // (without losses there is something to count only while a network is weaker than it was declared, or missed messages)
         if !losing && !self.keeper.counts_deliveries() {
             return Ok((Vec::new(), None));
@@ -2117,15 +2134,7 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                     }
                 }
                 if can_be_lost {
-                    let entry = match self.stats.interfaces.iter().position(|x| x.0 == i) {
-                        Some(e) => e,
-                        None => {
-                            self.stats.interfaces.push((i, 0, 0));
-                            self.stats.interfaces.sort();
-                            self.stats.interfaces.iter().position(|x| x.0 == i).expect("just added")
-                        }
-                    };
-                    let counted = &mut self.stats.interfaces[entry];
+                    let counted = self.lost_over(i);
                     *(if realtime { &mut counted.2 } else { &mut counted.1 }) += u64::from(lost);
                 }
                 if lost && realtime {
@@ -2142,10 +2151,68 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         Ok((missed, arrived))
     }
 
+    /// Whether messages get lost.
+    fn losing(&self) -> bool {
+        self.drops.rate > 0.0 || self.drops.every_nth.is_some()
+    }
+
+    /// One step of a computation whose devices send their own messages ([`Stepper::step_delivering`]). Each is sent again until it arrives. What gets lost
+    /// goes by the two parts and by how many messages the one has sent the other, whatever the order the devices take turns in.
+    fn step_over_losses(&mut self, s: u64) -> Result<Vec<f64>, SplitError> {
+        use std::sync::{Mutex, PoisonError};
+        let now = &self.prepared.partitioned;
+        let interface = |a: usize, b: usize| now.plan.interfaces.iter().find(|i| (i.a, i.b) == (a.min(b), a.max(b)));
+        // per ordered pair: the sends of earlier steps, and of this one whether each arrived
+        let sends: Mutex<BTreeMap<(usize, usize), (u64, Vec<bool>)>> = Mutex::new(self.sent_by_parts.iter().map(|(&k, &n)| (k, (n, Vec::new()))).collect());
+        let drops = &self.drops;
+        let deliver = |from: usize, to: usize, _number: u64| -> Result<bool, SplitError> {
+            let can_be_lost = interface(from, to).is_some_and(|i| drops.network.as_ref().is_none_or(|n| i.networks.contains(n)));
+            let mut all = sends.lock().unwrap_or_else(PoisonError::into_inner);
+            let (before, of_step) = all.entry((from, to)).or_default();
+            for _ in 0..MOST_SENDS {
+                let k = *before + of_step.len() as u64 + 1;
+                let of = ((from as u64) << 32 | to as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let lost = can_be_lost && (drops.every_nth.is_some_and(|n| n > 0 && k % n == 0) || chance(drops.seed ^ of ^ k.wrapping_mul(0xD1B5_4A32_D192_ED03), drops.rate));
+                of_step.push(!lost);
+                if !lost {
+                    return Ok(true);
+                }
+            }
+            Err(SplitError::mode_unsupported("exact", std::format!("a message of step {s} from part {from} to part {to} did not arrive in {MOST_SENDS} sends; the synchronous mode cannot go on without it")))
+        };
+        let after = self.stepper.step_delivering(s, &now.plan, &now.demand, &self.table, &deliver).unwrap_or_else(|| Err(SplitError::mode_unsupported("exact", "the computation has no run over lost messages")))?;
+        let told: Vec<(Option<usize>, Vec<String>, Vec<bool>)> = sends.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().map(|((from, to), (before, of_step))| {
+            self.sent_by_parts.insert((from, to), before + of_step.len() as u64);
+            interface(from, to).map_or((None, Vec::new(), Vec::new()), |i| (Some(i.id), i.networks.clone(), of_step))
+        }).collect();
+        for (i, networks, arrived) in told {
+            for &there in &arrived {
+                for n in &networks {
+                    let change = self.keeper.delivery(n, there)?;
+                    self.queued.extend(change);
+                }
+            }
+            if let Some(i) = i.filter(|_| !arrived.is_empty()) {
+                self.lost_over(i).1 += arrived.iter().filter(|x| !**x).count() as u64;
+            }
+        }
+        Ok(after)
+    }
+
+    /// The counts of interface `i`: sent again, missed.
+    fn lost_over(&mut self, i: usize) -> &mut (usize, u64, u64) {
+        let all = &mut self.stats.interfaces;
+        if !all.iter().any(|x| x.0 == i) {
+            all.push((i, 0, 0));
+            all.sort();
+        }
+        all.iter_mut().find(|x| x.0 == i).expect("just added")
+    }
+
     /// Synchronous mode: the sums of step `s` go to the global component and its corrections back, over networks that lose messages. A lost one is sent
     /// again until it is there. Whether all arrived.
     fn send_sums(&mut self, s: u64, missing: bool) -> Result<bool, SplitError> {
-        let losing = self.drops.rate > 0.0 || self.drops.every_nth.is_some();
+        let losing = self.losing();
         let Some(g) = self.plan().global.clone().filter(|_| losing && !missing && self.mode != "realtime" && self.stepper.corrects(s)) else { return Ok(true) };
         let mut all = true;
         let graph = self.keeper.resource().graph();

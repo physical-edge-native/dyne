@@ -204,7 +204,7 @@ impl TrainStepper {
     /// One step from `from`; `part`: the part of every unit (`None`: one device). Returns the result, the loss, what
     /// every pair of parts sent (forward with the updated parameters, backward), and whether all of it is finite.
     #[allow(clippy::type_complexity)]
-    fn one(&self, from: &Trained, part: Option<&[usize]>) -> Result<(Trained, f64, Vec<(usize, usize, u64)>, bool), SplitError> {
+    fn one(&self, from: &Trained, part: Option<&[usize]>, deliver: Option<crate::oprun::Deliver<'_>>) -> Result<(Trained, f64, Vec<(usize, usize, u64)>, bool), SplitError> {
         let hyper = Hyper::default();
         let finite = |loss: f64, mut numbers: std::boxed::Box<dyn Iterator<Item = &f64> + '_>| loss.is_finite() && numbers.all(|x| x.is_finite());
         match (from, &self.batch) {
@@ -218,7 +218,11 @@ impl TrainStepper {
             (Trained::Operators(g, state), Batch::Operators(x, t, coupling)) => {
                 let alone = vec![0; self.units];
                 let points = coupling.device_of_point(part.unwrap_or(&alone))?;
-                let (split, next) = crate::operator_train::train_step_split(g, &points, x, t, self.rate, &hyper, state, self.guarantee)?;
+                let (mut split, mut next) = crate::operator_train::train_step_split(g, &points, x, t, self.rate, &hyper, state, self.guarantee)?;
+                if let Some(deliver) = deliver {
+                    // (the run above gives what is sent; the numbers are those of the devices that had to send them)
+                    (split.step, next) = crate::operator_train::train_step_delivering(g, &points, x, t, self.rate, &hyper, state, self.guarantee, deliver)?;
+                }
                 let n = split.devices;
                 let mut sent = Vec::new();
                 for a in 0..n {
@@ -237,16 +241,16 @@ impl TrainStepper {
         }
     }
 
-    fn compute(&self, step: u64, table: &ExchangeTable, plan: Option<(&PartitionPlan, &Demand)>) -> Result<Vec<f64>, SplitError> {
+    fn compute(&self, step: u64, table: &ExchangeTable, plan: Option<(&PartitionPlan, &Demand)>, deliver: Option<crate::oprun::Deliver<'_>>) -> Result<Vec<f64>, SplitError> {
         let from = self.before(step).ok_or_else(|| SplitError::mode_unsupported("self-healing run", format!("the parameters before step {step} are not kept")))?;
-        let (next, loss, sent, finite) = self.one(&from, Some(&table.part))?;
+        let (next, loss, sent, finite) = self.one(&from, Some(&table.part), deliver)?;
         self.losses.borrow_mut().insert(step, (loss, finite));
         if let Some((plan, demand)) = plan {
             add_traffic(&mut self.sent.borrow_mut(), plan, demand, &sent)?;
         }
         if let Some(alone) = &self.alone {
             let from = alone.borrow().get(&step).cloned().ok_or_else(|| SplitError::mode_unsupported("self-healing run", format!("the parameters of one device before step {step} are not kept")))?;
-            let (single, single_loss, _, _) = self.one(&from, None)?;
+            let (single, single_loss, _, _) = self.one(&from, None, None)?;
             let same = loss.to_bits() == single_loss.to_bits() && next.same(&single)?;
             self.compared.borrow_mut().insert(step, (next.difference(&single, (loss, single_loss))?, same));
             let mut alone = alone.borrow_mut();
@@ -296,10 +300,17 @@ impl Stepper for Rc<TrainStepper> {
         // (the first parameters are in the files of every device)
         self.at.borrow_mut().retain(|&k, _| k == 0 || (k != step && k <= saved));
     }
+    fn delivers(&self) -> bool {
+        // (the devices of a divided step that compute by themselves take more memory on the one computer there is)
+        matches!(&*self.at.borrow().values().next().expect("the first are always kept").clone(), Trained::Operators(g, _) if crate::oprun::apart::fits(g, 16))
+    }
+    fn step_delivering(&self, step: u64, plan: &PartitionPlan, demand: &Demand, table: &ExchangeTable, deliver: crate::oprun::Deliver<'_>) -> Option<Result<Vec<f64>, SplitError>> {
+        self.delivers().then(|| self.compute(step, table, Some((plan, demand)), Some(deliver)))
+    }
     fn step(&self, step: u64, _state: &[f64], table: &ExchangeTable) -> Result<Vec<f64>, SplitError> {
-        self.compute(step, table, None)
+        self.compute(step, table, None, None)
     }
     fn step_plan(&self, step: u64, _state: &[f64], table: &ExchangeTable, plan: &PartitionPlan, demand: &Demand) -> Result<(Vec<f64>, bool), SplitError> {
-        Ok((self.compute(step, table, Some((plan, demand)))?, false))
+        Ok((self.compute(step, table, Some((plan, demand)), None)?, false))
     }
 }

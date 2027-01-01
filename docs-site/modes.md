@@ -164,6 +164,7 @@ interface 1, parts 0 and 2: 248 bytes of values forward and 248 bytes of gradien
 interface 2, parts 1 and 2: 256 bytes of values forward and 256 bytes of gradient terms backward in the last step
 difference from one device after the last step: loss 0e0 relative, parameters 6.2481554301144724e-18 relative L2
 largest difference from one device: loss 0e0 relative, parameters 6.2481554301144724e-18 relative L2
+largest difference of one step from the same parameters: loss 0e0 relative, parameters 4.9103885945625085e-18 relative L2; at most 1e-6 is allowed
 the same bits when the split run is repeated: yes
 3 parts ran 3 steps; sha256 of the final values f92d9727fdbf5828db4e17ea4cbcfda9ba96d4a2da191804dbdd4a8ba94cca2e
 the same bits when the split run is repeated: yes

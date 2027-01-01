@@ -85,6 +85,12 @@ impl Stepper for std::boxed::Box<dyn Stepper> {
     fn needs_global(&self) -> bool {
         (**self).needs_global()
     }
+    fn delivers(&self) -> bool {
+        (**self).delivers()
+    }
+    fn step_delivering(&self, step: u64, plan: &PartitionPlan, demand: &Demand, table: &ExchangeTable, deliver: crate::oprun::Deliver<'_>) -> Option<Result<Vec<f64>, SplitError>> {
+        (**self).step_delivering(step, plan, demand, table, deliver)
+    }
     fn lost(&self, step: u64, saved: u64) {
         (**self).lost(step, saved)
     }
@@ -1838,7 +1844,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
         text += &std::format!("equal to one device bit for bit: {}\n", if v { "yes" } else { "NO" });
     }
     if let Some(path) = &args.stats {
-        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: differences.map(|d| d.0), largest_difference: differences.map(|d| d.1), text: String::new() };
+        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: differences.map(|d| d.0), largest_difference: differences.map(|d| d.1), largest_step_difference: None, sent: std::vec::Vec::new(), text: String::new() };
         // the statistics of any run under self-healing, with those of the training in front; it has no unit values
         let rest = stats_json(&stats, &record, &[], &plans);
         let rest = rest.replacen(&std::format!("\"values_sha256\":\"{}\"", crate::sha256::sha256_hex(&[])), &std::format!("\"values_sha256\":\"{sha}\""), 1);
