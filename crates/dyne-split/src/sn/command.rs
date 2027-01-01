@@ -825,20 +825,41 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
     let mut arguments = arguments(&option, &|name| flags.contains(&name))?;
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
     let (model, tensors, _) = declared(&bytes)?;
-    let (inputs, outputs) = model.elements()?;
-    arguments.settings.outputs = tensors;
-    let mut converted = convert_given(&model, &given_places(&arguments)?, "neural", devices, &arguments, &settings.matcher)?;
-    if arguments.rate_hz.is_none() {
-        converted.plan.analysis.notes.push(neutral_rate(&arguments.settings.rate_hz.text()));
-    }
-    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let mut original = Json::object([("file", Json::from(name)), ("inputs", Json::from(inputs as u64)), ("outputs", Json::from(outputs as u64)), ("sha256", Json::from(crate::sha256::sha256_hex(&bytes)))]).to_json();
-    original.push('\n');
+    arguments.settings.outputs = tensors.clone();
+    let (converted, _) = from_recorded(&model, devices, &arguments, &settings.matcher)?;
+    let original = original_json(path, &bytes, &model, &tensors)?;
     let (converted, healing) = with_saves(converted, options, flags, false)?;
+    // with the options and the recorded pairs, so that the conversion can be made again (`dyne replace`)
+    let kept = crate::sn::kept::files_for(options, flags)?;
     let mut more = vec![("original.json", original.as_bytes())];
+    more.extend(kept.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())));
     more.extend(healing.iter().map(|(name, text)| (name.as_str(), text.as_slice())));
     write_files(out, devices, &converted, &more)?;
     Ok(Some(finished(out, &converted)))
+}
+
+/// The text of `original.json`: the file `path` (its `bytes`) that was converted from recorded pairs, and the form of the model in it.
+fn original_json(path: &Path, bytes: &[u8], model: &Original, tensors: &[(String, usize)]) -> SplitResult<String> {
+    let (inputs, outputs) = model.elements()?;
+    let json = Json::object([
+        ("file", Json::from(path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))),
+        ("inputs", Json::from(inputs as u64)),
+        ("outputs", Json::from(outputs as u64)),
+        ("format", Json::from(model.format().name())),
+        ("output_tensors", Json::Array(tensors.iter().map(|(name, n)| Json::Array([Json::from(name.clone()), Json::from(*n as u64)].into())).collect())),
+        ("sha256", Json::from(crate::sha256::sha256_hex(bytes))),
+    ]);
+    Ok(format!("{}\n", json.to_json()))
+}
+
+/// The conversion of a model known through recorded pairs, and its places.
+pub(crate) fn from_recorded(model: &Original, devices: &DeviceMapInput, arguments: &Arguments, matcher: &crate::matching::Settings) -> SplitResult<(Converted, Places)> {
+    let places = given_places(arguments)?;
+    let mut converted = convert_given(model, &places, "neural", devices, arguments, matcher)?;
+    if arguments.rate_hz.is_none() {
+        converted.plan.analysis.notes.push(neutral_rate(&arguments.settings.rate_hz.text()));
+    }
+    Ok((converted, places))
 }
 
 /// What a conversion by parts of the body reads ([`crate::sn::limbs`]).
@@ -1068,6 +1089,12 @@ pub fn from_command_line(
             }
         }
         Input::Network { bytes } => files.push(("model.dynm".to_string(), bytes.clone())),
+        // (a file whose outputs have no declared shape: the graph gave them)
+        Input::Operators { path, graph, .. } => {
+            let tensors: Vec<(String, usize)> = graph.outputs.iter().map(|&v| (graph.values[v].name.clone(), graph.values[v].len())).collect();
+            let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
+            files.push(("original.json".to_string(), original_json(path, &bytes, &crate::sn::Original::Recorded { format: graph.format, inputs: graph.inputs.iter().map(|&v| graph.values[v].len()).sum(), outputs: tensors.iter().map(|t| t.1).sum() }, &tensors)?.into_bytes()));
+        }
         _ => {}
     }
     let more: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
