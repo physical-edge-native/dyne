@@ -35,6 +35,43 @@ m2-esp32 はマイルストーン成果物として凍結し、以後の実機�
 6. 復旧(ストール・離脱時): `python scripts/mqtt_config.py --broker localhost --stop`
    → 再設定(手順4)→ start(規約§3.5の stop→再設定→再start)。
 
+## 分割の計画の部分を動かす(issue #573、2027-01-01)
+
+`dyne partition` が書いた部分のファイル(`parts/part-NNNN.wasm`)を、そのまま動かせる。部分の設定(担当する点、
+初期値、隣との受け渡し)はファイルの中にあり、ファームはフラッシュから読む。MQTT で渡すのはステップ数と隣のアドレスだけ。
+
+1. `dyne partition problem.toml --devices device.yaml -o out/`(全部の部分が `class: mcu` の機器にあること)
+2. `dyne-split-boards out/ --addresses boards.txt -o messages/`。`boards.txt` は1行に1台、機器の名前と `IP:ポート`(ポートは menuconfig の値)。
+   各台への設定(`messages/part-NNNN.json`)と、報告されるべき CRC-32(`messages/expected.json`)を書く。
+   CRC-32 は PC での実行の値で、1台で計算した結果とビット一致することを確かめてから書く。
+3. 各台へ `scripts/dyne_ota.py actor` で部分のファイルを送り、再起動のあと `messages/part-NNNN.json` を
+   `dyne/cfg/<番号>` へ、`{"cmd":"start"}` を `dyne/ctl/<番号>` へ送る。`done` の `crc32` を表と照合する。
+
+別の部分や別の計画のファイルを持つ台は、設定を断る。**実機ではまだ確かめていない。** ファームの C のコードは、PC で
+1台を1プロセスとして動かして確かめている(`host_run/`、CI の 100 番)。
+
+### 変換したモデルの小モデル(issue #574)
+
+`dyne partition --ai-mode structure-native` で変換したモデルも、小モデルをマイコンで、大域モデルを PC などの大きな機器で
+動かせる。入力の値が部分のファイルに入るので、ファイルは `dyne-split-boards` が書く。
+
+1. `boards.txt` に、大域モデルの行 `global IP:ポート` を足す(PC のアドレス)。
+2. `dyne-split-boards out/ --addresses boards.txt --input-seed 0 -o messages/` が、`messages/parts/part-NNNN.wasm` と
+   各台への設定と CRC-32 を書く。上と同じ手順で各台へ送る。
+3. PC で `dyne-split-boards out/ --addresses boards.txt --input-seed 0 --join global`。PC は同じメッセージで実行に加わる。
+   小モデルを PC に置いた計画では、その機器の名前で `--join` をもう1つ動かす。
+
+ポアソン方程式(`kind = "poisson"`)も同じ手順で動く(issue #575)。大域成分が `global` にあたり、入力は問題のファイルのもの。
+
+**使うたびに新しい入力を渡す**(issue #608): `dyne-split-boards` に `--live 回数 --period-ms 間隔` を足すと、各台は使うたびに、
+手元にある最新の値を使う(センサは待たない)。値は、その台のセンサの処理が `dyne_input_put`(main/dyne_input.h)で渡すか、
+ほかの機器が UDP(待受ポートの次の番号)で送る。センサの読みそのものではなく、そこから計算した値を渡す。各台は使った入力・
+値の古さ・出力を `dyne/node/<idx>/use` に出し、`--replay` がそれを1台で計算し直してビットの一致を確かめる。センサなしで
+試すときは `--feed` が作り物の値を送る。手順と限界は docs/design/2027-01-01-live-input.md。
+
+1台の相手は9つまで(隣の8つと大域モデル。issue #594)。計算部品が `dyne_max_links` を持たなければ、今までどおり4つまで。上限と費用の見積もりは docs/design/2027-01-01-small-models-on-boards.md。
+**これも実機ではまだ確かめていない。**
+
 ## 備考
 
 - **WASMは縮小版 heat1d_actor_small.wasm(線形メモリ1ページ=64KB)を使う**

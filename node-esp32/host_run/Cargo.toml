@@ -1,0 +1,29 @@
+[package]
+name = "node-esp32-host-run"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "The firmware node-esp32's run loop on a PC, one process per board, for its tests"
+publish = false
+
+[[bin]]
+name = "board"
+path = "src/main.rs"
+
+[dependencies]
+# in place of WAMR; the version dyne-split uses
+wasmi = { version = "0.47", default-features = false, features = ["std"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+# the plans, their files and the run on one device
+dyne-split = { path = "../../crates/dyne-split" }
+
+[profile.dev]
+opt-level = 1
+debug = false
+
+[workspace]

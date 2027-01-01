@@ -393,6 +393,9 @@ fn finish(program: Program, ground: &Ground, part_of_place: &[usize], device_of_
         format!("bytes per second, network loads and power are for {} uses of the model per second (--rate-hz; 1/3600 unless it is given)", settings.rate_hz.text()),
         format!("sets of vertices, in the order of the places: {:?}", p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>()),
     ];
+    if settings.matcher.mode == crate::matching::Mode::Realtime {
+        notes.push(super::stability::LATE_NOTE.to_string());
+    }
     if !apart.is_empty() {
         notes.push(format!("{} pairs of vertices are joined by an edge and on devices that do not talk to each other directly: the global model computes these edges, and graph.dcg leaves them out", apart.len()));
     }
@@ -820,7 +823,7 @@ pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply,
     if facts.has_global {
         let one = |m: &BTreeMap<usize, u64>| m.values().max().copied().unwrap_or(0);
         let (most_up, most_down) = (one(&facts.planned.summaries), one(&facts.planned.corrections));
-        let d = super::global_device(supply, &part_devices, bytes_of * (most_up + most_down), None, None).ok_or_else(|| SplitError::global_without_coarse("places"))?;
+        let d = super::global_device(supply, &part_devices, bytes_of * (most_up + most_down), None, None)?;
         let mut links = Vec::with_capacity(parts);
         for (k, &p) in part_devices.iter().enumerate() {
             if p == d {

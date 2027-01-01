@@ -46,6 +46,7 @@ use crate::rational::Rational;
 use crate::run_list::RunList;
 use crate::sha256::sha256_hex;
 use crate::sn::inherit::{self, Facts, FILE, TOLERANCE};
+use crate::sn::mailbox::{Mailboxes, Way, Which};
 use crate::sn::rows::Sent;
 use crate::sn::{neighbors, tokens, PlanKind};
 
@@ -274,31 +275,59 @@ impl Divided {
     /// worker at a time are in memory while it computes, not read from the file. `took` gets each worker and the seconds of one
     /// computation of its graph.
     fn run(&self, inputs: &[Tensor], in_memory: bool, took: &mut dyn FnMut(usize, f64)) -> SplitResult<Vec<Tensor>> {
+        self.run_late(inputs, in_memory, took, None)
+    }
+
+    /// Per computed value that a worker gives to others: the worker.
+    fn makers(&self) -> BTreeMap<ValueId, usize> {
+        (0..self.workers()).flat_map(|r| self.own[r].outputs.iter().map(move |&v| (v, r))).collect()
+    }
+
+    /// [`Divided::run`] in which, with `late`, the global model and the action computation go on with the newest messages that have
+    /// arrived ([`crate::sn::mailbox`]). The workers are numbered as here. The summaries are the first exchange of a use, then
+    /// come the pieces of the global model one after the other, and last the corrections, which are sent once for all
+    /// denoising steps.
+    fn run_late(&self, inputs: &[Tensor], in_memory: bool, took: &mut dyn FnMut(usize, f64), late: Option<&Mailboxes<f64>>) -> SplitResult<Vec<Tensor>> {
         let mut known: BTreeMap<ValueId, Tensor> = self.graph.inputs.iter().copied().zip(inputs.iter().cloned()).collect();
         let mut loaded: Option<(usize, OpGraph)> = None;
-        let mut compute = |r: usize, known: &BTreeMap<ValueId, Tensor>| {
+        let mut compute = |r: usize, known: &BTreeMap<ValueId, Tensor>, mine: &BTreeMap<ValueId, Tensor>| {
             if in_memory && loaded.as_ref().is_none_or(|l| l.0 != r) {
                 // (the last worker's go first)
                 loaded = None;
                 loaded = Some((r, with_weights(&self.own[r])?));
             }
             let g = loaded.as_ref().map_or(&self.own[r], |l| &l.1);
-            let given: Vec<Tensor> = g.inputs.iter().map(|v| known[v].clone()).collect();
+            let given: Vec<Tensor> = g.inputs.iter().map(|v| mine.get(v).unwrap_or_else(|| &known[v]).clone()).collect();
             let start = std::time::Instant::now();
             let out = crate::oprun::infer(g, &given);
             took(r, start.elapsed().as_secs_f64());
             out
         };
         let action = self.roles.encoders.len();
+        let makers = if late.is_some() { self.makers() } else { BTreeMap::new() };
+        // what worker `r` has of the values that others made
+        let received = |r: usize, known: &BTreeMap<ValueId, Tensor>| -> BTreeMap<ValueId, Tensor> {
+            let Some(m) = late else { return BTreeMap::new() };
+            let exchange = if r == action { self.pieces as u64 + 1 } else { (r.saturating_sub(action)).max(1) as u64 };
+            let mut out = BTreeMap::new();
+            for (number, v) in self.own[r].inputs.iter().enumerate() {
+                if let Some(&from) = makers.get(v).filter(|&&from| from != r) {
+                    let t = &known[v];
+                    out.insert(*v, Tensor { data: m.exchange(from, r, Which { number: number as u32, exchange }, t.data.clone()), ..t.clone() });
+                }
+            }
+            out
+        };
         for r in (0..self.workers()).filter(|&r| r != action) {
-            let out = compute(r, &known)?;
+            let out = compute(r, &known, &received(r, &known))?;
             known.extend(self.own[r].outputs.iter().copied().zip(out));
         }
+        let mine = received(action, &known);
         let mut given = inputs.to_vec();
         let mut outputs = Vec::new();
         self.each_step(&mut given, &mut |_, given| {
             known.extend(self.graph.inputs.iter().copied().zip(given.iter().cloned()));
-            outputs = compute(action, &known)?;
+            outputs = compute(action, &known, &mine)?;
             Ok(outputs.clone())
         })?;
         if let Some(l) = &self.roles.repeat {
@@ -528,9 +557,11 @@ const CUTS: usize = 200;
 /// Where the global model runs when it has no room beside the small model nearest to all: the places of the cuts
 /// ([`Divided::cut`]) and the device of every piece. The devices are taken from those that reach every small model, the one
 /// with the most room first, and wired networks join them. As few as possible; then the fewest bytes from piece to
-/// piece; then the smallest largest piece; then the earliest cuts. `E_INFEASIBLE_MEMORY` if all of them together are too small.
+/// piece; then the smallest largest piece; then the earliest cuts. Where the device map names devices for the global model,
+/// only those are used. `E_INFEASIBLE_MEMORY` if all of them together are too small.
 fn pieces_of(d: &Divided, supply: &Supply, small: &[usize], room: &dyn Fn(usize) -> u64) -> SplitResult<(Vec<usize>, Vec<usize>)> {
-    let mut devices: Vec<usize> = (0..supply.devices.len()).filter(|&x| supply.devices[x].alive && small.iter().all(|&p| p == x || supply.paths[p][x].is_some())).collect();
+    let named = |x: usize| if supply.global_model.is_empty() { supply.devices[x].parts } else { supply.global_model.contains(&supply.devices[x].id) };
+    let mut devices: Vec<usize> = (0..supply.devices.len()).filter(|&x| supply.devices[x].alive && named(x) && small.iter().all(|&p| p == x || supply.paths[p][x].is_some())).collect();
     devices.sort_by_key(|&x| (core::cmp::Reverse(room(x)), core::cmp::Reverse(supply.devices[x].flops), x));
     let wired = |a: usize, b: usize| supply.paths[a][b].as_ref().is_some_and(|p| p.networks.iter().all(|&n| !supply.networks[n].wireless));
     // groups that wired networks join, each begun with another device
@@ -728,12 +759,15 @@ fn joined(ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapInput, matcher: &crate::matching::Settings, rate_hz: Rational, device_of_role: &[usize]) -> SplitResult<Converted> {
     let resource = devices.resource()?;
     let steps = d.roles.repeat.as_ref().map_or(1, |l| l.steps);
-    let notes = vec![
+    let mut notes = vec![
         "structure conversion that keeps the original's weights: one unit per encoder and one for the action computation; the global model computes what depends on several inputs and not on the denoising step".to_string(),
         format!("an inference is one picture of every camera and one instruction, with {steps} denoising steps: summaries and corrections are sent once and used in every step"),
         "the small models do not talk to each other: neighbor_only is recorded as not met".to_string(),
         format!("bytes per second, network loads and power are for {} inferences per second (--rate-hz; 1/3600 unless it is given)", rate_hz.text()),
     ];
+    if matcher.mode == crate::matching::Mode::Realtime {
+        notes.push(crate::sn::stability::LATE_NOTE.to_string());
+    }
     let mut part = crate::plan::plan_division(&coupling, devices, matcher, &Provenance { notes, ..Provenance::default() }, &tokens::options(d.graph.format), device_of_role)?;
     let device_of_part: Vec<String> = part.plan.parts.iter().map(|p| p.device.clone()).collect();
     let part_of_role = part.plan.part_of_units(d.roles.roles())?;
@@ -750,7 +784,7 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
     let mut d = d;
     if chosen.is_none_or(|x| room(x) < memory_of_global(&d, d.roles.roles() as u8)) {
         let small: Vec<usize> = device_of_part.iter().filter_map(|id| part.supply.devices.iter().position(|x| x.id == *id)).collect();
-        let (cuts, devices) = pieces_of(&d, &part.supply, &small, &room)?;
+        let (cuts, devices) = pieces_of(&d, &part.supply, &small, &room).map_err(|e| crate::plan::on_named(&part.supply, e))?;
         d = d.cut(&cuts);
         starts.extend(cuts);
         let g = part.plan.global.as_mut().ok_or_else(|| SplitError::global_without_coarse("places"))?;
@@ -944,12 +978,8 @@ pub fn run_dir_timed(dir: &Path, settings: &RunSettings, took: &mut dyn FnMut(&s
     run_as(dir, settings, true, took)
 }
 
-fn run_as(dir: &Path, settings: &RunSettings, in_memory: bool, took: &mut dyn FnMut(&str, &str, f64)) -> SplitResult<RunReport> {
-    let text = std::fs::read_to_string(dir.join("plan.json")).map_err(|e| SplitError::io(&dir.join("plan.json"), &e))?;
-    let plan = PartitionPlan::from_json(&text)?;
-    if settings.steps.is_some_and(|s| s != 1) {
-        return Err(SplitError::bad_input("--steps", "one inference is run; how many denoising steps it has is in roles.txt"));
-    }
+/// The model in the output directory `dir`, divided as `plan` says.
+fn divided_in(dir: &Path, plan: &PartitionPlan) -> SplitResult<Divided> {
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| SplitError::io(&dir.join(name), &e));
     let mut d = Divided::new(&dir.join("model.onnx"), Roles::from_text(&read(ROLES)?)?)?;
     let file = crate::json::parse(&read(FILE)?).map_err(|e| SplitError::bad_input(FILE, format!("{e:?}")))?;
@@ -961,8 +991,25 @@ fn run_as(dir: &Path, settings: &RunSettings, in_memory: bool, took: &mut dyn Fn
         let starts = starts.filter(|s| s.len() == global.pieces.len() && s[0] == 0 && s.windows(2).all(|w| w[0] < w[1]) && s.last().is_some_and(|&x| x < last));
         d = d.cut(&starts.ok_or_else(|| SplitError::bad_input(FILE, "global_pieces does not say where the pieces in plan.json begin"))?[1..]);
     }
+    Ok(d)
+}
+
+/// The device of every worker.
+fn device_of_workers(d: &Divided, plan: &PartitionPlan) -> SplitResult<Vec<String>> {
+    let global = plan.global.as_ref().ok_or_else(|| SplitError::plan_invalid("REQ-SN-1", "global", "the plan has no global model"))?;
+    let pieces = if global.pieces.is_empty() { vec![global.device.clone()] } else { global.pieces.iter().map(|p| p.device.clone()).collect() };
+    Ok(plan.part_of_units(d.roles.roles())?.iter().map(|&p| plan.parts[p].device.clone()).chain(pieces).collect())
+}
+
+fn run_as(dir: &Path, settings: &RunSettings, in_memory: bool, took: &mut dyn FnMut(&str, &str, f64)) -> SplitResult<RunReport> {
+    let text = std::fs::read_to_string(dir.join("plan.json")).map_err(|e| SplitError::io(&dir.join("plan.json"), &e))?;
+    let plan = PartitionPlan::from_json(&text)?;
+    if settings.steps.is_some_and(|s| s != 1) {
+        return Err(SplitError::bad_input("--steps", "one inference is run; how many denoising steps it has is in roles.txt"));
+    }
+    let d = divided_in(dir, &plan)?;
     let part_of_role = plan.part_of_units(d.roles.roles())?;
-    let device_of_worker: Vec<&str> = part_of_role.iter().map(|&p| plan.parts[p].device.as_str()).chain(if global.pieces.is_empty() { vec![global.device.as_str()] } else { global.pieces.iter().map(|p| p.device.as_str()).collect() }).collect();
+    let device_of_worker = device_of_workers(&d, &plan)?;
     let action = d.roles.encoders.len();
     let name_of_worker: Vec<String> = (0..d.workers()).map(|r| match r {
         _ if r < action => format!("encoder {}", d.roles.encoders[r].name),
@@ -981,7 +1028,7 @@ fn run_as(dir: &Path, settings: &RunSettings, in_memory: bool, took: &mut dyn Fn
         if let Some((k, t)) = inputs.iter().enumerate().find(|(k, t)| t.dims != d.graph.values[d.graph.inputs[*k]].dims) {
             return Err(SplitError::bad_input("--inputs", format!("input {k} of {name:?} has the shape {:?}; the model reads {:?}", t.dims, d.graph.values[d.graph.inputs[k]].dims)));
         }
-        let outputs = d.run(inputs, in_memory, &mut |r, seconds| took(&name_of_worker[r], device_of_worker[r], seconds))?;
+        let outputs = d.run(inputs, in_memory, &mut |r, seconds| took(&name_of_worker[r], &device_of_worker[r], seconds))?;
         if let Some(folder) = &settings.outputs {
             for (k, t) in outputs.iter().enumerate() {
                 crate::error::write_file_atomic(folder.join(name).join(format!("output_{k}.pb")), &t.to_bytes())?;
@@ -1029,4 +1076,58 @@ fn run_as(dir: &Path, settings: &RunSettings, in_memory: bool, took: &mut dyn Fn
 pub(crate) fn form_of(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(FILE)).ok()?;
     crate::json::parse(&text).ok()?.get("form").and_then(Value::as_str).map(str::to_string)
+}
+
+/// A conversion by roles that is ready to be used in the realtime mode ([`crate::sn::realtime`]).
+pub struct Ready {
+    d: Divided,
+    plan: PartitionPlan,
+}
+
+impl Ready {
+    pub fn from_dir(dir: &Path, plan: &PartitionPlan) -> SplitResult<Ready> {
+        Ok(Ready { d: divided_in(dir, plan)?, plan: plan.clone() })
+    }
+
+    /// The shapes of the inputs, and what a run without given inputs takes for those of whole numbers, which cannot move.
+    /// Each as `(shape, the numbers of an input of whole numbers)`.
+    #[allow(clippy::type_complexity)]
+    pub fn inputs(&self, seed: u64) -> SplitResult<Vec<(Vec<usize>, Option<Vec<f64>>)>> {
+        let drawn = self.d.drawn(seed)?;
+        Ok(self.d.graph.inputs.iter().zip(drawn).map(|(&v, t)| (self.d.graph.values[v].dims.clone(), self.d.graph.values[v].int.then_some(t.data))).collect())
+    }
+
+    /// The ways between the workers, in steps of `dt` seconds, `more` steps longer than the device map says.
+    pub(crate) fn ways(&self, graph: &crate::device_graph::DeviceGraph, dt: Rational, more: Rational) -> SplitResult<Vec<Vec<Option<Way>>>> {
+        let d = &self.d;
+        let ways = crate::commands::Ways::of(&self.plan, graph);
+        let device = device_of_workers(d, &self.plan)?;
+        let n = d.workers();
+        let mut out = vec![vec![None; n]; n];
+        for (from, row) in out.iter_mut().enumerate() {
+            for (to, way) in row.iter_mut().enumerate().filter(|(to, _)| d.sends(from, *to) > 0 && device[from] != device[*to]) {
+                let (delay, compute) = ways.message(&device[from], &device[to], work_of_role(d, from as u8).0, dt)?;
+                *way = Some((delay.checked_add(more).unwrap_or(delay), compute));
+            }
+        }
+        Ok(out)
+    }
+
+    /// What an inference sends, between the parts and with the global model.
+    pub(crate) fn sent(&self) -> SplitResult<Sent> {
+        Ok(sent(&self.d, &self.plan.part_of_units(self.d.roles.roles())?, self.plan.parts.len()))
+    }
+}
+
+impl crate::sn::realtime::Model for Ready {
+    type Number = f64;
+    fn workers(&self) -> usize {
+        self.d.workers()
+    }
+    fn run(&self, x: &crate::sn::realtime::Numbers, late: Option<&Mailboxes<f64>>) -> SplitResult<crate::sn::realtime::Numbers> {
+        let g = &self.d.graph;
+        let float = if g.format == crate::num::Format::F32 { Dtype::F32 } else { Dtype::F64 };
+        let inputs: Vec<Tensor> = g.inputs.iter().zip(x).map(|(&v, x)| Tensor::new(if g.values[v].int { Dtype::I64 } else { float }, g.values[v].dims.clone(), x.clone())).collect::<Result<_, _>>()?;
+        Ok(self.d.run_late(&inputs, false, &mut |_, _| {}, late)?.into_iter().map(|t| t.data).collect())
+    }
 }

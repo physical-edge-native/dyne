@@ -36,18 +36,22 @@ use std::prelude::v1::*;
 use std::{format, vec};
 
 pub mod attention;
+pub mod boards;
 pub mod check;
 pub mod command;
 pub mod data;
 pub mod diagnose;
 pub mod direct;
 pub mod expected;
+pub mod feed;
 pub mod inherit;
 pub mod kept;
 pub mod limb_net;
 pub mod limb_run;
 pub mod limbs;
 pub mod live;
+pub mod mailbox;
+pub mod realtime;
 pub mod model;
 pub mod neighbors;
 pub mod places;
@@ -767,19 +771,40 @@ fn place_coupling_graph(places: &Places, graph: &PlaceGraph, format: Format, hid
     Ok(CouplingGraph::new(vec![field], units, couplings)?)
 }
 
+/// Whether the device that the map names for the global model, if it names one, can be reached from every part.
+fn named_global_does(supply: &crate::matching::Supply, device_of_part: &[String]) -> SplitResult<()> {
+    let on: Vec<usize> = device_of_part.iter().filter_map(|id| supply.devices.iter().position(|d| &d.id == id)).collect();
+    supply.named_global(&on).map(|_| ())
+}
+
 /// The device of the global model: the alive device from which the slowest way to a part's device is the
 /// fastest; then the fastest device; then the first. `None` if no alive device reaches every part, unless
 /// `keep` is given (the device the global model is on already): then that device stays while it is alive, and
 /// otherwise the device that reaches the most parts is taken. With `only`, the devices of that number format alone count.
-fn global_device(supply: &crate::matching::Supply, part_devices: &[usize], bytes: u64, keep: Option<usize>, only: Option<crate::device_map::Numeric>) -> Option<usize> {
+/// Where the device map names devices for the global model, the choice is [`crate::matching::Supply::named_global`]'s; with
+/// `keep`, when none of them reaches every part, the first that is there, or else `keep` (the parts it does not reach get a
+/// correction of zero).
+fn global_device(supply: &crate::matching::Supply, part_devices: &[usize], bytes: u64, keep: Option<usize>, only: Option<crate::device_map::Numeric>) -> SplitResult<usize> {
+    let there = |id: &String| supply.devices.iter().position(|d| &d.id == id && d.alive);
+    let named = match (supply.named_global(part_devices), keep) {
+        (Err(_), Some(k)) => Some(supply.global_model.iter().find_map(there).unwrap_or(k)),
+        (found, _) => found?,
+    };
+    if let Some(d) = named {
+        let dev = &supply.devices[d];
+        return match only {
+            Some(n) if n != dev.numeric => Err(SplitError::bad_input("global_model", format!("`{}` is named for the global model and computes in {}; the model computes in {}", dev.id, dev.numeric.name(), n.name()))),
+            _ => Ok(d),
+        };
+    }
     if let Some(d) = keep {
         if supply.devices[d].alive {
-            return Some(d);
+            return Ok(d);
         }
     }
     let mut best: Option<(usize, u128, core::cmp::Reverse<u64>, usize)> = None;
     for (d, dev) in supply.devices.iter().enumerate() {
-        if !dev.alive || only.is_some_and(|n| n != dev.numeric) {
+        if !dev.takes_parts() || only.is_some_and(|n| n != dev.numeric) {
             continue;
         }
         let mut worst = 0u128;
@@ -810,7 +835,7 @@ fn global_device(supply: &crate::matching::Supply, part_devices: &[usize], bytes
             }
         }
     }
-    best.map(|b| b.3)
+    best.map(|b| b.3).ok_or_else(|| SplitError::global_without_coarse("places"))
 }
 
 /// The initial weights of the global model: small values from the seed, and an output layer of zeros.
@@ -958,10 +983,11 @@ fn layout(places: &Places, format: Format, devices: &DeviceMapInput, settings: &
         None => (part.plan.part_of_units(n)?, part.plan.parts.iter().map(|p| p.device.clone()).collect()),
         Some(given) => {
             let parts = given.iter().copied().max().map_or(0, |m| m + 1);
-            if given.len() != n || parts > resource.devices.len() || (0..parts).any(|p| !given.contains(&p)) {
-                return Err(SplitError::bad_input("assignment", format!("one part per place ({n} places), parts numbered from 0 without gaps, at most one per device ({})", resource.devices.len())));
+            let taking: Vec<&str> = resource.devices.iter().filter(|d| d.parts != Some(false)).map(|d| d.id.as_str()).collect();
+            if given.len() != n || parts > taking.len() || (0..parts).any(|p| !given.contains(&p)) {
+                return Err(SplitError::bad_input("assignment", format!("one part per place ({n} places), parts numbered from 0 without gaps, at most one per device ({})", taking.len())));
             }
-            (given.clone(), resource.devices.iter().take(parts).map(|d| d.id.clone()).collect())
+            (given.clone(), taking.iter().take(parts).map(|d| d.to_string()).collect())
         }
     };
     let parts = device_of_part.len();
@@ -1037,6 +1063,10 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     }
     let Layout { graph, coupling, mut part, part_of_place, device_of_part, by_hand, decided, resource } = layout(places, format, devices, settings, (values_in, values_out))?;
     let parts = device_of_part.len();
+    if settings.global == GlobalSetting::Required {
+        // a device that is named and will not do is said before anything is trained
+        named_global_does(&part.supply, &device_of_part)?;
+    }
     // the data, for training and for the measure
     let samples = arranged_samples(&settings.data, &arrangement)?;
     // the weights
@@ -1159,6 +1189,12 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     }
     if settings.allow_unverified {
         stability::allow(&mut part.plan.guarantees.stability);
+    }
+    if settings.matcher.mode == crate::matching::Mode::Realtime {
+        part.plan.analysis.notes.push(stability::LATE_NOTE.to_string());
+        if settings.recurrent || settings.problem {
+            part.plan.guarantees.stability = stability::late(&part.plan.guarantees.stability);
+        }
     }
     // small models trained on data are networks, whatever the original was
     if !direct && settings.solver == "classical" {
@@ -1408,9 +1444,7 @@ impl Converted {
         if let Some(g) = &self.model.global {
             let only = self.settings.problem.then_some(crate::device_graph::numeric_of(self.model.format));
             let alive_parts: Vec<usize> = part_devices.iter().copied().filter(|&d| supply.devices[d].alive).collect();
-            let Some(d) = global_device(supply, &alive_parts, g.dim as u64 * bytes, kept, only) else {
-                return Err(SplitError::global_without_coarse("places"));
-            };
+            let d = global_device(supply, &alive_parts, g.dim as u64 * bytes, kept, only)?;
             let mut links = Vec::new();
             for (k, &p) in part_devices.iter().enumerate() {
                 if p != d && (supply.paths[p][d].is_none() || !supply.devices[p].alive || !supply.devices[d].alive) {
@@ -1594,7 +1628,7 @@ impl Converted {
     /// `self` is not changed.
     ///
     /// `solver` is one step of the classical solver over all places, as a linear model laid out place by place
-    /// (for a heat problem [`command::heat_step`], with `format` set to the converted model's); the part takes the
+    /// (for a problem [`command::problem_step`], with `format` set to the converted model's); the part takes the
     /// rows of its own places. **The interface stays the same**: the part reads the same values of the same
     /// neighbours and gives the same values, in the same number format, at the same rate. A solver of another
     /// form (numbers of values, format), or one that reads a place the part does not receive, stops with

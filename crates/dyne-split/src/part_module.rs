@@ -35,9 +35,10 @@
 //! one, two and four pages ([`LBM_SIZES`]). Its parts send values, a border cell's nineteen populations, in messages of
 //! eight cells, so one step of the method is several calls of `dyne_step`.
 //!
-//! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no
-//! solid cells; fixed point for heat only. `node-esp32` does not read the section: it takes the same configuration
-//! as a message, of at most 4 KB ([`crate::board::MAX_CONFIG_BYTES`]).
+//! Limits, the solver's: 2048 units per part, 9 neighbouring parts ([`crate::board::MAX_PART_LINKS`]), 170 values
+//! per link and 680 over all of them; uniform coefficients, no
+//! solid cells; fixed point for heat only. `node-esp32` reads the section from the file (issue #573); what a run needs
+//! besides it, the steps and the boards' addresses, is a short message ([`crate::part_boards`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -46,7 +47,7 @@ use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use crate::board::{configs, pairs, BoardConfig, Floats, Val, MAX_OWN};
+use crate::board::{configs, pairs, BoardConfig, Floats, Val, MAX_LINKS, MAX_OWN};
 use crate::boards_sim::{run_boards_each, BoardsRun};
 use crate::builtin_run::Arithmetic;
 use crate::error::{Json, SplitError};
@@ -241,8 +242,14 @@ fn lbm_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, sp
             }
         }
     }
+    // (a cell that several parts read is sent to each; the solver has twice as much room for what it sends)
+    let mut sent = std::vec![0usize; nd];
+    received.iter().for_each(|(&(_, from), list)| sent[from] += list.len());
+    for (g, s) in ghosts.iter_mut().zip(&sent) {
+        *g = (*g).max(s.div_ceil(2));
+    }
     if let Some(part) = (0..nd).find(|&d| cells[d] > most_cells || ghosts[d] > most_received) {
-        return Err(no(format!("part {part} has {} cells and receives {}, and the solver holds {most_cells} and {most_received}", cells[part], ghosts[part])));
+        return Err(no(format!("part {part} has {} cells, sends {} and receives {}, and the solver holds {most_cells}, {} and {most_received}", cells[part], sent[part], received.iter().filter(|((to, _), _)| *to == part).map(|(_, l)| l.len()).sum::<usize>(), 2 * most_received)));
     }
     let substeps = received.values().map(|c| c.len().div_ceil(LBM_CELLS_PER_MESSAGE)).max().unwrap_or(1);
     // the density `dyne run` starts from
@@ -318,18 +325,28 @@ fn modules_sized(actor: Solver<'_>, p: &Problem, split: &Split, values: &dyn Fn(
     }
     list.iter()
         .map(|c| {
-            let text = section_text(c);
-            let mut content = Vec::new();
-            leb(SECTION.len(), &mut content);
-            content.extend_from_slice(SECTION.as_bytes());
-            content.extend_from_slice(text.as_bytes());
-            let mut bytes = actor.for_part(size(c.idx))?.to_vec();
-            bytes.push(0);
-            leb(content.len(), &mut bytes);
-            bytes.extend_from_slice(&content);
-            Ok(PartModule { part: c.idx, path: format!("parts/part-{:04}.wasm", c.idx), sha256: sha256_hex(&bytes), bytes })
+            let solver = actor.for_part(size(c.idx))?;
+            if c.links.len() > MAX_LINKS {
+                // (more links than every solver has, which also share its room: whether it takes them, it says itself)
+                crate::boards_sim::start_board(solver, c).map_err(|e| no(format!("the solver does not take part {} with its {} links: {e:?}", c.idx, c.links.len())))?;
+            }
+            Ok(module_with(solver, c))
         })
         .collect()
+}
+
+/// The module of one part: `solver` with the configuration `c` in the section [`SECTION`].
+pub(crate) fn module_with(solver: &[u8], c: &BoardConfig) -> PartModule {
+    let text = section_text(c);
+    let mut content = Vec::new();
+    leb(SECTION.len(), &mut content);
+    content.extend_from_slice(SECTION.as_bytes());
+    content.extend_from_slice(text.as_bytes());
+    let mut bytes = solver.to_vec();
+    bytes.push(0);
+    leb(content.len(), &mut bytes);
+    bytes.extend_from_slice(&content);
+    PartModule { part: c.idx, path: format!("parts/part-{:04}.wasm", c.idx), sha256: sha256_hex(&bytes), bytes }
 }
 
 /// `cfg`: the pairs for `dyne_cfg`, in order, every value a whole number; `links`: per face, the link's number and
@@ -387,6 +404,11 @@ pub fn read_part_module(bytes: &[u8]) -> Result<BoardConfig, SplitError> {
         links: two("links")?.into_iter().map(|(id, e)| (id as u32, e as usize)).collect(),
         cfg: two("cfg")?.into_iter().map(|(k, x)| (k as u32, x as f64)).collect(),
     })
+}
+
+/// The configuration's text in a part's module, as the firmware reads it ([`crate::part_boards`]).
+pub fn section_of(module: &[u8]) -> Result<&[u8], SplitError> {
+    Ok(find_section(module)?.ok_or_else(|| bad("module", format!("it has no section {SECTION}: it is not a part of a plan")))?.1)
 }
 
 /// The solver in a part's module: the bytes before the section with its configuration.
@@ -698,6 +720,17 @@ pub fn lbm_solver_for(cells: usize, received: usize) -> Result<&'static [u8], Sp
     built()?;
     let i = LBM_SIZES.iter().position(|&(c, r)| cells <= c && received <= r);
     i.map(|i| BUILDS[i]).ok_or_else(|| no(format!("a part of {cells} cells that receives {received} is larger than the lattice Boltzmann solver holds")))
+}
+
+/// The builds of the solver for the small models of a converted model (`crates/sn-actor`), smallest first: 1, 4 and 16
+/// pages of memory ([`crate::sn::boards`]).
+pub fn small_model_solvers() -> Result<[&'static [u8]; 3], SplitError> {
+    built()?;
+    Ok([
+        include_bytes!(concat!(env!("OUT_DIR"), "/sn_actor_small.wasm")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/sn_actor_medium.wasm")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/sn_actor.wasm")),
+    ])
 }
 
 /// The solver the modules are made from: `given` (`dyne partition --actor`), or the one built into this library

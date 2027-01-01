@@ -35,6 +35,7 @@ use crate::json::Value;
 use crate::num::Format;
 use crate::plan::{PartitionPlan, J};
 use crate::sha256::sha256_hex;
+use crate::sn::mailbox::{Mailboxes, Which};
 use crate::sn::model::{network, GlobalModel, LinearWeights, Local, Model, NetWeights, Summary, Term, Weights};
 use crate::sn::{Arrangement, Places, ABSENT, MARK};
 
@@ -427,6 +428,12 @@ impl Loaded {
     /// The converted model split: one thread per part and one for the global model (see the module's
     /// description).
     pub fn run_split(&self, x: &[f64]) -> SplitResult<SplitOutput> {
+        self.run_split_late(x, None)
+    }
+
+    /// [`Loaded::run_split`] in which, with `late`, every part and the global model go on with the newest messages that
+    /// have arrived ([`crate::sn::mailbox`]); the global model is the last worker. What is counted is what was sent.
+    pub fn run_split_late(&self, x: &[f64], late: Option<&Mailboxes<f64>>) -> SplitResult<SplitOutput> {
         let all = self.arranged(x)?;
         let first = &self.parts[0];
         let (n, ci, co) = (first.len(), first.values_in, first.values_out);
@@ -480,8 +487,12 @@ impl Loaded {
             let global = scope.spawn(move || {
                 let Some(g) = &self.global else { return Ok((Vec::new(), Vec::new())) };
                 let mut summaries = Vec::with_capacity(up.len());
-                for (_, rx, _) in &up {
-                    summaries.push(rx.recv().map_err(|_| gone())?);
+                for (p, rx, _) in &up {
+                    let summary = rx.recv().map_err(|_| gone())?;
+                    summaries.push(match late {
+                        Some(m) => m.exchange(*p, self.parts.len(), Which { number: 0, exchange: 1 }, summary),
+                        None => summary,
+                    });
                 }
                 for ((_, _, tx), c) in up.iter().zip(g.corrections(format, &summaries, free)) {
                     tx.send(c).map_err(|_| gone())?;
@@ -504,7 +515,8 @@ impl Loaded {
                     let g = match &link {
                         Some((tx, rx)) => {
                             tx.send(model.summary_of(p, &u)).map_err(|_| gone())?;
-                            rx.recv().map_err(|_| gone())?
+                            let correction = rx.recv().map_err(|_| gone())?;
+                            late.map_or(correction, |m| m.exchange(self.parts.len(), p, Which { number: 0, exchange: 2 }, vec![correction])[0])
                         }
                         None => 0.0,
                     };
@@ -515,7 +527,12 @@ impl Loaded {
                             tx.send(list.iter().flat_map(|&j| u[j * ci..(j + 1) * ci].iter().copied()).collect()).map_err(|_| gone())?;
                         }
                         for (from, list, rx) in &inc {
-                            let values = rx.recv().map_err(|_| gone())?;
+                            let mut values = rx.recv().map_err(|_| gone())?;
+                            if let Some(m) = late {
+                                // (a later round's message waits for the correction and for the rounds before it)
+                                let exchange = u64::from(round) + 1 + u64::from(round > 0 && self.global.is_some());
+                                values = m.exchange(*from, p, Which { number: round, exchange }, values);
+                            }
                             for (&j, v) in list.iter().zip(values.chunks_exact(ci)) {
                                 u[j * ci..(j + 1) * ci].copy_from_slice(v);
                             }
@@ -575,7 +592,7 @@ pub(crate) fn input(dir: &Path, loaded: &Loaded, settings: &RunSettings) -> Spli
     let problem = dir.join("problem.toml");
     if problem.is_file() {
         let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
-        let x = file.initial_state()?;
+        let x = crate::sn::command::problem_start(&file)?;
         if x.len() == n {
             return Ok((x, settings.steps.unwrap_or(file.steps), "the problem's initial values".to_string()));
         }
@@ -627,6 +644,9 @@ pub(crate) fn traffic_on(resource: &crate::resource::Resource, plan: &PartitionP
 
 /// `dyne run out/` for the output of a conversion; `None` for any other directory.
 pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<Option<RunReport>> {
+    if crate::sn::realtime::runs(dir)? {
+        return crate::sn::realtime::run_dir(dir, settings, &crate::sn::realtime::Trouble::default()).map(Some);
+    }
     if crate::sn::inherit::is_inherited(dir) {
         return crate::sn::inherit::run_dir(dir, settings).map(Some);
     }
