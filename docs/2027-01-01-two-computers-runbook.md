@@ -68,8 +68,9 @@ python scripts\two_computers.py <ノート>:4700 <鍵>
 
 ## 5. 接続を切ってみる(約 5 分。C5 には要らないが、あると助かる)
 
-1. 手順 4 をもう一度始め、`heat` の行が出る前に、ノートの Wi-Fi を 3 秒だけ切って戻す。
-   期待する出力: 全部 `the same bits` で、どれかの行の `connections made again` が 1 以上。
+1. 手順 4 をもう一度始め、`heat` の行が出た直後(`heat in turns` の計算中)に、ノートの Wi-Fi を切ってすぐ戻す。
+   期待する出力: 全部 `the same bits` で、どれかの行の `connections made again` が 1 以上。つながるまでに 10 秒より長くかかると、
+   下の 2 と同じ文で終わる(それも正しい動作)。0 のままなら、切った時が計算の間ではなかった。
 2. もう一度始め、今度はノートの窓を Ctrl+C で終える。
    期待する出力: 約 10 秒で、`the computer of there ... is lost` と出て終わる。
 
