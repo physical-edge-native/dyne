@@ -507,7 +507,37 @@ pub mod split {
     pub const CFG_SUBSTEPS: u32 = 28;
     /// Cells in one message ([`MODEL_LBM`]): 152 values, within one datagram of `node-esp32`.
     pub const LBM_CELLS_PER_MESSAGE: usize = 8;
-    /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2).
+    /// Diffusion with a coefficient per axis (issue #575), in `f64`: `u' = u + total`, where `total` starts at 0 and per axis
+    /// with a [`CFG_COURANT`] other than 0, here `alpha·dt/h²` of that axis, gains `r·((lower − u) + (upper − u))`, in the
+    /// order x, y, z. At an insulated edge the value outside is the vertex's own, at a fixed one 0. Grid, boundary and
+    /// initial values as for [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`, and not those of
+    /// [`MODEL_FLUX`], whose sums run in another order. (12 and 13 are `small_model::MODEL_SMALL` and its `f32` form.)
+    pub const MODEL_DIFFUSION: u32 = 14;
+    /// [`MODEL_DIFFUSION`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_DIFFUSION_SINGLE: u32 = 15;
+    /// The fourth-order equation (issue #575), in `f64`: `u' = u − K·((−4d·near + 2·diagonal) + far)` with `K` in [`CFG_R`] and
+    /// `d` dimensions; `near` is the sum over the axes of `(lower − u) + (upper − u)`, `diagonal` and `far` sum `x − u` over
+    /// the diagonal neighbours and those two steps away. Outside the grid as for [`MODEL_DIFFUSION`]. Grid, boundary and initial
+    /// values as for [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`.
+    pub const MODEL_FOURTH_ORDER: u32 = 16;
+    /// [`MODEL_FOURTH_ORDER`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_FOURTH_ORDER_SINGLE: u32 = 17;
+    /// A field that drives another one (issue #575), in `f64`. The vertices of the source come first, then those of the
+    /// driven field, a grid each. The source changes in every step `s` with `(s + 1) % every == 0` ([`CFG_SOURCE_EVERY`]), by
+    /// the step of [`MODEL_DIFFUSION`] with [`CFG_SOURCE_R`] on every axis. The driven field takes that step with [`CFG_R`],
+    /// then adds [`CFG_DRIVE`] times the source's value at its place. Grid, boundary and initial values as for
+    /// [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`.
+    pub const MODEL_PAIR: u32 = 18;
+    /// [`MODEL_PAIR`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_PAIR_SINGLE: u32 = 19;
+    /// Configuration key ([`MODEL_PAIR`]): the source's `every · alpha · dt / h²`.
+    pub const CFG_SOURCE_R: u32 = 29;
+    /// Configuration key ([`MODEL_PAIR`]): the source changes every this many steps, at least 1.
+    pub const CFG_SOURCE_EVERY: u32 = 30;
+    /// Configuration key ([`MODEL_PAIR`]): `gamma · dt`.
+    pub const CFG_DRIVE: u32 = 31;
+    /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2); for
+    /// [`MODEL_DIFFUSION`] the axis's `alpha·dt/h²`.
     pub const CFG_COURANT: u32 = 22;
     /// Configuration key `CFG_FLOW_NEGATIVE + axis` ([`MODEL_UPWIND`]): 1 when the flow runs towards lower indices.
     pub const CFG_FLOW_NEGATIVE: u32 = 25;
