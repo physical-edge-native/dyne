@@ -26,7 +26,9 @@ shifts. In full, this takes about 1.4 s per step. The interpreter on a board nee
   near the border, once per step. Everything is moved by exactly one board. In step, the boards' predictions put together are the bits of
   one board with the whole room, as long as the limit is not reached. By the clock, a board compares with the newest cells it
   has. The first form was another: a board collected what lands in its own area, and neighbours exchanged shifts too. oersted
-  found that a thing could vanish for a step at a border, when one board used the new shift and the other still the old one;
+  found that a thing could vanish for a step at a border, when one board used the new shift and the other still the old one.
+  In its simulation this cost contacts with the robot: +3.6 points (1.6 to 6.0) against the full computation in the open room at 700
+  rows, more than the 3 it allowed, while one board for the whole room had none of it. The new form is to be counted the same way;
 - six cells travel in each number of a message, so the wire format stays as it is;
 - a board that is off predicts nothing, and its neighbours go on. Whoever puts the maps together must treat its area as unknown.
 
