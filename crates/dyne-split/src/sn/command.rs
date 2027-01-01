@@ -638,6 +638,14 @@ pub(crate) fn with_saves(mut converted: Converted, options: &[(&str, &str)], fla
     Ok((converted, Some(("healing.yaml".to_string(), crate::heal_cmd::healing_yaml(&heal, options, flags).into_bytes()))))
 }
 
+/// Whether `--convert-mode solvers` goes with the other options: nothing is converted, so none of the conversion's apply.
+pub(crate) fn only_solvers(options: &[(&str, &str)], flags: &[&str]) -> SplitResult<()> {
+    match options.iter().map(|(k, _)| *k).chain(flags.iter().copied()).find(|k| *k != "--convert-mode" && (OPTIONS.contains(k) || FLAGS.contains(k))) {
+        Some(k) => Err(bad(k, "--convert-mode solvers keeps the equation's own solver in every part and converts nothing, so this option has no effect (--set balance_every=N sets how often the global model balances)")),
+        None => Ok(()),
+    }
+}
+
 fn global_setting(option: &dyn Fn(&str) -> Option<String>) -> SplitResult<GlobalSetting> {
     match option("--global").as_deref() {
         None | Some("require") => Ok(GlobalSetting::Required),

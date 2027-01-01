@@ -37,6 +37,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 #[cfg(feature = "std")]
+pub mod balance;
 pub mod board;
 #[cfg(feature = "std")]
 pub mod boards_sim;

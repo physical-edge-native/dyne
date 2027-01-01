@@ -326,9 +326,19 @@ pub fn loss_line(plan: &PartitionPlan) -> Option<String> {
     plan.decisions.iter().find(|d| d.rule == "REQ-HEAL-1" && d.evidence.first().is_some_and(|e| e.0 == "fallback_plans")).map(|d| std::format!("{}\n", d.text))
 }
 
+/// The run under self-healing does not balance what the parts exchange yet ([`crate::balance`]): it refuses such a plan
+/// instead of running it without its global model.
+fn balance_goes_on(plan: &PartitionPlan) -> Result<(), SplitError> {
+    match &plan.global {
+        Some(g) if g.kind == crate::balance::KIND => Err(SplitError::mode_unsupported("--runtime", "a global model that balances what the parts exchange (--convert-mode solvers) runs without --runtime only, so far")),
+        _ => Ok(()),
+    }
+}
+
 /// Whether `dyne run --runtime` can go on with a problem's plan after a loss, as far as the solver and the devices'
 /// number formats decide it.
 fn problem_goes_on(plan: &PartitionPlan, file: &crate::problem_file::ProblemFile) -> Result<(), SplitError> {
+    balance_goes_on(plan)?;
     if file.kind == "poisson" {
         return crate::formats::one_float(plan, "the self-healing solve of \"poisson\"").map(|_| ());
     }
@@ -1157,6 +1167,7 @@ pub(crate) fn trouble_of(path: Option<&Path>) -> Result<crate::sn::realtime::Tro
 pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let plan_text = read(&dir.join("plan.json"))?;
     let plan = PartitionPlan::from_json(&plan_text)?;
+    balance_goes_on(&plan)?;
     if plan.task == "train" {
         return train_under_healing(dir, args);
     }
