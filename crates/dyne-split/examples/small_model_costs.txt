@@ -1,0 +1,6 @@
+format width | places per part | instructions per use, per place | memory (bytes) | file (bytes) | sent per use by a part (bytes, with headers)
+f32 4 | 64 | 600147 9377 | 65536 | 38524 | 568
+f32 8 | 64 | 1082643 16916 | 65536 | 41857 | 568
+f32 16 | 64 | 2106747 32917 | 65536 | 51695 | 568
+f32 32 | 64 | 4338213 67784 | 65536 | 84994 | 568
+f64 32 | 64 | 4277928 66842 | 65536 | 86608 | 568

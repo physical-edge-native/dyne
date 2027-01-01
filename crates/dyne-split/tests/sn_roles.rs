@@ -227,3 +227,68 @@ fn a_global_model_too_large_for_a_device_is_cut() {
     assert_eq!(e.code, dyne_split::error::ErrorCode::InfeasibleMemory, "{e:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Where the device map names devices for the global model (issue #584), it is there and, if it has to be cut, on those only.
+#[test]
+fn the_global_model_is_on_the_devices_the_map_names() {
+    use dyne_split::plan::PartitionPlan;
+    let named = "encoder front images 0 6 on d0\nencoder side images 6 6 on d0\naction x_t on d1\naction time\nloop x_t v_t time 4\n";
+    let convert = |name: &str, yaml: String| {
+        let (dir, mut args) = scratch(name, named);
+        let device_yaml = dir.join("device.yaml");
+        std::fs::write(&device_yaml, yaml).unwrap();
+        let at = args.iter().position(|a| a == "--devices").unwrap();
+        args[at + 1] = device_yaml.to_str().unwrap().to_string();
+        let plan = dyne(&args).map(|_| {
+            on(&dir, "verify", &[]).unwrap();
+            assert!(on(&dir, "run", &["--verify-single"]).unwrap().contains("= 0e0, within 1e-4: yes"));
+            PartitionPlan::from_json(&std::fs::read_to_string(dir.join("out/plan.json")).unwrap()).unwrap()
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        plan
+    };
+    let g = convert("holds", format!("global_model: d5\n{}", map(&[4000; 6]))).unwrap().global.unwrap();
+    assert!(g.device == "d5" && g.pieces.is_empty());
+    let g = convert("pieces", format!("global_model: [d5, d4, d3, d2]\n{}", map(&[700; 6]))).unwrap().global.unwrap();
+    assert!(g.pieces.len() > 1 && g.pieces.iter().all(|p| ["d5", "d4", "d3", "d2"].contains(&p.device.as_str())), "{:?}", g.pieces);
+    let e = convert("small", format!("global_model: d5\n{}", map(&[700; 6]))).unwrap_err();
+    assert!(e.code.as_str() == "E_INFEASIBLE_MEMORY" && e.message.contains("`d5`"), "{}", e.message);
+    // a role cannot be put on a device that gets no part
+    let e = convert("no-part", map(&[4000; 6]).replace("{id: d1, class: cpu", "{id: d1, class: cpu, parts: false")).unwrap_err();
+    assert!(e.message.contains("d1") && e.message.contains("parts: false"), "{}", e.message);
+}
+
+/// The realtime mode (issue #590): the action computation goes on with the corrections it has, and with everything in time it is the
+/// synchronous run.
+#[test]
+fn the_action_computation_goes_on_with_older_corrections() {
+    let named = "encoder front images 0 6 on d1\nencoder side images 6 6 on d2\naction x_t on d3\naction time\nloop x_t v_t time 4\n";
+    for memory in [4000u64, 700] {
+        // (with 700 bytes the global model is cut into pieces, which send each other their values)
+        let (dir, mut args) = scratch(&format!("late-{memory}"), named);
+        std::fs::write(dir.join("device.yaml"), map(&[memory; 6])).unwrap();
+        let at = args.iter().position(|a| a == "--devices").unwrap();
+        args[at + 1] = dir.join("device.yaml").to_str().unwrap().to_string();
+        args.extend(["--mode", "realtime", "--rate-hz", "10"].map(str::to_string));
+        dyne(&args).unwrap();
+        on(&dir, "verify", &[]).unwrap();
+        // a way takes a hundredth of a step
+        let calm = on(&dir, "run", &[]).unwrap();
+        assert!(calm.contains("32 steps, 10 per second") && calm.contains("used 0 times") && calm.contains("largest 0e0"), "{calm}");
+        let (file, stats) = (dir.join("runtime.yaml"), dir.join("stats.json"));
+        let late = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let said = on(&dir, "run", &["--runtime", file.to_str().unwrap(), "--stats", stats.to_str().unwrap()]).unwrap();
+            (said, std::fs::read_to_string(&stats).unwrap())
+        };
+        let (said, one) = late("message_delay_s: 0.1\ndrop_rate: 0.1\n");
+        assert!(!said.contains("mean 0e0") && one.contains("\"finite\":true") && !one.contains("\"lost\":0,"), "{said}");
+        assert_eq!(late("message_delay_s: 0.1\ndrop_rate: 0.1\n").1, one);
+        // only losses: a use in which everything came has no error, whatever was before
+        let (_, lost) = late("drop_rate: 0.03\nseed: 3\n");
+        let errors: Vec<f64> = lost.split("\"errors\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|e| e.parse().unwrap()).collect();
+        let first = errors.iter().position(|&e| e > 0.0).unwrap();
+        assert!(errors[first..].contains(&0.0), "{errors:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -684,7 +684,7 @@ pub fn plan(input: &Input, devices: &DeviceMapInput, settings: &PartitionSetting
     let (machines, supply) = machines(devices, settings.matcher.memory_share)?;
     let mut p = Planner { g: graph, machines, supply, wish: wish.clone(), compared: Vec::new(), found: Vec::new() };
     // the fastest devices first
-    let mut order: Vec<usize> = (0..p.machines.len()).filter(|&d| p.supply.devices[d].alive).collect();
+    let mut order: Vec<usize> = (0..p.machines.len()).filter(|&d| p.supply.devices[d].takes_parts()).collect();
     order.sort_by(|&a, &b| p.machines[b].flops.total_cmp(&p.machines[a].flops).then(a.cmp(&b)));
     let chosen = match wish.parts {
         Some(0) => return Err(SplitError::bad_input("--parts", "at least one part")),
@@ -720,7 +720,7 @@ pub fn plan(input: &Input, devices: &DeviceMapInput, settings: &PartitionSetting
     let compared = p.compared;
     let Some(s) = chosen else {
         let why: Vec<&str> = compared.iter().filter_map(|c| c.outcome.as_ref().err().map(String::as_str)).collect();
-        let most = p.machines.iter().map(|m| m.memory).max().unwrap_or(0);
+        let most = order.iter().map(|&d| p.machines[d].memory).max().unwrap_or(0);
         let mut e = SplitError::infeasible_memory(most + 1, most);
         e.message = format!("no way to run the model in turns fits: {}", why.join("; "));
         return Err(e);
@@ -977,8 +977,11 @@ fn checked(dir: &Path) -> SplitResult<Checked> {
     let map = dir.join("device.yaml");
     let devices = DeviceMapInput::from_yaml(&std::fs::read_to_string(&map).map_err(|e| SplitError::io(&map, &e))?)?;
     // (the share of the memory a part may use was the user's when the split was made; no part may have more than all)
-    let (all, _) = machines(&devices, (1, 1))?;
+    let (all, supply) = machines(&devices, (1, 1))?;
     let of: Vec<&Machine> = schedule.devices.iter().map(|id| all.iter().find(|m| m.id == *id).ok_or_else(|| wrong("devices", format!("{id:?} is not in device.yaml")))).collect::<SplitResult<_>>()?;
+    if let Some(d) = supply.devices.iter().find(|d| !d.takes_parts() && schedule.devices.contains(&d.id)) {
+        return Err(wrong("devices", format!("device.yaml says `parts: false` for {}", d.id)));
+    }
     let profile = Profile::new(&g, traced.as_ref(), schedule.turns.piece, schedule.turns.kept);
     let (loads, memory, _) = profile.figures(&schedule.turns, &of, schedule.together, 1.0, &|_, _, _| 0.0);
     if loads != schedule.loads || memory != schedule.memory {

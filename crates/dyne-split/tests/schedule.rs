@@ -133,6 +133,27 @@ fn devices_in_parallel_and_in_turns() {
     assert!(std::fs::read_to_string(c.path("stats.json")).unwrap().contains(digest(&whole)));
 }
 
+/// A device that the map says takes no part (`parts: false`) computes nothing, however fast it is.
+#[test]
+fn a_device_without_parts_is_left_out() {
+    let c = Case::new("no-parts");
+    let map = |more: &str| {
+        let file = c.path("two.yaml");
+        std::fs::write(&file, format!("networks:\n  - {{id: lan, kind: wired, devices: [slow, fast]}}\ndevices:\n  - {{id: slow, class: cpu, memory_bytes: {SMALL}}}\n  - {{id: fast, class: gpu, memory_bytes: {}{more}}}\n", 1u64 << 30)).unwrap();
+        file
+    };
+    let text = c.partition(&map(""), &["--parts", "auto"], "out").unwrap();
+    assert!(text.contains("fast: "), "{text}");
+    // the same directory with the word added: the schedule names a device that takes no part
+    let yaml = c.path("out/device.yaml");
+    std::fs::write(&yaml, std::fs::read_to_string(&yaml).unwrap().replace("id: fast,", "id: fast, parts: false,")).unwrap();
+    let e = dyne(&["verify", &c.path("out")]).unwrap_err();
+    assert!(e.code.as_str() == "E_PLAN_INVALID" && e.message.contains("parts: false"), "{}", e.message);
+    let text = c.partition(&map(", parts: false"), &["--parts", "auto"], "out").unwrap();
+    assert!(text.contains("slow: ") && !text.contains("fast: ") && !text.contains("2 devices"), "{text}");
+    dyne(&["verify", &c.path("out")]).unwrap();
+}
+
 #[test]
 fn a_time_limit_refuses_and_a_fixed_period_needs_one() {
     let c = Case::new("limit");
@@ -186,7 +207,8 @@ fn what_is_not_computed_in_turns_says_so() {
         let e = c.partition(&one, &[&["--parts", "auto"], more].concat(), "out").unwrap_err();
         assert!(["E_MODE_UNSUPPORTED", "E_BAD_INPUT"].contains(&e.code.as_str()), "{more:?}: {}", e.message);
     }
-    std::fs::write(c.path("heat.toml"), "[problem]\nkind = \"heat\"\ngrid = [16]\nspacing = 1\ndt = 1\nsteps = 1\n\n[coefficients]\nalpha = 0.2\n").unwrap();
-    let e = dyne(&["partition", &c.path("heat.toml"), "--devices", &one, "--parts", "auto", "-o", &c.path("out")]).unwrap_err();
+    // (a field that is solved by iteration has no steps to take one after another)
+    std::fs::write(c.path("poisson.toml"), "[problem]\nkind = \"poisson\"\ngrid = [16, 16]\nspacing = 1\ndt = 1\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let e = dyne(&["partition", &c.path("poisson.toml"), "--devices", &one, "--parts", "auto", "-o", &c.path("out")]).unwrap_err();
     assert_eq!(e.code.as_str(), "E_MODE_UNSUPPORTED");
 }

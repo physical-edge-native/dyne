@@ -399,8 +399,9 @@
 #  97. the microcontrollers' solver that dyne-split's build puts into the library (crates/dyne-split/build.rs, issue
 #      #561), built with the pinned toolchain of step 49: its SHA-256 and size equal
 #      crates/dyne-split/data/solver_sha256.txt (a line per build: parts of up to 2048 units, up to 1024, then
-#      the lattice Boltzmann solver for up to 640, 256 and 96 cells) on every system and from every directory. A change of
-#      crates/split-actor, crates/lbm-actor, flow3d-core or dyne-wire changes the file: write the new line with
+#      the lattice Boltzmann solver for up to 640, 256 and 96 cells, then the solver for small models in 1, 4 and 16
+#      pages) on every system and from every directory. A change of
+#      crates/split-actor, crates/lbm-actor, crates/sn-actor, dyne-split/src/num.rs, flow3d-core or dyne-wire changes the file: write the new line with
 #      `cargo +1.97.0 run -q -p dyne-split --example solver_sha256 > crates/dyne-split/data/solver_sha256.txt`;
 #      a difference between systems is a fault of the build
 #  98. a split lattice Boltzmann problem on microcontrollers (crates/lbm-actor, issue #561): its modules on simulated
@@ -408,13 +409,33 @@
 #      builds hold the cells they say in 1, 2 and 4 pages; and `dyne partition`, `verify`, `run --verify-single`
 #  99. the unit tests of the actors outside the workspace that no other step runs: heat1d-pinn-actor,
 #      heat2d-mlp-actor, imu-fusion-actor and swarm-agent-actor (issue #561)
-# 100. the route to a GPU without a GPU (crates/dyne-gpu with its feature onnxruntime, issue #569): the choice of ONNX
+# 100. the parts of a plan through the firmware's own C code (node-esp32/host_run, issue #573): node_v2.c and the files
+#      it uses, compiled here, one process per board, UDP between them. Heat, waves, vibration, transport and the 3D
+#      airflow, in f64, f32 and mixed fixed point, with and without 30 % of the datagrams dropped: the checksum of the
+#      run on one device. And the small models of a converted model (crates/sn-actor, issue #574) on such boards, with the
+#      global model and one small model on a computer that takes part over the same messages; and a Poisson problem with its
+#      global component there (issue #575). Linux and macOS
+# 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
+#      boards over MQTT that run the firmware's C code of step 100: its seven cases pass, and a wrong checksum, a board
+#      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
+#      parts' files without the C code
+# 102. the commands with an ONNX model on the documentation's page "Modes" (issue #578): scripts/docs_modes_check.py makes
+#      the two small models of examples/structure-native, runs the commands in both languages and compares what they
+#      print. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
+# 103. the route to a GPU without a GPU (crates/dyne-gpu with its feature onnxruntime, issue #569): the choice of ONNX
 #      Runtime's provider with a stand-in for a GPU, the parts of divided models through its CPU provider within the
 #      tolerance, the error when a GPU is asked for and there is none, and the check command; skipped without numpy
 #      and onnxruntime unless REQUIRE_ONNX=1. That the parts have the bits is in step 1 (tests/parts.rs)
-# 101. the CUDA kernel of heat, wave and vibration without a GPU (crates/dyne-gpu with its feature cuda, issue #585): its
+# 104. the CUDA kernel of heat, wave and vibration without a GPU (crates/dyne-gpu with its feature cuda, issue #585): its
 #      source compiled by a C compiler against the solver on one CPU, bit for bit, whole and in parts; the calls of a GPU
 #      with a stand-in for CuPy; the error when there is no GPU; and the check command. Needs numpy and a C compiler
+# 105. G4 (issue #559): the warm learned actor's linearisation along the chain's trajectory
+#      (crates/dyne-core/examples/learned_warm_jacobian.rs; its table reduced and pinned in
+#      theory/guarantee/warm_jacobian.txt by theory/guarantee/warm_jacobian.py). The harness: a restored memory
+#      snapshot continues bit-identically (WJ-H0a), and the in-process chain equals dyne-sim's field bit for bit after
+#      101 steps (WJ-H0b). One line (L31 | F3 | L31, r = 0.55, 2000 steps) is recomputed and must equal
+#      theory/guarantee/warm_jacobian_line.txt, and the pinned result must stay: the frozen-history radius is not below 1 at r = 0.50 for every chain
+#      (WJ-H1 refuted) and its crossing does not predict the limits (WJ-H2 refuted).
 set -euo pipefail
 
 EXE=""
@@ -578,6 +599,7 @@ if [ -z "$cc_bin" ]; then
   echo "wire2            SKIP (no C compiler)"
   echo "wire2_malformed  SKIP (no C compiler)"
   echo "energy           SKIP (no C compiler)"
+  echo "part             SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -592,6 +614,8 @@ else
   host_test wire2_malformed node-esp32/host_test/wire2_malformed_test.c node-esp32/main/dyne_wire2.c
   # issue #310: schedule of the energy measurement's sending state (rate exact over time, request limits)
   host_test energy node-esp32/host_test/energy_test.c node-esp32/main/dyne_energy_core.c
+  # issue #573: the part of a split plan in a solver's file, whole and damaged
+  host_test part node-esp32/host_test/part_test.c node-esp32/main/dyne_part_core.c
   rm -rf "$tdir"
 fi
 
@@ -2064,7 +2088,40 @@ for c in heat1d-pinn-actor heat2d-mlp-actor imu-fusion-actor swarm-agent-actor; 
   fi
 done
 
-echo "== [100] the parts of a model computed by ONNX Runtime, the route to a GPU, without a GPU (issue #569) =="
+echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issues #573 to #575) =="
+if [ -n "$EXE" ]; then
+  echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
+elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
+  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device)"
+else
+  cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
+fi
+
+echo "== [101] the hardware day's command for the parts of a plan, rehearsed on fake boards (issue #581) =="
+HWB=node-esp32/host_run/target/debug/board
+if [ -n "$EXE" ]; then HWB="-"; fi
+if [ -z "$PY" ]; then
+  echo "hwday-parts      FAIL (no Python 3.8+ found)"; fail=1
+elif { [ "$HWB" = "-" ] || (cd node-esp32/host_run && cargo build --quiet); } > target/ci-hwday-parts.log 2>&1 \
+     && cargo build --release --quiet -p dyne-split --bins >> target/ci-hwday-parts.log 2>&1 \
+     && "$PY" scripts/tests/check_hwday_parts.py "$HWB" target/release target/ci-hwday-parts \
+          >> target/ci-hwday-parts.log 2>&1; then
+  echo "hwday-parts      PASS ($(tail -n 1 target/ci-hwday-parts.log))"
+else
+  cat target/ci-hwday-parts.log; echo "hwday-parts      FAIL (issue #581)"; fail=1
+fi
+
+echo "== [102] the documentation's commands with an ONNX model (issue #578) =="
+cargo build -q --release -p dyne-split --bin dyne
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+  "$PY" scripts/docs_modes_check.py "target/release/dyne${EXE}" || { echo "docs-modes FAIL (issue #578)"; fail=1; }
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "docs-modes FAIL (needs: pip install numpy onnx)"; fail=1
+else
+  echo "docs-modes SKIP (numpy or onnx not installed)"
+fi
+
+echo "== [103] the parts of a model computed by ONNX Runtime, the route to a GPU, without a GPU (issue #569) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy, onnxruntime" > /dev/null 2>&1; then
   if GP_GOT=$("$PY" crates/dyne-gpu/tests/test_ort_worker.py 2>&1) \
      && GP_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime --test ort --test agreement --test engine --test turns 2>&1) \
@@ -2079,7 +2136,7 @@ else
   echo "gpu-route        SKIP (numpy or onnxruntime not installed; the parts' bits are checked by cargo test)"
 fi
 
-echo "== [101] the kernel of the physics solvers for a GPU, without a GPU (issue #585) =="
+echo "== [104] the kernel of the physics solvers for a GPU, without a GPU (issue #585) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
   if KN_GOT=$("$PY" crates/dyne-gpu/tests/test_kernel_worker.py 2>&1) \
      && KN_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features cuda --test kernels --test grid 2>&1) \
@@ -2093,6 +2150,50 @@ elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
 else
   echo "gpu-kernel       SKIP (numpy not installed)"
 fi
+
+echo "== [105] G4: the warm learned actor's linearisation along the trajectory (issue #559) =="
+WJ_FD=crates/heat1d-actor/target/wasm32-unknown-unknown/release/heat1d_actor.wasm
+WJ_LW=crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm
+cargo build -q --release -p dyne-core --example learned_warm_jacobian
+WJ_EX="target/release/examples/learned_warm_jacobian${EXE}"
+WJ_TMP=$(mktemp -d)
+WJ_DT=$("$PY" -c "print(repr(0.55 / 64 / 64))" || true)
+if "$WJ_EX" "$WJ_FD" "$WJ_LW" --field 31 3 31 0.55 101 > "$WJ_TMP/me.txt" 2> "$WJ_TMP/h0a.txt" \
+   && grep -q '^WJ-H0a holds' "$WJ_TMP/h0a.txt" \
+   && "$SIM1" --wasm "$WJ_FD" --wasm-node "0=$WJ_LW" --wasm-node "2=$WJ_LW" --nodes 3 --weights 31,3,31 --points 65 \
+        --steps 101 --dt "$WJ_DT" --alpha 1 --ram-cap-kb 100000 --allow-unstable --quiet \
+        --field-csv "$WJ_TMP/sim.csv" --field-every 100 > /dev/null 2>&1 \
+   && "$PY" - "$WJ_TMP/sim.csv" "$WJ_TMP/me.txt" <<'PYEOF'
+import struct, sys
+sim = [float(l.split(',')[4]) for l in open(sys.argv[1]).read().split('\n')[1:] if l and l.split(',')[1] == '100']
+me = [struct.unpack('>d', bytes.fromhex(l))[0] for l in open(sys.argv[2]).read().split()]
+sys.exit(0 if len(sim) == 65 and len(me) == 65 and all(a == b for a, b in zip(sim, me)) else 1)
+PYEOF
+then
+  echo "warm-jac-h0     PASS (WJ-H0a: a restored snapshot continues bit-identically; WJ-H0b: the in-process chain equals dyne-sim after 101 steps)"
+else
+  cat "$WJ_TMP/h0a.txt"; echo "warm-jac-h0     FAIL (want WJ-H0a and WJ-H0b; issue #559)"; fail=1
+fi
+"$WJ_EX" "$WJ_FD" "$WJ_LW" --only 31 3 31 0.55 2000 2> /dev/null | tr -d '\r' > "$WJ_TMP/line.txt" || true
+if [ -s "$WJ_TMP/line.txt" ] && cmp -s "$WJ_TMP/line.txt" <(tr -d '\r' < theory/guarantee/warm_jacobian_line.txt); then
+  echo "warm-jac-line   PASS (the recomputed line equals theory/guarantee/warm_jacobian_line.txt)"
+else
+  cut -c1-200 "$WJ_TMP/line.txt"; echo "warm-jac-line   FAIL (want theory/guarantee/warm_jacobian_line.txt; issue #559)"; fail=1
+fi
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  WJ_GOT=$("$PY" theory/guarantee/warm_jacobian.py 2>&1 | tr -d '\r' || true)
+  printf '%s\n' "$WJ_GOT" | grep -E '^WJ-H' || true
+  if printf '%s\n' "$WJ_GOT" | grep -q '^WJ-H1 .*: refuted$' && printf '%s\n' "$WJ_GOT" | grep -q '^WJ-H2 .*: refuted$'; then
+    echo "warm-jac        PASS (WJ-H1 and WJ-H2 refuted, as recorded in docs/2026-12-24-g4-mixed-limit-sim.md)"
+  else
+    printf '%s\n' "$WJ_GOT"; echo "warm-jac        FAIL (want WJ-H1 refuted and WJ-H2 refuted; issue #559)"; fail=1
+  fi
+elif [ "${REQUIRE_NUMPY:-0}" = "1" ]; then
+  echo "warm-jac        FAIL (numpy is required here)"; fail=1
+else
+  echo "warm-jac        SKIP (numpy not installed)"
+fi
+rm -rf "$WJ_TMP"
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"

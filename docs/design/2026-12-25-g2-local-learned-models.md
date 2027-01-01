@@ -1,5 +1,7 @@
 # G2: splitting a local learned model that exchanges only with its neighbours (2026-12-25)
 
+> **Goal labels retired (2026-12-27, #567).** The goals G1 to G7 of #205 were retired; this work now belongs to stage 6 of the dyne-split rework (#561: models that talk only to neighbours). The text below is unchanged.
+
 - **Issue:** #528. **Goal:** G2 of #205 (pena-meta `decisions/2026-12-18-dyne-structure-and-placement-goals.md`).
 - **Status:** proposed. The hypotheses are written before any measurement, as the decision requires.
 - **Changed 2026-12-25, before any code:** the model is stokes's A2, relayed by the coordinator. The first draft's

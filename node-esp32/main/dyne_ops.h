@@ -26,6 +26,9 @@ typedef struct {
 int dyne_actor_candidates(dyne_actor_cand_t *out, int max);
 /* 候補を読み出し、SHA-256 と長さを確かめて malloc した領域で返す。失敗は NULL */
 uint8_t *dyne_actor_read(const dyne_actor_cand_t *c, uint32_t *len);
+/* 2027-01-01 (issue #573): the configuration of a part of a split plan (the section "dyne.split.part") of the file that
+ * dyne_actor_read read last, or NULL. dyne_actor_read gives the solver without it. It stays valid until the next read */
+const uint8_t *dyne_actor_part(uint32_t *len);
 /* 実際に使った候補を記録する (NULL = ファームに埋め込んだ計算部品) */
 void dyne_actor_set_loaded(const dyne_actor_cand_t *c);
 
