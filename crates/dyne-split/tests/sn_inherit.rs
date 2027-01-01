@@ -346,6 +346,23 @@ fn a_model_on_a_mesh_keeps_its_output_with_the_coarse_edges_at_the_global_model(
 
 /// Fewer exchanges on the mesh: the values are those of the same model written out with the last exchange's values, and
 /// what is sent falls as the plan says.
+/// The coarse edges are computed on the device that the map names, which has no small model (issue #584).
+#[test]
+fn the_global_model_is_on_the_device_the_map_names() {
+    let path = scratch("named").join("m.onnx");
+    std::fs::write(&path, on_the_mesh(3, true)).unwrap();
+    let program = Program::from_onnx(&path).unwrap();
+    let yaml = "global_model: big\nnetworks:\n  - {id: lan, kind: wired, devices: [n0, n1, n2, big, screen]}\ndevices:\n  - {id: n0, class: cpu}\n  - {id: n1, class: cpu}\n  - {id: n2, class: cpu}\n  - {id: big, class: gpu, parts: false}\n  - {id: screen, class: cpu, parts: false}\n";
+    let s = Settings { representatives: 18, ..Settings::default() };
+    let c = convert(program.clone(), &[], &DeviceMapInput::from_yaml(yaml).unwrap(), &s).unwrap();
+    assert_eq!((c.kind, c.plan.global.as_ref().unwrap().device.as_str()), (PlanKind::StructureNative, "big"));
+    assert!(c.plan.parts.len() == 3 && c.plan.parts.iter().all(|p| p.device.starts_with('n')));
+    // the same division on three devices without the two: only where the global model is differs
+    let three = convert(program, &[], &DeviceMapInput::from_yaml(&yaml.replace(", big, screen", "").replace("global_model: big\n", "").lines().filter(|l| !l.contains("id: big") && !l.contains("id: screen")).map(|l| format!("{l}\n")).collect::<String>()).unwrap(), &s).unwrap();
+    assert_eq!(c.plan.parts.iter().map(|p| &p.units).collect::<Vec<_>>(), three.plan.parts.iter().map(|p| &p.units).collect::<Vec<_>>());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
 #[test]
 fn in_a_round_without_an_exchange_the_last_values_are_used() {
     let dir = scratch("every");

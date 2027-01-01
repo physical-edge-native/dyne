@@ -1038,7 +1038,8 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
             // making the units of such a model takes minutes for each candidate: first what no units can change
             let supply = crate::matching::Supply::from_device_graph(&devices.resource()?.graph());
             let share = |bytes: u64| (bytes as u128 * matcher.memory_share.0 as u128 / matcher.memory_share.1.max(1) as u128) as u64;
-            crate::opgrain::weights_fit(graph, supply.devices.iter().fold(0u64, |sum, d| sum.saturating_add(share(d.memory_bytes))), supply.devices.len())?;
+            let taking = || supply.devices.iter().filter(|d| d.parts);
+            crate::opgrain::weights_fit(graph, taking().fold(0u64, |sum, d| sum.saturating_add(share(d.memory_bytes))), taking().count())?;
         }
         for grain in candidates {
             let units = made.coupling(graph, grain, training)?;
