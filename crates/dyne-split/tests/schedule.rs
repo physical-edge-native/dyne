@@ -186,7 +186,8 @@ fn what_is_not_computed_in_turns_says_so() {
         let e = c.partition(&one, &[&["--parts", "auto"], more].concat(), "out").unwrap_err();
         assert!(["E_MODE_UNSUPPORTED", "E_BAD_INPUT"].contains(&e.code.as_str()), "{more:?}: {}", e.message);
     }
-    std::fs::write(c.path("heat.toml"), "[problem]\nkind = \"heat\"\ngrid = [16]\nspacing = 1\ndt = 1\nsteps = 1\n\n[coefficients]\nalpha = 0.2\n").unwrap();
-    let e = dyne(&["partition", &c.path("heat.toml"), "--devices", &one, "--parts", "auto", "-o", &c.path("out")]).unwrap_err();
+    // (a field that is solved by iteration has no steps to take one after another)
+    std::fs::write(c.path("poisson.toml"), "[problem]\nkind = \"poisson\"\ngrid = [16, 16]\nspacing = 1\ndt = 1\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    let e = dyne(&["partition", &c.path("poisson.toml"), "--devices", &one, "--parts", "auto", "-o", &c.path("out")]).unwrap_err();
     assert_eq!(e.code.as_str(), "E_MODE_UNSUPPORTED");
 }
