@@ -2129,7 +2129,7 @@ fi
 echo "== [103] the parts of a model computed by ONNX Runtime, the route to a GPU, without a GPU (issue #569) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy, onnxruntime" > /dev/null 2>&1; then
   if GP_GOT=$("$PY" crates/dyne-gpu/tests/test_ort_worker.py 2>&1) \
-     && GP_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime --test ort --test agreement --test engine 2>&1) \
+     && GP_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime --test ort --test agreement --test engine --test turns 2>&1) \
      && GP_GOT=$(DYNE_PYTHON="$PY" cargo run -q -p dyne-gpu --features onnxruntime --bin dyne-gpu-check -- --provider cpu --small --repeat 1 2>&1); then
     echo "gpu-route        PASS (within the tolerance of Dyne's own arithmetic; a GPU that is asked for and missing is an error)"
   else
