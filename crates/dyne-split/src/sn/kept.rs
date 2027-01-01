@@ -186,7 +186,11 @@ pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
     for (k, (part, problem)) in kept.replaced.iter().enumerate() {
         converted = converted.replace_solver(*part, &solver_of(problem, &solver_file(k), &converted)?.0, &original)?;
     }
-    if command::with_saves(converted.clone(), &options, &flags, !kept.replaced.is_empty())?.0.plan_json() != text("plan.json")? {
+    let (mut again, _) = command::with_saves(converted.clone(), &options, &flags, !kept.replaced.is_empty())?;
+    let said = text("plan.json")?;
+    // (the records of files for boards are made when the directory is written)
+    crate::board_files::taken_over(&crate::plan::PartitionPlan::from_json(&said)?, &mut again.plan);
+    if again.plan_json() != said {
         return Err(SplitError::plan_invalid("REQ-DET-1", "plan.json", format!("converting the model again with the settings in {FILE} gives another plan: this one was changed, or another version of Dyne wrote it. Convert the model again with `dyne partition` into a new directory, and replace the part there")));
     }
     let problem = std::fs::read_to_string(solver).map_err(|e| SplitError::io(solver, &e))?;

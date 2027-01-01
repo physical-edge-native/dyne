@@ -584,6 +584,8 @@ typedef struct {
     int64_t last_send;
     dyne_sync_echo_t echo; /* 2026-11-15: 同じステップの重複への応答の記録 (issue #29) */
 } v2link_t;
+/* 2027-01-01 (issue #640): what a split counts per link of a board (LINK_BYTES, crates/dyne-split/src/board_files.rs) */
+_Static_assert(sizeof(v2link_t) <= 5952, "a link takes more memory than dyne partition counts");
 
 static uint64_t st_sent, st_resend, st_replay, st_bad_env, st_rejected, st_missing;
 static uint64_t st_echo, st_stall; /* 2026-11-15: 同じステップの重複への応答 (replay にも含む)・止まっていることの報告の数 */

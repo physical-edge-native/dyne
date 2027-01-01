@@ -626,7 +626,7 @@ pub fn memory_for(units: usize) -> Result<Option<ModuleMemory>, SplitError> {
 
 /// The code of a module as a plan counts it: without the part's configuration, and rounded up to 4096 bytes, so that
 /// two compilers that differ by a few bytes give the same plan.
-fn counted_code(solver: u64) -> u64 {
+pub(crate) fn counted_code(solver: u64) -> u64 {
     solver.div_ceil(4096) * 4096
 }
 

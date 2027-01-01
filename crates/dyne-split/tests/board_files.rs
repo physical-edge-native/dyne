@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use dyne_split::commands::RunSettings;
 use dyne_split::part_boards::{poisson_run, small_model_boards};
+use dyne_split::part_module::{module_memory, read_part_module};
+use dyne_split::plan::PartitionPlan;
 
 fn run(args: &[&str]) -> Result<String, String> {
     dyne_split::commands::main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).map_err(|e| e.to_json())
@@ -40,6 +42,10 @@ fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     list.map(|e| e.unwrap()).map(|e| (e.file_name().into_string().unwrap(), std::fs::read(e.path()).unwrap())).collect()
 }
 
+fn plan(dir: &Path) -> PartitionPlan {
+    PartitionPlan::from_json(&std::fs::read_to_string(dir.join("out/plan.json")).unwrap()).unwrap()
+}
+
 fn addresses(boards: usize) -> BTreeMap<String, String> {
     (0..boards).map(|i| format!("m{i}")).chain(["pc".to_string(), "global".to_string()]).enumerate().map(|(k, id)| (id, format!("127.0.0.1:{}", 4210 + 10 * k))).collect()
 }
@@ -54,7 +60,7 @@ fn the_files_are_those_whose_run_has_the_bits_of_one_device() {
     assert!(written.len() == 2 && want.boards.len() == 3, "{printed}");
     for b in want.boards.iter().filter(|b| b.on_board) {
         let name = format!("part-{:04}.wasm", b.part);
-        assert!(written[&name] == want.models.modules[b.part].bytes && printed.contains(&format!("part {} on {}: boards/{name} (", b.part, b.device)), "{printed}");
+        assert!(written[&name] == want.models.modules[b.part].bytes && printed.contains(&format!("part {} on {}: boards/{name} for the board, which needs ", b.part, b.device)), "{printed}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 
@@ -86,6 +92,20 @@ fn a_changed_file_is_found_and_a_replaced_part_gets_a_new_one() {
         assert!(e.contains("E_PLAN_INVALID") && e.contains("boards/part-0000.wasm"), "{e}");
     }
     std::fs::write(&first, &before["part-0000.wasm"]).unwrap();
+    // the plan's own words about the file
+    let path = dir.join("out/plan.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let at = text.rfind("\"board_file\":").unwrap();
+    for (from, to) in [("\"links\":11904", "\"links\":11905"), ("\"declared\":65536", "\"declared\":65537"), ("boards/part-0001.wasm", "boards/part-0000.wasm"), ("\"board_file\":", "\"another\":")] {
+        let changed = text[at..].replacen(from, to, 1);
+        assert_ne!(changed, text[at..], "{from}");
+        // (the total follows, so that the plan can be read)
+        let total = |by: u64| changed.split_once("\"total\":").map(|(a, b)| { let n: String = b.chars().take_while(char::is_ascii_digit).collect(); format!("{a}\"total\":{}{}", n.parse::<u64>().unwrap() + by, &b[n.len()..]) }).unwrap();
+        std::fs::write(&path, format!("{}{}", &text[..at], total(u64::from(from.contains("links\"") || from.contains("declared"))))).unwrap();
+        let e = run(&["verify", out]).unwrap_err();
+        assert!(e.contains("E_PLAN_INVALID") && e.contains("parts[1].board_file"), "{from}: {e}");
+    }
+    std::fs::write(&path, text).unwrap();
     // the problem's own step in place of a small model
     let printed = run(&["replace", out, "--part", "0", "--solver", dir.join("problem.toml").to_str().unwrap()]).unwrap_or_else(|e| panic!("{e}"));
     assert!(printed.contains("boards/part-0000.wasm") && files(&dir)["part-0000.wasm"] != before["part-0000.wasm"], "{printed}");
@@ -105,4 +125,52 @@ fn a_split_that_boards_cannot_take_says_why_and_leaves_no_old_files() {
     assert!(printed.contains("note: no files for the parts on microcontrollers") && printed.contains("the synchronous mode only") && files(&dir).is_empty(), "{printed}");
     run(&["verify", dir.join("out").to_str().unwrap()]).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What the plan states is what the file declares, its code and the firmware's buffers, and a board that has not that much
+/// (a split may use nine tenths of it) stops the split before anything is written. These device maps passed before the files were counted.
+#[test]
+fn a_file_that_its_board_cannot_load_stops_the_split() {
+    let trained = &TRAINED[..];
+    let large = HEAT.replace("[6, 4]", "[40, 32]");
+    // (the problem, the options, bytes of memory per board, what the largest file declares, whether it fits)
+    let cases: [(&str, &str, &[&str], u64, u64, bool); 7] = [
+        ("small-default", HEAT, trained, 262_144, 65_536, true),
+        ("small-112k", HEAT, trained, 114_688, 65_536, false),
+        ("small-128k", HEAT, trained, 131_072, 65_536, true),
+        ("large-default", &large, trained, 262_144, 262_144, false),
+        ("large-512k", &large, trained, 524_288, 262_144, true),
+        ("poisson-64k", POISSON, &[], 65_536, 65_536, false),
+        ("poisson-default", POISSON, &[], 262_144, 65_536, true),
+    ];
+    // (less than the smallest file of any model: this is said before the training, which here could not end)
+    let endless = [&["--ai-mode", "structure-native", "--direct-conversion", "forbid", "--metric-threshold", "0.999", "--max-steps", "1000000000", "--data-gen", "seed=3,count=16"][..]].concat();
+    let cases = [&cases[..], &[("before-training", HEAT, &endless[..], 65_536, 65_536, false)]].concat();
+    for (name, problem, more, memory, declared, fits) in cases {
+        let dir = std::env::temp_dir().join(format!("dyne-board-files-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("problem.toml"), problem).unwrap();
+        let boards: String = ["m0", "m1"].map(|id| format!("  - {{id: {id}, class: mcu, memory_bytes: {memory}}}\n")).concat();
+        std::fs::write(dir.join("device.yaml"), format!("networks:\n  - {{id: radio, kind: wireless, devices: [m0, m1]}}\ndevices:\n{boards}")).unwrap();
+        let path = |p: &str| dir.join(p).to_str().unwrap().to_string();
+        let got = run(&[&["partition", &path("problem.toml"), "--devices", &path("device.yaml"), "--allow-unverified", "-o", &path("out")][..], more].concat());
+        if !fits {
+            let e = got.unwrap_err();
+            assert!(e.contains("E_INFEASIBLE_MEMORY") && e.contains(&format!("{declared} that its solver declares")) && e.contains(&format!("may use {}", memory * 9 / 10)), "{name}: {e}");
+            assert!(!dir.join("out").exists(), "{name}");
+        } else {
+            got.unwrap_or_else(|e| panic!("{name}: {e}"));
+            for p in plan(&dir).parts {
+                let f = p.board_file.unwrap();
+                let bytes = std::fs::read(dir.join("out").join(&f.path)).unwrap();
+                let asks = module_memory(&bytes).unwrap();
+                let links = read_part_module(&bytes).unwrap().links.len() as u64;
+                assert!(links == 2 && (f.declared, f.links) == (asks.linear, links * dyne_split::board_files::LINK_BYTES) && f.declared == declared, "{name}: {f:?}");
+                assert!(f.code % 4096 == 0 && f.code > 0 && f.total() <= memory * 9 / 10, "{name}: {f:?}");
+            }
+            run(&["verify", &path("out")]).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -365,6 +365,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
     }
     let (mut want, artifacts) = (made.plan, made.artifacts);
     want.input.graph_sha256 = plan.input.graph_sha256.clone();
+    crate::board_files::taken_over(plan, &mut want);
     if let Some(traffic) = given.training_traffic {
         match traffic(&made.matching.part, plan.parts.len())? {
             Some(t) => want.set_training(&t)?,

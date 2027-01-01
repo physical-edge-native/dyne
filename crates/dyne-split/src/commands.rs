@@ -1223,6 +1223,11 @@ fn finish_output(staged: StagedDir, plan: &PartitionPlan, more: &[(String, Vec<u
         staged.write(name, bytes)?;
     }
     staged.write("plan.json", plan.to_json().as_bytes())?;
+    if let Some(files) = crate::board_files::place(&staged, plan)? {
+        let mut with = plan.clone();
+        files.into_iter().zip(&mut with.parts).for_each(|(f, p)| p.board_file = f);
+        staged.write("plan.json", with.to_json().as_bytes())?;
+    }
     staged.commit_output()
 }
 
@@ -3681,7 +3686,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             // an ONNX model that is converted from recorded pairs need not be read as a graph of operators: its
             // declared shapes are enough. Where the file declares none, the graph gives them
             match crate::sn::command::from_onnx_file(&path, &options, &set, &devices, &settings, &out) {
-                Ok(Some(text)) => return Ok(text + &crate::board_files::write(&out)?),
+                Ok(Some(text)) => return Ok(text + &crate::board_files::text(&out)?),
                 Ok(None) => {}
                 Err(e) if e.code == crate::error::ErrorCode::DynamicShape => {}
                 Err(e) => return Err(e),
@@ -3689,7 +3694,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let input = settings.read_input_on(&path, Some(&devices))?;
             // `--ai-mode structure-native` converts instead of splitting: its own module, its own output
             if let Some(text) = crate::sn::command::from_command_line(&options, &set, &input, &devices, &settings, &out)? {
-                return Ok(text + &crate::board_files::write(&out)?);
+                return Ok(text + &crate::board_files::text(&out)?);
             }
             // with a self-healing option the split also prepares for the loss of every device (heal_cmd)
             if settings.actor.is_some() && !matches!(input, Input::Problem { .. }) {
@@ -3758,7 +3763,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                 }
             }
             text += &crate::heal_cmd::run_note(&part.plan, &input, &settings);
-            Ok(text + &crate::part_module::modules_text(&part) + &crate::board_files::write(&out)?)
+            Ok(text + &crate::part_module::modules_text(&part) + &crate::board_files::text(&out)?)
         }
         "train" => {
             allowed(&["-o", "--devices", "--nodes", "--mode", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--grain", "--set", "--steps", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range", "--verify-single", "--weights-on-disk", "--allow-unverified"])?;
@@ -3985,7 +3990,7 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
                         return Err(SplitError::bad_input("--allow-unverified", "for a converted model the conversion's own option applies"));
                     }
                     let dir = one("output directory")?;
-                    return Ok(crate::sn::kept::replace(&dir, part, Path::new(solver))? + &crate::board_files::renew(&dir)?);
+                    return Ok(crate::sn::kept::replace(&dir, part, Path::new(solver))? + &crate::board_files::text(&dir)?);
                 }
                 (Some(_), None) if one("output directory")?.join(crate::sn::kept::FILE).exists() => {
                     return Err(SplitError::mode_unsupported("replace", "in a converted model a part's solver is replaced by a heat problem (.toml), not by a network"));
