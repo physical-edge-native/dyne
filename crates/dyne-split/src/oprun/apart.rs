@@ -9,7 +9,7 @@
 //! **Backward** every device computes the gradient terms of its own results. A term for an element of another device is sent
 //! there; the owner of an element adds its terms.
 //! - [`TrainGuarantee::BitExact`]: every term is sent by itself. For a node whose results, or the elements they give terms to,
-//!   are on several devices, the results are gone through in pieces of [`PIECE`]: every device sends the terms of its
+//!   are on several devices, the results are gone through in pieces of 4096: every device sends the terms of its
 //!   results in the piece, then every owner adds its own and the received terms in the order of the results. That is the
 //!   order of one device. (A term travels with its place. The place is not counted in the bytes: both sides can work it out.)
 //! - [`TrainGuarantee::Deterministic`]: every device adds up its terms for an element and sends one sum, when all nodes that

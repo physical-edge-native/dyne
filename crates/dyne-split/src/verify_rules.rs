@@ -601,7 +601,7 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
             }
             o
         }
-        Source::Body => settings.plan_options("classical"),
+        Source::Body => PlanOptions { stability: Stability::of_joint_tree(), ..settings.plan_options("classical") },
         // (a converted model computes in one format of its own on devices of any; the plan made again from its files names it)
         Source::Rebuilt => PlanOptions { model_dtype: given.from_files.and_then(one_format), ..settings.plan_options("classical") },
         Source::Direct => PlanOptions { stability: Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() }, ..PlanOptions::default() },
