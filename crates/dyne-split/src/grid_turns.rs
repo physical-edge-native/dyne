@@ -20,6 +20,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 
+use std::boxed::Box;
 use std::format;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -30,6 +31,7 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::builtin_run::{coefficient, unsupported, Arithmetic};
+use crate::engine::{Grid, GridEngine, Slab};
 use crate::error::{SplitError, SplitResult};
 use crate::lattice::{Lattice, MOST};
 use crate::oprun::turns::Spent;
@@ -92,6 +94,18 @@ impl<'a> GridProblem<'a> {
         let axis = inst.grid.len() - 1;
         let dims = [g(0), g(1), g(2)];
         Ok(GridProblem { inst, arithmetic, rule, dims, axis, layers: dims[axis], layer: dims[..axis].iter().product() })
+    }
+
+    /// The problem as an engine needs it; `None` for the lattice Boltzmann method, which engines have no form of.
+    #[cold]
+    pub fn for_engine(&self) -> Option<Grid> {
+        let Rule::Flux { k, leapfrog } = self.rule else { return None };
+        let format = match self.arithmetic {
+            Arithmetic::F32 => crate::num::Format::F32,
+            Arithmetic::F64 => crate::num::Format::F64,
+        };
+        let beside = |a: usize| if a < self.axis { self.dims[a] } else { 1 };
+        Some(Grid { format, axes: self.axis + 1, dims: (beside(0), beside(1)), layers: self.layers, boundary: self.inst.boundary, k, leapfrog })
     }
 
     /// Values kept per point: 1 for heat, 2 (now and a step before) for wave and vibration, the populations for lbm.
@@ -328,16 +342,27 @@ impl<'a> GridProblem<'a> {
 
     /// The steps `step..step + count` of the slab `slab`, whose layers and border are in `x`. Its layers as a file holds them.
     #[cold]
-    fn advance(&self, mut x: Loaded, slab: (usize, usize), whole: bool, step: u64, count: u64) -> Vec<f64> {
+    fn advance(&self, mut x: Loaded, slab: (usize, usize), whole: bool, step: u64, count: u64, engine: Option<&mut Box<dyn GridEngine>>) -> SplitResult<Vec<f64>> {
         let inside = (slab.0 as isize - x.first) as usize;
         let inside = (inside, inside + slab.1 - slab.0);
+        if let Some(engine) = engine {
+            let layer_of = |l: usize| (x.first + l as isize).rem_euclid(self.layers as isize) as usize;
+            let solid: Vec<bool> = if self.inst.solid.is_none() { Vec::new() } else { (0..x.count).flat_map(|l| (0..self.layer).map(move |p| (l, p))).map(|(l, p)| self.is_solid(layer_of(l), p)).collect() };
+            let (now, before) = engine.advance(&Slab { first: x.first, count: x.count, whole, keep: inside, now: &x.now, before: &x.before, solid: &solid, step, steps: count })?;
+            let kept = (inside.1 - inside.0) * self.layer;
+            if now.len() != kept || before.len() != if x.before.is_empty() { 0 } else { kept } {
+                return Err(SplitError::bad_input("an engine", "it gave another number of values than it was asked for"));
+            }
+            let kept = Loaded { first: 0, count: inside.1 - inside.0, now, before };
+            return Ok(self.pack(&kept, 0, kept.count));
+        }
         for s in 0..count {
             // (at an edge of the grid nothing is missing, so the range does not shrink there)
             let left = (count - 1 - s) as usize;
             let range = if whole { inside } else { (inside.0.saturating_sub(left), (inside.1 + left).min(x.count)) };
             self.step(&mut x, range, whole, step + s == 0);
         }
-        self.pack(&x, inside.0, inside.1)
+        Ok(self.pack(&x, inside.0, inside.1))
     }
 }
 
@@ -460,11 +485,21 @@ pub struct GridRun {
 /// made the save.
 #[cold]
 pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, dir: &Path, most: usize, saves: Option<(&mut Saves, Option<Found>)>) -> SplitResult<GridRun> {
+    run_with(pf, arithmetic, slabs, steps, dir, most, saves, &mut [])
+}
+
+/// [`run`] with `engines`: per device what computes its slabs in place of Dyne's own arithmetic; empty for none.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, dir: &Path, most: usize, saves: Option<(&mut Saves, Option<Found>)>, engines: &mut [Option<Box<dyn GridEngine>>]) -> SplitResult<GridRun> {
     let p = GridProblem::new(pf, arithmetic)?;
     let nd = slabs.slabs.len();
     let follow = slabs.slabs.iter().flatten().try_fold(0, |at, s| (s.0 == at && s.1 > at).then_some(s.1));
     if follow != Some(p.layers) || slabs.block == 0 || slabs.slabs.iter().any(Vec::is_empty) {
         return Err(SplitError::bad_input("slabs", format!("{:?} are not the grid's {} layers in order", slabs.slabs, p.layers)));
+    }
+    if !engines.is_empty() && engines.len() != nd {
+        return Err(SplitError::bad_input("engines", format!("{} for {nd} devices", engines.len())));
     }
     let whole = slabs.whole();
     let (mut saves, found) = saves.map_or((None, None), |(s, f)| (Some(s), f));
@@ -489,7 +524,7 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
         while done < steps {
             count = count.min(steps - done);
             let started = Instant::now();
-            last = p.advance(p.unpack(0, p.layers, last), (0, p.layers), true, done, count);
+            last = p.advance(p.unpack(0, p.layers, last), (0, p.layers), true, done, count, engines.first_mut().and_then(Option::as_mut))?;
             let took = started.elapsed();
             spent[0][0].computing += took.as_secs_f64();
             done += count;
@@ -527,7 +562,7 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
         let (from, to) = (state_file(dir, round % 2), state_file(dir, 1 - round % 2));
         let results: Vec<SplitResult<Vec<Spent>>> = std::thread::scope(|scope| {
             let (p, from, to) = (&p, &from, &to);
-            let threads: Vec<_> = slabs.slabs.iter().map(|mine| scope.spawn(move || round_of(p, mine, slabs.ahead, (from, to), done, count))).collect();
+            let threads: Vec<_> = slabs.slabs.iter().zip(engines.iter_mut().map(Option::as_mut).chain(std::iter::repeat_with(|| None))).map(|(mine, engine)| scope.spawn(move || round_of(p, mine, slabs.ahead, (from, to), done, count, engine))).collect();
             threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
         for (d, r) in results.into_iter().enumerate() {
@@ -562,7 +597,7 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
 
 /// The slabs of one device in one round of `count` steps from step `step` on.
 #[cold]
-fn round_of(p: &GridProblem<'_>, mine: &[(usize, usize)], ahead: bool, (from, to): (&Path, &Path), step: u64, count: u64) -> SplitResult<Vec<Spent>> {
+fn round_of(p: &GridProblem<'_>, mine: &[(usize, usize)], ahead: bool, (from, to): (&Path, &Path), step: u64, count: u64, mut engine: Option<&mut Box<dyn GridEngine>>) -> SplitResult<Vec<Spent>> {
     let load = |slab: (usize, usize)| -> SplitResult<(Loaded, u64, f64)> {
         let started = Instant::now();
         let mut file = File::open(from).map_err(|e| SplitError::io(from, &e))?;
@@ -586,7 +621,7 @@ fn round_of(p: &GridProblem<'_>, mine: &[(usize, usize)], ahead: bool, (from, to
         let (result, seconds, arrived) = std::thread::scope(|scope| -> SplitResult<_> {
             let loader = next.map(|slab| scope.spawn(move || load(slab)));
             let started = Instant::now();
-            let result = p.advance(x, slab, false, step, count);
+            let result = p.advance(x, slab, false, step, count, engine.as_deref_mut())?;
             let seconds = started.elapsed().as_secs_f64();
             let started = Instant::now();
             let arrived = loader.map(|l| l.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).transpose()?;

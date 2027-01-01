@@ -2082,7 +2082,7 @@ fi
 echo "== [101] the kernel of the physics solvers for a GPU, without a GPU (issue #585) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
   if KN_GOT=$("$PY" crates/dyne-gpu/tests/test_kernel_worker.py 2>&1) \
-     && KN_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features cuda --test kernels 2>&1) \
+     && KN_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features cuda --test kernels --test grid 2>&1) \
      && KN_GOT=$(DYNE_PYTHON="$PY" cargo run -q -p dyne-gpu --features cuda --bin dyne-gpu-check-physics -- --target c --small 2>&1); then
     echo "gpu-kernel       PASS (compiled by a C compiler: the bits of the solver on one CPU; a missing GPU is an error)"
   else

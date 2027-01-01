@@ -3679,11 +3679,11 @@ fn not_converged(text: &str, mode: &str) -> SplitError {
 
 /// Runs one command line (without the program's name) and returns what it prints on the standard output.
 pub fn main(args: &[String]) -> Result<String, SplitError> {
-    main_with(args, &mut crate::engine::no_engine)
+    main_with(args, &mut crate::engine::NoEngines)
 }
 
 /// [`main`] for a program that has engines: `make` makes the one that `dyne run --engine NAME` names ([`crate::engine`]).
-pub fn main_with(args: &[String], make: &mut crate::engine::Maker<'_>) -> Result<String, SplitError> {
+pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Result<String, SplitError> {
     let usage = || SplitError::bad_input("command line", format!("a command is missing: {}; {HELP}", COMMANDS.join(", ")));
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
@@ -4049,7 +4049,7 @@ pub fn main_with(args: &[String], make: &mut crate::engine::Maker<'_>) -> Result
             }
             // what the directory's kind of input does not use is refused, not ignored
             if option("--engine").is_some() {
-                return Err(SplitError::mode_unsupported("--engine", "an engine computes the parts of an ONNX model that was split with --parts (dyne partition --parts auto, or --parts N); this directory holds something else"));
+                return Err(SplitError::mode_unsupported("--engine", "an engine computes the parts of an ONNX model or a physics problem that was split with --parts (dyne partition --parts auto, or --parts N); this directory holds something else"));
             }
             if settings.save.is_some() && !dir.join(TASK_FILE).exists() {
                 return Err(SplitError::mode_unsupported("--save", "a run is saved if its parts are computed in turns (dyne partition --parts auto, or --parts 1) and for training; this directory holds neither"));

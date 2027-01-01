@@ -10,6 +10,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 
+use std::boxed::Box;
 use std::format;
 use std::path::Path;
 use std::string::{String, ToString};
@@ -19,7 +20,8 @@ use std::vec::Vec;
 
 use crate::builtin_run::Arithmetic;
 use crate::commands::{RunReport, RunSettings};
-use crate::device_map::{DeviceMapInput, Numeric};
+use crate::device_map::{DeviceClass, DeviceMapInput, Numeric};
+use crate::engine::{Engines, GridEngine};
 use crate::error::{SplitError, SplitResult};
 use crate::grid_turns::{GridProblem, Slabs};
 use crate::json::Value;
@@ -467,12 +469,23 @@ const REFERENCE_VALUES: u64 = 1 << 27;
 
 /// `dyne run` of a directory with such a schedule. `said` gets the estimate before anything is computed.
 #[cold]
-pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> SplitResult<RunReport> {
+pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&str), engines: Option<(&str, &mut dyn Engines)>) -> SplitResult<RunReport> {
     if settings.inputs.is_some() || settings.outputs.is_some() || !settings.input_ranges.is_empty() {
         return Err(SplitError::mode_unsupported("exact", "--inputs, --outputs and --input-range are for an ONNX model; this output directory holds a problem"));
     }
     let (s, pf) = checked(dir, v)?;
     let steps = settings.steps.unwrap_or(pf.steps);
+    let mut by: Vec<Option<Box<dyn GridEngine>>> = Vec::new();
+    if let Some((wanted, make)) = engines {
+        let grid = GridProblem::new(&pf, s.arithmetic)?.for_engine().ok_or_else(|| SplitError::mode_unsupported("--engine", "there is no kernel for the lattice Boltzmann method"))?;
+        let map = dir.join("device.yaml");
+        let resource = DeviceMapInput::from_yaml(&std::fs::read_to_string(&map).map_err(|e| SplitError::io(&map, &e))?)?.resource()?.clone();
+        let classes: Vec<_> = s.devices.iter().map(|id| resource.devices.iter().find(|x| x.id == *id).map_or(DeviceClass::Cpu, |x| x.class)).collect();
+        by = crate::schedule::on_gpus(&s.devices, &classes, &mut || make.grid(wanted, &grid))?;
+    }
+    let format = if s.arithmetic == Arithmetic::F32 { crate::num::Format::F32 } else { crate::num::Format::F64 };
+    let tolerance = by.iter().flatten().filter_map(|e| e.tolerance(format)).max_by(|a, b| a.to_f64().total_cmp(&b.to_f64()));
+    let computed_by = crate::schedule::names(by.iter().map(|e| e.as_ref().and_then(|e| e.plan_name())));
     said(&s.estimate_text(steps));
     // a folder of its own, so that two runs of one directory do not meet
     let state = StateFolder(dir.join(format!("state-{}", std::process::id())));
@@ -480,16 +493,17 @@ pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&
     // (the state does not depend on the slabs: a save can be gone on from in another way)
     let identity = || -> SplitResult<Identity> {
         let text = std::fs::read(dir.join("problem.toml")).map_err(|e| SplitError::io(dir, &e))?;
-        Ok(vec![("problem", crate::sha256::sha256_hex(&text)), ("number format", s.arithmetic.name().to_string())])
+        Ok(vec![("problem", crate::sha256::sha256_hex(&text)), ("number format", s.arithmetic.name().to_string()), ("engines", computed_by.clone())])
     };
     let mut saves = settings.save.as_ref().map(|wish| Saves::open(wish, identity()?)).transpose()?;
     let before = saves.as_ref().and_then(|s| s.1.as_ref()).map_or(0, |f| f.done);
     let started = Instant::now();
-    let r = crate::grid_turns::run(&pf, s.arithmetic, &s.slabs, steps, &state.0, KEPT_VALUES, saves.as_mut().map(|(s, found)| (&mut *s, found.take())))?;
+    let r = crate::grid_turns::run_with(&pf, s.arithmetic, &s.slabs, steps, &state.0, KEPT_VALUES, saves.as_mut().map(|(s, found)| (&mut *s, found.take())), &mut by)?;
     let wall = started.elapsed().as_secs_f64();
     drop(state);
     let nd = s.devices.len();
     let mut text = format!("problem: {}, {steps} steps\n{} parts ran, {}; sha256 of the final values {}\n", pf.kind, s.parts(), s.form(), r.values_sha256);
+    text += &crate::schedule::engines_text(&s.devices, by.iter().map(|e| e.as_ref().map(|e| e.name())), tolerance);
     let mut measured = Vec::new();
     for (i, (a, b)) in (0..nd).flat_map(|a| (a + 1..nd).map(move |b| (a, b))).enumerate() {
         for (from, to) in [(a, b), (b, a)] {
@@ -514,16 +528,25 @@ pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&
         let initial = pf.start().map_err(SplitError::from)?;
         let p = GridProblem::new(&pf, s.arithmetic)?;
         let plain = (initial.len() as u64).saturating_mul(steps).saturating_mul(p.kept() as u64) <= REFERENCE_VALUES;
+        // (the hash, and the values, which are compared if an engine computed some of them)
         let reference = if plain {
-            let states = crate::builtin_run::run_builtin_single_in(s.arithmetic, &pf.kind, &pf.instance, &initial, steps)?;
-            crate::commands::digest(states.last().expect("a step"))
+            let last = crate::builtin_run::run_builtin_single_in(s.arithmetic, &pf.kind, &pf.instance, &initial, steps)?.pop().expect("a step");
+            (crate::commands::digest(&last), Some(last))
         } else {
             let whole = Slabs { slabs: vec![vec![(0, p.layers)]], block: 1, ahead: false };
-            crate::grid_turns::run(&pf, s.arithmetic, &whole, steps, dir, 0, None)?.values_sha256
+            let one = crate::grid_turns::run(&pf, s.arithmetic, &whole, steps, dir, if tolerance.is_some() { KEPT_VALUES } else { 0 }, None)?;
+            (one.values_sha256, one.values)
         };
-        let same = r.finite && reference == r.values_sha256;
+        let same = r.finite
+            && (reference.0 == r.values_sha256
+                || tolerance.is_some() && {
+                    let (Some(got), Some(one)) = (&r.values, &reference.1) else {
+                        return Err(SplitError::mode_unsupported("--verify-single", format!("the results of an engine are compared value by value, and only up to {KEPT_VALUES} values are kept")));
+                    };
+                    got.len() == one.len() && got.iter().zip(one).all(|(a, b)| crate::schedule::near(*a, *b, tolerance))
+                });
         equal = Some(same);
-        text += &format!("equal to one device bit for bit{}: {}\n", if plain { "" } else { " (the same solver with the whole grid in memory)" }, if same { "yes" } else { "NO" });
+        text += &crate::schedule::compared_text(same, tolerance, if plain { "" } else { " (the same solver with the whole grid in memory)" });
     }
     Ok(RunReport { values: r.values.unwrap_or_default(), values_sha256: r.values_sha256, steps, measured, equal_to_single: equal, single_device_format: Some(s.arithmetic.name().to_string()), text, ..RunReport::default() })
 }

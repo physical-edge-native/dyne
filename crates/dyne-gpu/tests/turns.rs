@@ -14,7 +14,7 @@ use dyne_gpu::engine::PieceEngine;
 use dyne_gpu::models::{self, drawn};
 use dyne_gpu::Agreement;
 use dyne_split::commands::{main, main_with};
-use dyne_split::engine::{Engine, Loaded, Share, Stretch};
+use dyne_split::engine::{Engine, Engines, Grid, GridEngine, Loaded, Share, Stretch};
 use dyne_split::error::{ErrorCode, SplitError, SplitResult};
 use dyne_split::num::Format;
 use dyne_split::onnx_run::{Dtype, Tensor};
@@ -111,6 +111,23 @@ impl Engine for Other {
     }
 }
 
+/// Makes stand-ins, and counts them.
+struct StandIns {
+    off: f64,
+    made: usize,
+}
+
+impl Engines for StandIns {
+    fn network(&mut self, wanted: &str, format: Format) -> SplitResult<Box<dyn Engine>> {
+        assert_eq!((wanted, format), ("stand-in", Format::F32));
+        self.made += 1;
+        Ok(Box::new(Other { inner: dyne(), off: self.off }))
+    }
+    fn grid(&mut self, _wanted: &str, _grid: &Grid) -> SplitResult<Box<dyn GridEngine>> {
+        Err(SplitError::bad_input("test", "not asked"))
+    }
+}
+
 fn args(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
@@ -130,14 +147,9 @@ fn the_command_gives_the_gpus_an_engine_and_says_the_tolerance() {
     let dir = std::env::temp_dir().join(format!("dyne-gpu-turns-{}", std::process::id()));
     let out = split(&dir, "gpu");
     let run = |words: &[&str], off: f64| -> SplitResult<(String, usize)> {
-        let mut made = 0;
-        let mut make = |name: &str, format: Format| -> SplitResult<Box<dyn Engine>> {
-            assert_eq!((name, format), ("stand-in", Format::F32));
-            made += 1;
-            Ok(Box::new(Other { inner: dyne(), off }))
-        };
+        let mut make = StandIns { off, made: 0 };
         let text = main_with(&args(&[&["run", &*out.to_string_lossy()], words].concat()), &mut make)?;
-        Ok((text, made))
+        Ok((text, make.made))
     };
     let schedule = std::fs::read_to_string(out.join("schedule.json")).unwrap();
     assert!(schedule.contains(r#""devices":["a","b"]"#), "{schedule}");
@@ -159,8 +171,7 @@ fn the_command_gives_the_gpus_an_engine_and_says_the_tolerance() {
     let e = main(&asked(&out, &["--engine", "cuda"])).unwrap_err().to_json();
     assert!(e.contains("not with cuda") && e.contains("dyne-gpu"), "{e}");
     let cpus = split(&dir, "cpu");
-    let mut never = |_: &str, _: Format| -> SplitResult<Box<dyn Engine>> { Err(SplitError::bad_input("test", "not asked")) };
-    let e = main_with(&asked(&cpus, &["--engine", "cuda"]), &mut never).unwrap_err();
+    let e = main_with(&asked(&cpus, &["--engine", "cuda"]), &mut StandIns { off: 0.0, made: 0 }).unwrap_err();
     assert!(e.code == ErrorCode::BadInput && e.to_json().contains("class gpu"), "{}", e.to_json());
     let saves = dir.join("saves");
     run(&["--engine", "stand-in", "--save", &saves.to_string_lossy(), "--save-every", "1"], 0.0).unwrap_or_else(|e| panic!("{}", e.to_json()));

@@ -128,7 +128,11 @@ second runner.
   device is refused with the option. Without the option nothing changes, and a plan with a `gpu` runs on the CPU as before.
 - **The report states the tolerance**, and `--verify-single` compares within it. A saved run goes on with the same engines
   only, so that a result never loses that statement.
-- **For models split with `--parts` only.** A part whose weights are read in pieces is refused.
+- **For models and physics problems split with `--parts` only.** A part whose weights are read in pieces is refused.
+- **Heat, wave and vibration go to the kernel** (`--engine auto|cuda`; `cpu` is the kernel compiled by a C compiler). The
+  slab that is loaded goes to the GPU with its border, all steps of the load are computed there, and the slab comes back.
+  This form of the kernel works out the neighbours from the grid's shape: tables of them take about four times the memory
+  of the values, and problems are computed in turns because memory is short.
 
 Limits: the memory in the plan is counted for Dyne's own arithmetic, and ONNX Runtime may take more. The estimated time does
 not know how long it takes to write a part as an ONNX file and to start it, which for small models is most of the time.
@@ -136,7 +140,7 @@ not know how long it takes to write a part as an ONNX file and to start it, whic
 ## Not in these steps
 
 - training on a GPU;
-- physics problems on a GPU in `dyne run`;
+- the lattice Boltzmann method, Poisson problems and transport on a GPU;
 - any statement about speed: nothing has been measured on a GPU yet.
 
 [ort-cuda]: https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html
