@@ -198,6 +198,17 @@ impl BoardModels {
     }
 }
 
+/// A converted model of a given size with untrained weights, for measuring what such a model costs on boards before there is a
+/// trained one: `grid` places of `values` inputs and outputs each, small models of width `width` in `f32`, on `devices`. Its
+/// outputs mean nothing; its time and traffic are those of any model of this size.
+pub fn untrained(grid: [usize; 2], values: usize, width: usize, devices: &crate::device_map::DeviceMapInput) -> SplitResult<crate::sn::Converted> {
+    use crate::sn::{Data, Distribution, LinearModel, Original, Places, Settings};
+    let n = grid[0].checked_mul(grid[1]).and_then(|p| p.checked_mul(values)).filter(|&n| n > 0 && width > 0).ok_or_else(|| SplitError::bad_input("size", "places, values and width are at least 1"))?;
+    let original = Original::Linear(LinearModel { format: Format::F32, inputs: n, rows: (0..n).map(|i| vec![(i, 0.9)]).collect(), constant: vec![0.0; n] });
+    let settings = Settings { direct_conversion: false, metric_threshold: None, allow_unverified: true, max_steps: 1, batch: 1, hidden: width, data: Data::generated(4, 2, Distribution::Uniform), ..Settings::default() };
+    crate::sn::convert(&original, &Places::grid([grid[0], grid[1], 1], 1.0)?, devices, &settings)
+}
+
 /// What [`BoardModels::run`] gives.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoardsOutput {

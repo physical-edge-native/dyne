@@ -59,7 +59,7 @@ def main():
 
     need(day("--check")[0] == 0, "the boards are ready")
     code, text = day()
-    need(code == 0 and "6 of 6 cases PASS" in text, "every case passes")
+    need(code == 0 and "7 of 7 cases PASS" in text, "every case passes")
     results = json.load(open(os.path.join(out, "2", "results.json"), encoding="utf-8"))["results"]
     need(not firmware or all(b["compute_ms"] is not None and b["calls_timed"] > 0 for r in results for b in r["boards"]), "every board's times")
     need(not firmware or all(b["dropped"] > 0 for r in results if r["case"] == "loss" for b in r["boards"]), "datagrams were dropped")
@@ -78,7 +78,7 @@ def main():
     code, text = day("--only", "heat")
     need(code == 2 and "boards [12] are not online" in text, "a board that is off")
     broker.stop()
-    print("6 cases on 3 fake boards that run " + ("the firmware's C code" if firmware else "the parts' files without it") + "; a wrong checksum, a refusal and a board that is off are found")
+    print("7 cases on 3 fake boards that run " + ("the firmware's C code" if firmware else "the parts' files without it") + "; a wrong checksum, a refusal and a board that is off are found")
 
 
 if __name__ == "__main__":
