@@ -331,7 +331,7 @@ fn measure(c: &Converted, data: &Path) -> SplitResult<TaskMetric> {
     let ports: Vec<(String, usize)> = g.outputs.iter().map(|&v| (g.values[v].name.clone(), g.values[v].len())).collect();
     let (value, each) = crate::sn::data::by_group(&got, &want, &crate::sn::data::groups(&ports, &want));
     let groups = if each.len() > 1 { each.into_iter().map(|(name, v)| (name, format!("{v:?}"))).collect() } else { Vec::new() };
-    Ok(TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups })
+    Ok(TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups, measured_at_revision: None })
 }
 
 /// Converts the ONNX file `model` and writes the output directory; returns what `dyne partition` prints.

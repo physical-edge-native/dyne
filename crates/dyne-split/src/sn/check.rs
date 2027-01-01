@@ -20,7 +20,8 @@
 use std::prelude::v1::*;
 use std::{format, vec};
 
-use crate::sn::model::Model;
+use crate::sn::model::{Model, Weights};
+use crate::sn::places::PlaceGraph;
 
 /// The result of [`check`]: one answer per property, and what was found where one does not hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +54,56 @@ pub fn reads(model: &Model, i: usize) -> Vec<usize> {
     r.push(i);
     r.extend_from_slice(&model.neighbors[i]);
     r
+}
+
+/// The neighbours whose values the output of place `i` reads in one round, by the operators of the model: a network reads
+/// every neighbour; of linear weights a neighbour counts when one of its coefficients is not zero (they are the structure
+/// of a linear model: nothing is evaluated at a point).
+fn reads_in_one_round(model: &Model, i: usize) -> Vec<usize> {
+    let read = |&j: &usize| match model.weights_of(i) {
+        Weights::Linear(w) => w.term(model.places.relative(i, j)).is_some_and(|t| t.neighbor.iter().any(|&c| c != 0.0)),
+        // (every other form reads all it is given)
+        _ => true,
+    };
+    model.neighbors[i].iter().copied().filter(read).collect()
+}
+
+/// How far the small models read in one step (all rounds): the largest number of steps in `graph`, the graph in which a
+/// neighbour is one step away, between a place and a place whose value its output depends on through the exchanges. What
+/// goes through the global model is not counted: it is a mean, not a place.
+pub fn reach(model: &Model, graph: &PlaceGraph) -> u32 {
+    let reads: Vec<Vec<usize>> = (0..model.len()).map(|i| reads_in_one_round(model, i)).collect();
+    let mut most = 0;
+    for i in 0..model.len() {
+        // the places read after all rounds
+        let mut read = vec![i];
+        for _ in 0..model.rounds {
+            let more: Vec<usize> = read.iter().flat_map(|&j| reads[j].iter().copied()).collect();
+            read.extend(more);
+            read.sort_unstable();
+            read.dedup();
+        }
+        // their distances: outwards from the place until all of them were met
+        let mut left = read.len() - 1;
+        let (mut seen, mut front, mut d) = (std::collections::BTreeSet::from([i]), vec![i], 0);
+        while left > 0 && !front.is_empty() {
+            d += 1;
+            let mut next = Vec::new();
+            for &a in &front {
+                for &b in &graph.adj[a] {
+                    if seen.insert(b) {
+                        next.push(b);
+                        if read.binary_search(&b).is_ok() {
+                            left -= 1;
+                            most = most.max(d);
+                        }
+                    }
+                }
+            }
+            front = next;
+        }
+    }
+    most
 }
 
 /// The number of steps between parts over the interfaces (`None`: not connected).
