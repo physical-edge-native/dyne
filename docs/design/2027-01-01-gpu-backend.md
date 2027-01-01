@@ -1,0 +1,110 @@
+# How Dyne computes on a GPU (2027-01-01)
+
+Written by an AI assistant (Claude Code) for issue #569. It compares the ways in which the parts of a divided model
+can be computed on a GPU and recommends one. **The choice is the maintainer's and is open**; what is built in the
+meantime is the part that is right under every option.
+
+## Recommendation
+
+**Both, by kind of problem (option c).**
+
+- **Neural networks:** each part is written as an ONNX file and ONNX Runtime computes it, with its CUDA provider first
+  and its DirectML provider for Windows PCs without an NVIDIA GPU.
+- **Physics simulation:** kernels of Dyne's own in CUDA, compiled at run time. This comes second, as a separate issue
+  (#471 is its earlier plan).
+- **In either case the promise is agreement with the CPU within a stated tolerance, never bit equality.**
+
+Reasons: the operators of neural networks are many, and ONNX Runtime has tuned GPU code for them; a few stencils are
+what physics needs, and there ONNX is an awkward form while a kernel is short.
+
+## The options
+
+| | (a) ONNX Runtime | (b) kernels of Dyne's own | (c) both, by kind |
+|---|---|---|---|
+| Neural networks | yes: the operators its provider has | each operator to be written and tuned | ONNX Runtime |
+| Physics simulation | not a fit: a stencil can be forced into `Conv`, but collisions, walls and fluxes become long chains of operators | yes | own kernels |
+| Work | small: a writer of parts and a runner | large for networks, moderate for heat, waves and lattice Boltzmann | (a), then the small part of (b) |
+| Windows, Linux | CUDA: both. DirectML: Windows only | CUDA: both. wgpu: both | as (a) and (b) |
+| GPUs | CUDA: NVIDIA. DirectML: any with DirectX 12 | CUDA: NVIDIA. wgpu: any | as (a) and (b) |
+| Double precision | CUDA: yes for `MatMul`, `Gemm`, `Conv` and others. DirectML: no | CUDA: yes. wgpu: only on Vulkan, as a native extra | yes with CUDA |
+| Bit equality with the CPU | no: the order of a sum is the library's | possible in principle for add and multiply, unproven; not promised | not promised |
+
+## Facts, with their sources
+
+**ONNX Runtime, CUDA provider** ([documentation][ort-cuda])
+- Packages from 1.27 on are built with CUDA 13.0 and cuDNN 9; separate packages for CUDA 12.8 exist.
+- `pip install onnxruntime-gpu[cuda,cudnn]` brings the CUDA and cuDNN libraries, and `onnxruntime.preload_dlls()`
+  loads them, so no CUDA toolkit has to be installed. Wheels exist for Windows and Linux ([PyPI][ort-gpu]).
+- The list of kernels ([OperatorKernels.md][kernels]) has `double` for `MatMul`, `Gemm`, `Conv`, `Relu`, `Softmax`,
+  `Add`, `Gather` and `Tanh` with CUDA. **The CPU provider has `Conv` for `float` only**, so a `double` model with
+  convolutions has no comparison through ONNX Runtime on the CPU; the reference is Dyne's own arithmetic.
+
+**ONNX Runtime, DirectML provider** ([documentation][ort-dml])
+- "DirectML is in sustained engineering": supported, and new work goes to WinML. Its kernels for `MatMul`, `Gemm` and
+  `Conv` take `float` and `float16` only. Its newest package on PyPI is 1.24.4, while `onnxruntime-gpu` is at 1.32.0.
+- It needs DirectX 12 and no separate libraries, which makes it the small download (23 MB).
+
+**CUDA** ([release notes of 13.0][cuda-13], [NVRTC][nvrtc])
+- CUDA 13 removed support for the architectures Maxwell, Pascal and Volta; Turing and newer remain. Its driver branch is
+  r580 or newer. A GTX 1660 SUPER is a Turing card of compute capability 7.5 ([comparison of GeForce cards][geforce]),
+  so it works with driver 610.88. The GTX 1060 that #471 names is a Pascal card and would need the packages for CUDA 12.
+- Joining a multiplication and an addition into one rounding is on by default and `--fmad=false` turns it off. A kernel
+  of Dyne's own could therefore keep the CPU's operations; that is a thing to measure, not to promise.
+
+**wgpu** ([source of its features][wgpu]): 64-bit floating point (`SHADER_F64`) is "a native only feature", on Vulkan
+only, and "frequently between 16 and 64 times slower" than 32-bit. Dyne's solvers are in 64 bits, so wgpu is not the
+first choice; it is the way to GPUs of other makers in 32 bits, if that is wanted.
+
+**Licences**: Dyne distributes none of the GPU software; the user installs it.
+
+| Software | Licence |
+|---|---|
+| ONNX Runtime ([LICENSE][ort-licence]) | MIT |
+| CuPy ([PyPI][cupy]) | MIT |
+| `cudarc`, CUDA from Rust ([Cargo.toml][cudarc]); `ort`, ONNX Runtime from Rust ([Cargo.toml][ort-rs]) | MIT or Apache-2.0 |
+| CUDA runtime libraries ([PyPI][cuda-rt]) | NVIDIA's proprietary licence |
+
+NVIDIA's pages could not be opened from the machine this was written on; the statements on CUDA 13, NVRTC and the card
+are from search extracts of those pages. That double-precision operations are rounded as IEEE 754 asks was not confirmed.
+
+## What is built now (right under every option)
+
+The crate `crates/dyne-gpu`:
+
+1. **A backend interface** (`Backend`): load a part, compute it, say which device and which agreement with the CPU. A
+   physics kernel can implement it too.
+2. **The reference**: Dyne's own arithmetic on the CPU, as a backend.
+3. **Parts as ONNX files**: what each device computes between two exchanges is one file, which holds only the weights
+   it reads. Read back and computed with Dyne's own arithmetic on the CPU, the files give **the bits** of the undivided
+   model; the tests check it. So a difference on a GPU comes from the GPU's arithmetic and not from the division.
+4. **ONNX Runtime as a backend**, behind the Cargo feature `onnxruntime`, which is off by default.
+
+Choices made on the way:
+
+- **ONNX Runtime runs in a Python process that stays open**, as `dyne-split` already calls it for operators it lacks.
+  *Alternative:* the Rust crate `ort`. It is a release candidate (2.0.0-rc.15) and would add a large dependency; the
+  Python package also brings the CUDA libraries. The cost is that the values pass through a pipe.
+- **No silent fall-back.** ONNX Runtime goes on with the CPU when a GPU provider cannot start. Here that is an error.
+  `auto` tries CUDA, then DirectML, and never the CPU, which has to be asked for by name.
+- **The tolerance is set before measuring**: `|gpu - cpu| <= t * (1 + |cpu|)`, with `t = 1e-4` for a model in 32 bits
+  (the measure `dyne-split` already uses for ONNX Runtime) and `t = 1e-9` for one in 64 bits.
+
+## Not in this step
+
+- physics simulation on a GPU, and training on a GPU;
+- `dyne run` choosing the GPU from the device map; the parts take turns on one GPU only in the check command;
+- any statement about speed: nothing has been measured on a GPU yet.
+
+[ort-cuda]: https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html
+[ort-dml]: https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html
+[ort-gpu]: https://pypi.org/project/onnxruntime-gpu/
+[ort-licence]: https://github.com/microsoft/onnxruntime/blob/main/LICENSE
+[kernels]: https://github.com/microsoft/onnxruntime/blob/main/docs/OperatorKernels.md
+[cuda-13]: https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html
+[nvrtc]: https://docs.nvidia.com/cuda/nvrtc/index.html
+[geforce]: https://www.nvidia.com/en-me/geforce/graphics-cards/compare/
+[wgpu]: https://github.com/gfx-rs/wgpu/blob/trunk/wgpu-types/src/features.rs
+[cupy]: https://pypi.org/project/cupy-cuda13x/
+[cudarc]: https://github.com/chelsea0x3b/cudarc/blob/main/Cargo.toml
+[ort-rs]: https://github.com/pykeio/ort/blob/main/Cargo.toml
+[cuda-rt]: https://pypi.org/project/nvidia-cuda-runtime/
