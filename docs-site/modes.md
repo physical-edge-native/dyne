@@ -292,7 +292,7 @@ equal to the same converted model on one device, every step, bit for bit: yes
 
 ### Some small models are physics simulations
 
-Convert by training first, then replace single small models by a solver. Today this works for the heat solver only. Here the original is itself the heat problem:
+Convert by training first, then replace single small models by a solver. This works for the solvers of linear equations: heat, waves, vibration, flow in a direction, diffusion that differs by axis, and diffusion of fourth order. Airflow is planned. Here the original is itself the heat problem:
 
 ```console
 $ dyne partition heat.toml --devices device.yaml --ai-mode structure-native --convert-mode train --data-gen seed=3,count=64 --direct-conversion forbid --metric-threshold none --max-steps 60 -o mixed
@@ -382,7 +382,34 @@ number format of the one device compared with: f64
 relative L2 difference of the final state from one device: 2.275174049648792e-2 (largest over the steps 2.3843706910999598e-2); within the tolerance 1e-5: NO
 ```
 
-The last line compares the run with one device. With these values every message arrives one step late, and the difference is about 2 %. Dyne warns that the stability of such a run is not verified (`W_STABILITY_UNVERIFIED`). Of the converted AI models, only robot controllers divided by body parts (`--limbs-file`) run in the realtime mode today; for the others it is planned.
+The last line compares the run with one device. With these values every message arrives one step late, and the difference is about 2 %. Dyne warns that the stability of such a run is not verified (`W_STABILITY_UNVERIFIED`). Converted AI models are made for the realtime mode with the same option, `--mode realtime`, at the conversion. `dyne run` then reports the difference from the same converted model in the synchronous mode. It simulates the delays and losses on one PC; the small models run as threads and use the newest message that has arrived. (Models divided by roles, `--roles-file`, or by the parts of a body, `--limbs-file`, are computed one part after another in one process.) Transformers whose tokens have places do not run in this mode yet.
+
+### Which device has the global model
+
+Dyne chooses the device of the global model. To choose it yourself, name it in the device map with `global_model`. `parts: false` marks a device that gets no small model; here the server has the global model and nothing else:
+
+```yaml server.yaml
+global_model: server
+networks:
+  - {id: lan, kind: wired, bandwidth_bps: 1000000000, devices: [pc0, pc1, pc2, server]}
+devices:
+  - {id: pc0, class: cpu}
+  - {id: pc1, class: cpu}
+  - {id: pc2, class: cpu}
+  - {id: server, class: cpu, parts: false}
+```
+
+```console
+$ dyne partition heat.toml --devices server.yaml --ai-mode structure-native --data-gen seed=3,count=64 -o placed
+placed: kind structure_native, 3 small models, 3 neighbour pairs, global model: on server
+computes in f64, the devices' number format
+weights cut out of the Jacobian: one_minus_relative_l2 = ...
+part 0 on pc0: 63 places
+part 1 on pc1: 63 places
+part 2 on pc2: 66 places
+```
+
+`global_model: [server, pc0]` names several in order of preference: the next one is for the case that the first is lost. A device with `parts: false` that is not named there gets nothing to compute, for example a PC that only shows the state. Both settings also work for the Poisson equation, and `parts: false` for every split.
 
 ### When a device is lost
 
@@ -444,4 +471,4 @@ equal to one device bit for bit: yes
 
 ## Microcontrollers
 
-A device with `class: mcu` in the map gets a WebAssembly module for its part of a physics simulation: see [the guide to the `dyne` command](guide/split-with-dyne.md#6-put-a-part-on-a-microcontroller). Running these modules on boards is in progress.
+A device with `class: mcu` in the map gets a WebAssembly module for its part of a physics simulation: see [the guide to the `dyne` command](guide/split-with-dyne.md#6-put-a-part-on-a-microcontroller). For the Poisson equation and for models converted by training, the tool `dyne-split-boards` of the repository writes the files. All of this was checked on one PC, divided and with messages; running it on real boards is in progress.

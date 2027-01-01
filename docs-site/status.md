@@ -7,9 +7,9 @@
 | What | State |
 |---|---|
 | Runtime for GPUs | **In progress.** Dyne splits AI models and physics simulations for GPUs, but its runtime computes on CPUs. A run for a map of GPUs computes on the CPU of your PC |
-| Runtime for microcontrollers | **In progress** for what the `dyne` command makes: it writes WebAssembly modules for heat, waves, vibration, 3D airflow and transport at a constant speed, checked on simulated microcontrollers only. The earlier runtime of this repository has run on boards ([below](#results-on-boards-with-the-earlier-runtime)) |
-| Several computers | **Not checked yet.** A split runs on one PC, in threads or one part after another in one process. Nothing sends the parts to other computers yet |
-| Small models of a Structure-Native Model on microcontrollers | **Never run yet.** A converted model cannot be written out for microcontrollers |
+| Runtime for microcontrollers | **In progress** for what the `dyne` command makes: it writes WebAssembly modules for heat, waves, vibration, 3D airflow and transport at a constant speed, and the tool `dyne-split-boards` of the repository writes those for the Poisson equation, whose global component runs on a computer. They were checked on one PC, divided and with messages, on simulated microcontrollers and with the C code of the firmware. None has run on a real board yet. The earlier runtime of this repository has run on boards ([below](#results-on-boards-with-the-earlier-runtime)) |
+| Several computers | **Not checked yet.** A split runs on one PC ([how far its parts are kept apart](#what-a-run-on-one-pc-shows)). Nothing sends the parts to other computers yet |
+| Small models of a Structure-Native Model on microcontrollers | **In progress; not on a real board yet.** For a model converted by training, `dyne-split-boards` writes a file for every small model; the global model runs on a computer. Checked on one PC, divided and with messages, on simulated microcontrollers and with the C code of the firmware. Not for conversions that keep their weights |
 | Several parts on one device, computed one after another | **Planned.** Every device has one part. A model that does not fit stops with `E_INFEASIBLE_MEMORY` |
 | Running in parallel and one after another, combined | **Planned** |
 | Going on without a takeover when a device is lost | **Planned** |
@@ -49,7 +49,7 @@ Not every run keeps the parts apart in the same way, so the comparison with one 
 | What runs | How the parts are kept apart |
 |---|---|
 | Inference with a small dense network (`.dynm`); conversions by training; conversions that keep the weights of a network that passes messages | one thread for each part. It has only its own values, and gets the others as messages |
-| Heat, waves, vibration, airflow and Poisson; training of a small dense network (`.dynm`) | one process computes the parts one after another. Values of another part are read only after they were handed over; if one is missing, the run stops |
+| Heat, waves, vibration, airflow and Poisson; training of a small dense network (`.dynm`); models divided by roles, and in the realtime mode those divided by the parts of a body | one process computes the parts one after another. Values of another part are read only after they were handed over; if one is missing, the run stops |
 | **Models from ONNX files split exactly (inference and training); conversions of Transformers that keep the weights** | **not kept apart yet.** One computation runs, and Dyne counts what each device would hold and send. That the bits equal one device's follows from the fixed order of computation; it has not been measured with separated parts (in progress, [#636](https://github.com/physical-edge-native/dyne/issues/636)) |
 | **A lost device; a lost message in the synchronous mode** | **only recorded.** The lost device's values are not really taken away, and lost messages are counted. That recovery works when they are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)) |
 
@@ -57,11 +57,11 @@ Not every run keeps the parts apart in the same way, so the comparison with one 
 
 | Mode | Limits |
 |---|---|
-| Realtime mode | physics simulations, and small dense networks in a `.dynm` file split exactly; of the converted models only robot controllers divided by body parts; not for other ONNX models |
+| Realtime mode | physics simulations, and small dense networks in a `.dynm` file split exactly; models converted by training, models of message passing that keep their weights, and models divided by roles (`--roles-file`) or by the parts of a body (`--limbs-file`). Not for Transformers whose tokens have places, nor for ONNX models split exactly |
 | Conversion into a Structure-Native Model | inference only |
 | Going on after the loss of a device | not for conversions that keep their weights |
-| Replacing a small model by a solver | the heat solver, in conversions made by training |
-| Parts for microcontrollers | the physics simulations named above; not Poisson |
+| Replacing a small model by a solver | in conversions made by training, the solvers of linear equations: heat, waves, vibration, flow in a direction, diffusion that differs by axis, and diffusion of fourth order. Not airflow |
+| Parts for microcontrollers | the physics simulations named in the first table, and models converted by training |
 
 ## Speed
 

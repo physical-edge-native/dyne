@@ -302,7 +302,7 @@ equal to the same converted model on one device, every step, bit for bit: yes
 
 ### 小モデルの一部が物理シミュレーション
 
-先に学習し直して変換し、そのあとで、小モデルを1つずつソルバーに差し替えます。いま差し替えられるのは、熱伝導のソルバーだけです。ここでは、元のモデルも熱伝導の問題です。
+先に学習し直して変換し、そのあとで、小モデルを1つずつソルバーに差し替えます。差し替えられるのは、線形の方程式のソルバーです（熱伝導、波動、振動、向きのある流れ、軸ごとに違う拡散、4階の拡散）。気流のソルバーは実装予定です。ここでは、元のモデルも熱伝導の問題です。
 
 ```console
 $ dyne partition heat.toml --devices device.yaml --ai-mode structure-native --convert-mode train --data-gen seed=3,count=64 --direct-conversion forbid --metric-threshold none --max-steps 60 -o mixed
@@ -392,7 +392,34 @@ number format of the one device compared with: f64
 relative L2 difference of the final state from one device: 2.275174049648792e-2 (largest over the steps 2.3843706910999598e-2); within the tolerance 1e-5: NO
 ```
 
-最後の行が、1台の結果との比較です。この例では、どのメッセージも1ステップ遅れて届き、違いは約2%です。このような実行の安定性は確かめられていないので、Dyne は警告（`W_STABILITY_UNVERIFIED`）を出します。変換した AI モデルのうち、いまリアルタイムモードで動くのは、体の部位ごとに分けたロボットの制御モデル（`--limbs-file`）だけです。ほかのモデルでは実装予定です。
+最後の行が、1台の結果との比較です。この例では、どのメッセージも1ステップ遅れて届き、違いは約2%です。このような実行の安定性は確かめられていないので、Dyne は警告（`W_STABILITY_UNVERIFIED`）を出します。変換した AI モデルも、変換するときに同じ `--mode realtime` を付けると、リアルタイムモードで動きます。`dyne run` は、変換した同じモデルを同期モードで動かした結果との差を表示します。通信の遅れと損失は1台の PC の中で模擬し、小モデルはスレッドに分かれて、届いている中で最も新しいメッセージを使います（役割ごと（`--roles-file`）や体の部位ごと（`--limbs-file`）に分けたモデルは、1つのプロセスが部分を順番に計算します）。トークンに場所がある Transformer は、まだこのモードでは動きません。
+
+### 大域モデルを置く機器を選ぶ
+
+大域モデルを置く機器は、Dyne が選びます。自分で選ぶときは、機器のマップに `global_model` を書きます。`parts: false` は、小モデルを置かない機器の印です。次の例では、server が大域モデルだけを受け持ちます。
+
+```yaml server.yaml
+global_model: server
+networks:
+  - {id: lan, kind: wired, bandwidth_bps: 1000000000, devices: [pc0, pc1, pc2, server]}
+devices:
+  - {id: pc0, class: cpu}
+  - {id: pc1, class: cpu}
+  - {id: pc2, class: cpu}
+  - {id: server, class: cpu, parts: false}
+```
+
+```console
+$ dyne partition heat.toml --devices server.yaml --ai-mode structure-native --data-gen seed=3,count=64 -o placed
+placed: kind structure_native, 3 small models, 3 neighbour pairs, global model: on server
+computes in f64, the devices' number format
+weights cut out of the Jacobian: one_minus_relative_l2 = ...
+part 0 on pc0: 63 places
+part 1 on pc1: 63 places
+part 2 on pc2: 66 places
+```
+
+`global_model: [server, pc0]` のように、優先する順に複数書くこともできます。2番目からは、前の機器が落ちたときのためのものです。`parts: false` と書いて `global_model` に書かない機器には、何も計算させません（状態を表示するだけの PC など）。どちらの設定もポアソン方程式で使えます。`parts: false` は、どの分割でも使えます。
 
 ### 機器が落ちたとき
 
@@ -454,4 +481,4 @@ equal to one device bit for bit: yes
 
 ## マイコン
 
-マップで `class: mcu` と書いた機器には、物理シミュレーションの担当部分が WebAssembly のモジュールとして出力されます。例は [`dyne` コマンドの手引き](guide/split-with-dyne.md#6-put-a-part-on-a-microcontroller)（英語）にあります。このモジュールをマイコンの実機で動かすことは、実装中です。
+マップで `class: mcu` と書いた機器には、物理シミュレーションの担当部分が WebAssembly のモジュールとして出力されます。例は [`dyne` コマンドの手引き](guide/split-with-dyne.md#6-put-a-part-on-a-microcontroller)（英語）にあります。ポアソン方程式と、学習し直して変換したモデルのファイルは、リポジトリの `dyne-split-boards` で出力します。どれも、確認は1台の PC の中で、部分に分けてメッセージを受け渡しながら行いました。マイコンの実機で動かすことは、実装中です。
