@@ -116,7 +116,8 @@
 
 static const char *TAG = "dyne-v2";
 
-#define V2_MAX_IFACES  4      /* 2次元: 東西南北 */
+#define V2_MAX_IFACES  DYNE_PART_MAX_LINKS /* 2027-01-01 (issue #594): eight neighbours and a global model */
+#define V2_DIRECTIONS  4      /* 2次元: 東西南北 (faces 0 to 3; what a solver without dyne_max_links has) */
 #define V2_TIMEOUT_US  100000 /* 返事待ちの上限 (1次元の経路と同じ) */
 #define V2_RESEND_MIN_US 20000
 #define V2_RECV_SLICE_MS 20
@@ -160,6 +161,7 @@ static wasm_function_inst_t f_set_face, f_init2d, f_msg_buf, f_msg_cap, f_outbox
     f_step, f_len, f_get, f_cfg, f_dropped, f_rejected, f_missing;
 static wasm_function_inst_t f_imu_push, f_imu_need; /* 2026-11-13: IMU の融合のアクター (任意) */
 static wasm_function_inst_t f_get_aux; /* 2026-11-13: 形のアクター (d・w の読み出し。任意) */
+static int s_faces = V2_DIRECTIONS; /* 2027-01-01 (issue #594): links the loaded solver takes */
 static wasm_function_inst_t f_set_step; /* 2026-11-29: dyne_set_step (a rejoining device; optional, issue #143) */
 
 /* 2027-01-01 (issue #573): the content of the loaded file's section, where it lies (flash or RAM) */
@@ -174,6 +176,7 @@ void dyne_v2_set_part(const uint8_t *text, uint32_t len)
 }
 
 static bool alloc_cfg(void);
+static uint32_t call_u32(wasm_function_inst_t f);
 
 bool dyne_v2_bind(wasm_module_inst_t inst, wasm_exec_env_t env)
 {
@@ -197,6 +200,9 @@ bool dyne_v2_bind(wasm_module_inst_t inst, wasm_exec_env_t env)
     f_imu_need = wasm_runtime_lookup_function(inst, "dyne_imu_need_until_us");
     f_get_aux = wasm_runtime_lookup_function(inst, "dyne_get_aux");
     f_set_step = wasm_runtime_lookup_function(inst, "dyne_set_step");
+    wasm_function_inst_t f_links = wasm_runtime_lookup_function(inst, "dyne_max_links");
+    uint32_t links = f_links ? call_u32(f_links) : V2_DIRECTIONS;
+    s_faces = links < V2_DIRECTIONS ? V2_DIRECTIONS : links > V2_MAX_IFACES ? V2_MAX_IFACES : (int)links;
     s_active = f_set_face && f_init2d && f_msg_buf && f_msg_cap && f_step && f_len && f_get;
     if (s_active && !alloc_cfg()) { ESP_LOGE(TAG, "v2 cfg alloc"); s_active = false; }
     if (!s_active) ESP_LOGE(TAG, "mailbox exports incomplete");
@@ -241,8 +247,8 @@ typedef struct {
     double h, alpha, dt;
     uint32_t steps;
     int step_period_ms;
-    int face_kind[4];
-    uint64_t face_param[4];
+    int face_kind[V2_MAX_IFACES];
+    uint64_t face_param[V2_MAX_IFACES];
     int n_cfg;
     uint32_t cfg_key[V2_MAX_ACTOR_CFG];
     double cfg_val[V2_MAX_ACTOR_CFG];
@@ -318,7 +324,11 @@ static bool parse_part(const cJSON *pt, int idx, char *err, size_t errlen)
     s_c.nx = s_c.ny = 1;
     s_c.h = s_c.alpha = s_c.dt = 1.0;
     const cJSON *peers = cJSON_GetObjectItem(pt, "peers"), *e;
-    for (int f = 0; f < 4; f++) s_c.face_kind[f] = F2_BC_ZERO_GRAD;
+    if (q->n_links > s_faces) {
+        snprintf(err, errlen, "the part has %d links and its solver takes %d", q->n_links, s_faces);
+        return false;
+    }
+    for (int f = 0; f < V2_MAX_IFACES; f++) s_c.face_kind[f] = F2_BC_ZERO_GRAD;
     for (int f = 0; f < q->n_links; f++) {
         int hit = 0;
         cJSON_ArrayForEach(e, peers) {
@@ -367,7 +377,7 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
         if (s_c.nx == 0 || s_c.ny == 0 || s_c.steps == 0 || !(s_c.h > 0.0)) {
             snprintf(err, errlen, "bad nx/ny/h/steps"); break;
         }
-        for (int f = 0; f < 4; f++) s_c.face_kind[f] = F2_BC_ZERO_GRAD;
+        for (int f = 0; f < V2_MAX_IFACES; f++) s_c.face_kind[f] = F2_BC_ZERO_GRAD;
         const cJSON *faces = cJSON_GetObjectItem(f2, "faces");
         const cJSON *e;
         bool bad = false;
@@ -412,7 +422,7 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
         if (bad) { snprintf(err, errlen, "bad iface entry"); break; }
         /* 界面の面と結線の対応: 界面の面ごとに同じIDの結線がちょうど1つ */
         int n_if_faces = 0;
-        for (int f = 0; f < 4; f++) {
+        for (int f = 0; f < V2_DIRECTIONS; f++) {
             if (s_c.face_kind[f] != F2_BC_INTERFACE) continue;
             n_if_faces++;
             int hit = 0;
@@ -991,7 +1001,7 @@ static void rl_setup_end(bool publish)
     if (!s_rl_setup) return;
     if (publish) {
         rl_put("],\"faces\":[");
-        for (int f = 0; f < 4; f++)
+        for (int f = 0; f < s_faces; f++)
             rl_put("%s[%d,%llu]", f ? "," : "", s_c.face_kind[f], (unsigned long long)s_c.face_param[f]);
         rl_put("],\"init\":{\"nx\":%u,\"ny\":%u,\"ix0\":%u,\"iy0\":%u,\"h\":%.17g,\"alpha\":%.17g,\"dt\":%.17g}",
                (unsigned)s_c.nx, (unsigned)s_c.ny, (unsigned)s_c.ix0, (unsigned)s_c.iy0, s_c.h, s_c.alpha, s_c.dt);
@@ -1140,7 +1150,7 @@ void dyne_v2_run_bsp(void)
         dyne_member_face_init(&s_mem[i]);
         s_mem_open[i] = true;
         s_mem_face[i] = 0;
-        for (int f = 0; f < 4; f++)
+        for (int f = 0; f < s_faces; f++)
             if (s_c.face_kind[f] == F2_BC_INTERFACE && (uint32_t)s_c.face_param[f] == links[i].id) s_mem_face[i] = f;
     }
     portENTER_CRITICAL(&s_ann_mux);
@@ -1211,7 +1221,7 @@ void dyne_v2_run_bsp(void)
             ESP_LOGI(TAG, "sensor id=%u at (%.3f, %.3f) yaw=%.4f rad", (unsigned)id[k], sx[k], sy[k], syaw[k]);
         }
     }
-    for (int f = 0; f < 4; f++) {
+    for (int f = 0; f < s_faces; f++) {
         wasm_val_t a[3];
         a[0].kind = WASM_I32; a[0].of.i32 = f;
         a[1].kind = WASM_I32; a[1].of.i32 = s_c.face_kind[f];

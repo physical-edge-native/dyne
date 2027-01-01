@@ -56,7 +56,9 @@ const RESERVED: usize = 8192 + 5632 + 2560;
 
 /// Most values over one link: what fits one datagram of `node-esp32`.
 pub const LINK_MAX: usize = 170;
-const SCRATCH_CAP: usize = 4 * (4 + 24 + 8 + 8 * LINK_MAX) + 4;
+/// Most values sent in one call over all links together.
+const SENT_MAX: usize = 4 * LINK_MAX;
+const SCRATCH_CAP: usize = LINKS_MAX * (4 + 24 + 8) + 8 * SENT_MAX + 4;
 
 /// A number of the model's format. Every operation is one of IEEE 754 in that format.
 trait Real: Copy + 'static + core::ops::Add<Output = Self> + core::ops::Sub<Output = Self> + core::ops::Mul<Output = Self> + core::ops::Div<Output = Self> + PartialOrd {
@@ -127,9 +129,9 @@ struct State {
     used: usize,
     full: bool,
     malformed: bool,
-    kind: [u32; 4],
-    param: [u64; 4],
-    got: [bool; 4],
+    kind: [u32; LINKS_MAX],
+    param: [u64; LINKS_MAX],
+    got: [bool; LINKS_MAX],
     ready: bool,
     /// A use of the model has ended: `next` holds its output
     computed: bool,
@@ -139,7 +141,7 @@ struct State {
     /// the neighbour on every face
     correction: f64,
     order: f64,
-    beside: [f64; 4],
+    beside: [f64; LINKS_MAX],
     /// For an iteration: the sums of the residuals and of their squares
     sums: [f64; 2],
     /// Work space: the values of every slot, the own places' output, the sum of the messages, and two layers
@@ -161,16 +163,16 @@ static mut S: State = State {
     used: 0,
     full: false,
     malformed: false,
-    kind: [BC_DIRICHLET; 4],
-    param: [0; 4],
-    got: [false; 4],
+    kind: [BC_DIRICHLET; LINKS_MAX],
+    param: [0; LINKS_MAX],
+    got: [false; LINKS_MAX],
     ready: false,
     computed: false,
     step: 0,
     rejected: 0,
     correction: 0.0,
     order: ORDER_STOP,
-    beside: [0.0; 4],
+    beside: [0.0; LINKS_MAX],
     sums: [0.0; 2],
     values: NONE,
     next: NONE,
@@ -216,7 +218,7 @@ struct Shape {
     psi: usize,
     sets: usize,
     terms: usize,
-    received: [usize; 4],
+    received: [usize; LINKS_MAX],
     own: usize,
     dim: usize,
 }
@@ -234,7 +236,7 @@ impl State {
             co: at(SHAPE_VALUES_OUT),
             net: s[SHAPE_FORM] == FORM_NETWORK,
             iteration: s[SHAPE_FORM] == FORM_ITERATION,
-            global: Some(at(SHAPE_GLOBAL_FACE)).filter(|&f| f < 4),
+            global: Some(at(SHAPE_GLOBAL_FACE)).filter(|&f| f < LINKS_MAX),
             phi: at(SHAPE_PHI_LAYERS),
             psi: at(SHAPE_PSI_LAYERS),
             sets: at(SHAPE_SETS),
@@ -366,20 +368,23 @@ impl State {
             end = p[0];
         }
         yes(end as usize * 2 == neighbors.len() && neighbors.chunks_exact(2).all(|n| (n[0] as usize) < slots && (n[1] as usize) < s.terms))?;
-        for f in 0..4 {
+        let mut sent = s.dim;
+        for f in 0..LINKS_MAX {
             let send = read::<u32>(self.lists[LIST_SEND as usize + f]);
             yes(send.iter().all(|&k| (k as usize) < s.own))?;
             let values = send.len().max(s.received[f]).checked_mul(s.ci)?;
+            sent += send.len() * s.ci;
             let link = self.kind[f] == BC_INTERFACE;
             yes(values <= LINK_MAX && (link || values == 0))?;
             yes(s.global != Some(f) || (link && values == 0 && s.dim <= LINK_MAX))?;
         }
+        yes(sent <= SENT_MAX)?;
         Some(())
     }
 
     fn init(&mut self) -> i32 {
-        (self.ready, self.computed, self.step, self.got, self.correction) = (false, false, 0, [false; 4], 0.0);
-        (self.order, self.beside, self.sums) = (ORDER_STOP, [0.0; 4], [0.0; 2]);
+        (self.ready, self.computed, self.step, self.got, self.correction) = (false, false, 0, [false; LINKS_MAX], 0.0);
+        (self.order, self.beside, self.sums) = (ORDER_STOP, [0.0; LINKS_MAX], [0.0; 2]);
         if self.model != MODEL_SMALL && !self.single() {
             return -2;
         }
@@ -458,7 +463,7 @@ impl State {
         let cap = cap.min(SCRATCH_CAP);
         let mut used = 0;
         let mut band = [0u8; 8 * LINK_MAX];
-        for f in 0..4 {
+        for f in 0..LINKS_MAX {
             if self.kind[f] != BC_INTERFACE {
                 continue;
             }
@@ -513,11 +518,11 @@ impl State {
                 _ => return INBOX_MALFORMED,
             };
             let (s, (call, neighbors, _)) = (self.shape(), self.call());
-            let face = (0..4).find(|&f| self.kind[f] == BC_INTERFACE && self.param[f] as u32 == hdr.src);
+            let face = (0..LINKS_MAX).find(|&f| self.kind[f] == BC_INTERFACE && self.param[f] as u32 == hdr.src);
             let taken = match (face, payload) {
                 (Some(f), wire::Payload::IfaceBand { data, count, per_point: 1 }) if hdr.step == self.step => {
                     let want = match s.global {
-                        Some(g) if g == f && s.iteration => if call == 2 { 2 + (0..4).filter(|&b| b != g && self.kind[b] == BC_INTERFACE).count() } else { 0 },
+                        Some(g) if g == f && s.iteration => if call == 2 { 2 + (0..LINKS_MAX).filter(|&b| b != g && self.kind[b] == BC_INTERFACE).count() } else { 0 },
                         Some(g) if g == f => usize::from(call == 1),
                         _ if neighbors => s.received[f] * s.ci,
                         _ => 0,
@@ -528,7 +533,7 @@ impl State {
                             self.correction = wire::band_get(data, 0);
                         } else if want > 1 {
                             (self.order, self.correction) = (wire::band_get(data, 0), wire::band_get(data, 1));
-                            for (k, b) in (0..4).filter(|&b| b != f && self.kind[b] == BC_INTERFACE).enumerate() {
+                            for (k, b) in (0..LINKS_MAX).filter(|&b| b != f && self.kind[b] == BC_INTERFACE).enumerate() {
                                 self.beside[b] = wire::band_get(data, 2 + k);
                             }
                         }
@@ -676,7 +681,7 @@ impl State {
                 let mut add = |range: core::ops::Range<usize>, e: f64| values[range].iter_mut().for_each(|x| *x = *x + R::of(e));
                 add(0..s.own, self.correction);
                 let mut at = s.own;
-                for f in 0..4 {
+                for f in 0..LINKS_MAX {
                     add(at..at + s.received[f], self.beside[f]);
                     at += s.received[f];
                 }
@@ -690,7 +695,7 @@ impl State {
     }
 
     fn step(&mut self) -> i32 {
-        if !self.ready || (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]) {
+        if !self.ready || (0..LINKS_MAX).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]) {
             return STEP_MISSING_GHOST;
         }
         let s = self.shape();
@@ -721,7 +726,7 @@ impl State {
                 }
             }
         }
-        self.got = [false; 4];
+        self.got = [false; LINKS_MAX];
         self.step += 1;
         STEP_OK
     }
@@ -748,9 +753,15 @@ pub extern "C" fn dyne_cfg(key: u32, value: f64) {
 #[no_mangle]
 pub extern "C" fn dyne_set_face(face: u32, kind: u32, param: u64) {
     let s = state();
-    if face < 4 {
+    if (face as usize) < LINKS_MAX {
         (s.kind[face as usize], s.param[face as usize], s.ready) = (kind, param, false);
     }
+}
+
+/// The most links this solver takes (issue #594): more than the four of a solver without this export.
+#[no_mangle]
+pub extern "C" fn dyne_max_links() -> u32 {
+    LINKS_MAX as u32
 }
 
 /// Checks the configuration. 0 = ready, −1 = more than this build has room for, −2 = not a small model,

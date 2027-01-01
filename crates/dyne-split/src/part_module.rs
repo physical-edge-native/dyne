@@ -35,7 +35,8 @@
 //! one, two and four pages ([`LBM_SIZES`]). Its parts send values, a border cell's nineteen populations, in messages of
 //! eight cells, so one step of the method is several calls of `dyne_step`.
 //!
-//! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no
+//! Limits, the solver's: 2048 units per part, 9 neighbouring parts ([`crate::board::MAX_PART_LINKS`]), 170 values
+//! per link and 680 over all of them; uniform coefficients, no
 //! solid cells; fixed point for heat only. `node-esp32` reads the section from the file (issue #573); what a run needs
 //! besides it, the steps and the boards' addresses, is a short message ([`crate::part_boards`]).
 //!
@@ -46,7 +47,7 @@ use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use crate::board::{configs, pairs, BoardConfig, Floats, Val, MAX_OWN};
+use crate::board::{configs, pairs, BoardConfig, Floats, Val, MAX_LINKS, MAX_OWN};
 use crate::boards_sim::{run_boards_each, BoardsRun};
 use crate::builtin_run::Arithmetic;
 use crate::error::{Json, SplitError};
@@ -241,8 +242,14 @@ fn lbm_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, sp
             }
         }
     }
+    // (a cell that several parts read is sent to each; the solver has twice as much room for what it sends)
+    let mut sent = std::vec![0usize; nd];
+    received.iter().for_each(|(&(_, from), list)| sent[from] += list.len());
+    for (g, s) in ghosts.iter_mut().zip(&sent) {
+        *g = (*g).max(s.div_ceil(2));
+    }
     if let Some(part) = (0..nd).find(|&d| cells[d] > most_cells || ghosts[d] > most_received) {
-        return Err(no(format!("part {part} has {} cells and receives {}, and the solver holds {most_cells} and {most_received}", cells[part], ghosts[part])));
+        return Err(no(format!("part {part} has {} cells, sends {} and receives {}, and the solver holds {most_cells}, {} and {most_received}", cells[part], sent[part], received.iter().filter(|((to, _), _)| *to == part).map(|(_, l)| l.len()).sum::<usize>(), 2 * most_received)));
     }
     let substeps = received.values().map(|c| c.len().div_ceil(LBM_CELLS_PER_MESSAGE)).max().unwrap_or(1);
     // the density `dyne run` starts from
@@ -318,7 +325,12 @@ fn modules_sized(actor: Solver<'_>, p: &Problem, split: &Split, values: &dyn Fn(
     }
     list.iter()
         .map(|c| {
-            Ok(module_with(actor.for_part(size(c.idx))?, c))
+            let solver = actor.for_part(size(c.idx))?;
+            if c.links.len() > MAX_LINKS {
+                // (more links than every solver has, which also share its room: whether it takes them, it says itself)
+                crate::boards_sim::start_board(solver, c).map_err(|e| no(format!("the solver does not take part {} with its {} links: {e:?}", c.idx, c.links.len())))?;
+            }
+            Ok(module_with(solver, c))
         })
         .collect()
 }

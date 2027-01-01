@@ -179,6 +179,58 @@ fn a_board_refuses_what_is_not_its_part_and_stops_at_an_error() {
     std::fs::remove_dir_all(s.dir.parent().unwrap()).unwrap();
 }
 
+#[test]
+fn six_neighbours_and_a_solver_that_takes_four() {
+    use dyne_split::{builtin_run, part_module as pm};
+    let dir = scratch("links");
+    let n = 6usize;
+    let problem = dyne_split::problem_file::parse("[problem]\nkind = \"heat\"\ngrid = [6, 6, 6]\nspacing = 0.1\ndt = 0.001\nsteps = 9\n[coefficients]\nalpha = 0.5\n").unwrap();
+    let boxes = |b: [usize; 3]| dyne_split::Split { device: (0..n * n * n).map(|i| i % n * b[0] / n + b[0] * (i / n % n * b[1] / n + b[1] * (i / (n * n) * b[2] / n))).collect() };
+    let want = builtin_run::run_builtin_single("heat", &problem.instance, &problem.initial_state().unwrap(), 9).unwrap().pop().unwrap();
+    // the solver as one built before it could say how many links it takes
+    let solver = pm::solver_for(8).unwrap();
+    let mut old = solver.to_vec();
+    let at = old.windows(14).position(|w| w == b"dyne_max_links").unwrap();
+    old[at..at + 14].copy_from_slice(b"dyne_not_known");
+    for (name, solver, split, links) in [("new", solver, boxes([3, 3, 3]), 6), ("old", &old[..], boxes([3, 3, 1]), 4)] {
+        let parts = pm::flux_part_modules(solver, &problem, &split).unwrap();
+        let ports = ports(parts.len());
+        let boards: Vec<PartBoard> = parts
+            .iter()
+            .map(|m| {
+                let config = pm::read_part_module(&m.bytes).unwrap();
+                let peers: Vec<String> = config.links.iter().map(|l| format!("{{\"part\":{},\"peer\":\"127.0.0.1:{}\"}}", l.1, ports[l.1])).collect();
+                let crc = dyne_split_crc(pm::section_of(&m.bytes).unwrap());
+                std::fs::write(dir.join(format!("{}.wasm", m.part)), &m.bytes).unwrap();
+                PartBoard {
+                    part: m.part,
+                    device: String::new(),
+                    on_board: true,
+                    file: format!("{}.wasm", m.part),
+                    message: format!("{{\"gen\":1,\"cluster\":{{\"steps\":9}},\"node\":{{\"idx\":{}}},\"part\":{{\"crc32\":{crc},\"peers\":[{}]}},\"mode\":{{\"field_every\":0}}}}", m.part, peers.join(",")),
+                    expected_crc32: dyne_split::board::crc32(&config.own.iter().map(|&u| want[u]).collect::<Vec<_>>()),
+                }
+            })
+            .collect();
+        assert_eq!(parts.iter().map(|m| pm::read_part_module(&m.bytes).unwrap().links.len()).max(), Some(links), "{name}");
+        let s = Split { dir: dir.clone(), ports, boards };
+        bits_of_one_device(name, &s, &run(&s, 1, |b| b.message.clone()), 1);
+        if name == "new" {
+            // the same file with the older solver is refused, not computed
+            let (file, message) = (dir.join("13.wasm"), dir.join("message-13.json"));
+            let section = pm::section_of(&parts[13].bytes).unwrap().len();
+            let solver_end = parts[13].bytes.len() - section;
+            let mut bytes = old.clone();
+            bytes.extend_from_slice(&parts[13].bytes[solver.len()..solver_end]);
+            bytes.extend_from_slice(&parts[13].bytes[solver_end..]);
+            std::fs::write(&file, bytes).unwrap();
+            let said = String::from_utf8(board(&file, &message, 9, 1).wait_with_output().unwrap().stdout).unwrap();
+            assert!(said.contains("the part has 6 links and its solver takes 4"), "{said}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// CRC-32 (IEEE 802.3), as the firmware's.
 fn dyne_split_crc(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(u32::MAX, |c, &b| (0..8).fold(c ^ u32::from(b), |c, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }))

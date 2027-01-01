@@ -9,6 +9,7 @@ use dyne_split::device_map::DeviceMapInput;
 use dyne_split::num::Format;
 use dyne_split::part_module::{module_memory, read_part_module};
 use dyne_split::peer::Node;
+use dyne_split::rational::Rational;
 use dyne_split::sn::boards::{one_device, BoardModels};
 use dyne_split::sn::run::Loaded;
 use dyne_split::sn::{self, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Original, Places, Settings};
@@ -136,16 +137,31 @@ fn a_part_the_global_model_does_not_reach_keeps_step_with_the_others() {
 }
 
 #[test]
+fn a_part_with_four_or_eight_neighbours_and_the_global_model() {
+    let n = 9;
+    let original = Original::Linear(LinearModel { format: Format::F32, inputs: n * n, rows: (0..n * n).map(|i| vec![(i, 0.9)]).collect(), constant: vec![0.0; n * n] });
+    let assignment = Some((0..n * n).map(|i| i % n / 3 + 3 * (i / n / 3)).collect());
+    let nine = |neighbors| Settings { direct_conversion: false, assignment: assignment.clone(), neighbors, ..quick() };
+    let convert = |s: &Settings| sn::convert(&original, &Places::grid([n, n, 1], 1.0).unwrap(), &DeviceMapInput::from_nodes(9).unwrap(), s).unwrap();
+    // along the edges, and with the places across the corners
+    for (name, neighbors, links) in [("nine", sn::Neighbors::Coupling, 5), ("corners", sn::Neighbors::Radius { radius: Rational::new(3, 2).unwrap() }, 9)] {
+        let boards = same_bits(name, &convert(&nine(neighbors)), 1);
+        assert_eq!(read_part_module(&boards.modules[4].bytes).unwrap().links.len(), links, "{name}");
+    }
+}
+
+#[test]
 fn what_a_board_cannot_run_is_refused_with_the_reason() {
-    // a part in the middle of a 3 by 3 division has four neighbours, and the global model would be a fifth link
-    let (n, m) = (81, 9);
+    // a place in the middle with nine around it, a part each: with the global model ten links
+    let n = 10;
     let rows = (0..n).map(|i: usize| vec![(i, 0.9)]).collect();
     let original = Original::Linear(LinearModel { format: Format::F32, inputs: n, rows, constant: vec![0.0; n] });
-    let nine = Settings { direct_conversion: false, assignment: Some((0..n).map(|i| i % m / 3 + 3 * (i / m / 3)).collect()), ..quick() };
-    let c = sn::convert(&original, &Places::grid([m, m, 1], 1.0).unwrap(), &DeviceMapInput::from_nodes(9).unwrap(), &nine).unwrap();
+    let nine = Settings { direct_conversion: false, assignment: Some((0..n).collect()), ..quick() };
+    let star: String = (0..n).map(|i| format!("place {i} {i} 0 0\n")).chain((1..n).map(|i| format!("edge 0 {i}\n"))).collect();
+    let c = sn::convert(&original, &Places::from_text(&star).unwrap(), &DeviceMapInput::from_nodes(n).unwrap(), &nine).unwrap();
     let loaded = load("nine", &c);
     let e = BoardModels::new(&loaded, &input(n)).unwrap_err();
-    assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.to_json().contains("part 4 has 4 neighbours and the global model, and a board has 4 links"), "{}", e.to_json());
+    assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.to_json().contains("part 0 has 9 neighbours and the global model, and a board has 9 links"), "{}", e.to_json());
     // an input of another length, and more than one use where the output is not the next input
     assert_eq!(BoardModels::new(&loaded, &input(3)).unwrap_err().code.as_str(), "E_BAD_INPUT");
     let image = load("image-uses", &image(Format::F32, quick()));

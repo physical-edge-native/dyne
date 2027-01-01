@@ -52,8 +52,49 @@ pub const GHOSTS_MAX: usize = 96;
 const LINK_MAX: usize = 170;
 /// Cells in one message: 152 values, within the 170 of one datagram of `node-esp32`.
 const PIECE: usize = LBM_CELLS_PER_MESSAGE;
-/// The work area for messages: 4 links × (frame 4 + header 24 + count 8 + 8 per value), and the end mark.
-const SCRATCH_CAP: usize = 4 * (4 + 24 + 8 + 8 * Q * PIECE) + 4;
+/// Most cells sent, over all links (a cell that two neighbours read counts twice).
+const SENT_MAX: usize = 2 * GHOSTS_MAX;
+/// The work area for messages: per link frame 4 + header 24 + count 8 + 8 per value, and the end mark.
+const SCRATCH_CAP: usize = LINKS_MAX * (4 + 24 + 8 + 8 * Q * PIECE) + 4;
+
+/// The cells of every link, link after link in one array of `N` (issue #594): the room is shared, so a part may have many
+/// links with few cells or few with many.
+struct Lists<const N: usize> {
+    at: [u16; LINKS_MAX + 1],
+    cells: [u32; N],
+    /// Entries given that had no room, and that made a list longer than one message holds
+    refused: bool,
+}
+
+impl<const N: usize> Lists<N> {
+    const NEW: Self = Lists { at: [0; LINKS_MAX + 1], cells: [0; N], refused: false };
+
+    fn range(&self, f: usize) -> core::ops::Range<usize> {
+        self.at[f] as usize..self.at[f + 1] as usize
+    }
+
+    fn of(&self, f: usize) -> &[u32] {
+        &self.cells[self.range(f)]
+    }
+
+    /// Appends to link `f`'s list. The links may be given in any order: what stands behind moves on.
+    fn push(&mut self, f: usize, v: u32) {
+        let (end, all) = (self.at[f + 1] as usize, self.at[LINKS_MAX] as usize);
+        if all >= N || end - self.at[f] as usize >= LINK_MAX {
+            self.refused = true;
+            return;
+        }
+        self.cells.copy_within(end..all, end + 1);
+        self.cells[end] = v;
+        for at in &mut self.at[f + 1..] {
+            *at += 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        (self.at, self.refused) = ([0; LINKS_MAX + 1], false);
+    }
+}
 
 struct State {
     model: u32,
@@ -65,19 +106,16 @@ struct State {
     own: [u32; CELLS_MAX],
     n_own: usize,
     n_init: usize,
-    send: [[u32; LINK_MAX]; 4],
-    n_send: [usize; 4],
-    recv: [[u32; LINK_MAX]; 4],
-    n_recv: [usize; 4],
-    kind: [u32; 4],
-    param: [u64; 4],
+    send: Lists<SENT_MAX>,
+    recv: Lists<GHOSTS_MAX>,
+    kind: [u32; LINKS_MAX],
+    param: [u64; LINKS_MAX],
     /// Before the collision, between steps
     f: [[f64; Q]; CELLS_MAX],
     next: [[f64; Q]; CELLS_MAX],
-    /// What arrived, after the collision; link by link, from `ghost_at`
+    /// What arrived, after the collision; in the order of `recv`
     ghost: [[f64; Q]; GHOSTS_MAX],
-    ghost_at: [usize; 4],
-    got: [bool; 4],
+    got: [bool; LINKS_MAX],
     ready: bool,
     stepped: bool,
     /// Calls of `dyne_step`
@@ -96,17 +134,14 @@ static mut S: State = State {
     own: [0; CELLS_MAX],
     n_own: 0,
     n_init: 0,
-    send: [[0; LINK_MAX]; 4],
-    n_send: [0; 4],
-    recv: [[0; LINK_MAX]; 4],
-    n_recv: [0; 4],
-    kind: [BC_DIRICHLET; 4],
-    param: [0; 4],
+    send: Lists::NEW,
+    recv: Lists::NEW,
+    kind: [BC_DIRICHLET; LINKS_MAX],
+    param: [0; LINKS_MAX],
     f: [[0.0; Q]; CELLS_MAX],
     next: [[0.0; Q]; CELLS_MAX],
     ghost: [[0.0; Q]; GHOSTS_MAX],
-    ghost_at: [0; 4],
-    got: [false; 4],
+    got: [false; LINKS_MAX],
     ready: false,
     stepped: false,
     step: 0,
@@ -182,19 +217,20 @@ impl State {
             CFG_OWN_RUN => run.for_each(|x| push(&mut self.own, &mut self.n_own, x)),
             CFG_CLEAR => {
                 (self.n_own, self.n_init) = (0, 0);
-                (self.n_send, self.n_recv) = ([0; 4], [0; 4]);
+                self.send.clear();
+                self.recv.clear();
             }
             k => {
-                for f in 0..4 {
+                for f in 0..LINKS_MAX {
                     let face = f as u32;
                     if k == CFG_SEND + face {
-                        push(&mut self.send[f], &mut self.n_send[f], v);
+                        self.send.push(f, v);
                     } else if k == CFG_RECV + face {
-                        push(&mut self.recv[f], &mut self.n_recv[f], v);
+                        self.recv.push(f, v);
                     } else if k == CFG_SEND_RUN + face {
-                        run.clone().for_each(|x| push(&mut self.send[f], &mut self.n_send[f], x));
+                        run.clone().for_each(|x| self.send.push(f, x));
                     } else if k == CFG_RECV_RUN + face {
-                        run.clone().for_each(|x| push(&mut self.recv[f], &mut self.n_recv[f], x));
+                        run.clone().for_each(|x| self.recv.push(f, x));
                     }
                 }
             }
@@ -202,12 +238,11 @@ impl State {
     }
 
     fn init(&mut self) -> i32 {
-        (self.ready, self.stepped, self.step, self.got) = (false, false, 0, [false; 4]);
+        (self.ready, self.stepped, self.step, self.got) = (false, false, 0, [false; LINKS_MAX]);
         if !(self.model == MODEL_LBM || self.model == MODEL_LBM_SINGLE) || self.n.contains(&0) || !(self.boundary == 0 || self.boundary == 2) || self.substeps == 0 {
             return -2;
         }
-        let ghosts = self.n_recv.iter().fold(0usize, |a, &b| a.saturating_add(b));
-        if self.n_own > CELLS_MAX || ghosts > GHOSTS_MAX || self.n_send.iter().chain(&self.n_recv).any(|&c| c > LINK_MAX) {
+        if self.n_own > CELLS_MAX || self.send.refused || self.recv.refused {
             return -1;
         }
         let cells = self.n[0] * self.n[1] * self.n[2];
@@ -215,9 +250,8 @@ impl State {
         if self.n_init != self.n_own || !increasing(own) || own.iter().any(|&v| v as usize >= cells) {
             return INIT_BAD_PLAN;
         }
-        let mut at = 0;
-        for f in 0..4 {
-            let (s, r) = (&self.send[f][..self.n_send[f]], &self.recv[f][..self.n_recv[f]]);
+        for f in 0..LINKS_MAX {
+            let (s, r) = (self.send.of(f), self.recv.of(f));
             let link = self.kind[f] == BC_INTERFACE;
             let long = s.len().max(r.len()).div_ceil(PIECE) as u64 > self.substeps;
             if (!link && !(s.is_empty() && r.is_empty())) || long || !increasing(s) || !increasing(r) {
@@ -226,8 +260,6 @@ impl State {
             if s.iter().any(|v| own.binary_search(v).is_err()) || r.iter().any(|v| own.binary_search(v).is_ok() || *v as usize >= cells) {
                 return INIT_BAD_PLAN;
             }
-            self.ghost_at[f] = at;
-            at += r.len();
         }
         for cell in &mut self.f[..self.n_own] {
             let rho = cell[0];
@@ -264,12 +296,13 @@ impl State {
         let cap = cap.min(SCRATCH_CAP);
         let mut used = 0usize;
         let mut band = [0u8; 8 * Q * PIECE];
-        for f in 0..4 {
+        for f in 0..LINKS_MAX {
             if !self.ready || self.kind[f] != BC_INTERFACE {
                 continue;
             }
             let mut n = 0;
-            for &v in &self.send[f][piece(self.n_send[f], self.substep())] {
+            let list = self.send.of(f);
+            for &v in &list[piece(list.len(), self.substep())] {
                 let k = self.own[..self.n_own].binary_search(&v).unwrap_or(0);
                 for x in self.f[k] {
                     band[8 * n..8 * n + 8].copy_from_slice(&x.to_bits().to_le_bytes());
@@ -306,13 +339,13 @@ impl State {
                 Ok((h, p, used)) if used == mlen => (h, p),
                 _ => return INBOX_MALFORMED,
             };
-            let face = (0..4).find(|&f| self.kind[f] == BC_INTERFACE && self.param[f] as u32 == hdr.src);
+            let face = (0..LINKS_MAX).find(|&f| self.kind[f] == BC_INTERFACE && self.param[f] as u32 == hdr.src);
             let (Some(f), true, wire::Payload::IfaceBand { data, count, per_point: 1 }) = (face, self.ready && hdr.step == self.step, payload) else {
                 self.rejected += 1;
                 result = INBOX_REJECTED;
                 continue;
             };
-            let cells = piece(self.n_recv[f], self.substep());
+            let cells = piece(self.recv.of(f).len(), self.substep());
             if count as usize != Q * cells.len() {
                 self.rejected += 1;
                 result = INBOX_REJECTED;
@@ -322,8 +355,9 @@ impl State {
             for (k, x) in arrived.iter_mut().flatten().take(count as usize).enumerate() {
                 *x = wire::band_get(data, k);
             }
+            let at = self.recv.range(f).start;
             for (k, cell) in cells.zip(&arrived) {
-                self.ghost[self.ghost_at[f] + k] = self.collide(cell);
+                self.ghost[at + k] = self.collide(cell);
             }
             self.got[f] = true;
         }
@@ -335,7 +369,7 @@ impl State {
         if let Ok(k) = self.own[..self.n_own].binary_search(&(v as u32)) {
             return self.f.get(k);
         }
-        (0..4).find_map(|f| self.recv[f][..self.n_recv[f]].binary_search(&(v as u32)).ok().and_then(|k| self.ghost.get(self.ghost_at[f] + k)))
+        (0..LINKS_MAX).find_map(|f| self.recv.of(f).binary_search(&(v as u32)).ok().and_then(|k| self.ghost.get(self.recv.range(f).start + k)))
     }
 
     /// The cell `v - c` for the lattice velocity `c`; `None` beyond a wall.
@@ -356,7 +390,7 @@ impl State {
         if !self.ready {
             return STEP_MISSING_GHOST;
         }
-        let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
+        let missing = (0..LINKS_MAX).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
         if self.substep() as u64 + 1 == self.substeps {
             for k in 0..self.n_own {
                 self.f[k] = self.collide(&self.f[k]);
@@ -373,7 +407,7 @@ impl State {
             }
             self.f[..self.n_own].copy_from_slice(&self.next[..self.n_own]);
         }
-        self.got = [false; 4];
+        self.got = [false; LINKS_MAX];
         self.step += 1;
         self.stepped = true;
         if missing { STEP_MISSING_GHOST } else { STEP_OK }
@@ -392,10 +426,16 @@ pub extern "C" fn dyne_cfg(key: u32, value: f64) {
 #[no_mangle]
 pub extern "C" fn dyne_set_face(face: u32, kind: u32, param: u64) {
     let s = state();
-    if face < 4 {
+    if (face as usize) < LINKS_MAX {
         (s.kind[face as usize], s.param[face as usize]) = (kind, param);
         s.ready = false;
     }
+}
+
+/// The most links this solver takes (issue #594): more than the four of a solver without this export.
+#[no_mangle]
+pub extern "C" fn dyne_max_links() -> u32 {
+    LINKS_MAX as u32
 }
 
 /// Checks the plan and sets the start. 0 = ready, −1 = too many cells, received cells or cells on a link, −2 = a model,
