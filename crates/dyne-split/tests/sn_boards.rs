@@ -181,3 +181,66 @@ fn what_a_board_cannot_run_is_refused_with_the_reason() {
     let config = read_part_module(&boards.modules[2].bytes).unwrap();
     assert_eq!((config.idx, config.links.last().unwrap().1), (2, boards.global_part));
 }
+
+/// A dense linear map from 3 numbers per place to 2, for 8 places, in `f32`.
+fn three_to_two() -> Converted {
+    let (inputs, outputs) = (24, 16);
+    let a: Vec<f64> = (0..inputs * outputs).map(|k| ((k * 7 % 23) as f64 - 11.0) / 100.0).collect();
+    let original = Original::Linear(LinearModel::from_matrix(Format::F32, outputs, inputs, &a, &vec![0.25; outputs]));
+    let elements = Elements::from_text("input places 0 8 3\noutput places 0 8 2\n").unwrap();
+    sn::convert(&original, &Places::grid([4, 2, 1], 1.0).unwrap(), &DeviceMapInput::from_nodes(3).unwrap(), &Settings { elements: Some(elements), ..quick() }).unwrap()
+}
+
+#[test]
+fn new_input_at_every_use_and_its_records_give_the_bits_of_one_device() {
+    use dyne_split::sn::feed::{replay, Record};
+    let loaded = load("live", &three_to_two());
+    let x = input(24);
+    let boards = BoardModels::new(&loaded, &x).unwrap();
+    // its outputs cannot be its next input
+    assert!(boards.run(2).unwrap_err().to_json().to_string().contains("Step"));
+    // what the file holds, then other values at every use
+    let values = |u: u64, i: usize, c: usize| if u == 0 { x[3 * i + c] } else { ((u as usize * 13 + 5 * i + c) % 32) as f64 / 32.0 };
+    let own: Vec<Vec<usize>> = (0..3).map(|p| loaded.parts[p].places_of(p)).collect();
+    let part_input = |u: u64, p: usize| -> Vec<f64> { own[p].iter().flat_map(|&i| (0..3).map(move |c| (i, c))).map(|(i, c)| values(u, i, c)).collect() };
+    let mut records = Vec::new();
+    boards
+        .run_with(4, &mut |u, p| (u > 0).then(|| part_input(u, p)), &mut |u, out| {
+            let x: Vec<f64> = (0..24).map(|k| values(u, k / 3, k % 3)).collect();
+            let want = one_device(&loaded, &x, 1).unwrap().0;
+            for (p, out) in out.iter().enumerate() {
+                let want: Vec<f64> = own[p].iter().flat_map(|&i| want[2 * i..2 * i + 2].to_vec()).collect();
+                assert_eq!(bits(out), bits(&want), "use {u}, part {p}");
+                records.push(Record { index: u, part: p, from_file: if u == 0 { own[p].len() as u64 } else { 0 }, age_ms: (u > 0).then_some((u, 10 * u)), input: part_input(u, p), output: out.clone() });
+            }
+        })
+        .unwrap();
+    assert_eq!(boards.input_size(1).unwrap(), (own[1].len(), 3));
+
+    let good = replay(&loaded, &x, records.clone()).unwrap();
+    assert_eq!((good.uses, good.incomplete, good.oldest_ms, good.from_file), (4, 0, Some(30), 1));
+    // a use without the record of one part, and a record that came twice
+    let mut short = records.clone();
+    short[0] = short[11].clone();
+    let short = replay(&loaded, &x, short).unwrap();
+    assert_eq!((short.uses, short.incomplete), (3, 1));
+    // one bit of one value, in what went in or came out
+    for (k, input) in [(4, true), (7, false)] {
+        let mut wrong = records.clone();
+        let v = if input { &mut wrong[k].input[0] } else { &mut wrong[k].output[0] };
+        *v = f64::from(f32::from_bits((*v as f32).to_bits() ^ 1 << 22));
+        assert!(replay(&loaded, &x, wrong).unwrap_err().to_json().to_string().contains("E_PLAN_INVALID"), "{k}");
+    }
+    assert!(replay(&loaded, &x, records[..2].to_vec()).is_err());
+}
+
+#[test]
+fn a_model_that_feeds_itself_goes_on_from_new_input_when_it_gets_some() {
+    let n = 12;
+    let original = Original::Linear(line(n));
+    let loaded = load("mixed-input", &sn::convert(&original, &Places::sequence(n).unwrap(), &DeviceMapInput::from_nodes(3).unwrap(), &Settings { direct_conversion: false, ..quick() }).unwrap());
+    let boards = BoardModels::new(&loaded, &input(n)).unwrap();
+    let new: Vec<f64> = (0..n).map(|k| k as f64 / 8.0).collect();
+    let run = boards.run_with(5, &mut |u, p| (u == 2).then(|| loaded.parts[p].places_of(p).iter().map(|&i| new[i]).collect()), &mut |_, _| {}).unwrap();
+    assert_eq!(bits(&run.values.concat()), bits(&one_device(&loaded, &new, 3).unwrap().0));
+}

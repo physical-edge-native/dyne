@@ -592,7 +592,7 @@ pub(crate) fn input(dir: &Path, loaded: &Loaded, settings: &RunSettings) -> Spli
     let problem = dir.join("problem.toml");
     if problem.is_file() {
         let file = crate::problem_file::read_file(&problem).map_err(SplitError::from)?;
-        let x = file.initial_state()?;
+        let x = crate::sn::command::problem_start(&file)?;
         if x.len() == n {
             return Ok((x, settings.steps.unwrap_or(file.steps), "the problem's initial values".to_string()));
         }

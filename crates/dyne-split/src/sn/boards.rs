@@ -15,7 +15,8 @@
 //! plan counts 4.
 //!
 //! **Limits**: a board has nine links, so a small model beside the global model has at most eight neighbours; 170 values on a
-//! link and 680 on all links together; weights, lists and values within 1 MiB. The input is in the part's file, so another input needs new files. Not
+//! link and 680 on all links together; weights, lists and values within 1 MiB. The input is in the part's file; a run can
+//! give the boards new input at every use instead ([`crate::sn::feed`]). Not
 //! covered: models converted with their weights kept (`--convert-mode inherit`) and the parts of a body (`--limbs-file`).
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
@@ -153,6 +154,14 @@ impl BoardModels {
         self.global.clone()
     }
 
+    /// Part `p`'s places, and how many input values each has.
+    pub fn input_size(&self, p: usize) -> SplitResult<(usize, usize)> {
+        let config = read_part_module(&self.modules[p].bytes)?;
+        let mut numbers = config.cfg.iter().skip_while(|c| **c != (CFG_LIST, f64::from(LIST_SHAPE))).skip(1 + SHAPE_VALUES_IN);
+        let values = numbers.next().ok_or_else(|| SplitError::bad_input(format!("part {p}"), "its file has no shape"))?.1;
+        Ok((config.own.len(), values as usize))
+    }
+
     /// Part `p`'s file run here, as a device of the run.
     pub fn part_node(&self, p: usize) -> SplitResult<PartNode> {
         PartNode::new(&self.modules[p].bytes)
@@ -161,10 +170,23 @@ impl BoardModels {
     /// Runs every part and the global model here, `uses` uses of the model, every message delivered once. Returns the
     /// outputs of every part's places and the outputs without a place.
     pub fn run(&self, uses: u64) -> SplitResult<BoardsOutput> {
+        self.run_with(uses, &mut |_, _| None, &mut |_, _| {})
+    }
+
+    /// [`run`](Self::run) with new input: `input(use, part)` gives the values of the part's places for that use, and `None` lets
+    /// the model go on as without. `output(use, values per part)` sees what every use gave.
+    pub fn run_with(&self, uses: u64, input: &mut dyn FnMut(u64, usize) -> Option<Vec<f64>>, output: &mut dyn FnMut(u64, &[Vec<f64>])) -> SplitResult<BoardsOutput> {
         let mut parts: Vec<PartNode> = (0..self.modules.len()).map(|p| self.part_node(p)).collect::<SplitResult<_>>()?;
         let mut global = self.global_node();
         let mut bytes = vec![0u64; self.modules.len() + 1];
-        for _ in 0..uses * self.calls {
+        for call in 0..uses * self.calls {
+            if call % self.calls == 0 {
+                for (p, part) in parts.iter_mut().enumerate() {
+                    if let Some(x) = input(call / self.calls, p) {
+                        part.input(&x)?;
+                    }
+                }
+            }
             let mut nodes: Vec<&mut dyn Node> = parts.iter_mut().map(|p| p as &mut dyn Node).collect();
             nodes.extend(global.as_mut().map(|g| g as &mut dyn Node));
             let mut sent = Vec::new();
@@ -182,6 +204,10 @@ impl BoardModels {
             }
             for node in nodes {
                 node.step()?;
+            }
+            if (call + 1) % self.calls == 0 {
+                let values: Vec<Vec<f64>> = parts.iter_mut().map(PartNode::values).collect::<SplitResult<_>>()?;
+                output(call / self.calls, &values);
             }
         }
         let instructions = parts.iter().map(|p| p.instructions).collect();
@@ -457,6 +483,22 @@ impl PartNode {
         Ok(PartNode { part: config.idx, board, instructions: 0 })
     }
 
+    /// New input for the next use: the values of the part's places, in the order of its units.
+    pub fn input(&mut self, x: &[f64]) -> SplitResult<()> {
+        let part = self.part;
+        let n: u32 = self.board.call("dyne_input_len", ()).map_err(|e| stopped(part, e))?;
+        if n as usize != x.len() {
+            return Err(SplitError::bad_input(format!("input of part {part}"), format!("{} values, and it takes {n}", x.len())));
+        }
+        for (k, &v) in x.iter().enumerate() {
+            let code: i32 = self.board.call("dyne_input", (k as u32, v)).map_err(|e| stopped(part, e))?;
+            if code != INPUT_OK {
+                return Err(SplitError::bad_input(format!("input of part {part}"), "a use of the model has begun"));
+            }
+        }
+        Ok(())
+    }
+
     /// The values the part holds, in the order of its units.
     pub fn values(&mut self) -> SplitResult<Vec<f64>> {
         let part = self.part;
@@ -489,31 +531,45 @@ impl Node for PartNode {
 /// loop over all places; the values are [`Loaded::run_single`]'s, but in the places' order.
 pub fn one_device(loaded: &Loaded, x: &[f64], uses: u64) -> SplitResult<(Vec<f64>, Vec<f64>)> {
     let a = &loaded.arrangement;
-    let first = &loaded.parts[0];
     if uses == 0 || (uses > 1 && (a.inputs != a.outputs || a.free_in + a.free_out > 0 || !a.is_even())) {
         return Err(SplitError::bad_input("steps", format!("{uses} uses of the model: at least one, and more than one only when every output of a place is the input at the same position")));
     }
     if uses > 1 {
         crate::sn::stability::repeated(&loaded.plan.guarantees.stability)?;
     }
-    let mut all: Vec<f64> = a.input(x).iter().map(|&v| first.format.round(v)).collect();
-    let free = all.split_off(first.len() * first.values_in);
+    let (mut all, free) = placed(loaded, x);
     let mut free_outputs = Vec::new();
     for _ in 0..uses {
-        let reached: Vec<usize> = (0..loaded.parts.len()).filter(|&p| loaded.reached[p]).collect();
-        let summaries: Vec<Vec<f64>> = reached.iter().map(|&p| loaded.parts[p].summary_of(p, &all)).collect();
-        let mut g = vec![0.0; loaded.parts.len()];
-        if let Some(model) = &loaded.global {
-            for (&p, c) in reached.iter().zip(model.corrections(first.format, &summaries, &free)) {
-                g[p] = c;
-            }
-            free_outputs = model.free_outputs(first.format, &summaries, &free);
-        }
-        for _ in 0..first.rounds {
-            all = (0..first.len()).flat_map(|i| loaded.parts[first.part_of_place[i]].place_output(i, &all, g[first.part_of_place[i]])).collect();
-        }
+        (all, free_outputs) = one_use(loaded, all, &free);
     }
     Ok((all, free_outputs))
+}
+
+/// The model's input `x` as the values of every place, in the places' order, and the values without a place.
+pub(crate) fn placed(loaded: &Loaded, x: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let first = &loaded.parts[0];
+    let mut all: Vec<f64> = loaded.arrangement.input(x).iter().map(|&v| first.format.round(v)).collect();
+    let free = all.split_off(first.len() * first.values_in);
+    (all, free)
+}
+
+/// One use of the converted model on one device, from and to the values of every place.
+pub(crate) fn one_use(loaded: &Loaded, mut all: Vec<f64>, free: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let first = &loaded.parts[0];
+    let reached: Vec<usize> = (0..loaded.parts.len()).filter(|&p| loaded.reached[p]).collect();
+    let summaries: Vec<Vec<f64>> = reached.iter().map(|&p| loaded.parts[p].summary_of(p, &all)).collect();
+    let mut g = vec![0.0; loaded.parts.len()];
+    let mut free_outputs = Vec::new();
+    if let Some(model) = &loaded.global {
+        for (&p, c) in reached.iter().zip(model.corrections(first.format, &summaries, free)) {
+            g[p] = c;
+        }
+        free_outputs = model.free_outputs(first.format, &summaries, free);
+    }
+    for _ in 0..first.rounds {
+        all = (0..first.len()).flat_map(|i| loaded.parts[first.part_of_place[i]].place_output(i, &all, g[first.part_of_place[i]])).collect();
+    }
+    (all, free_outputs)
 }
 
 const _: () = assert!(BC_INTERFACE == 1 && MAX_PART_LINKS == NO_GLOBAL as usize);

@@ -1,0 +1,120 @@
+//! Linear physics solvers in place of small models (issue #606): flow, waves, vibration, diffusion along axes and of fourth order, each
+//! converted and put in place of a trained small model, and compared with dyne's own split run of the same problem.
+//!
+//! Written by an AI assistant (Claude Code), 2027-01-01.
+
+use std::path::{Path, PathBuf};
+
+fn dyne(args: &[&str]) -> Result<String, String> {
+    dyne_split::commands::main(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).map_err(|e| e.to_json())
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dyne-sn-solvers-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn problem(kind: &str, grid: &str, boundary: &str, rest: &str) -> String {
+    format!("[problem]\nkind = \"{kind}\"\ngrid = [{grid}]\nspacing = 0.1\ndt = 0.001\nsteps = 25\n\n[boundary]\nkind = \"{boundary}\"\n\n{rest}\n")
+}
+
+/// The name, the problem, and the values of a place.
+fn problems() -> Vec<(&'static str, String, usize)> {
+    vec![
+        ("heat", problem("heat", "8, 6", "insulated", "[coefficients]\nalpha = 0.5"), 1),
+        ("flow", problem("advection_upwind", "8, 6", "periodic", "[flow]\nvelocity = [30, -20]"), 1),
+        ("axes", problem("anisotropic_diffusion", "8, 6", "insulated", "[coefficients]\nalpha_x = 2\nalpha_y = 0.05"), 1),
+        ("fourth", problem("fourth_order", "9, 7", "insulated", "[coefficients]\nkappa = 0.001"), 1),
+        ("wave", problem("wave", "8, 6", "insulated", "[coefficients]\nc = 40"), 2),
+        ("wave-3d", problem("wave", "5, 4, 3", "fixed", "[coefficients]\nc = 30"), 2),
+        ("vibration", problem("vibration", "14", "fixed", "[coefficients]\nk = 40000\nm = 1"), 2),
+    ]
+}
+
+/// The values after the run of `out`: of a place with two values the first.
+fn values(dir: &Path, out: &Path, each: usize) -> Vec<f64> {
+    let stats = dir.join("stats.json");
+    dyne(&["run", s(out), "--verify-single", "--stats", s(&stats)]).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let text = std::fs::read_to_string(stats).unwrap();
+    assert!(text.contains("\"equal_to_single\":true"), "{}", out.display());
+    let all: Vec<f64> = text.split("\"values\":[").nth(1).unwrap().split(']').next().unwrap().split(',').map(|v| v.parse().unwrap()).collect();
+    all.into_iter().step_by(each).collect()
+}
+
+fn far(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let norm = |v: &mut dyn Iterator<Item = f64>| v.map(|x| x * x).sum::<f64>().sqrt();
+    norm(&mut a.iter().zip(b).map(|(a, b)| a - b)) / norm(&mut b.iter().copied())
+}
+
+const TRAINED: [&str; 11] = ["--ai-mode", "structure-native", "--allow-unverified", "--direct-conversion", "forbid", "--max-steps", "3", "--metric-threshold", "none", "--data-gen", "seed=3,count=16"];
+
+#[test]
+fn a_linear_solver_is_converted_and_takes_the_place_of_small_models() {
+    for (name, text, each) in problems() {
+        let dir = scratch(name);
+        let file = dir.join("problem.toml");
+        std::fs::write(&file, &text).unwrap();
+        let split = |out: &str, more: &[&str]| {
+            dyne(&[&["partition", s(&file), "--devices", "3", "-o", s(&dir.join(out))][..], more].concat()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            dir.join(out)
+        };
+        let solver = values(&dir, &split("exact", &[]), 1);
+        // the problem's own step as small models: the solver's values but for rounding
+        let own = split("own", &["--ai-mode", "structure-native"]);
+        dyne(&["verify", s(&own)]).unwrap();
+        assert!(far(&values(&dir, &own, each), &solver) < 1e-12, "{name}");
+        // trained small models (hardly: 3 steps), of which one after the other is replaced by the solver
+        let mixed = split("mixed", &TRAINED);
+        let mut before = far(&values(&dir, &mixed, each), &solver);
+        assert!(before > 1e-3, "{name}: {before}");
+        let parts = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(mixed.join("plan.json")).unwrap()).unwrap().parts.len();
+        for part in 0..parts {
+            let other = std::fs::read(mixed.join(format!("parts/part-{:04}.weights.json", (part + 1) % parts))).unwrap();
+            let said = dyne(&["replace", s(&mixed), "--part", &part.to_string(), "--solver", s(&file)]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(said.contains(&format!("one step of the {} solver", text.split('"').nth(1).unwrap())), "{said}");
+            assert_eq!(std::fs::read(mixed.join(format!("parts/part-{:04}.weights.json", (part + 1) % parts))).unwrap(), other, "{name}: another part's weights");
+            dyne(&["verify", s(&mixed)]).unwrap();
+            // (split, and on one device: the same bits)
+            before = far(&values(&dir, &mixed, each), &solver);
+        }
+        assert!(before < 1e-12, "{name}: {before}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A solver with other values per place, one that reads farther than the part is sent, and one that is not linear: refused, and the
+/// directory stays as it was.
+#[test]
+fn a_solver_that_does_not_fit_is_refused() {
+    let dir = scratch("refused");
+    let all = problems();
+    let write = |name: &str, text: &str| {
+        std::fs::write(dir.join(name), text).unwrap();
+        dir.join(name)
+    };
+    let heat = write("heat.toml", &all[0].1);
+    let out = dir.join("out");
+    dyne(&[&["partition", s(&heat), "--devices", "3", "-o", s(&out)][..], &TRAINED].concat()).unwrap();
+    let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+    for (name, text, code) in [
+        ("wave.toml", all[4].1.clone(), "E_INTERFACE_MISMATCH"),
+        ("fourth.toml", all[3].1.replace("9, 7", "8, 6"), "E_INTERFACE_MISMATCH"),
+        ("air.toml", problem("lbm", "8, 6, 4", "insulated", "[coefficients]\ntau = 0.8"), "E_MODE_UNSUPPORTED"),
+        ("fast.toml", all[1].1.replace("[30, -20]", "[300, -20]"), "E_UNSTABLE"),
+    ] {
+        let e = dyne(&["replace", s(&out), "--part", "0", "--solver", s(&write(name, &text))]).unwrap_err();
+        assert!(e.contains(code), "{name}: {e}");
+        assert_eq!(std::fs::read_to_string(out.join("plan.json")).unwrap(), plan);
+    }
+    // the flow reads what heat reads, and fits
+    dyne(&["replace", s(&out), "--part", "1", "--solver", s(&write("flow.toml", &all[1].1.replace("periodic", "insulated")))]).unwrap();
+    dyne(&["verify", s(&out)]).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

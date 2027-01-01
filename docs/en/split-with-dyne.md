@@ -57,16 +57,6 @@ values per class and kind of network. **They are round figures, not measurements
 matters: `flops`, `memory_bytes` for a device; `bandwidth_bps`, `latency_s` for a network. `dyne` writes the complete map, with the
 defaults it filled in, to `resource.yaml` in the output.
 
-Every device gets a part. One that should not, such as a computer that only shows the state, says `parts: false`. Where a
-model has a global model, `global_model: desk` at the top of the file puts it on that device; with a list,
-`global_model: [desk, lab]`, the second takes over when the first is lost. A device that should hold the global model
-and nothing else is named there and says `parts: false`.
-
-**With a single device named, its loss leaves nothing to take over.** The model then runs without its global model, or,
-if it cannot, the split says so. A robot's whole-body controller converted by its limbs is a case that cannot: if the
-named device and then a second device are lost, no plan is left and the run stops with `E_NO_FALLBACK`. A second device
-in the list avoids it.
-
 ## 4. Split it
 
 ```console
@@ -241,40 +231,6 @@ The guarantee has limits, and `plan.json` always states the one that holds (`gua
 
 `--ai-mode structure-native` is something else: it converts the model into small ones that mostly talk to their
 neighbours. That changes the model and its results.
-
-## How much is sent
-
-`traffic` in `plan.json` has bytes per second, for every network and in total. Two sums are there to compare:
-
-- **the traffic when divided**: `raw_sensor` + `interface` + `summary`, and `sensor_input` where the plan has it;
-- **the traffic when gathered on one device (computed)**: `centralized_baseline`. No run made it: it is what would be
-  sent if the fastest device did the same work alone.
-
-| Figure | What is sent |
-|---|---|
-| `raw_sensor` | readings of a sensor that leave its device: 0, because the step that reads a sensor is placed on the sensor's device |
-| `interface` | values between neighbouring parts |
-| `summary` | summaries to the global model and corrections back |
-| `sensor_input` | what a device has worked out from its own sensor's readings, sent to the device that computes the place the sensor sees |
-
-`sensor_input` is there only if you say what the sensors see: Dyne cannot know it. In the file for `--places-file`, one
-line per place and device, with the bytes per use of the model:
-
-```text
-place 7 1.5 0.5 0
-reads 7 board-a 12
-```
-
-Here the sensor of `board-a` sees place 7, and the board says 12 bytes about it. If another board computes place 7, they
-are counted; if `board-a` does, they are not. In a graph file (`.dcg`) the same is
-`"deliveries":[{"unit":7,"device":"board-a","bytes":12}]`. **If your devices have sensors and nothing is declared, the
-figure of the divided model is too low.** One device that does the work alone needs these data as well, so they are also in
-`centralized_baseline`. `dyne run` takes `sensor_input` from the plan and does not measure it: a run on your PC reads the
-model's inputs from a file.
-
-The declaration also decides where a place is computed: `sensor_input` counts in the step time and in the bytes sent, like
-the values between parts, so a place tends to go to the device whose sensor sees it. An equal share of the work for
-every device still comes first.
 
 ## Other inputs
 
