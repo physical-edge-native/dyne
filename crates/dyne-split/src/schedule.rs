@@ -124,9 +124,9 @@ pub struct Compared {
     pub outcome: Result<Estimate, String>,
 }
 
-// What things cost, in operations of a product of 128 x 768 with 768 x 1024 numbers of 32 bits. Fitted to measured runs on
-// one computer (2027-01-01, a virtual CPU with 3.0e10 operations per second in that product); another processor has other
-// ratios.
+// What things cost, in operations of the product `dyne measure` times ([`crate::speed`]). Fitted to
+// `examples/turns_cost.rs` on one computer (2027-01-01, a virtual CPU with 3.0e10 operations per second in that product);
+// another processor has other ratios.
 /// An operation of a product in a model, whose matrices are larger than that one, and of a convolution.
 const PRODUCT: f64 = 1.3;
 const CONVOLUTION: f64 = 1.9;

@@ -123,6 +123,8 @@ pub mod sha256;
 pub mod sn;
 #[cfg(feature = "std")]
 pub mod schedule;
+#[cfg(feature = "std")]
+pub mod speed;
 pub mod solver_choice;
 pub mod solvers;
 pub(crate) mod yaml;
