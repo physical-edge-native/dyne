@@ -569,3 +569,33 @@ fn what_is_left_is_older_where_messages_were_lost() {
     // (nothing came since the start, whose values everybody has; one of the ends has changed since)
     assert!(ends.iter().all(|&u| run.state()[u].to_bits() == first[u].to_bits()) && ends.iter().any(|&u| first[u] != sent[u]), "{:?}", ends.map(|u| (run.state()[u], first[u], sent[u])));
 }
+
+/// A save is on the devices that hold its parts and nowhere else (issue #626): a part whose holders have all stopped is gone from it, the others are still there, and the
+/// run does not go back to it.
+#[test]
+fn a_part_of_a_save_goes_with_its_last_holder() {
+    let (input, settings, clock) = (heat(), PartitionSettings::default(), MockClock::new());
+    let mut run = start(&input, &settings, HealSettings { checkpoint_interval: 8, ..HealSettings::default() }, &clock, THREE);
+    go(&mut run, &clock, 12);
+    let whole = run.saved().1.to_vec();
+    assert!(run.saved().0 == 8 && whole.iter().all(|x| x.is_finite()));
+    let part = run.plan().part_of_units(18 * 12).unwrap();
+    let p = run.plan().parts[0].clone();
+    assert_eq!(p.checkpoint_on.len(), 1);
+    // its own device: the copy is still there
+    run.lose(&p.device);
+    assert!(run.saved().1.iter().zip(&whole).all(|(a, b)| a.to_bits() == b.to_bits()));
+    run.lose(&p.checkpoint_on[0]);
+    let third = run.plan().parts.iter().position(|x| x.device != p.device && x.device != p.checkpoint_on[0]).unwrap();
+    for (u, (now, was)) in run.saved().1.iter().zip(&whole).enumerate() {
+        assert!(if part[u] == 0 { now.is_nan() } else { part[u] != third || now.to_bits() == was.to_bits() }, "unit {u} of part {}: {now}", part[u]);
+    }
+    let stopped = loop {
+        clock.advance_ms(10);
+        match run.step() {
+            Ok(Progress::Waiting) => {}
+            other => break other,
+        }
+    };
+    assert_eq!(stopped.unwrap_err().code.as_str(), "E_NO_FALLBACK");
+}
