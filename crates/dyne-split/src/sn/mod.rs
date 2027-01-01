@@ -1594,7 +1594,7 @@ impl Converted {
     /// `self` is not changed.
     ///
     /// `solver` is one step of the classical solver over all places, as a linear model laid out place by place
-    /// (for a heat problem [`command::heat_step`], with `format` set to the converted model's); the part takes the
+    /// (for a problem [`command::problem_step`], with `format` set to the converted model's); the part takes the
     /// rows of its own places. **The interface stays the same**: the part reads the same values of the same
     /// neighbours and gives the same values, in the same number format, at the same rate. A solver of another
     /// form (numbers of values, format), or one that reads a place the part does not receive, stops with

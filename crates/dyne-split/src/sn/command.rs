@@ -12,8 +12,9 @@
 //! **Inputs.** A network (`.dynm`) with as many outputs as inputs: its places are the grid `--places` names
 //! (x fastest) or the places a declaration file gives (`--places-file`, [`Places::from_text`]: the vertices of
 //! a mesh with their edges, the positions of an image's patches, or any other places); one of the two is
-//! required. A `heat` problem (`.toml`): the original model is one explicit step of the
-//! solver, read off by running the single-device solver on unit inputs; the places, their positions and their
+//! required. A problem (`.toml`) of a linear equation ([`LINEAR`]): the original model is one explicit step of the
+//! solver, read off by running the single-device solver on unit inputs (a place of a `wave` or a `vibration` has two values,
+//! the one now and the one a step earlier); the places, their positions and their
 //! couplings are the problem's coupling graph; it computes in the number format of its devices, f32 or f64. An ONNX model (`.onnx`) with places like a network's: it is known
 //! through recorded pairs, so `--data` must name a file with its inputs and outputs (`python -m
 //! dyne_export.pairs` writes one by running the model in ONNX Runtime).
@@ -254,6 +255,71 @@ pub fn heat_step(instance: &crate::template::ProblemInstance) -> SplitResult<Lin
     Ok(LinearModel { format: Format::F64, inputs: n, rows, constant })
 }
 
+/// The equations whose step is a linear model ([`problem_step`]).
+pub const LINEAR: [&str; 6] = ["heat", "wave", "vibration", "anisotropic_diffusion", "advection_upwind", "fourth_order"];
+
+/// The values a place has in the step of the equation `kind`: for `wave` and `vibration` the value now and the one a step
+/// earlier, in this order; else one.
+pub fn values_of(kind: &str) -> usize {
+    if matches!(kind, "wave" | "vibration") { 2 } else { 1 }
+}
+
+/// One explicit step of a problem as a linear model, place by place ([`values_of`]). It is read off the solver: of every place
+/// with every value it reads set to one, the others zero. `wave` and `vibration` take the step they take after the first;
+/// [`problem_start`] gives the values that make the first step the one from rest.
+///
+/// `E_MODE_UNSUPPORTED` for an equation that is not in [`LINEAR`], for solid cells, and for a flow that changes; for every equation
+/// but heat also for coefficients per place. `E_UNSTABLE` when the step does not meet the equation's condition.
+pub fn problem_step(file: &crate::problem_file::ProblemFile) -> SplitResult<LinearModel> {
+    use crate::exec::VertexModel;
+    if !LINEAR.contains(&file.kind.as_str()) {
+        return Err(SplitError::mode_unsupported("structure-native", format!("a small model is made from, or replaced by, one step of a linear equation ({}); {:?} is none of them", LINEAR.join(", "), file.kind)));
+    }
+    if file.voxel.is_some() || file.instance.solid.is_some() {
+        return Err(SplitError::mode_unsupported("structure-native", "a problem with solid cells is not taken"));
+    }
+    if file.kind == "heat" {
+        return heat_step(&file.instance);
+    }
+    let solver = crate::solvers::GridSolver::new(file)?;
+    let n: usize = file.instance.grid.iter().map(|&g| g as usize).product();
+    let values = values_of(&file.kind);
+    let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n * values);
+    for i in 0..n {
+        let read = core::cell::RefCell::new(std::collections::BTreeSet::new());
+        solver.update(i, 1, &(0.0, 0.0), &|j| {
+            read.borrow_mut().insert(j);
+            0.0
+        });
+        let mut row: Vec<(usize, f64)> = read.into_inner().into_iter().map(|j| (j * values, solver.update(i, 1, &(0.0, 0.0), &|k| f64::from(u8::from(k == j))).0)).collect();
+        row.push((i * values, solver.update(i, 1, &(1.0, 0.0), &|_| 0.0).0));
+        if values == 2 {
+            row.push((i * values + 1, solver.update(i, 1, &(0.0, 1.0), &|_| 0.0).0));
+        }
+        row.retain(|&(_, a)| a != 0.0);
+        row.sort_unstable_by_key(|&(j, _)| j);
+        rows.push(row);
+        if values == 2 {
+            // the value now is the one a step earlier of the next step
+            rows.push(vec![(i * values, 1.0)]);
+        }
+    }
+    Ok(LinearModel { format: Format::F64, inputs: n * values, constant: vec![0.0; rows.len()], rows })
+}
+
+/// The values the steps of [`problem_step`] start from: the problem's initial values, and for `wave` and `vibration`, which start from
+/// rest, the values a step earlier with which the first step is the solver's own (up to rounding).
+pub fn problem_start(file: &crate::problem_file::ProblemFile) -> SplitResult<Vec<f64>> {
+    use crate::exec::VertexModel;
+    let u = file.initial_state().map_err(SplitError::from)?;
+    if values_of(&file.kind) == 1 {
+        return Ok(u);
+    }
+    let solver = crate::solvers::GridSolver::new(file)?;
+    // the first step gives u + half, every other one 2 u - earlier + 2 half: they agree for earlier = u + half
+    Ok(u.iter().enumerate().flat_map(|(i, &v)| [v, solver.update(i, 0, &(v, 0.0), &|j| u[j]).0]).collect())
+}
+
 /// The original model and the places of an input (see the module's description). `E_MODE_UNSUPPORTED` for an
 /// input that has neither.
 pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places>) -> SplitResult<(Original, Places, &'static str)> {
@@ -272,15 +338,15 @@ pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places
             let count = |ids: &[usize]| ids.iter().map(|&v| graph.values[v].len()).sum();
             Ok((Original::Recorded { format: graph.format, inputs: count(&graph.inputs), outputs: count(&graph.outputs) }, given()?, "neural"))
         }
-        Input::Problem { file, .. } if file.kind == "heat" => {
+        Input::Problem { file, .. } if LINEAR.contains(&file.kind.as_str()) => {
             if grid.is_some() || declared.is_some() {
                 return Err(bad("--places", "a problem's places are its grid; --places is for a network"));
             }
             let graph = file.graph().map_err(SplitError::from)?.graph;
-            Ok((Original::Linear(heat_step(&file.instance)?), Places::from_coupling_graph(&graph)?, "classical"))
+            Ok((Original::Linear(problem_step(file)?), Places::from_coupling_graph(&graph)?, "classical"))
         }
-        Input::Problem { file, .. } => Err(SplitError::mode_unsupported("structure-native", format!("the conversion reads the original model off the heat solver or a network; the equation {:?} is not converted", file.kind))),
-        _ => Err(SplitError::mode_unsupported("structure-native", "the conversion needs a model that can be run: a network (.dynm), an ONNX model with recorded pairs (.onnx) or a heat problem (.toml)")),
+        Input::Problem { file, .. } => Err(SplitError::mode_unsupported("structure-native", format!("the conversion reads the original model off the solver of a linear equation ({}) or a network; the equation {:?} is not converted", LINEAR.join(", "), file.kind))),
+        _ => Err(SplitError::mode_unsupported("structure-native", "the conversion needs a model that can be run: a network (.dynm), an ONNX model with recorded pairs (.onnx) or a problem (.toml)")),
     }
 }
 
