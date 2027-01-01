@@ -49,7 +49,8 @@ def main():
                "--nodes", "11,12,13", "--pc-ip", "127.0.0.1", "--pc-port", str(free_port(socket.SOCK_DGRAM)),
                "--http-port", str(free_port(socket.SOCK_STREAM)), "--programs", programs, "--timeout", "60",
                "--rehearsal", "--out", os.path.join(out, str(n)), *more]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        # a PC whose code page has no Japanese characters, as CI's Windows has, on every system
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="cp1252", env=dict(os.environ, PYTHONIOENCODING="cp1252"))
         print(r.stdout + r.stderr, flush=True)
         return r.returncode, r.stdout
 
