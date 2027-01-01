@@ -34,6 +34,9 @@ fn problems() -> Vec<(&'static str, String, usize)> {
         ("wave", problem("wave", "8, 6", "insulated", "[coefficients]\nc = 40"), 2),
         ("wave-3d", problem("wave", "5, 4, 3", "fixed", "[coefficients]\nc = 30"), 2),
         ("vibration", problem("vibration", "14", "fixed", "[coefficients]\nk = 40000\nm = 1"), 2),
+        // (every population is compared)
+        ("air", problem("lbm", "8, 6", "insulated", "[coefficients]\ntau = 0.8"), 1),
+        ("air-3d", problem("lbm", "4, 4, 3", "periodic", "[coefficients]\ntau = 0.6"), 1),
     ]
 }
 
@@ -56,7 +59,7 @@ fn far(a: &[f64], b: &[f64]) -> f64 {
 const TRAINED: [&str; 11] = ["--ai-mode", "structure-native", "--allow-unverified", "--direct-conversion", "forbid", "--max-steps", "3", "--metric-threshold", "none", "--data-gen", "seed=3,count=16"];
 
 #[test]
-fn a_linear_solver_is_converted_and_takes_the_place_of_small_models() {
+fn a_solver_is_converted_and_takes_the_place_of_small_models() {
     for (name, text, each) in problems() {
         let dir = scratch(name);
         let file = dir.join("problem.toml");
@@ -89,7 +92,7 @@ fn a_linear_solver_is_converted_and_takes_the_place_of_small_models() {
     }
 }
 
-/// A solver with other values per place, one that reads farther than the part is sent, and one that is not linear: refused, and the
+/// A solver with other values per place, one that reads farther than the part is sent, and one that is unstable: refused, and the
 /// directory stays as it was.
 #[test]
 fn a_solver_that_does_not_fit_is_refused() {
@@ -106,7 +109,7 @@ fn a_solver_that_does_not_fit_is_refused() {
     for (name, text, code) in [
         ("wave.toml", all[4].1.clone(), "E_INTERFACE_MISMATCH"),
         ("fourth.toml", all[3].1.replace("9, 7", "8, 6"), "E_INTERFACE_MISMATCH"),
-        ("air.toml", problem("lbm", "8, 6, 4", "insulated", "[coefficients]\ntau = 0.8"), "E_MODE_UNSUPPORTED"),
+        ("air.toml", problem("lbm", "8, 6, 4", "insulated", "[coefficients]\ntau = 0.8"), "E_INTERFACE_MISMATCH"),
         ("fast.toml", all[1].1.replace("[30, -20]", "[300, -20]"), "E_UNSTABLE"),
     ] {
         let e = dyne(&["replace", s(&out), "--part", "0", "--solver", s(&write(name, &text))]).unwrap_err();
@@ -116,5 +119,30 @@ fn a_solver_that_does_not_fit_is_refused() {
     // the flow reads what heat reads, and fits
     dyne(&["replace", s(&out), "--part", "1", "--solver", s(&write("flow.toml", &all[1].1.replace("periodic", "insulated")))]).unwrap();
     dyne(&["verify", s(&out)]).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Airflow is the solver's own step, so the small models have its bits, also where the devices compute in f32. In the real-time mode
+/// they go on with populations that are a step old.
+#[test]
+fn airflow_as_small_models_has_the_solvers_bits() {
+    let dir = scratch("bits");
+    let file = dir.join("problem.toml");
+    std::fs::write(&file, problem("lbm", "9, 7", "insulated", "[coefficients]\ntau = 0.7")).unwrap();
+    for numeric in ["f64", "f32"] {
+        let map = format!("networks:\n  - {{id: lan, kind: wired, devices: [a, b, c]}}\ndevices:\n  - {{id: a, class: cpu, numeric: {numeric}}}\n  - {{id: b, class: cpu, numeric: {numeric}}}\n  - {{id: c, class: cpu, numeric: {numeric}}}\n");
+        std::fs::write(dir.join("map.yaml"), map).unwrap();
+        let split = |out: &str, more: &[&str]| {
+            dyne(&[&["partition", s(&file), "--devices", s(&dir.join("map.yaml")), "-o", s(&dir.join(out))][..], more].concat()).unwrap_or_else(|e| panic!("{numeric}: {e}"));
+            dir.join(out)
+        };
+        let solver = values(&dir, &split("exact", &[]), 1);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&values(&dir, &split("own", &["--ai-mode", "structure-native"]), 1)), bits(&solver), "{numeric}");
+        let late = split("late", &["--ai-mode", "structure-native", "--mode", "realtime", "--allow-unverified", "--set", "latency_factor=1"]);
+        dyne(&["verify", s(&late)]).unwrap();
+        let said = dyne(&["run", s(&late)]).unwrap();
+        assert!(said.contains("up to 1 steps old"), "{said}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
