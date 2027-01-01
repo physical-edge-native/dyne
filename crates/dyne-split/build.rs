@@ -77,6 +77,27 @@ fn lay_out(crates: &Path, stage: &Path, name: &str) -> Result<(), String> {
     write("Cargo.lock", format!("{head}{}", locked.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n")))
 }
 
+/// Set for the build of a solver, where this program stands between cargo and the compiler ([`compile`]).
+const COMPILING: &str = "DYNE_SOLVER_COMPILING";
+
+/// Calls the compiler with a crate's name in place of the number cargo gives it (`-C metadata`). That number depends on the
+/// system the compiler runs on, and the compiler orders some functions by names that contain it, so the same source gave
+/// other bytes on Windows (issue #581).
+fn compile() -> std::process::ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let name = args.iter().position(|a| a == "--crate-name").and_then(|i| args.get(i + 1)).map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let Some((rustc, rest)) = args.split_first() else { return std::process::ExitCode::FAILURE };
+    let rest = rest.iter().map(|a| if a.to_string_lossy().starts_with("metadata=") { format!("metadata={name}").into() } else { a.clone() });
+    match Command::new(rustc).args(rest).status() {
+        Ok(s) if s.success() => std::process::ExitCode::SUCCESS,
+        Ok(_) => std::process::ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("error: {}: {e}", rustc.to_string_lossy());
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 /// One build of the solver `name`, with the arrays its `size` (a feature, or none for the largest) asks for.
 fn build(crates: &Path, out: &Path, name: &str, size: Option<&str>) -> Result<Vec<u8>, String> {
     if !crates.join(name).join("Cargo.toml").exists() {
@@ -103,6 +124,8 @@ fn build(crates: &Path, out: &Path, name: &str, size: Option<&str>) -> Result<Ve
     let run = cargo
         .current_dir(&stage)
         .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"))
+        .env("RUSTC_WRAPPER", std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?)
+        .env(COMPILING, "1")
         .args(["build", "--release", "--locked", "-p", name, "--target", "wasm32-unknown-unknown", "--target-dir"])
         .arg(&target)
         .args(size.iter().flat_map(|size| ["--features", *size]))
@@ -116,7 +139,10 @@ fn build(crates: &Path, out: &Path, name: &str, size: Option<&str>) -> Result<Ve
     std::fs::read(&wasm).map_err(|e| format!("{}: {e}", wasm.display()))
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    if std::env::var_os(COMPILING).is_some() {
+        return compile();
+    }
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("set by cargo"));
     let crates = here.parent().unwrap_or(&here).to_path_buf();
@@ -150,4 +176,5 @@ fn main() {
         std::fs::write(out.join(file), bytes).expect("OUT_DIR can be written");
     }
     println!("cargo:rustc-env=DYNE_SOLVER_MISSING={}", why.replace('\n', " "));
+    std::process::ExitCode::SUCCESS
 }
