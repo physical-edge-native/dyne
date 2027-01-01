@@ -78,6 +78,12 @@ pub mod field2d {
     /// Face: north (larger y).
     pub const FACE_N: u32 = 3;
 
+    /// Links of a solver without the export `dyne_max_links() -> u32`: its faces are 0 to 3, as above.
+    pub const LINKS_DEFAULT: usize = 4;
+    /// The most links a solver may state with `dyne_max_links` (issue #594; pena-meta, decision of 2027-01-01): eight
+    /// neighbours and a global model. Faces 4 and up have no direction; each is one link.
+    pub const LINKS_MAX: usize = 9;
+
     /// Face kind: fixed value (Dirichlet); the points on the face keep a fixed value.
     pub const BC_DIRICHLET: u32 = 0;
     /// Face kind: border shared with a neighbouring region (values exchanged as `IFACE_BAND`).
@@ -546,4 +552,104 @@ pub mod split {
     /// `dyne_init2d` result: the plan is malformed (lists not increasing, too long, a vertex outside the grid, a
     /// received vertex that is also owned, or a link list on a face that is not an interface).
     pub const INIT_BAD_PLAN: i32 = -3;
+}
+
+/// One small model of a converted model on a microcontroller (`crates/sn-actor`, issue #574): the keys of its
+/// configuration besides [`split::CFG_MODEL`], [`split::CFG_SUBSTEPS`] and the exact values of [`split::CFG_EXACT`].
+///
+/// With [`FORM_ITERATION`](small_model::FORM_ITERATION) the same solver computes one part of a linear system that is solved
+/// by iteration with a global component, as a Poisson problem is (issue #575): `u_i = c_i + sum_j w_ij u_j`, one value per
+/// place. The lists then mean: [`LIST_INPUT`](small_model::LIST_INPUT) the values to start from,
+/// [`LIST_OUTSIDE`](small_model::LIST_OUTSIDE) the constants `c_i`, [`LIST_WEIGHTS`](small_model::LIST_WEIGHTS) the different
+/// weights, [`LIST_NEIGHBORS`](small_model::LIST_NEIGHBORS) the slot of every `u_j` and the number of its weight, and
+/// [`LIST_PROJECTION`](small_model::LIST_PROJECTION) the one number that residuals are multiplied by before they are squared.
+///
+/// The configuration is a few lists. [`CFG_LIST`](small_model::CFG_LIST) begins one,
+/// [`CFG_ITEM`](small_model::CFG_ITEM) appends to it; every list is given once.
+pub mod small_model {
+    /// `split::CFG_MODEL`: a small model that computes in `f64`.
+    pub const MODEL_SMALL: u32 = 12;
+    /// The same in `f32`.
+    pub const MODEL_SMALL_SINGLE: u32 = 13;
+
+    /// Configuration key: begin the list with this number.
+    pub const CFG_LIST: u32 = 200;
+    /// Configuration key: append a value to the list.
+    pub const CFG_ITEM: u32 = 201;
+
+    /// Whole numbers: [`SHAPE_LEN`] of them (`SHAPE_*`), then `inputs, outputs, activation` of every layer of `phi` and
+    /// of `psi`.
+    pub const LIST_SHAPE: u32 = 0;
+    /// Whole numbers, three per own place: the end of its neighbours in [`LIST_NEIGHBORS`], its set of weights, and
+    /// the flags [`PLACE_BOUNDARY`] and [`PLACE_CLASSICAL`].
+    pub const LIST_PLACES: u32 = 1;
+    /// Whole numbers, two per neighbour of a place, in the order they are added: the neighbour's slot (own places
+    /// first, then what each link brings) and its relative position's or term's number.
+    pub const LIST_NEIGHBORS: u32 = 2;
+    /// `LIST_SEND + face`, whole numbers: the own places whose values go over that face's link.
+    pub const LIST_SEND: u32 = 3;
+    /// Numbers: the input values of the own places.
+    pub const LIST_INPUT: u32 = 12;
+    /// Numbers. Networks: the relative positions, three numbers each, then `phi` and `psi`, per layer the weights row
+    /// by row and the biases. Linear: every set's matrix for the place itself, then per term the matrix for the place
+    /// and the one for the neighbour.
+    pub const LIST_WEIGHTS: u32 = 13;
+    /// Numbers: what reaches every own place from outside the domain, one per output value.
+    pub const LIST_OUTSIDE: u32 = 14;
+    /// Numbers: the summary's projection (empty without a global model).
+    pub const LIST_PROJECTION: u32 = 15;
+    /// How many lists there are.
+    pub const LISTS: usize = 16;
+
+    /// Input values per place.
+    pub const SHAPE_VALUES_IN: usize = 0;
+    /// Output values per place.
+    pub const SHAPE_VALUES_OUT: usize = 1;
+    /// Rounds in one use of the model.
+    pub const SHAPE_ROUNDS: usize = 2;
+    /// [`FORM_LINEAR`], [`FORM_NETWORK`] or [`FORM_ITERATION`].
+    pub const SHAPE_FORM: usize = 3;
+    /// The face of the link to the global model; [`NO_GLOBAL`] for a part without one. Where the other parts have one,
+    /// such a part makes the same number of calls as they do.
+    pub const SHAPE_GLOBAL_FACE: usize = 4;
+    /// The layers of `phi`.
+    pub const SHAPE_PHI_LAYERS: usize = 5;
+    /// The layers of `psi`.
+    pub const SHAPE_PSI_LAYERS: usize = 6;
+    /// Sets of linear weights.
+    pub const SHAPE_SETS: usize = 7;
+    /// Relative positions (networks) or terms (linear).
+    pub const SHAPE_TERMS: usize = 8;
+    /// `SHAPE_RECEIVED + face`: the places whose values arrive over that face's link.
+    pub const SHAPE_RECEIVED: usize = 9;
+    /// How many of them there are.
+    pub const SHAPE_LEN: usize = 18;
+
+    /// [`SHAPE_FORM`]: a small model with linear weights.
+    pub const FORM_LINEAR: u32 = 0;
+    /// [`SHAPE_FORM`]: a small model with the networks `phi` and `psi`.
+    pub const FORM_NETWORK: u32 = 1;
+    /// [`SHAPE_FORM`]: a linear system solved by iteration. One iteration is three calls of `dyne_step`: the border values
+    /// go to the neighbours and the residuals are computed; their sum and the sum of their squares go to the global
+    /// component; it answers with [`ORDER_STOP`], [`ORDER_SWEEP`] or [`ORDER_CORRECT`], the correction of this part, and
+    /// that of the neighbour on every other face with a link, in the order of the faces.
+    pub const FORM_ITERATION: u32 = 2;
+    /// The calls of `dyne_step` in one iteration.
+    pub const ITERATION_CALLS: u64 = 3;
+    /// The solve has ended: the values stay as they are.
+    pub const ORDER_STOP: f64 = 0.0;
+    /// One sweep, without a correction before it (the first iteration).
+    pub const ORDER_SWEEP: f64 = 1.0;
+    /// The corrections, then one sweep.
+    pub const ORDER_CORRECT: f64 = 2.0;
+
+    /// [`SHAPE_GLOBAL_FACE`]: there is no global model.
+    pub const NO_GLOBAL: u32 = super::field2d::LINKS_MAX as u32;
+    /// The place is at the domain's boundary.
+    pub const PLACE_BOUNDARY: u32 = 1;
+    /// A classical solver's coefficients compute the place; the global model's correction is not applied.
+    pub const PLACE_CLASSICAL: u32 = 2;
+
+    /// `dyne_step` result: the model is to run again, but its output cannot be its next input.
+    pub const STEP_NO_INPUT: i32 = 3;
 }

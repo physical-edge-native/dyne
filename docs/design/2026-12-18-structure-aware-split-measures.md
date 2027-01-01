@@ -1,5 +1,7 @@
 # What a structure-aware split is measured on, against the baseline partitioners
 
+> **Goal labels retired (2026-12-27, #567).** The goals G1 to G7 of #205 were retired; this work now belongs to stage 1 of the dyne-split rework (#561: the criteria of a split). The text below is unchanged.
+
 - Date: 2026-12-18
 - Issues: #472 (structure-aware splitting), #475 (baselines of today's set-ups); context #332 (the maintainer's
   intent: the split follows the model's structure; general graph partitioners are the baseline, kept minimal)

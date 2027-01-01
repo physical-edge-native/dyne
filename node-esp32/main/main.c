@@ -535,6 +535,9 @@ static bool wasm_up(void)
                  (unsigned)cand[i].seq);
         if (wasm_try(buf, len, what)) {
             dyne_actor_set_loaded(&cand[i]);
+            uint32_t pn; /* 2027-01-01 (issue #573): a part of a split plan */
+            const uint8_t *part = dyne_actor_part(&pn);
+            dyne_v2_set_part(part, pn);
             return true;
         }
         free(buf);
@@ -545,6 +548,7 @@ static bool wasm_up(void)
     memcpy(wbuf, wasm_start, wsize);
     if (!wasm_try(wbuf, wsize, "embedded")) { free(wbuf); return false; }
     dyne_actor_set_loaded(NULL);
+    dyne_v2_set_part(NULL, 0);
     return true;
 }
 

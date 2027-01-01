@@ -1,5 +1,8 @@
 # Tutorial: a room from simulated sensors to USD and OpenFOAM
 
+> **Moved to biot.** The digital twin of a room moved to its own repository,
+> [biot](https://github.com/physical-edge-native/biot). This page is kept as a record: its commands no longer run in Dyne.
+
 This tutorial shows what Dyne is for, end to end, without any hardware. A
 dummy room is watched by 32 simulated microcontrollers ("devices"). Some of
 them carry distance sensors and thermometers that produce dummy readings. The

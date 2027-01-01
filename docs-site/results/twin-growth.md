@@ -1,5 +1,9 @@
 # How the room twin grows (simulator)
 
+!!! warning "Moved to biot"
+    The digital twin of a room moved to its own repository, [biot](https://github.com/physical-edge-native/biot). This
+    page is kept as a record: its commands no longer run in Dyne.
+
 A room twin is not there at once. Each distance sensor sees only part of the room at a time, and what one device
 has learnt reaches the others step by step. This page shows how the twin of a furnished room fills in, and how long
 that takes.

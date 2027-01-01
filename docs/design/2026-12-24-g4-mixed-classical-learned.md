@@ -1,5 +1,7 @@
 # G4: classical and learned regions mixed, the bound and the choice (2026-12-24)
 
+> **Goal labels retired (2026-12-27, #567).** The goals G1 to G7 of #205 were retired; this work now belongs to stage 6 of the dyne-split rework (#561: mixing classical solvers with learned parts). The text below is unchanged.
+
 - **Issue:** #474 (solver per region in the split decision), step 2; goal G4 of #205 (theory of the guarantee).
 - **Decided:** hypotheses MX-H1 to MX-H3 written on #474 before coding (2026-12-24). The limit below was decided by
   the coordinator on 2026-12-23 (#474, option (c)). The maintainer can overrule both.
