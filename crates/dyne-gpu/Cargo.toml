@@ -25,3 +25,7 @@ required-features = ["onnxruntime"]
 [[bin]]
 name = "dyne-gpu-check-physics"
 required-features = ["cuda"]
+
+[[bin]]
+name = "dyne-gpu"
+required-features = ["onnxruntime"]

@@ -28,6 +28,7 @@
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 
 use std::collections::BTreeSet;
+use std::boxed::Box;
 use std::format;
 use std::path::Path;
 use std::string::{String, ToString};
@@ -41,6 +42,7 @@ use crate::error::{ErrorCode, SplitError, SplitResult};
 use crate::json::Value;
 use crate::matching::Supply;
 use crate::opgraph::{Kind, Op, OpGraph};
+use crate::engine::{Engine, Maker};
 use crate::oprun::turns::{columns_of, loaded_by, near_together, number_bytes, size, trace, Stretch, Trace, Turn, Turns};
 use crate::oprun::Devices;
 use crate::plan::J;
@@ -939,6 +941,8 @@ struct Checked {
     schedule: Schedule,
     g: OpGraph,
     traced: Option<Trace>,
+    /// The class of each device.
+    classes: Vec<DeviceClass>,
 }
 
 /// Reads the schedule of `dir` and works out again what it says: `E_PLAN_INVALID` if the model is another one, the turns
@@ -985,7 +989,9 @@ fn checked(dir: &Path) -> SplitResult<Checked> {
         }
     }
     drop(profile);
-    Ok(Checked { schedule, g, traced })
+    let resource = devices.resource()?;
+    let classes = schedule.devices.iter().map(|id| resource.devices.iter().find(|x| x.id == *id).map_or(DeviceClass::Cpu, |x| x.class)).collect();
+    Ok(Checked { schedule, g, traced, classes })
 }
 
 /// The text of a directory's schedule if it is one of a physics problem ([`crate::grid_schedule`]).
@@ -1007,16 +1013,32 @@ pub fn verify(dir: &Path) -> SplitResult<String> {
     Ok(format!("{}: the schedule is valid: {} parts, {}\n", dir.display(), c.schedule.parts(), c.schedule.form()))
 }
 
-/// `dyne run` of a directory with a schedule. `said` gets the estimate before anything is computed.
+/// `dyne run` of a directory with a schedule. `said` gets the estimate before anything is computed. `engines`: what the
+/// user wrote after `--engine`, and what makes an engine of it; the devices of the class `gpu` get one each.
 #[cold]
-pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> SplitResult<RunReport> {
+pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str), engines: Option<(&str, &mut Maker<'_>)>) -> SplitResult<RunReport> {
     if let Some(v) = of_grid(dir)? {
+        if engines.is_some() {
+            return Err(SplitError::mode_unsupported("--engine", "physics problems in turns are computed with Dyne's own arithmetic only so far"));
+        }
         return crate::grid_schedule::run(dir, &v, settings, said);
     }
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a model runs one inference: 1 step"));
     }
-    let Checked { schedule, g, traced } = checked(dir)?;
+    let Checked { schedule, g, traced, classes } = checked(dir)?;
+    let mut by: Vec<Option<Box<dyn Engine>>> = Vec::new();
+    if let Some((wanted, make)) = engines {
+        if !classes.contains(&DeviceClass::Gpu) {
+            return Err(SplitError::bad_input("--engine", format!("it is for the devices of the class gpu, and none of {} is one", schedule.devices.join(", "))));
+        }
+        for class in &classes {
+            by.push(if *class == DeviceClass::Gpu { Some(make(wanted, g.format)?) } else { None });
+        }
+    }
+    // (values of an engine are not those of another: a saved run goes on with the same ones)
+    let computed_by = if by.is_empty() { "none".to_string() } else { by.iter().map(|e| e.as_ref().and_then(|e| e.plan_name()).unwrap_or_else(|| "none".to_string())).collect::<Vec<_>>().join(" ") };
+    let tolerance = by.iter().flatten().filter_map(|e| e.tolerance(g.format)).max_by(|a, b| a.to_f64().total_cmp(&b.to_f64()));
     said(&schedule.estimate_text());
     let (sets, held) = match &settings.inputs {
         Some(folder) => (crate::model_inputs::given_inputs(&g, folder)?, String::new()),
@@ -1043,7 +1065,7 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
         let mut files = vec![model.clone()];
         files.extend(OpGraph::external_files_of(&model)?.into_iter().map(|f| model.with_file_name(f)));
         let weights = files.iter().map(|f| crate::saves::checksum_of(f).map(|c| format!("{c:016x}"))).collect::<SplitResult<Vec<_>>>()?.join(" ");
-        Ok(vec![("schedule", crate::sha256::sha256_hex(&std::fs::read(dir.join(FILE)).map_err(text)?)), ("model", weights), ("inputs", format!("{} sets, {:016x}", inputs.len(), numbers.finish()))])
+        Ok(vec![("schedule", crate::sha256::sha256_hex(&std::fs::read(dir.join(FILE)).map_err(text)?)), ("model", weights), ("inputs", format!("{} sets, {:016x}", inputs.len(), numbers.finish())), ("engines", computed_by.clone())])
     };
     let mut saves = settings.save.as_ref().map(|wish| Saves::open(wish, identity()?)).transpose()?;
     let started = Instant::now();
@@ -1070,7 +1092,7 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
         while t < count {
             let range = (t, (t + next).min(count));
             let from = Instant::now();
-            let (after, times) = crate::oprun::turns::go(&g, traced.as_ref(), &schedule.turns, range, group, now)?;
+            let (after, times) = crate::oprun::turns::go(&g, traced.as_ref(), &schedule.turns, range, group, now, &mut crate::oprun::turns::Hooks { engines: &mut by })?;
             let took = from.elapsed();
             now = after;
             for (all, now) in spent[range.0..range.1].iter_mut().flatten().zip(times.iter().flatten()) {
@@ -1114,6 +1136,12 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
             text += &format!("inputs {name}: sha256 of the outputs {}\n", crate::commands::digest(&of_set));
         }
     }
+    for (device, engine) in schedule.devices.iter().zip(&by) {
+        text += &format!("{device} computed with {}\n", engine.as_ref().map_or("Dyne's own arithmetic".to_string(), |e| e.name()));
+    }
+    if let Some(t) = tolerance {
+        text += &format!("the results agree with one device within {} of (1 + |value|), not bit for bit\n", t.text());
+    }
     let values_sha256 = crate::commands::digest(&values);
     text += &format!("{} parts ran, {}; sha256 of the final values {values_sha256}\n", schedule.parts(), schedule.form());
     let mut measured = Vec::new();
@@ -1144,10 +1172,13 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
         let mut same = true;
         for (x, y) in inputs.iter().zip(&outputs) {
             let one = crate::oprun::infer(&g, x)?;
-            same &= one.len() == y.len() && one.iter().zip(y).all(|(a, b)| a.dims == b.dims && a.data.iter().zip(&b.data).all(|(p, q)| p.to_bits() == q.to_bits()));
+            same &= one.len() == y.len() && one.iter().zip(y).all(|(a, b)| a.dims == b.dims && a.data.iter().zip(&b.data).all(|(p, q)| p.to_bits() == q.to_bits() || tolerance.is_some_and(|t| (q - p).abs() <= t.to_f64() * (1.0 + p.abs()))));
         }
         equal = Some(same);
-        text += &format!("equal to one device bit for bit: {}\n", if same { "yes" } else { "NO" });
+        text += &match tolerance {
+            None => format!("equal to one device bit for bit: {}\n", if same { "yes" } else { "NO" }),
+            Some(t) => format!("compared with one device: {} the tolerance of {}\n", if same { "within" } else { "OUTSIDE" }, t.text()),
+        };
     }
     Ok(RunReport { values, values_sha256, steps: 1, inferences: Some(sets.len() as u64), measured, equal_to_single: equal, text, ..RunReport::default() })
 }
