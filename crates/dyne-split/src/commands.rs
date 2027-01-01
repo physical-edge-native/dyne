@@ -1390,6 +1390,11 @@ pub(crate) fn onnx_of(dir: &Path) -> Result<Option<PathBuf>, SplitError> {
     }
 }
 
+/// What a run on several devices says where every part computed by itself.
+fn by_itself(devices: usize) -> &'static str {
+    if devices > 1 { ", each by itself with its own and received values" } else { "" }
+}
+
 /// Runs the plan of a dense ONNX model: one inference of the input of the seed, each part reading its rows from
 /// the weights' file by their position ([`crate::dense_stream::unit_values_split`]). The values are those of
 /// every unit (the inputs, then each layer's rows). One exchange per interface and direction is reported: all
@@ -1423,7 +1428,7 @@ fn run_onnx(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream, settin
     let equal = if settings.verify_single { Some(same_bits(&crate::dense_stream::unit_values(net, &x, &limits)?, &values)) } else { None };
     let values_sha256 = digest(&values);
     let mut text = format!("network: one inference ({steps} steps) of the input of seed {}, the weights read from their file\n", settings.input_seed);
-    text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
+    text += &format!("{} parts ran {steps} steps{}; sha256 of the final values {values_sha256}\n", plan.parts.len(), by_itself(split.devices));
     for (interface, from, to, bytes, exchanges) in &measured {
         text += &format!("interface {interface}, part {from} to part {to}: {exchanges} exchanges of {bytes} bytes\n");
     }
@@ -1479,7 +1484,7 @@ fn run_onnx_inputs(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream,
         values.extend(out);
     }
     let values_sha256 = digest(&values);
-    text = format!("network: {runs} inferences ({steps} steps each), the weights read from their file\n{text}{devices} parts ran {steps} steps; sha256 of the final values {values_sha256}\n");
+    text = format!("network: {runs} inferences ({steps} steps each), the weights read from their file\n{text}{devices} parts ran {steps} steps{}; sha256 of the final values {values_sha256}\n", by_itself(devices));
     let mut measured = Vec::new();
     for i in &plan.interfaces {
         for (from, to) in [(i.a, i.b), (i.b, i.a)] {
@@ -2467,7 +2472,7 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
         values.extend(set_values);
     }
     let values_sha256 = digest(&values);
-    text += &format!("{} parts ran 1 step{}; sha256 of the final values {values_sha256}\n", plan.parts.len(), if apart && devices > 1 { ", each by itself with its own and received values" } else { "" });
+    text += &format!("{} parts ran 1 step{}; sha256 of the final values {values_sha256}\n", plan.parts.len(), by_itself(if apart { devices } else { 1 }));
     let fallback_runtime = blocks.runner.versions();
     if let Some(runtime) = &fallback_runtime {
         text += &format!("operators without an implementation of Dyne's own were run by {runtime}\n");
