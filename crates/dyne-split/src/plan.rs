@@ -818,8 +818,8 @@ pub struct PlanOptions {
     pub field_ids: Option<Vec<u64>>,
     /// Whether a global component may be placed (REQ-SP-4).
     pub allow_global: bool,
-    /// A global model that balances what the parts exchange, where no field needs one.
-    pub flux_balance: Option<FluxBalance>,
+    /// A global model that gathers numbers from the parts, where no field needs a component of its own.
+    pub gathering: Option<Gathering>,
     /// Convergence of an iteratively solved field: relative tolerance and the most exchanges per step.
     pub tolerance: Ratio,
     pub max_exchanges: u64,
@@ -902,27 +902,67 @@ pub struct PlanOptions {
     pub allow_unverified: bool,
 }
 
-/// A global model that balances what the parts exchange ([`crate::balance`]), for a problem computed by classical solvers
-/// only.
+/// A global model beside parts that reach only their neighbours: every part sends it some numbers every so many steps, and
+/// it sends some back to each. What the numbers are and what it does with them is its kind's.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FluxBalance {
+pub struct Gathering {
     /// The steps between two summaries, at least 1.
     pub every: u64,
-    /// What it balances, in words.
-    pub quantity: String,
-    /// Whether late values can make the run grow without bound: balancing does not prevent that.
-    pub can_grow: bool,
+    /// The numbers a part sends: so many, and so many more for each of its neighbours.
+    pub up: u64,
+    pub up_per_neighbour: u64,
+    /// The numbers every part gets back.
+    pub down: u64,
+    /// Bytes of one number.
+    pub number_bytes: u64,
+    pub kind: GatheringKind,
 }
 
-impl FluxBalance {
+/// What a [`Gathering`] is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GatheringKind {
+    /// It balances what the parts exchange ([`crate::balance`]), for a problem computed by classical solvers only.
+    FluxBalance {
+        /// What it balances, in words.
+        quantity: String,
+        /// Whether late values can make the run grow without bound: balancing does not prevent that.
+        can_grow: bool,
+    },
+}
+
+impl Gathering {
+    /// The global model that balances `quantity`.
+    pub fn flux_balance(every: u64, quantity: &str, can_grow: bool) -> Gathering {
+        let (up_per_neighbour, up) = (1, crate::balance::WATCHED);
+        Gathering { every, up, up_per_neighbour, down: 1, number_bytes: 8, kind: GatheringKind::FluxBalance { quantity: quantity.to_string(), can_grow } }
+    }
+
+    /// The numbers of a part with so many neighbours: sent, and got back.
+    pub fn numbers(&self, neighbours: u64) -> (u64, u64) {
+        (self.up + self.up_per_neighbour * neighbours, self.down)
+    }
+
+    /// `plan.global.kind`.
+    fn kind_name(&self) -> &'static str {
+        match self.kind {
+            GatheringKind::FluxBalance { .. } => crate::balance::KIND,
+        }
+    }
+
+    fn evidence(&self, device: &str) -> Vec<(String, String)> {
+        let GatheringKind::FluxBalance { quantity, .. } = &self.kind;
+        [("kind", self.kind_name()), ("device", device), ("period_steps", &self.every.to_string()), ("quantity", quantity)].map(|(k, v)| (k.to_string(), v.to_string())).to_vec()
+    }
+
     fn text(&self, device: &str, realtime: bool) -> String {
-        let mut text = format!("A global model on {device} balances what neighbouring parts exchange ({}): every {} steps each part sends the sums of what flowed over its borders as it reckoned them, and gets back half of what does not agree with its neighbours' sums.", self.quantity, self.every);
+        let GatheringKind::FluxBalance { quantity, can_grow } = &self.kind;
+        let mut text = format!("A global model on {device} balances what neighbouring parts exchange ({}): every {} steps each part sends the sums of what flowed over its borders as it reckoned them, and gets back half of what does not agree with its neighbours' sums.", quantity, self.every);
         text += if realtime {
             " It repairs totals that late and lost messages change, not the values' distribution, and it does not make the real-time mode stable."
         } else {
             " In the synchronous mode the sums agree to the bit and nothing is given back: the result is that of one device."
         };
-        if realtime && self.can_grow {
+        if realtime && *can_grow {
             text += " This equation can grow without bound when messages are late, with this global model and without.";
         }
         text
@@ -938,7 +978,7 @@ impl Default for PlanOptions {
             solver: "classical".to_string(),
             field_ids: None,
             allow_global: true,
-            flux_balance: None,
+            gathering: None,
             tolerance: ratio(1, 1_000_000),
             max_exchanges: 10_000,
             summary_value_bytes: 8,
@@ -1267,41 +1307,41 @@ pub fn build_plan_with_means(
             pieces: Vec::new(),
         })
     };
-    // without one, where the structure is to have a global model all the same: it balances what the parts exchange
-    let mut balances = None;
-    if let (None, Some(b)) = (&global, options.flux_balance.as_ref().filter(|_| demand.fields.iter().all(|f| !f.iterative))) {
-        let numbers = |p: usize| crate::balance::numbers(m.interfaces.iter().filter(|i| i.a == p || i.b == p).count() as u64);
+    // without one, where the structure is to have a global model all the same
+    let mut gathers = None;
+    if let (None, Some(b)) = (&global, options.gathering.as_ref().filter(|_| demand.fields.iter().all(|f| !f.iterative))) {
+        let numbers = |p: usize| b.numbers(m.interfaces.iter().filter(|i| i.a == p || i.b == p).count() as u64);
         let both = |p: usize| numbers(p).0 + numbers(p).1;
         let most = (0..m.parts.len()).map(both).max().unwrap_or(0);
         // it holds the newest summaries of all parts and what it answers them
-        let memory = 8 * (0..m.parts.len()).map(both).sum::<u64>();
-        let d = match device_of_global(supply, settings, m, &|_| 8 * most, &|_| memory)? {
+        let memory = b.number_bytes * (0..m.parts.len()).map(both).sum::<u64>();
+        let d = match device_of_global(supply, settings, m, &|_| b.number_bytes * most, &|_| memory)? {
             Ok(d) => d,
             Err(Some((needed, limit))) => return Err(on_named(supply, SplitError::infeasible_memory(needed, limit))),
-            Err(None) => return Err(SplitError::global_without_coarse("flux_balance".to_string())),
+            Err(None) => return Err(SplitError::global_without_coarse(b.kind_name().to_string())),
         };
         let mut links = Vec::new();
         for (p, at) in m.parts.iter().enumerate() {
             let path = supply.paths[at.device][d].as_ref().filter(|_| at.device != d);
             links.push(path.map_or(vec![dev_id(d)], |path| path.devices.iter().map(|&x| dev_id(x)).collect()));
             let Some(path) = path else { continue };
-            let per_second = ratio(8 * both(p) as u128 * step.num(), step.den() * b.every.max(1) as u128);
+            let per_second = ratio((b.number_bytes * both(p)) as u128 * step.num(), step.den() * b.every.max(1) as u128);
             summary_total = summary_total.checked_add(per_second).unwrap_or(summary_total);
             for &n in &path.networks {
                 summary_net[n] = summary_net[n].checked_add(per_second).unwrap_or(summary_net[n]);
                 net_bits[n] = per_second.checked_mul(Ratio::from_int(8)).and_then(|x| net_bits[n].checked_add(x)).unwrap_or(net_bits[n]);
             }
         }
-        balances = Some(PlanGlobal {
-            kind: crate::balance::KIND.to_string(),
+        gathers = Some(PlanGlobal {
+            kind: b.kind_name().to_string(),
             device: dev_id(d),
             fields: (0..demand.fields.len()).map(field_id).collect(),
             summary_per_part: (0..m.parts.len()).map(|p| numbers(p).0).max().unwrap_or(0),
             summary_dimension: m.parts.len() as u64,
-            correction_per_part: 1,
+            correction_per_part: b.down,
             period_steps: b.every,
             per_step: "each_period".to_string(),
-            bytes_per_part: 8 * most,
+            bytes_per_part: b.number_bytes * most,
             links,
             units: Vec::new(),
             artifact: None,
@@ -1352,7 +1392,7 @@ pub fn build_plan_with_means(
     let mut artifacts = Vec::with_capacity(parts.len());
     for p in parts.iter_mut() {
         if let Some(path) = p.artifact.clone() {
-            let text = part_artifact(p, &interfaces, &sent, global.as_ref().or(balances.as_ref()));
+            let text = part_artifact(p, &interfaces, &sent, global.as_ref().or(gathers.as_ref()));
             p.artifact_sha256 = Some(sha256_hex(text.as_bytes()));
             artifacts.push((path, text));
         }
@@ -1412,12 +1452,12 @@ pub fn build_plan_with_means(
         }),
     };
     let mut decisions = decisions(demand, supply, settings, m, &interfaces, global.as_ref(), options, edge_means);
-    if let (Some(g), Some(b)) = (&balances, &options.flux_balance) {
+    if let (Some(g), Some(b)) = (&gathers, &options.gathering) {
         decisions.push(Decision {
             interface: None,
             rule: "REQ-SP-4".to_string(),
             source: vec!["user".to_string(), "equation".to_string()],
-            evidence: vec![("kind".to_string(), g.kind.clone()), ("device".to_string(), g.device.clone()), ("period_steps".to_string(), b.every.to_string()), ("quantity".to_string(), b.quantity.clone())],
+            evidence: b.evidence(&g.device),
             alternatives: Vec::new(),
             text: b.text(&g.device, realtime),
         });
@@ -1466,7 +1506,7 @@ pub fn build_plan_with_means(
     // they exchange along the model's own couplings, and two parts are neighbours only when their devices talk
     // directly (REQ-SN-2): over one network, with no third device between them
     let neighbor_only = interfaces.iter().all(|i| i.networks.len() <= 1);
-    let structure_native = StructureNative { device_mapping: true, matching: true, neighbor_only, global_model: global.is_some() || balances.is_some() };
+    let structure_native = StructureNative { device_mapping: true, matching: true, neighbor_only, global_model: global.is_some() || gathers.is_some() };
     let zero_row = || TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, centralized_baseline: Ratio::ZERO };
     let mut plan = PartitionPlan {
         version: PLAN_VERSION,
@@ -1486,7 +1526,7 @@ pub fn build_plan_with_means(
         round_exchange: None,
         substeps: options.substeps.max(1),
         solver: demand.fields.iter().any(|f| f.iterative).then_some(PlanSolver { tolerance, max_rounds: max_exchanges, counted_rounds: options.solve_rounds }),
-        global: global.or(balances),
+        global: global.or(gathers),
         guarantees,
         fallbacks: Vec::new(),
         single_points: Vec::new(),

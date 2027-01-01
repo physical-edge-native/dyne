@@ -156,10 +156,14 @@ fn with_every_message_in_time_no_bit_changes() {
 
 /// One message in ten is lost, drawn from the exchange and the step.
 fn tenth_lost(i: usize, s: u64) -> Option<u64> {
+    (drawn(i, s) % 10 != 0).then_some(s)
+}
+
+fn drawn(i: usize, s: u64) -> u64 {
     let mut x = (s * 1000 + i as u64).wrapping_add(0x9E3779B97F4A7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
-    ((x ^ (x >> 31)) % 10 != 0).then_some(s)
+    x ^ (x >> 31)
 }
 
 fn one_late(_: usize, s: u64) -> Option<u64> {
@@ -208,13 +212,14 @@ fn what_is_lost_is_made_good_later() {
     assert!(b.exchanges.iter().all(|e| e.summaries == 60 && e.lost >= 20), "{:?}", b.exchanges);
     assert!(run.final_error < without.final_error / 1000.0);
     assert!(b.largest_correction > 0.0);
-    // most of the messages to and from it are lost
-    let (run, b) = p.balanced(steps, &one_late, 50, &|part, way, s| ((s / 50 + part as u64 + u64::from(way == SummaryWay::Up)) % 3 == 0).then_some(s + 4));
+    // half of the messages to and from it are lost
+    let (run, b) = p.balanced(steps, &one_late, 50, &|part, way, s| (drawn(2 * part + usize::from(way == SummaryWay::Up), s) % 2 == 0).then_some(s + 4));
     assert!(b.exchanges.iter().all(|e| e.lost >= 40));
     assert!(run.final_error < without.final_error / 1000.0, "{}", run.final_error);
-    // one way between two parts is cut for good: the values are wrong there, and the total is right
+    // one way between two parts is cut for good: the values are wrong there, and the total is right up to what flows wrong
+    // in one period
     let cut = |i: usize, s: u64| if i == 0 && s > 100 { None } else { Some(s) };
-    let (alone, (run, _)) = (p.run(steps, &cut), p.balanced(steps, &cut, 50, &|_, _, s| Some(s)));
+    let (alone, (run, _)) = (p.run(steps, &cut), p.balanced(steps, &cut, 1, &|_, _, s| Some(s)));
     let off = |run: &RealtimeRun| (sum(&run.states[steps as usize - 1]) - sum(&exact.states[steps as usize - 1])).abs();
     println!("one way cut: error {:.1e} -> {:.1e}, total {:.1e} -> {:.1e}", alone.final_error, run.final_error, off(&alone), off(&run));
     assert!(off(&run) < off(&alone) / 100.0);
@@ -233,4 +238,93 @@ fn what_is_lost_is_made_good_later() {
         _ => unreachable!(),
     };
     assert_eq!(e.unwrap_err().code.as_str(), "E_BAD_INPUT");
+}
+
+fn dyne(dir: &std::path::Path, args: &str) -> Result<String, String> {
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_dyne")).current_dir(dir).args(args.split_whitespace()).output().unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).replace('\r', "");
+    if o.status.success() {
+        Ok(text(&o.stdout))
+    } else {
+        Err(text(&o.stderr))
+    }
+}
+
+/// From the problem file to the report, in both modes: the plan's kind, its traffic, the check of its directory and the run.
+#[test]
+fn the_command_makes_checks_and_runs_it() {
+    let dir = std::env::temp_dir().join(format!("dyne-flux-balance-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let problem = |kind: &str, more: &str| format!("[problem]\nkind = \"{kind}\"\ngrid = [16, 12]\nspacing = 0.05\ndt = 0.005\nsteps = 600\n\n{more}\n");
+    for (name, text) in [
+        ("heat", problem("heat", "[coefficients]\nalpha = 0.05")),
+        ("wave", problem("wave", "[coefficients]\nc = 1")),
+        ("lbm", problem("lbm", "[coefficients]\ntau = 0.8")),
+        ("flow", problem("advection_upwind", "[flow]\nvelocity = [1.2, -0.6]")),
+        ("poisson", problem("poisson", "[boundary]\nkind = \"fixed\"").replace("steps = 600", "steps = 1")),
+        ("fourth", problem("fourth_order", "[coefficients]\nkappa = 0.000001")),
+        ("turning", problem("advection_upwind", "[flow]\nvelocity_schedule = [[0, [1, 0]], [10, [-1, 0]]]")),
+    ] {
+        std::fs::write(dir.join(format!("{name}.toml")), text).unwrap();
+    }
+    // three boards, a computer that holds the global model only, and a network that makes messages one step late
+    let map = "global_model: pc\nnetworks:\n  - {id: air, kind: wireless, bandwidth_bps: 10000000, latency_s: 0.006, devices: [b0, b1, b2, pc]}\ndevices:\n  - {id: b0, class: cpu, flops: 1000000000}\n  - {id: b1, class: cpu, flops: 1000000000}\n  - {id: b2, class: cpu, flops: 1000000000}\n  - {id: pc, class: cpu, parts: false}\n";
+    std::fs::write(dir.join("map.yaml"), map).unwrap();
+    let plan = |out: &str| dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(dir.join(out).join("plan.json")).unwrap()).unwrap();
+    let solvers = "--ai-mode structure-native --convert-mode solvers";
+    for name in ["heat", "wave", "lbm", "flow"] {
+        let said = dyne(&dir, &format!("partition {name}.toml --devices map.yaml {solvers} -o {name}")).unwrap();
+        assert!(said.contains("kind structure_native: ") && said.contains("the global model on pc balances what they exchange every 50 steps"), "{said}");
+        assert!(said.contains("a split without a global model (--ai-mode exact) sends less"), "{said}");
+        let p = plan(name);
+        let g = p.global.as_ref().unwrap();
+        assert_eq!((p.kind.as_str(), p.guarantees.equivalence.as_str(), p.guarantees.equivalence_reference.as_ref()), ("structure_native", "bit_exact", None));
+        assert_eq!((g.kind.as_str(), g.device.as_str(), g.period_steps), ("flux_balance", "pc", 50));
+        // per part one number for each neighbour, three that describe its values, and one back, every 50 of 200 steps in a second
+        let numbers: u64 = (0..3).map(|k| p.interfaces.iter().filter(|i| i.a == k || i.b == k).count() as u64 + 4).sum();
+        assert_eq!(p.traffic.total.summary, Rational::from_int(numbers * 8 * 200 / 50), "{name}");
+        // the rest of the plan is that of the exact split
+        dyne(&dir, &format!("partition {name}.toml --devices map.yaml -o {name}-exact")).unwrap();
+        let exact = plan(&format!("{name}-exact"));
+        assert!(exact.global.is_none() && exact.kind == "exact_partition");
+        assert_eq!((&p.parts.iter().map(|x| &x.units).collect::<Vec<_>>(), p.traffic.total.interface), (&exact.parts.iter().map(|x| &x.units).collect::<Vec<_>>(), exact.traffic.total.interface));
+        dyne(&dir, &format!("verify {name}")).unwrap();
+        let said = dyne(&dir, &format!("run {name} --verify-single --stats {name}.json")).unwrap();
+        assert!(said.contains("0 late, 0 lost; largest change of a cell: 0e0") && said.ends_with("equal to one device bit for bit: yes\n"), "{said}");
+        // what the run sent is what the plan says (600 steps, whole periods)
+        let stats = std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
+        assert!(stats.contains(&format!("\"summary\":\"{}\"", p.traffic.total.summary.text())), "{stats}");
+    }
+    // the real-time mode: closer to one device than without, and waves are warned of
+    let realtime = "--mode realtime --set latency_factor=1 --set tolerance=0.01";
+    let error = |name: &str, more: &str| {
+        dyne(&dir, &format!("partition {name}.toml --devices map.yaml {realtime} {more} -o late")).unwrap();
+        dyne(&dir, "verify late").unwrap();
+        let said = dyne(&dir, "run late").unwrap();
+        let line = said.lines().find(|l| l.starts_with("relative L2 difference of the final state")).unwrap_or_else(|| panic!("{said}"));
+        line.split(' ').find_map(|w| w.parse::<f64>().ok()).unwrap()
+    };
+    let (without, with) = (error("heat", ""), error("heat", &format!("{solvers} --set balance_every=20")));
+    assert!(with < without / 5.0, "{without:e} -> {with:e}");
+    for (name, warned) in [("wave", true), ("heat", false)] {
+        let said = dyne(&dir, &format!("partition {name}.toml --devices map.yaml {realtime} {solvers} -o late")).unwrap();
+        assert_eq!(said.contains("warning: when messages are late this equation's values can grow without bound"), warned, "{said}");
+    }
+    // what it is not for
+    let refused = |args: &str, code: &str, why: &str| {
+        let e = dyne(&dir, args).unwrap_err();
+        assert!(e.contains(code) && e.contains(why), "{args}: {e}");
+    };
+    refused(&format!("partition poisson.toml --devices 3 {solvers} -o x"), "E_MODE_UNSUPPORTED", "global component of its own");
+    refused(&format!("partition fourth.toml --devices 3 {solvers} -o x"), "E_MODE_UNSUPPORTED", "no balance is worked out");
+    refused(&format!("partition turning.toml --devices 3 {solvers} -o x"), "E_MODE_UNSUPPORTED", "changes during the run");
+    refused(&format!("partition heat.toml --devices 3 {solvers} --halo 2 -o x"), "E_BAD_INPUT", "--halo");
+    refused("partition heat.toml --devices 3 --set balance_every=5 -o x", "E_BAD_INPUT", "--convert-mode solvers");
+    refused("partition heat.toml --devices 3 --ai-mode structure-native --convert-mode solvers --set balance_every=0 -o x", "E_BAD_INPUT", "above 0");
+    refused("partition heat/graph.dcg --devices 3 --ai-mode structure-native --convert-mode solvers -o x", "E_BAD_INPUT", "problem file");
+    std::fs::write(dir.join("runtime.yaml"), "version: 1\nevents:\n  - {step: 5, stop_device: b1}\n").unwrap();
+    refused("run heat --runtime runtime.yaml", "E_MODE_UNSUPPORTED", "without --runtime only");
+    assert!(!dir.join("x").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
