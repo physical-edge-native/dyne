@@ -584,6 +584,37 @@ pub mod split {
     pub const INIT_BAD_PLAN: i32 = -3;
 }
 
+/// Keys of `dyne_cfg` for `crates/motion-actor`, constant-velocity prediction of one area of a room (issue #656). A step of
+/// the problem has two calls of `dyne_step` ([`split::CFG_SUBSTEPS`] = 2): in the first the neighbours exchange cells and
+/// every board looks for shifts, in the second they exchange shifts and every board predicts. Values are whole numbers.
+pub mod motion {
+    /// Width of the room in patches of 3 by 3 cells.
+    pub const CFG_ROOM_W: u32 = 40;
+    /// Its height in patches.
+    pub const CFG_ROOM_H: u32 = 41;
+    /// Steps between the two pictures that are compared.
+    pub const CFG_BACK: u32 = 42;
+    /// Length of a step (ms).
+    pub const CFG_STEP_MS: u32 = 43;
+    /// A neighbour's cells that are older than so many steps are not used.
+    pub const CFG_OLDEST: u32 = 44;
+    /// A shift that was found longer ago than so many steps is not used.
+    pub const CFG_OLDEST_SHIFT: u32 = 45;
+    /// Rows of cells compared per step at most; 0: no limit.
+    pub const CFG_LIMIT: u32 = 46;
+    /// 1: every shift of every patch in full, to measure what that costs.
+    pub const CFG_FULL: u32 = 47;
+    /// Not 0: the solver makes its own moving picture, to measure without sensors; the number selects it.
+    pub const CFG_TEST_PICTURE: u32 = 48;
+    /// Four values per area, in patches: first column, first row, width, height. The own area first, then that of every
+    /// link in the order of the faces.
+    pub const CFG_AREA: u32 = 49;
+    /// Times ahead that are predicted (ms); `dyne_get` gives the own cells for each in turn, 0 to 255.
+    pub const AHEAD_MS: [i32; 4] = [500, 1000, 1500, 2000];
+    /// Bytes in one value of a message: the value is the whole number with these as its lowest bytes, the first byte lowest.
+    pub const BYTES_PER_VALUE: usize = 6;
+}
+
 /// One small model of a converted model on a microcontroller (`crates/sn-actor`, issue #574): the keys of its
 /// configuration besides [`split::CFG_MODEL`], [`split::CFG_SUBSTEPS`] and the exact values of [`split::CFG_EXACT`].
 ///

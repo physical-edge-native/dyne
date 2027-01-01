@@ -6,6 +6,7 @@
 //!
 //!     dyne-split-boards --as-board part.wasm message.json PORT
 //!     dyne-split-boards --untrained NXxNY,VALUES,WIDTH device.yaml out/
+//!     dyne-split-boards --motion STEPS,ROWS|full device.yaml boards.txt messages/
 //!
 //! `out/` is a directory of `dyne partition`; `boards.txt` has a line per device of the map: its name and `ip:port`.
 //!
@@ -37,6 +38,9 @@
 //!
 //! **`--untrained`** writes the directory of a converted model of a given size whose weights mean nothing, to measure what such a
 //! model costs on boards: NX by NY places, VALUES numbers in and out of each, small models of width WIDTH.
+//!
+//! **`--motion`** writes the files, messages and expected results for measuring constant-velocity prediction on boards
+//! ([`dyne_split::motion`]): STEPS steps with at most ROWS rows of cells compared in each, or every shift in full.
 //!
 //! The values behind the CRC-32 are those of the run on one device.
 //!
@@ -99,6 +103,29 @@ fn run(args: &[String]) -> Result<String, SplitError> {
             let map = dyne_split::device_map::DeviceMapInput::from_yaml(&std::fs::read_to_string(path).map_err(|e| SplitError::io(path, &e))?)?;
             dyne_split::sn::command::write_files(std::path::Path::new(out), &map, &dyne_split::sn::boards::untrained([*nx, *ny], *values, *width, &map)?, &[])?;
             return Ok(format!("a model of {nx} x {ny} places with untrained weights: for measuring, its outputs mean nothing\n"));
+        }
+    }
+    if let [first, size, devices, addresses, out] = args {
+        if first == "--motion" {
+            let wrong = || bad(size, "expected STEPS,ROWS or STEPS,full");
+            let (steps, rows) = size.split_once(',').ok_or_else(wrong)?;
+            let limit = if rows == "full" { None } else { Some(rows.parse().map_err(|_| wrong())?) };
+            let read = |p: &String| std::fs::read_to_string(p).map_err(|e| SplitError::io(std::path::Path::new(p), &e));
+            let map = dyne_split::device_map::DeviceMapInput::from_yaml(&read(devices)?)?;
+            let names: Vec<String> = map.map.devices.iter().filter(|d| !map.map.global_model.contains(&d.id)).map(|d| d.id.clone()).collect();
+            let made = dyne_split::motion::trial(&names, &read_addresses(&read(addresses)?)?, dyne_split::motion::Trial { steps: steps.parse().map_err(|_| wrong())?, limit }, 1)?;
+            let out = std::path::Path::new(out);
+            std::fs::create_dir_all(out.join("parts")).map_err(|e| SplitError::io(out, &e))?;
+            let write = |name: &str, bytes: &[u8]| std::fs::write(out.join(name), bytes).map_err(|e| SplitError::io(&out.join(name), &e));
+            let (mut table, mut said) = (Vec::new(), String::new());
+            for ((m, b), n) in made.modules.iter().zip(&made.boards).zip(&made.instructions) {
+                write(&m.path, &m.bytes)?;
+                write(&format!("part-{:04}.json", b.part), b.message.as_bytes())?;
+                table.push(format!("{{\"part\":{},\"device\":\"{}\",\"file\":\"{}\",\"crc32\":\"0x{:08X}\",\"instructions\":{n}}}", b.part, b.device, b.file, b.expected_crc32));
+                said += &format!("part {} on {}: send {} to the board, it must report 0x{:08X}; {n} instructions a step\n", b.part, b.device, b.file, b.expected_crc32);
+            }
+            write("expected.json", format!("[{}]\n", table.join(",")).as_bytes())?;
+            return Ok(said);
         }
     }
     let (mut dir, mut addresses, mut out, mut who, mut generation) = (None, None, None, None, 1u32);

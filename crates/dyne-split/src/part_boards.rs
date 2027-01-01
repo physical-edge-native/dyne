@@ -126,7 +126,7 @@ pub fn part_boards(dir: &Path, addresses: &BTreeMap<String, String>, steps: Opti
 
 /// The message for the board with part `part`, whose file has the configuration `section`; `peers`: the parts at the
 /// other ends of its links and their addresses; `live`: the boards take new input at every use, and the address of every part.
-fn message(generation: u32, steps: u64, part: usize, section: &[u8], peers: &[(usize, String)], live: Option<(&Feed, &[String])>) -> String {
+pub(crate) fn message(generation: u32, steps: u64, part: usize, section: &[u8], peers: &[(usize, String)], live: Option<(&Feed, &[String])>) -> String {
     let peers: Vec<String> = peers.iter().map(|(q, at)| format!("{{\"part\":{q},\"peer\":\"{at}\"}}")).collect();
     format!(
         "{{\"gen\":{generation},\"cluster\":{{\"steps\":{steps},\"step_period_ms\":0}},\"node\":{{\"idx\":{part}}},\"part\":{{\"crc32\":{},\"peers\":[{}]}}{},\"mode\":{{\"field_every\":0,\"rt_every\":100}}}}",

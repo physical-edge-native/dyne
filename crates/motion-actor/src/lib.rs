@@ -23,6 +23,8 @@
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
+pub mod solver;
+
 /// Cells of the largest room.
 pub const MAX_CELLS: usize = 1296;
 const MAX_PATCHES: usize = MAX_CELLS / 9;
@@ -91,8 +93,8 @@ pub struct Board {
     shift: [u8; MAX_PATCHES],
     /// The step each was found in, [`NEVER`] = not yet.
     found: [u32; MAX_PATCHES],
-    /// The first step: before `back` more, there is nothing to compare with.
-    began: u32,
+    /// The first step that has an earlier picture to compare with.
+    compare_from: u32,
     /// The own patch the next search starts with.
     first: usize,
     /// The shifts from the nearest to the farthest, and what each costs per cell.
@@ -148,7 +150,7 @@ impl Board {
         picture: [[0; MAX_CELLS]; PICTURES],
         shift: [0; MAX_PATCHES],
         found: [NEVER; MAX_PATCHES],
-        began: 0,
+        compare_from: 0,
         first: 0,
         order: [0; SHIFTS],
         cost: [0; SHIFTS],
@@ -170,7 +172,7 @@ impl Board {
         self.picture.iter_mut().for_each(|p| p.fill(UNKNOWN));
         self.shift.fill(NO_SHIFT);
         self.found.fill(NEVER);
-        self.began = step;
+        self.compare_from = step.saturating_add(set.back as u32);
         for k in 0..SHIFTS {
             let (x, y) = of_shift(k as u8);
             // 0.0002 per cell of length, in squares of occupancy of 255 * 255
@@ -194,6 +196,15 @@ impl Board {
 
     fn slot(&self, step: u32) -> usize {
         step as usize % PICTURES
+    }
+
+    /// Gives the pictures of the whole room from before the first step, so that it is searched like the later ones:
+    /// `cells(k, picture)` writes the one of `k` steps before. Right after [`Board::start`].
+    pub fn recall(&mut self, mut cells: impl FnMut(u32, &mut [u8])) {
+        for k in 1..=self.set.back {
+            cells(k as u32, &mut self.picture[(self.step as usize + PICTURES - k) % PICTURES]);
+        }
+        self.compare_from = self.step;
     }
 
     /// Starts step `step` with the present picture of the own area, row by row. Steps that were left out keep the picture
@@ -233,6 +244,16 @@ impl Board {
         n
     }
 
+    /// Bytes of neighbour `link`'s cells, and of its shifts.
+    pub fn cells_from(&self, link: usize) -> usize {
+        let r = near(self.links[link].area, self.own);
+        r.2.saturating_sub(r.0) * r.3.saturating_sub(r.1)
+    }
+
+    pub fn shifts_from(&self, link: usize) -> usize {
+        self.cells_from(link) / 9 * 2
+    }
+
     /// The step of values that are taken: newer than `last`, and not from before the limit. A neighbour whose clock is
     /// ahead counts as being in the same step.
     fn taken(&self, last: Option<u32>, step: u32) -> bool {
@@ -263,8 +284,18 @@ impl Board {
     /// that is begun gets the best shift found until then. Returns the rows compared and the patches left over. In the
     /// first steps there is no earlier picture, and everything stays.
     pub fn search(&mut self, limit: u32) -> (u32, u32) {
+        self.search_as(limit, false)
+    }
+
+    /// [`Board::search`] without a limit and with every shift of every patch in full, as the definition has it: the same
+    /// shifts, to measure what that costs.
+    pub fn search_full(&mut self) -> (u32, u32) {
+        self.search_as(u32::MAX, true)
+    }
+
+    fn search_as(&mut self, limit: u32, full: bool) -> (u32, u32) {
         let (n, mut rows, mut left) = (self.own.w * self.own.h, 0, 0);
-        if self.step - self.began < self.set.back as u32 {
+        if self.step < self.compare_from {
             return (0, 0);
         }
         let start = self.first;
@@ -273,6 +304,9 @@ impl Board {
             let (px, py) = (self.own.x + q % self.own.w, self.own.y + q / self.own.w);
             let p = py * self.set.room.0 + px;
             if !self.something(px, py) {
+                if full {
+                    self.best(px, py, NO_SHIFT, limit, full, &mut rows);
+                }
                 (self.shift[p], self.found[p]) = (NO_SHIFT, self.step);
             } else if rows >= limit {
                 if left == 0 {
@@ -280,7 +314,7 @@ impl Board {
                 }
                 left += 1;
             } else {
-                (self.shift[p], self.found[p]) = (self.best(px, py, self.shift[p], limit, &mut rows), self.step);
+                (self.shift[p], self.found[p]) = (self.best(px, py, self.shift[p], limit, full, &mut rows), self.step);
             }
         }
         (rows, left)
@@ -314,7 +348,7 @@ impl Board {
 
     /// The shift with the smallest sum of squares and cost, of equal ones the smallest number. It begins with the last
     /// one, then from the nearest outwards; a shift is given up as soon as it is worse than the best.
-    fn best(&self, px: usize, py: usize, last: u8, limit: u32, rows: &mut u32) -> u8 {
+    fn best(&self, px: usize, py: usize, last: u8, limit: u32, full: bool, rows: &mut u32) -> u8 {
         let (width, height) = (self.set.room.0 * 3, self.set.room.1 * 3);
         let now = &self.picture[self.slot(self.step)];
         let old = &self.picture[(self.step as usize + PICTURES * 2 - self.set.back) % PICTURES];
@@ -325,7 +359,7 @@ impl Board {
         for o in 0..=SHIFTS {
             let k = if o == 0 { last } else { self.order[o - 1] };
             let mut e = self.cost[k as usize] * n;
-            if o > 0 && (e > best || *rows >= limit) {
+            if o > 0 && !full && (e > best || *rows >= limit) {
                 break;
             }
             let (sx, sy) = of_shift(k);
@@ -352,7 +386,7 @@ impl Board {
                     }
                     e += squares(&a[..c0]) + squares(&a[c1..]);
                 }
-                if e > best {
+                if e > best && !full {
                     break;
                 }
             }
@@ -441,83 +475,17 @@ impl Board {
     }
 }
 
-/// The bare functions of the module, for counting its instructions. The interface the boards' firmware uses comes with its
-/// realtime mode (issue #656).
-#[cfg(target_arch = "wasm32")]
-mod module {
-    use super::*;
-
-    #[panic_handler]
-    fn panic(_: &core::panic::PanicInfo) -> ! {
-        core::arch::wasm32::unreachable()
-    }
-
-    static mut BOARD: Board = Board::EMPTY;
-    static mut BUFFER: [u8; MAX_CELLS] = [0; MAX_CELLS];
-
-    // (a module has one thread, and no function here calls another)
-    #[allow(static_mut_refs)]
-    fn parts() -> (&'static mut Board, &'static mut [u8]) {
-        unsafe { (&mut BOARD, &mut BUFFER) }
-    }
-
-    #[no_mangle]
-    pub extern "C" fn buffer() -> *mut u8 {
-        parts().1.as_mut_ptr()
-    }
-
-    /// The buffer holds the areas, four bytes each, the own one first.
-    #[no_mangle]
-    pub extern "C" fn start(room_w: u32, room_h: u32, back: u32, step_ms: i32, oldest: u32, oldest_shift: u32, areas: u32) -> i32 {
-        let (board, b) = parts();
-        let area = |i: usize| Area { x: b[i * 4] as usize, y: b[i * 4 + 1] as usize, w: b[i * 4 + 2] as usize, h: b[i * 4 + 3] as usize };
-        let mut near = [area(0); MAX_LINKS];
-        let n = (areas as usize).saturating_sub(1).min(MAX_LINKS);
-        (0..n).for_each(|i| near[i] = area(i + 1));
-        let set = Setting { room: (room_w as usize, room_h as usize), back: back as usize, step_ms, oldest, oldest_shift };
-        board.start(set, area(0), &near[..n], 0) as i32
-    }
-
-    #[no_mangle]
-    pub extern "C" fn begin(step: u32) -> i32 {
-        let (board, b) = parts();
-        let n = board.own_cells();
-        board.begin(step, &b[..n]) as i32
-    }
-
-    #[no_mangle]
-    pub extern "C" fn cells_for(link: u32) -> u32 {
-        let (board, b) = parts();
-        board.cells_for(link as usize, b) as u32
-    }
-
-    #[no_mangle]
-    pub extern "C" fn take_cells(link: u32, step: u32, n: u32) -> i32 {
-        let (board, b) = parts();
-        board.take_cells(link as usize, step, &b[..n as usize]) as i32
-    }
-
-    #[no_mangle]
-    pub extern "C" fn search(limit: u32) -> u32 {
-        parts().0.search(limit).0
-    }
-
-    #[no_mangle]
-    pub extern "C" fn shifts_for(link: u32) -> u32 {
-        let (board, b) = parts();
-        board.shifts_for(link as usize, b) as u32
-    }
-
-    #[no_mangle]
-    pub extern "C" fn take_shifts(link: u32, step: u32, n: u32) -> i32 {
-        let (board, b) = parts();
-        board.take_shifts(link as usize, step, &b[..n as usize]) as i32
-    }
-
-    #[no_mangle]
-    pub extern "C" fn predict(ahead_ms: i32) {
-        let (board, b) = parts();
-        board.predict(ahead_ms, b)
+/// A picture that moves, for measuring without sensors: a pattern over the whole room that moves one cell per step to the
+/// right, with something in nearly every patch, so that the search has as much to do as it can have. The cells of `own` in
+/// step `step`, row by row.
+pub fn test_picture(number: u32, step: u32, own: Area, out: &mut [u8]) {
+    let w = own.w * 3;
+    for (i, cell) in out[..w * own.h * 3].iter_mut().enumerate() {
+        let (x, y) = ((own.x * 3 + i % w) as u32, (own.y * 3 + i / w) as u32);
+        // (the same cell of the pattern, wherever it is by now)
+        let mut h = (x.wrapping_sub(step)).wrapping_mul(0x9E37_79B1) ^ y.wrapping_add(number).wrapping_mul(0x85EB_CA77);
+        h = (h ^ (h >> 15)).wrapping_mul(0xC2B2_AE3D);
+        *cell = (h >> 24) as u8;
     }
 }
 

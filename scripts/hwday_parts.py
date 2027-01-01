@@ -16,6 +16,8 @@ component. One case failing does not stop the next.
   room     airflow in three dimensions (lattice Boltzmann)
   demo     small models of the size of the demo's first one (width 8, 21 places per board on 3 boards), untrained weights
   model    small models of a converted model    poisson  a Poisson problem
+  motion   prediction by constant velocity, 25 patches per board, at most 700 rows of cells compared per step (issue #656)
+  motionfull  the same with every shift in full: about 1.4 s per step
 
 It writes hwday_out/<time>_parts/results.md, the text to paste into the issue, and results.json. The times are means the
 boards report: `compute` is dyne_step alone, `exchange` the rest of a call (send, wait, receive). For `model` and `demo` the time of
@@ -57,6 +59,8 @@ CASES = {
     "demo": dict(untrained="9x7,3,8", uses=50, calls=2),
     "poisson": dict(problem='[problem]\nkind = "poisson"\ngrid = [6, 5]\nspacing = 0.1\ndt = 1\nsteps = 1\n'
                             '[boundary]\nkind = "fixed"\n', options=["--set", "solve_tolerance=1/100"], calls=3),
+    "motion": dict(motion="50,700", calls=2),
+    "motionfull": dict(motion="10,full", calls=2),
 }
 
 
@@ -115,24 +119,30 @@ def prepare(a, obs, name, case, run):
             o = obs.online[n]
             f.write(f"m{n} {o['ip']}:{o.get('udp_port', a.udp_port)}\n")
         f.write(f"global {a.pc_ip}:{a.pc_port}\n")
-    if "untrained" in case:
+    if "motion" in case:
+        call([program(a, "dyne-split-boards"), "--motion", case["motion"], os.path.join(run, "device.yaml"),
+              os.path.join(run, "boards.txt"), messages], log, "dyne-split-boards --motion")
+    elif "untrained" in case:
         call([program(a, "dyne-split-boards"), "--untrained", case["untrained"], os.path.join(run, "device.yaml"), out],
              log, "dyne-split-boards --untrained")
     else:
         call([program(a, "dyne"), "partition", os.path.join(run, "problem.toml"), "--devices",
               os.path.join(run, "device.yaml"), "-o", out] + case.get("options", []), log, "dyne partition")
-    call([program(a, "dyne-split-boards"), out, "--addresses", os.path.join(run, "boards.txt"), "-o", messages]
-         + (["--steps", str(case["uses"])] if "uses" in case else []),
-         log, "dyne-split-boards")
+    if "motion" not in case:
+        call([program(a, "dyne-split-boards"), out, "--addresses", os.path.join(run, "boards.txt"), "-o", messages]
+             + (["--steps", str(case["uses"])] if "uses" in case else []),
+             log, "dyne-split-boards")
     boards = []
     for e in json.load(open(os.path.join(messages, "expected.json"), encoding="utf-8")):
         # a physics problem's files are the plan's; a model's contain its input and are beside the messages
         file = next(p for p in (os.path.join(d, e["file"]) for d in (messages, out)) if os.path.exists(p))
         message = json.load(open(os.path.join(messages, f"part-{e['part']:04d}.json"), encoding="utf-8"))
         # about ten reports of the times per run: a board sends about one message per second
-        calls = message["cluster"]["steps"] * case.get("calls", 5 if name == "room" else 1)
-        message["mode"].update(case.get("mode", {}), rt_every=max(1, calls // 10))
-        boards.append(dict(part=e["part"], node=int(e["device"][1:]), file=file, want=e["crc32"], message=message))
+        # (and a whole number of steps in each, where a step has several calls)
+        per = case.get("calls", 5 if name == "room" else 1)
+        calls = message["cluster"]["steps"] * per
+        message["mode"].update(case.get("mode", {}), rt_every=max(per, calls // 10 // per * per))
+        boards.append(dict(part=e["part"], node=int(e["device"][1:]), file=file, want=e["crc32"], message=message, instructions=e.get("instructions")))
     return boards
 
 
@@ -221,6 +231,10 @@ def run_case(a, obs, name, case, run):
         result["calls_per_use"] = case["calls"]
         result["use_ms"] = round(case["calls"] * max(r["call_ms"] for r in timed), 1)
         result["use_compute_ms"] = round(case["calls"] * max(r["compute_ms"] for r in timed), 1)
+        counted = [(case["calls"] * r["compute_ms"] * 1e6 / b["instructions"]) for r, b in zip(rows, boards)
+                   if b["instructions"] and r["compute_ms"] is not None]
+        if counted:
+            result["ns_per_instruction"] = round(max(counted))
     return result
 
 
@@ -241,9 +255,10 @@ def markdown(a, results, commit):
         if r.get("error"):
             lines.append(f"- **{r['case']}**: {r['error']}")
         elif r.get("use_ms") is not None:
-            what = "use of the model" if r["case"] in ("model", "demo") else "iteration"
+            what = {"model": "use of the model", "demo": "use of the model", "poisson": "iteration"}.get(r["case"], "step of the prediction")
             lines.append(f"- **{r['case']}**: one {what} took {r['use_ms']} ms on the slowest board "
-                         f"({r['calls_per_use']} calls), {r['use_compute_ms']} ms of it computation.")
+                         f"({r['calls_per_use']} calls), {r['use_compute_ms']} ms of it computation"
+                         + (f", {r['ns_per_instruction']} ns per WebAssembly instruction." if "ns_per_instruction" in r else "."))
     lines += ["", "The times are means over the run without its first tenth, as the boards report them. Written by scripts/hwday_parts.py.", ""]
     return "\n".join(lines)
 

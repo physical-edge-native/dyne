@@ -22,13 +22,15 @@ shifts. In full, this takes about 1.4 s per step. The interpreter on a board nee
   step. The limit counts rows, not time, so that a recorded step can be computed again bit for bit;
 - a shift older than 3 steps is not used: the patch stays where it is, and the board counts it;
 - whole numbers only, one byte per cell. No mathematical functions, no heap;
-- cells and shifts are exchanged separately. Boards that exchange in step give the bits of one board with the whole room, as
+- cells and shifts are exchanged separately, six bytes in each number of a message, so the wire format stays as it is. Boards that exchange in step give the bits of one board with the whole room, as
   long as the limit is not reached. By the clock, a board uses the newest values it has and moves them on by their age;
 - nothing comes from the area of a neighbour that has been silent for too long, and the board reports that.
 
-Estimated cost of a step: 700 rows at up to 196 instructions, and about 62,000 for the rest (most of it the four
-predictions): **about 200,000 instructions, 61 ms at 310 ns, 90 ms at 450 ns**. With 500 rows: 160,000, 50 to 72 ms. The
-radio and the sensor come on top. Memory: 64 KiB.
+**Cost of a step at the limit**, counted with the messages of five neighbours and a picture that has something in every patch:
+210,000 instructions with 700 rows, **65 ms at 310 ns, 95 ms at 450 ns**; 137,000 with 300 rows, 42 to 62 ms. Each row is
+about 180 instructions. The radio and the sensor come on top. So 700 rows fit 0.1 s only if the boards are near 310 ns; if
+not, the limit has to be 300 to 500. The measurement of 2027-01-12 decides it. Most steps are far below the limit: in the
+simulated film room the median is 30 rows. Memory: 64 KiB, and 36 KiB of code.
 
 ## What the limit costs
 
@@ -53,7 +55,7 @@ oersted (experiment 4, G8), not here.
 | Way | Estimate for the slowest board's step | Same bits as the PC | Why not, or not now |
 |---|---|---|---|
 | Full search in the module | 1.4 to 1.6 s | yes | 15 times too slow |
-| **Short search with a limit** | **61 ms (to 90)** | yes | chosen |
+| **Short search with a limit of 700 rows** | **65 ms (to 95)** | yes | chosen |
 | Whole numbers instead of `f32` or `f64` | no further gain | yes | the figures above are for whole numbers already |
 | WAMR's fast interpreter | 2.2 to 2.9 times faster on a PC | yes, on the PC | did not load on an ESP32 in 2026-11, cause unknown; can be tried again |
 | Modules compiled ahead of time | not known | yes, on a PC | crashes at the first call on this chip (five attempts, 2026-08-07). Other chips (RISC-V) are not those of the demonstration |
@@ -62,5 +64,7 @@ oersted (experiment 4, G8), not here.
 
 ## Not known
 
-The time on a real board: to be measured on 2027-01-12, both forms. The firmware has no mode yet that steps by the clock
+The time on a real board. `scripts/hwday_parts.py` measures it on 2027-01-12 with three boards: the case `motion` (50 steps, at
+most 700 rows) and `motionfull` (10 steps, every shift in full). The solver makes its own moving picture for this, no
+sensors are needed, and the checksums show whether the boards have the bits of the PC. The firmware has no mode yet that steps by the clock
 (#656); until then this runs in step only.

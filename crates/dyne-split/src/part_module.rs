@@ -755,6 +755,12 @@ pub fn small_model_solvers() -> Result<[&'static [u8]; 3], SplitError> {
     ])
 }
 
+/// This library's build of `crates/motion-actor`, constant-velocity prediction of one area ([`crate::motion`]).
+pub fn motion_solver() -> Result<&'static [u8], SplitError> {
+    built()?;
+    Ok(include_bytes!(concat!(env!("OUT_DIR"), "/motion_actor.wasm")))
+}
+
 /// The solver the modules are made from: `given` (`dyne partition --actor`), or the one built into this library
 /// (`build.rs` builds `crates/split-actor`). `E_BAD_INPUT` with the reason and the way to build it when it is not
 /// there.

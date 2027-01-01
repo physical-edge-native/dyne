@@ -2,23 +2,65 @@
 //! Needs `cargo build --release --target wasm32-unknown-unknown` first; without the module it is skipped.
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
-use motion_actor::*;
-use wasmi::{Config, Engine, Linker, Memory, Module, Store};
+use dyne_wire::abi::{field2d, motion::*, split};
+use motion_actor::{solver::Solver, *};
+use wasmi::{Config, Engine, Linker, Memory, Module, Store, Val};
 
 const MODULE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target/wasm32-unknown-unknown/release/motion_actor.wasm");
 
-struct Run {
+/// The calls of the interface, to the module or to the native code.
+trait Calls {
+    fn cfg(&mut self, key: u32, value: u32);
+    fn face(&mut self, face: usize, link: u32);
+    fn init(&mut self) -> i32;
+    fn input(&mut self, cells: &[u8]);
+    fn outbox(&mut self) -> Vec<u8>;
+    fn inbox(&mut self, m: &[u8]) -> i32;
+    fn step(&mut self) -> i32;
+    fn values(&mut self) -> Vec<f64>;
+}
+
+impl Calls for Box<Solver> {
+    fn cfg(&mut self, key: u32, value: u32) {
+        Solver::cfg(self, key, value.into())
+    }
+    fn face(&mut self, face: usize, link: u32) {
+        Solver::face(self, face, field2d::BC_INTERFACE, link.into())
+    }
+    fn init(&mut self) -> i32 {
+        Solver::init(self)
+    }
+    fn input(&mut self, cells: &[u8]) {
+        assert_eq!(self.input_len(), cells.len());
+        cells.iter().enumerate().for_each(|(k, &c)| assert_eq!(self.take_input(k, c.into()), 0));
+    }
+    fn outbox(&mut self) -> Vec<u8> {
+        let n = Solver::outbox(self, usize::MAX);
+        self.scratch[..n].to_vec()
+    }
+    fn inbox(&mut self, m: &[u8]) -> i32 {
+        self.scratch[..m.len()].copy_from_slice(m);
+        Solver::inbox(self, m.len())
+    }
+    fn step(&mut self) -> i32 {
+        Solver::step(self)
+    }
+    fn values(&mut self) -> Vec<f64> {
+        (0..self.len()).map(|k| self.get(k)).collect()
+    }
+}
+
+struct Built {
     store: Store<()>,
     memory: Memory,
     instance: wasmi::Instance,
     buffer: usize,
-    used: u64,
-    /// Instructions of each function in this step.
-    each: std::collections::BTreeMap<String, u64>,
+    /// Instructions of each function since this was emptied.
+    used: std::collections::BTreeMap<String, u64>,
 }
 
-impl Run {
-    fn new(bytes: &[u8]) -> Run {
+impl Built {
+    fn new(bytes: &[u8]) -> Built {
         let mut config = Config::default();
         config.consume_fuel(true);
         let engine = Engine::new(&config);
@@ -27,28 +69,136 @@ impl Run {
         let module = Module::new(&engine, bytes).unwrap();
         let instance = Linker::new(&engine).instantiate(&mut store, &module).unwrap().start(&mut store).unwrap();
         let memory = instance.get_memory(&store, "memory").unwrap();
-        let mut r = Run { store, memory, instance, buffer: 0, used: 0, each: Default::default() };
-        r.buffer = r.call("buffer", &[]) as usize;
-        r
+        let mut b = Built { store, memory, instance, buffer: 0, used: Default::default() };
+        b.buffer = b.number("dyne_msg_buf", &[]) as usize;
+        b
     }
 
-    fn call(&mut self, name: &str, a: &[i32]) -> i32 {
+    fn call(&mut self, name: &str, a: &[Val]) -> Option<Val> {
         let before = self.store.get_fuel().unwrap();
         let f = self.instance.get_func(&self.store, name).unwrap();
-        let mut out = vec![wasmi::Val::I32(0); f.ty(&self.store).results().len()];
-        f.call(&mut self.store, &a.iter().map(|&x| wasmi::Val::I32(x)).collect::<Vec<_>>(), &mut out).unwrap();
-        let used = before - self.store.get_fuel().unwrap();
-        self.used += used;
-        *self.each.entry(name.into()).or_default() += used;
-        out.first().and_then(|v| v.i32()).unwrap_or(0)
+        let mut out = vec![Val::I32(0); f.ty(&self.store).results().len()];
+        f.call(&mut self.store, a, &mut out).unwrap();
+        *self.used.entry(name.into()).or_default() += before - self.store.get_fuel().unwrap();
+        out.into_iter().next()
     }
 
-    fn put(&mut self, bytes: &[u8]) {
-        self.memory.write(&mut self.store, self.buffer, bytes).unwrap();
+    fn number(&mut self, name: &str, a: &[Val]) -> i32 {
+        self.call(name, a).and_then(|v| v.i32()).unwrap()
     }
+}
 
-    fn get(&self, n: usize) -> Vec<u8> {
+impl Calls for Built {
+    fn cfg(&mut self, key: u32, value: u32) {
+        self.call("dyne_cfg", &[Val::I32(key as i32), Val::F64(f64::from(value).into())]);
+    }
+    fn face(&mut self, face: usize, link: u32) {
+        self.call("dyne_set_face", &[Val::I32(face as i32), Val::I32(field2d::BC_INTERFACE as i32), Val::I64(link.into())]);
+    }
+    fn init(&mut self) -> i32 {
+        let x = || Val::F64(1.0.into());
+        self.number("dyne_init2d", &[Val::I32(1), Val::I32(1), Val::I32(0), Val::I32(0), x(), x(), x()])
+    }
+    fn input(&mut self, cells: &[u8]) {
+        assert_eq!(self.number("dyne_input_len", &[]) as usize, cells.len());
+        for (k, &c) in cells.iter().enumerate() {
+            assert_eq!(self.number("dyne_input", &[Val::I32(k as i32), Val::F64(f64::from(c).into())]), 0);
+        }
+    }
+    fn outbox(&mut self) -> Vec<u8> {
+        let n = self.number("dyne_outbox_read", &[Val::I32(self.buffer as i32), Val::I32(4096)]) as usize;
         self.memory.data(&self.store)[self.buffer..self.buffer + n].to_vec()
+    }
+    fn inbox(&mut self, m: &[u8]) -> i32 {
+        self.memory.write(&mut self.store, self.buffer, m).unwrap();
+        self.number("dyne_inbox_write", &[Val::I32(self.buffer as i32), Val::I32(m.len() as i32)])
+    }
+    fn step(&mut self) -> i32 {
+        self.number("dyne_step", &[])
+    }
+    fn values(&mut self) -> Vec<f64> {
+        let n = self.number("dyne_len", &[]);
+        (0..n).map(|k| self.call("dyne_get", &[Val::I32(k)]).unwrap().f64().unwrap().into()).collect()
+    }
+}
+
+/// The room of the demonstration: 14 by 9 patches, six areas, and who is beside whom.
+const AREAS: [[u32; 4]; 6] = [[0, 0, 5, 5], [5, 0, 4, 5], [9, 0, 5, 5], [0, 5, 5, 4], [5, 5, 4, 4], [9, 5, 5, 4]];
+
+fn beside(i: usize) -> Vec<usize> {
+    let column = |k: usize| k % 3;
+    (0..6).filter(|&j| j != i && column(i).abs_diff(column(j)) <= 1).collect()
+}
+
+/// A link's number is the same at both ends.
+fn link(i: usize, j: usize) -> u32 {
+    (i.min(j) * 10 + i.max(j)) as u32
+}
+
+fn start(s: &mut impl Calls, i: usize, picture: u32, limit: u32, full: bool) {
+    s.cfg(split::CFG_CLEAR, 0);
+    for (key, value) in [(CFG_ROOM_W, 14), (CFG_ROOM_H, 9), (CFG_BACK, 5), (CFG_STEP_MS, 100), (CFG_OLDEST, 10), (CFG_OLDEST_SHIFT, 3), (CFG_LIMIT, limit), (CFG_FULL, full.into()), (CFG_TEST_PICTURE, picture)] {
+        s.cfg(key, value);
+    }
+    for a in std::iter::once(i).chain(beside(i)) {
+        AREAS[a].iter().for_each(|&n| s.cfg(CFG_AREA, n));
+    }
+    beside(i).iter().enumerate().for_each(|(f, &j)| s.face(f, link(i, j)));
+    assert_eq!(s.init(), 0);
+}
+
+/// One call of all boards: every message to its receiver. The boards' numbers are their places in the list.
+fn exchange(boards: &mut [Box<Solver>]) -> Vec<Vec<u8>> {
+    let mut to: Vec<Vec<u8>> = vec![Vec::new(); boards.len()];
+    for i in 0..boards.len() {
+        let all = boards[i].outbox();
+        let mut at = 0;
+        for j in beside(i) {
+            let n = 4 + u32::from_le_bytes(all[at..at + 4].try_into().unwrap()) as usize;
+            to[j].extend_from_slice(&all[at..at + n]);
+            at += n;
+        }
+        assert_eq!(at, all.len());
+    }
+    to.iter_mut().for_each(|m| m.extend([0; 4]));
+    to
+}
+
+#[test]
+fn six_solvers_give_the_bits_of_one_board_with_the_whole_room() {
+    let whole = Area { x: 0, y: 0, w: 14, h: 9 };
+    let mut one = Box::new(Board::EMPTY);
+    assert!(one.start(Setting { room: (14, 9), back: 5, step_ms: 100, oldest: 10, oldest_shift: 3 }, whole, &[], 0));
+    let mut six: Vec<Box<Solver>> = (0..6).map(|_| Box::new(Solver::NEW)).collect();
+    six.iter_mut().enumerate().for_each(|(i, s)| start(s, i, 0, 0, false));
+    for step in 0..12 {
+        let cells = |a: Area| { let mut c = vec![0; a.w * a.h * 9]; test_picture(3, step, a, &mut c); c };
+        assert!(one.begin(step, &cells(whole)));
+        one.search(u32::MAX);
+        for (s, a) in six.iter_mut().zip(AREAS) {
+            s.input(&cells(Area { x: a[0] as usize, y: a[1] as usize, w: a[2] as usize, h: a[3] as usize }));
+        }
+        for _ in 0..2 {
+            let messages = exchange(&mut six);
+            for (s, m) in six.iter_mut().zip(&messages) {
+                assert_eq!(Calls::step(s), field2d::STEP_MISSING_GHOST, "before the messages");
+                assert_eq!(Calls::inbox(s, m), field2d::INBOX_OK);
+                assert_eq!(Calls::inbox(s, m), field2d::INBOX_OK, "the same again changes nothing");
+                assert_eq!(Calls::step(s), field2d::STEP_OK);
+            }
+        }
+        for (k, &ahead) in AHEAD_MS.iter().enumerate() {
+            let mut want = vec![0; 14 * 9 * 9];
+            one.predict(ahead, &mut want);
+            for (s, [x, y, w, h]) in six.iter_mut().zip(AREAS) {
+                let got = s.values();
+                let n = (w * h * 9) as usize;
+                for i in 0..n {
+                    let (cx, cy) = (x as usize * 3 + i % (w as usize * 3), y as usize * 3 + i / (w as usize * 3));
+                    assert_eq!(got[k * n + i], f64::from(want[cy * 42 + cx]), "step {step}, {ahead} ms, cell {cx}, {cy}");
+                }
+            }
+        }
     }
 }
 
@@ -58,69 +208,37 @@ fn the_module_has_the_bits_of_the_native_code() {
         println!("skipped: {MODULE} is not built");
         return;
     };
-    let set = Setting { room: (14, 9), back: 5, step_ms: 100, oldest: 10, oldest_shift: 3 };
-    // the middle area of the upper row, with its five neighbours
-    let areas: Vec<Area> = [(5, 0, 4, 5), (0, 0, 5, 5), (9, 0, 5, 5), (0, 5, 5, 4), (5, 5, 4, 4), (9, 5, 5, 4)]
-        .map(|(x, y, w, h)| Area { x, y, w, h })
-        .to_vec();
-    for limit in [300, i32::MAX as u32] {
-        let (mut m, mut b) = (Run::new(&bytes), Box::new(Board::EMPTY));
-        m.put(&areas.iter().flat_map(|a| [a.x as u8, a.y as u8, a.w as u8, a.h as u8]).collect::<Vec<_>>());
-        assert_eq!(m.call("start", &[14, 9, 5, 100, 10, 3, 6]), 1);
-        assert!(b.start(set, areas[0], &areas[1..], 0));
-        let (mut most, mut per_row, mut each) = (0, 0, String::new());
-        for step in 0..60u32 {
-            // a disc that crosses the area, and a pattern
-            let cell = |x: usize, y: usize| {
-                let d = (x as i32 - 2 - step as i32 * 3 / 5).pow(2) + (y as i32 - 7).pow(2);
-                if d < 9 { 250 } else { ((x * 7 + y * 5 + step as usize) % 11) as u8 }
-            };
-            let cut = |a: Area| -> Vec<u8> { (a.y * 3..(a.y + a.h) * 3).flat_map(|y| (a.x * 3..(a.x + a.w) * 3).map(move |x| cell(x, y))).collect() };
-            (m.used, m.each) = (0, Default::default());
-            m.put(&cut(areas[0]));
-            assert_eq!(m.call("begin", &[step as i32]), 1);
-            assert!(b.begin(step, &cut(areas[0])));
-            for l in 0..5 {
-                let (mut a, mut out) = (Box::new(Board::EMPTY), [0u8; MAX_CELLS]);
-                assert!(a.start(set, areas[l + 1], &[areas[0]], step) && a.begin(step, &cut(areas[l + 1])));
-                let n = a.cells_for(0, &mut out);
-                if (step as usize + l).is_multiple_of(7) {
-                    continue; // lost
+    let mut ends = Vec::new();
+    for (name, limit, full, steps) in [("limit 700", 700, false, 30), ("limit 300", 300, false, 30), ("no limit", 0, false, 8), ("in full", 0, true, 8)] {
+        let mut native: Vec<Box<Solver>> = (0..6).map(|_| Box::new(Solver::NEW)).collect();
+        native.iter_mut().enumerate().for_each(|(i, s)| start(s, i, 1, limit, full));
+        // the busiest area: five neighbours
+        let mut built = Built::new(&bytes);
+        start(&mut built, 1, 1, limit, full);
+        let (mut most, mut each) = (0, String::new());
+        for step in 0..steps {
+            built.used.clear();
+            for _ in 0..2 {
+                let messages = exchange(&mut native);
+                assert!(Calls::outbox(&mut built) == Calls::outbox(&mut native[1]), "{name}, step {step}: the messages");
+                assert_eq!(built.inbox(&messages[1]), field2d::INBOX_OK);
+                assert_eq!(built.step(), field2d::STEP_OK);
+                for (s, m) in native.iter_mut().zip(&messages) {
+                    assert_eq!((Calls::inbox(s, m), Calls::step(s)), (field2d::INBOX_OK, field2d::STEP_OK));
                 }
-                m.put(&out[..n]);
-                assert_eq!(m.call("take_cells", &[l as i32, step as i32, n as i32]), 1);
-                assert!(b.take_cells(l, step, &out[..n]));
-                let n = a.shifts_for(0, &mut out);
-                m.put(&out[..n]);
-                assert_eq!(m.call("take_shifts", &[l as i32, step as i32, n as i32]), 1);
-                assert!(b.take_shifts(l, step, &out[..n]));
             }
-            let before = m.used;
-            let rows = m.call("search", &[limit as i32]) as u32;
-            per_row = per_row.max((m.used - before) / u64::from(rows.max(100)));
-            assert_eq!(rows, b.search(limit).0);
-            for l in 0..5 {
-                let mut out = [0u8; MAX_CELLS];
-                let n = b.cells_for(l, &mut out);
-                assert_eq!((m.call("cells_for", &[l as i32]) as usize, m.get(n)), (n, out[..n].to_vec()));
-                let n = b.shifts_for(l, &mut out);
-                assert_eq!((m.call("shifts_for", &[l as i32]) as usize, m.get(n)), (n, out[..n].to_vec()));
+            let used = built.used.values().sum();
+            if used > most {
+                (most, each) = (used, format!("{:?}", built.used));
             }
-            for ahead in [500, 1000, 1500, 2000] {
-                let mut want = vec![0u8; b.own_cells()];
-                b.predict(ahead, &mut want);
-                m.call("predict", &[ahead]);
-                assert!(m.get(want.len()) == want, "step {step}, {ahead} ms");
-            }
-            if m.used > most {
-                most = m.used;
-                each = format!("{:?}", m.each);
-            }
+            assert!(built.values() == native[1].values(), "{name}, step {step}");
         }
-        println!("limit {limit} rows: at most {most} instructions a step, {per_row} per row compared; {each}");
-        assert!(limit != 300 || most < 190_000, "{most}");
+        println!("{name}: at most {most} instructions a step; {each}");
+        assert!(limit != 700 || most < 215_000, "{most}");
+        ends.push(native[1].values());
     }
-    let pages = { let m = Run::new(&bytes); m.memory.data_size(&m.store) };
-    println!("module: {} bytes, memory {pages} bytes", bytes.len());
-    assert_eq!(pages, 65_536);
+    assert!(ends[2] == ends[3], "the short search finds the shifts of the full one");
+    let size = Built::new(&bytes);
+    println!("module: {} bytes, memory {} bytes", bytes.len(), size.memory.data_size(&size.store));
+    assert_eq!(size.memory.data_size(&size.store), 65_536);
 }
