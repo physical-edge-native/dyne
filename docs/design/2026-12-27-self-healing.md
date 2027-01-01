@@ -327,6 +327,7 @@ messages were only counted. Such a run reports the right events and cannot show 
 | sending lost sums and corrections of a global component again (`poisson`; since #663) | yes: without them a round has no correction, and the solve takes other iterations to other bits |
 | the same in the realtime mode | no: there the sums arrive late and are never lost |
 | all devices agree on a loss and on the step of a switch; a save arrives whole | no: assumed |
+| a record holds every message the replay needs | no: in the synchronous mode the replay of a part also sees the other parts' values, so a missing message does not show. The steps are computed again, and a wrong one is found (#672) |
 | what sending again takes in time (since #663) | modelled: per lost message the latency of its path there and back, for the messages of a step at the same time. The step takes that much longer on the simulated clock, in whole rounds, and the statistics give the sum (`resend_wait_s`) |
 
 **A limit of the comparison.** On a small heat problem a part that holds little of the total can be replaced by zeros and the result stays
