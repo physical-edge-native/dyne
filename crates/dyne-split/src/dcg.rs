@@ -848,12 +848,18 @@ mod tests {
         let g = CouplingGraph::new(f, u, c)
             .and_then(|g| g.with_shared(vec![crate::coupling::SharedWeights::of_units(12, [0, 1, 3])]))
             .and_then(|g| g.with_held(vec![crate::coupling::Held { unit: 2, bytes: 5, first: 0, last: 3 }]))
-            .and_then(|g| g.with_reduction(Some(crate::coupling::Reduction { up: 3, down: 2, bytes: 4, every: 5 })))
             .and_then(|g| g.with_weights(vec![crate::coupling::StoredNumbers { count: 3, dtype: crate::num::Format::F32, sha256: "0a".repeat(32) }]))
             .unwrap();
         let text = to_text(&g);
         let both = |text: &str| (from_pieces(Slow(text.as_bytes())), from_text(text).ok());
         assert_eq!(both(&text), (Some(g.clone()), Some(g.clone())));
+        // (a graph with a global model that is no unit has no field of that role)
+        let units = (0..2).map(|i| crate::coupling::Unit::new(i, 0, 1, 4, crate::rational::Rational::ONE)).collect();
+        let other = CouplingGraph::new(vec![crate::coupling::Field::new(0, crate::coupling::Reach::Finite { hops: 1 })], units, vec![])
+            .and_then(|g| g.with_reduction(Some(crate::coupling::Reduction { up: 3, down: 2, bytes: 4, every: 5 })))
+            .unwrap();
+        assert_eq!(both(&to_text(&other)), (Some(other.clone()), Some(other.clone())));
+        assert_eq!(both(&to_text(&other).replace("\"up\":3", "\"up\":0")), (None, None));
         // white space anywhere, and a name with every sign that has a meaning outside a string
         let spaced = text.replace(',', " ,\n\t").replace(':', " : ").replace('[', "[ ").replace("temperature", "a \\\\ ]}, [{ \\\"");
         let (pieces, whole) = both(&spaced);
