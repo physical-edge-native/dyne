@@ -49,6 +49,8 @@ pub mod limb_net;
 pub mod limb_run;
 pub mod limbs;
 pub mod live;
+pub mod mailbox;
+pub mod realtime;
 pub mod model;
 pub mod neighbors;
 pub mod places;
@@ -1186,6 +1188,12 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     }
     if settings.allow_unverified {
         stability::allow(&mut part.plan.guarantees.stability);
+    }
+    if settings.matcher.mode == crate::matching::Mode::Realtime {
+        part.plan.analysis.notes.push(stability::LATE_NOTE.to_string());
+        if settings.recurrent || settings.problem {
+            part.plan.guarantees.stability = stability::late(&part.plan.guarantees.stability);
+        }
     }
     // small models trained on data are networks, whatever the original was
     if !direct && settings.solver == "classical" {

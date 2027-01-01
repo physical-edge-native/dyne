@@ -393,6 +393,9 @@ fn finish(program: Program, ground: &Ground, part_of_place: &[usize], device_of_
         format!("bytes per second, network loads and power are for {} uses of the model per second (--rate-hz; 1/3600 unless it is given)", settings.rate_hz.text()),
         format!("sets of vertices, in the order of the places: {:?}", p.vertex_spaces().iter().map(|&s| p.spaces[s].rows).collect::<Vec<_>>()),
     ];
+    if settings.matcher.mode == crate::matching::Mode::Realtime {
+        notes.push(super::stability::LATE_NOTE.to_string());
+    }
     if !apart.is_empty() {
         notes.push(format!("{} pairs of vertices are joined by an edge and on devices that do not talk to each other directly: the global model computes these edges, and graph.dcg leaves them out", apart.len()));
     }

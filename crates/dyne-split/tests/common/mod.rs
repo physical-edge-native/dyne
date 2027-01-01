@@ -551,3 +551,26 @@ pub fn computes_in_its_own_format(dir: &std::path::Path, base: &[String], n: usi
         dyne(&["verify", out]).unwrap();
     }
 }
+
+pub fn bits_of(x: &dyne_split::sn::realtime::Numbers) -> Vec<u64> {
+    x.iter().flatten().map(|v| v.to_bits()).collect()
+}
+
+/// Statements R1 and R2 of docs/design/2027-01-01-converted-models-in-realtime.md for `model`: with every message in time the run is
+/// the synchronous one, and the same seed gives the same run. The result is a run with late and lost messages.
+pub fn late_messages<M: dyne_split::sn::realtime::Model>(name: &str, model: &M, given: &dyne_split::sn::realtime::Given<'_>) -> dyne_split::sn::realtime::Series {
+    use dyne_split::sn::{mailbox::all_late, realtime::series};
+    let w = model.workers();
+    let run = |late: u64, loss: f64| {
+        let mut all = Vec::new();
+        let r = series(model, given, 40, all_late(w, late), loss, 5, &mut |_, late, sync| all.push((bits_of(late), bits_of(sync)))).unwrap();
+        (r, all)
+    };
+    let (r, all) = run(0, 0.0);
+    assert!(all.iter().all(|(a, b)| a == b) && r.errors.iter().all(|&e| e == 0.0) && r.in_time.iter().all(|&t| t), "{name}: in time");
+    assert!(r.counts.sent > 0 && r.counts.older == 0, "{name}: {:?}", r.counts);
+    let (late, all) = run(1, 0.1);
+    assert_eq!(run(1, 0.1), (late.clone(), all), "{name}: the same seed");
+    assert!(late.counts.lost > 0 && late.counts.oldest >= 2 && late.mean_and_most().0 > 0.0, "{name}: {:?}", late.counts);
+    late
+}
