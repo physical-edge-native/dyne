@@ -62,7 +62,8 @@ pub fn reads(model: &Model, i: usize) -> Vec<usize> {
 fn reads_in_one_round(model: &Model, i: usize) -> Vec<usize> {
     let read = |&j: &usize| match model.weights_of(i) {
         Weights::Linear(w) => w.term(model.places.relative(i, j)).is_some_and(|t| t.neighbor.iter().any(|&c| c != 0.0)),
-        Weights::Net(_) => true,
+        // (every other form reads all it is given)
+        _ => true,
     };
     model.neighbors[i].iter().copied().filter(read).collect()
 }
