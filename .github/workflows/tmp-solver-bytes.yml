@@ -1,0 +1,33 @@
+# temporary (#581): step 97 of ci-check alone, on the systems where it failed; not for main
+name: tmp solver bytes
+on:
+  push:
+    branches: [tmp-solver-bytes]
+permissions:
+  contents: read
+jobs:
+  bytes:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+          targets: wasm32-unknown-unknown
+      - run: |
+          cargo run -q -p dyne-split --example solver_sha256 | tr -d '\r' > got.txt
+          cat got.txt
+          tr -d '\r' < crates/dyne-split/data/solver_sha256.txt | diff - got.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: solvers-${{ matrix.os }}
+          path: target/debug/build/dyne-split-*/out/*.wasm
