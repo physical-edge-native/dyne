@@ -144,14 +144,40 @@ class LoggingHandler(http.server.SimpleHTTPRequestHandler):
             LoggingHandler.log.append((time.time(), self.client_address[0], fmt % args))
 
 
+class FileServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    # Windows の SO_REUSEADDR は、ほかのプログラムが使っている口にも結び付いてしまう
+    allow_reuse_address = os.name != "nt"
+
+
 def start_http(root, host, port):
+    """root のファイルを配る。口が使えなければ空いている口にする (実際の口は返り値の server_port)"""
     LoggingHandler.log = []
     handler = functools.partial(LoggingHandler, directory=root)
-    srv = http.server.ThreadingHTTPServer((host, port), handler)
-    srv.daemon_threads = True
+    try:
+        srv = FileServer((host, port), handler)
+    except OSError:  # ほかのプログラムが使っているか、Windows が予約している (WinError 10013・10048)
+        srv = FileServer((host, 0), handler)
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     return srv
+
+
+def serve_files(root, args):
+    """コマンドのためのサーバ。--http-root があれば、別のプログラムがもう配っているので立てない。返り値: (サーバ, URL の先頭)"""
+    srv = None if args.http_root else start_http(root, args.http_bind, args.http_port)
+    port = srv.server_port if srv else args.http_port
+    if args.http_port not in (0, port):
+        print(f"口 {args.http_port} は使えない (ほかのプログラムが使っているか、OS が予約している)。{port} を使う。"
+              "口を選ぶには --http-port")
+    return srv, f"http://{args.http_host or guess_host(args.broker)}:{port}/"
+
+
+def stop_files(srv, root):
+    if srv:
+        srv.shutdown()
+        srv.server_close()
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def guess_host(broker):
@@ -358,13 +384,12 @@ def cmd_fw(fleet, args):
     if args.no_reboot:
         expect = "downloaded" if expect == "ok" else expect
     job = args.job or time.strftime("fw-%m%d-%H%M%S")
-    root = tempfile.mkdtemp(prefix="dyne_ota_")
+    root = args.http_root or tempfile.mkdtemp(prefix="dyne_ota_")
     fname = f"{job}.bin"
     with open(os.path.join(root, fname), "wb") as f:
         f.write(data)
-    host = args.http_host or guess_host(args.broker)
-    srv = start_http(root, args.http_bind, args.http_port)
-    url = f"http://{host}:{args.http_port}/{fname}"
+    srv, base = serve_files(root, args)
+    url = base + fname
     print(f"像: {args.bin} ({len(data)} バイト, {im['chip']}, 版 {im['desc'].get('version')}, "
           f"elf {im['desc'].get('elf_sha256', '')[:16]}) 変種={variant}\n配布: {url}")
     try:
@@ -384,8 +409,7 @@ def cmd_fw(fleet, args):
             return 1
         return run_job(fleet, args, job, "fw", variant, expect, cmds, before)
     finally:
-        srv.shutdown()
-        shutil.rmtree(root, ignore_errors=True)
+        stop_files(srv, root)
 
 
 def cmd_actor(fleet, args):
@@ -399,7 +423,7 @@ def cmd_actor(fleet, args):
         return 2
     variant, expect = "normal", "ok"
     job = args.job or time.strftime("act-%m%d-%H%M%S")
-    root = tempfile.mkdtemp(prefix="dyne_ota_")
+    root = args.http_root or tempfile.mkdtemp(prefix="dyne_ota_")
     files = {}
 
     def put(name, data, sha=None):
@@ -420,9 +444,7 @@ def cmd_actor(fleet, args):
         put(f"{job}.wasm", wasm, sha)
     for tgt, data in aots.items():
         put(f"{job}.{tgt}.aot", data)
-    host = args.http_host or guess_host(args.broker)
-    srv = start_http(root, args.http_bind, args.http_port)
-    base = f"http://{host}:{args.http_port}/"
+    srv, base = serve_files(root, args)
     print(f"計算部品 {args.name}: " + ", ".join(f"{k} ({v['size']} バイト)" for k, v in files.items())
           + f" 変種={variant}\n配布: {base}")
     try:
@@ -450,8 +472,7 @@ def cmd_actor(fleet, args):
             expect = "downloaded"
         return run_job(fleet, args, job, "actor", variant, expect, cmds, before)
     finally:
-        srv.shutdown()
-        shutil.rmtree(root, ignore_errors=True)
+        stop_files(srv, root)
 
 
 def cmd_actor_rollback(fleet, args):
@@ -473,7 +494,9 @@ def main():
         p.add_argument("--nodes", default="all", help="all または 1,2,3")
         p.add_argument("--http-host", help="ノードから見た PC のアドレス (既定: ブローカーへの経路から推定)")
         p.add_argument("--http-bind", default="0.0.0.0")
-        p.add_argument("--http-port", type=int, default=8070)
+        p.add_argument("--http-port", type=int, default=8070, help="ファイルを配る口 (使えなければ空いている口にする)")
+        p.add_argument("--http-root", help="別のプログラムが --http-host と --http-port でもう配っているフォルダ。"
+                                           "ファイルをそこに置き、サーバは立てない (片付けもそのプログラムがする)")
         p.add_argument("--timeout", type=float, default=240.0, help="結果を待つ上限 [s]")
         p.add_argument("--stagger-ms", type=float, default=0.0, help="ノードごとの送信の間隔 [ms]")
         p.add_argument("--csv", help="結果を追記する CSV")
