@@ -27,6 +27,9 @@ pub trait Backend {
     /// Computes a loaded piece: `inputs[k]` are the elements of `piece.inputs[k]`, and the result holds those of
     /// `piece.outputs`, in that order, as tensors of one dimension.
     fn run(&mut self, piece: PieceId, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>>;
+
+    /// Gives back the memory a piece takes. Its number is not used again.
+    fn unload(&mut self, piece: PieceId) -> SplitResult<()>;
 }
 
 /// How a result agrees with Dyne's own arithmetic on one CPU.

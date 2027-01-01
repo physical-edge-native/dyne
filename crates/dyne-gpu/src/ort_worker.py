@@ -10,11 +10,14 @@ followed by bytes; an answer is the line "ok <words>" or "error <text>", for som
     load <provider> <n> + n bytes of an ONNX file   -> ok <session number> <1 if every operator is on the provider, else 0>
     run <session> + the inputs' bytes, in the order of the file     -> ok <seconds of the run> + the outputs' bytes
 
+    unload <session>            -> ok, and its memory is given back
+
 The inputs and outputs have one dimension of a fixed length; their numbers are little-endian. A provider that ONNX
 Runtime could not start is an error: by itself it would go on with the CPU.
 
 Needs numpy and onnxruntime. Written by an AI assistant (Claude Code), 2027-01-01.
 """
+import gc
 import os
 import subprocess
 import sys
@@ -84,6 +87,11 @@ def serve(read, write, ort, np):
             session, whole = sessions_of(ort, words[1], model)
             sessions.append(session)
             return f'{len(sessions) - 1} {int(whole)}', []
+        if words[0] == 'unload':
+            # (onnxruntime gives a session's memory back when the session is gone)
+            sessions[int(words[1])] = None
+            gc.collect()
+            return '', []
         if words[0] == 'run':
             session = sessions[int(words[1])]
             feed = {}

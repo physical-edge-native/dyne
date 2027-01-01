@@ -101,7 +101,7 @@ pub struct OrtBackend {
     provider: Provider,
     version: String,
     gpu: String,
-    pieces: Vec<Loaded>,
+    pieces: Vec<Option<Loaded>>,
     partly: usize,
     format: Format,
     seconds: f64,
@@ -134,13 +134,13 @@ impl OrtBackend {
                     let session = words.split(' ').next().unwrap_or("0").to_string();
                     let gpu = if provider.is_gpu() { worker.ask("gpu", &[])?.unwrap_or_default() } else { String::new() };
                     let ports = |name: &str| vec![Port { name: name.to_string(), value: 0, elements: vec![0, 1, 2, 3], int: false }];
-                    let mut made = OrtBackend { worker, provider, version: version.to_string(), gpu, pieces: vec![Loaded { session, inputs: ports("x"), outputs: ports("y") }], partly: 0, format, seconds: 0.0 };
+                    let mut made = OrtBackend { worker, provider, version: version.to_string(), gpu, pieces: vec![Some(Loaded { session, inputs: ports("x"), outputs: ports("y") })], partly: 0, format, seconds: 0.0 };
                     let dtype = made.dtype(false);
                     let y = made.run(0, &[Tensor::new(dtype, vec![4], vec![1.0, -2.0, 0.5, 3.0])?])?;
                     if y[0].data != [2.0, -4.0, 1.0, 6.0] {
                         return Err(failed("check", format!("{} gives {:?} for [1, -2, 0.5, 3] doubled", provider.ort_name(), y[0].data)));
                     }
-                    made.pieces.clear();
+                    made.unload(0)?;
                     made.seconds = 0.0;
                     return Ok(made);
                 }
@@ -205,12 +205,12 @@ impl Backend for OrtBackend {
         let words = answer.map_err(|e| failed("load", format!("{} on {}: {e}", piece.file_name(), self.provider.name())))?;
         let (session, whole) = words.split_once(' ').unwrap_or((&words, "1"));
         self.partly += usize::from(whole == "0");
-        self.pieces.push(Loaded { session: session.to_string(), inputs: piece.inputs.clone(), outputs: piece.outputs.clone() });
+        self.pieces.push(Some(Loaded { session: session.to_string(), inputs: piece.inputs.clone(), outputs: piece.outputs.clone() }));
         Ok(self.pieces.len() - 1)
     }
 
     fn run(&mut self, piece: PieceId, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
-        let p = self.pieces.get(piece).ok_or_else(|| failed("run", format!("no piece {piece} is loaded")))?;
+        let p = self.pieces.get(piece).and_then(Option::as_ref).ok_or_else(|| failed("run", format!("no piece {piece} is loaded")))?;
         if inputs.len() != p.inputs.len() || inputs.iter().zip(&p.inputs).any(|(t, p)| t.data.len() != p.elements.len()) {
             return Err(failed("run", "the inputs are not those of the piece"));
         }
@@ -237,5 +237,10 @@ impl Backend for OrtBackend {
             out.push(Tensor::new(dtype, vec![n], data)?);
         }
         Ok(out)
+    }
+
+    fn unload(&mut self, piece: PieceId) -> SplitResult<()> {
+        let p = self.pieces.get_mut(piece).and_then(Option::take).ok_or_else(|| failed("unload", format!("no piece {piece} is loaded")))?;
+        self.worker.ask(&format!("unload {}", p.session), &[])?.map(drop).map_err(|e| failed("unload", e))
     }
 }

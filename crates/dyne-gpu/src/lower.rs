@@ -5,7 +5,7 @@
 //! just what is read; the operator then computes the wanted elements, and they come out as a tensor of one dimension, in
 //! increasing order. Sums keep the order of `dyne_split::oprun`, so Dyne's own arithmetic gives the same bits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dyne_split::error::{SplitError, SplitResult, UnsupportedOp};
 use dyne_split::num::Format;
@@ -16,19 +16,30 @@ use crate::onnx::{self, Attr, BOOL, INT32, INT64};
 /// The elements of values that are not stored in the model, per value.
 pub type Needs = BTreeMap<ValueId, Vec<u32>>;
 
-/// The stored numbers of a model, read once.
+/// The stored numbers that some nodes read.
+#[derive(Default)]
 pub struct Stored(BTreeMap<ValueId, Vec<f64>>);
 
 impl Stored {
-    pub fn of(g: &OpGraph) -> SplitResult<Stored> {
-        let mut out = BTreeMap::new();
-        for (v, value) in g.values.iter().enumerate() {
-            if let Kind::Const { .. } = value.kind {
-                let data = g.stored(v).ok_or_else(|| SplitError::bad_input(&value.name, "its stored numbers cannot be read"))?;
-                out.insert(v, data);
+    /// Reads the stored numbers of node `k` that are not there yet, and gives back those it does not read: a model's
+    /// weights need not be in memory together.
+    pub fn only_for(&mut self, g: &OpGraph, k: usize) -> SplitResult<()> {
+        let mut read = BTreeSet::new();
+        for v in g.nodes[k].op.operands() {
+            match &g.values[v].kind {
+                Kind::View(map) => read.extend(map.roots()),
+                _ => drop(read.insert(v)),
             }
         }
-        Ok(Stored(out))
+        self.0.retain(|v, _| read.contains(v));
+        for v in read {
+            let value = &g.values[v];
+            if matches!(value.kind, Kind::Const { .. }) && !self.0.contains_key(&v) {
+                let data = g.stored(v).ok_or_else(|| SplitError::bad_input(&value.name, "its stored numbers cannot be read"))?;
+                self.0.insert(v, data);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -38,7 +49,7 @@ const MOST_ELEMENTS: usize = 1 << 28;
 
 pub struct Emit<'a> {
     pub g: &'a OpGraph,
-    stored: &'a Stored,
+    stored: Stored,
     /// Only notes what is read.
     noting: bool,
     /// Elements that no tensor holds are between those a window reads, and are written as 0.
@@ -53,12 +64,12 @@ pub struct Emit<'a> {
 }
 
 impl<'a> Emit<'a> {
-    pub fn noting(g: &'a OpGraph, stored: &'a Stored) -> Emit<'a> {
-        Emit { noting: true, ..Emit::writing(g, stored) }
+    pub fn noting(g: &'a OpGraph) -> Emit<'a> {
+        Emit { noting: true, ..Emit::writing(g) }
     }
 
-    pub fn writing(g: &'a OpGraph, stored: &'a Stored) -> Emit<'a> {
-        Emit { g, stored, noting: false, gaps: false, needs: Needs::new(), nodes: Vec::new(), tensors: Vec::new(), have: BTreeMap::new(), joined: BTreeMap::new(), next: 0 }
+    pub fn writing(g: &'a OpGraph) -> Emit<'a> {
+        Emit { g, stored: Stored::default(), noting: false, gaps: false, needs: Needs::new(), nodes: Vec::new(), tensors: Vec::new(), have: BTreeMap::new(), joined: BTreeMap::new(), next: 0 }
     }
 
     /// What was read, each element once, in increasing order.
@@ -169,7 +180,8 @@ impl<'a> Emit<'a> {
     }
 
     fn gather_roots(&mut self, roots: &[(ValueId, usize)], int: bool, dims: &[usize]) -> String {
-        let is_stored = |r: ValueId| self.stored.0.contains_key(&r);
+        let g = self.g;
+        let is_stored = |r: ValueId| matches!(g.values[r].kind, Kind::Const { .. });
         let mut numbers: Vec<f64> = Vec::new();
         if roots.iter().all(|r| is_stored(r.0)) {
             numbers.extend(roots.iter().map(|&(r, e)| self.stored.0[&r][e]));
@@ -323,6 +335,9 @@ fn refused(g: &OpGraph, k: usize, why: &str) -> SplitError {
 /// The output elements `own` (increasing) of node `k`, as a tensor of one dimension.
 pub fn node(s: &mut Emit<'_>, k: usize, own: &[u32]) -> SplitResult<String> {
     let g = s.g;
+    if !s.noting {
+        s.stored.only_for(g, k)?;
+    }
     let n = own.len();
     let each = || own.iter().map(|&i| i as usize);
     let out = &g.values[g.nodes[k].out];

@@ -13,7 +13,7 @@ use crate::{Agreement, Backend, PieceId};
 /// the same order as in the undivided model, so the same bits.
 #[derive(Default)]
 pub struct DyneCpu {
-    pieces: Vec<OpGraph>,
+    pieces: Vec<Option<OpGraph>>,
 }
 
 impl DyneCpu {
@@ -36,12 +36,16 @@ impl Backend for DyneCpu {
     }
 
     fn load(&mut self, piece: &Piece) -> SplitResult<PieceId> {
-        self.pieces.push(OpGraph::from_onnx(&piece.onnx, &[])?);
+        self.pieces.push(Some(OpGraph::from_onnx(&piece.onnx, &[])?));
         Ok(self.pieces.len() - 1)
     }
 
     fn run(&mut self, piece: PieceId, inputs: &[Tensor]) -> SplitResult<Vec<Tensor>> {
-        let g = self.pieces.get(piece).ok_or_else(|| SplitError::bad_input("piece", format!("no piece {piece} is loaded")))?;
+        let g = self.pieces.get(piece).and_then(Option::as_ref).ok_or_else(|| SplitError::bad_input("piece", format!("no piece {piece} is loaded")))?;
         oprun::infer(g, inputs)
+    }
+
+    fn unload(&mut self, piece: PieceId) -> SplitResult<()> {
+        self.pieces.get_mut(piece).and_then(Option::take).map(drop).ok_or_else(|| SplitError::bad_input("piece", format!("no piece {piece} is loaded")))
     }
 }
