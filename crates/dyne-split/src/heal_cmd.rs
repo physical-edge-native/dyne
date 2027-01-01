@@ -938,7 +938,7 @@ fn number_json(x: f64) -> String {
 /// `rewrites[] = {revision, at_s, cause, subject}`, `rollbacks[] = {noticed_at_step, to_step}`,
 /// `reconstructed[] = {part, step}`, `degraded[] = {from_step, until_step, reason, units}`, `checkpoints`, `checkpoint_bytes`,
 /// `interfaces[] = {id, resent, missed}`, `sums_resent` (sums for the global component and corrections from it that were lost and sent again in the
-/// synchronous mode), `bad_device_maps`, `direction_switches` (the steps from which interfaces
+/// synchronous mode), `resend_wait_s` (how long the steps waited for what was sent again: per lost message the latency of its path, there and back), `bad_device_maps`, `direction_switches` (the steps from which interfaces
 /// exchanged the other way because the flow reversed), `flow_resplits` (how many times the split was made again
 /// because the flow's mean direction stayed turned; each is also in `switches` with the cause `flow_turned`), `traffic` (bytes per second
 /// per network and in total, of the division, beside the plan's computed figure for gathering everything on one device: [`RunStats::traffic`]), `without_effect` (events the run ended before), `strangers` (heartbeats of devices the device map does not list,
@@ -984,7 +984,7 @@ pub fn stats_json(stats: &RunStats, record: &Record, state: &[f64], plans: &[(us
     out += &std::format!("\"checkpoints\":{},", list(stats.checkpoints.iter().map(|c| c.to_string()).collect()));
     out += &std::format!("\"checkpoint_bytes\":{},", list(stats.checkpoint_bytes.iter().map(|c| c.to_string()).collect()));
     out += &std::format!("\"interfaces\":{},", list(stats.interfaces.iter().map(|i| std::format!("{{\"id\":{},\"resent\":{},\"missed\":{}}}", i.0, i.1, i.2)).collect()));
-    out += &std::format!("\"sums_resent\":{},", stats.sums_resent);
+    out += &std::format!("\"sums_resent\":{},\"resend_wait_s\":{},", stats.sums_resent, secs(stats.resend_wait_ns));
     out += &std::format!("\"bad_device_maps\":{},", stats.bad_device_maps);
     out += &std::format!("\"direction_switches\":{},", list(stats.direction_switches.iter().map(|c| c.to_string()).collect()));
     out += &std::format!("\"flow_resplits\":{},", stats.switches.iter().filter(|w| w.cause == crate::heal::Cause::FlowTurned).count());
@@ -1332,6 +1332,7 @@ pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
         run = run.with_inputs(std::boxed::Box::new(move |_| inputs.clone()));
     }
     run.set_drops(rt.drops.clone());
+    run.wait_for_resends(rt.mock);
     let n = expect.len();
     let first_part = run.plan().part_of_units(n / run.record().width.max(1))?;
     for &(step, x, is_part, fault, _) in &rt.faults {
@@ -1652,6 +1653,7 @@ fn infer_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resu
     let (input_ref, settings_ref) = (&input, &settings);
     let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition_alone(input_ref, d, settings_ref)))?;
     run.set_drops(rt.drops.clone());
+    run.wait_for_resends(rt.mock);
     let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
     let parts = run.plan().parts.len();
     let (mut stats, record, _) = run.finish();
@@ -1735,6 +1737,7 @@ fn rows_under_healing(dir: &Path, plan: &PartitionPlan, args: &RunArgs) -> Resul
     let clock = if rt.mock { AnyClock::Mock(mock.clone()) } else { AnyClock::System(SystemClock::new()) };
     let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(split))?;
     run.set_drops(rt.drops.clone());
+    run.wait_for_resends(rt.mock);
     let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
     let parts = run.plan().parts.len();
     let (mut stats, record, _) = run.finish();
@@ -1810,6 +1813,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
     let (input_ref, settings_ref) = (&input, &settings);
     let mut run = HealRun::new(prepared, devices, heal, stepper.clone(), clock.clone(), std::boxed::Box::new(move |d| crate::commands::partition_alone(input_ref, d, settings_ref)))?;
     run.set_drops(rt.drops.clone());
+    run.wait_for_resends(rt.mock);
     let (plans, unreached) = drive(dir, &mut run, rt, &clock, &mock, steps)?;
     let partitioned = run.prepared().partitioned.clone();
     let (mut stats, record, _) = run.finish();
@@ -2011,6 +2015,7 @@ fn iterate_under_healing(dir: &Path, plan: &PartitionPlan, file: &crate::problem
     }));
     run.keeper().set_output(dir.join("resource.yaml"))?;
     run.set_drops(rt.drops.clone());
+    run.wait_for_resends(rt.mock);
     let first_part = run.plan().part_of_units(units)?;
     for &(step, x, is_part, fault, ref place) in &rt.faults {
         let unit = if is_part { first_part.iter().position(|&p| p == x) } else { Some(x).filter(|u| *u < units) };

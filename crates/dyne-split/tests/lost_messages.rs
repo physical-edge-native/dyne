@@ -101,3 +101,38 @@ fn inference_and_training_over_losses_keep_their_bits() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A message that is sent again takes time: the way there and back for every one that was lost, and the messages of a step are under way together.
+#[test]
+fn sending_again_takes_time() {
+    let dir = std::env::temp_dir().join(format!("dyne-lost-messages-{}-time", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |a: &[&str]| main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    let (out, file, stats) = (dir.join("out"), dir.join("runtime.yaml"), dir.join("stats.json"));
+    std::fs::write(dir.join("heat.toml"), "[problem]\nkind = \"heat\"\ngrid = [16]\nspacing = 0.2\ndt = 0.01\nsteps = 30\n[coefficients]\nalpha = 0.5\n[boundary]\nkind = \"insulated\"\n").unwrap();
+    std::fs::write(dir.join("map.yaml"), "networks:\n  - {id: cable, kind: wired, latency_s: 0.004, devices: [a, b]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n").unwrap();
+    run(&["partition", s(&dir.join("heat.toml")), "--devices", s(&dir.join("map.yaml")), "--recovery", "rollback", "-o", s(&out)]).unwrap();
+    let go = |runtime: &str| {
+        std::fs::write(&file, runtime).unwrap();
+        let t = run(&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats), "--verify-single"]).unwrap();
+        assert!(t.contains("equal to one device bit for bit: yes"), "{t}");
+        let j = std::fs::read_to_string(&stats).unwrap();
+        let of = |key: &str| j.split(&format!("\"{key}\":")).nth(1).unwrap().split([',', '}']).next().unwrap().parse::<f64>().unwrap();
+        (of("resend_wait_s"), j.contains("\"interfaces\":[]").then_some(0.0).unwrap_or_else(|| of("resent")), j)
+    };
+    assert_eq!(go("step_s: 0.01\n").0, 0.0);
+    // every third message of the one interface is lost: two are sent in a step, so the lost one of a step is sent again once, after 2 x 4 ms
+    let (wait, resent, _) = go("step_s: 0.01\ndrop_pattern: every_nth\nn: 3\n");
+    assert!(resent > 20.0 && (wait - 0.008 * resent).abs() < 1e-9, "{wait} s, {resent} sent again");
+    // the clock goes on by as much, in whole rounds: a device that stops at a time stops at an earlier step. The heartbeats go on meanwhile, so
+    // no other is taken as lost
+    let at = |losses: &str| {
+        let j = go(&format!("step_s: 0.004\n{losses}events:\n  - {{at_s: 0.06, stop_device: b}}\n")).2;
+        assert_eq!((j.matches("\"noticed_at_s\"").count(), j.matches("\"stopped_at_s\":null").count()), (1, 0), "{j}");
+        j.split("\"noticed_at_step\":").nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap()
+    };
+    let (calm, lossy) = (at(""), at("drop_pattern: every_nth\nn: 3\n"));
+    assert!(lossy < calm && lossy * 2 > calm / 2, "step {lossy} with losses, {calm} without");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -715,6 +715,10 @@ pub struct HealRun<'a, C: Clock, S: Stepper> {
     sent: BTreeMap<usize, u64>,
     /// The same per ordered pair of parts, for a computation that sends its own messages.
     sent_by_parts: BTreeMap<(usize, usize), u64>,
+    /// Whether the run waits for messages that are sent again; how long it still has to after the last step; and until when it does.
+    waits: bool,
+    to_wait_ns: u64,
+    busy_until_ns: u64,
     /// Changes of `resource.yaml` that wait for the next round.
     queued: Vec<Rewrite>,
     /// Every plan that was put in place, with the index of its entry in [`RunStats::switches`].
@@ -867,6 +871,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             drops: Drops::default(),
             sent: BTreeMap::new(),
             sent_by_parts: BTreeMap::new(),
+            waits: false,
+            to_wait_ns: 0,
+            busy_until_ns: 0,
             queued: Vec::new(),
             installed: Vec::new(),
             suspend: None,
@@ -961,6 +968,12 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
     /// Interface messages that do not arrive from now on.
     pub fn set_drops(&mut self, drops: Drops) {
         self.drops = drops;
+    }
+
+    /// Synchronous mode: whether a step that had to send messages again takes longer by that time on the run's clock (`false`, the default: the time is
+    /// only counted, [`RunStats::resend_wait_ns`]). For a simulated clock that whoever steps the run moves on.
+    pub fn wait_for_resends(&mut self, wait: bool) {
+        self.waits = wait;
     }
 
     /// `count` messages in a row did not arrive on `network`.
@@ -1796,6 +1809,13 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         if self.stats.switches.iter().filter(|s| s.changed).count() > switched_before {
             return Ok(Progress::Switched(self.step));
         }
+        // (the last step ends when what was sent again has arrived)
+        if self.to_wait_ns > 0 {
+            self.busy_until_ns = now + std::mem::take(&mut self.to_wait_ns);
+        }
+        if now < self.busy_until_ns {
+            return Ok(Progress::Waiting);
+        }
         // the synchronous mode waits for every device of the plan; the realtime mode goes on with the last values
         // (a suspended unit has no device to wait for)
         let missing = self.frozen.iter().zip(&self.owner).any(|(&f, o)| f && !o.is_empty());
@@ -2114,6 +2134,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
         let (realtime, sends) = (self.mode == "realtime", self.sends());
         let due: Vec<(usize, usize)> = self.table.flows.iter().enumerate().filter(|(_, f)| s % f.period_steps.max(1) == f.phase_steps).map(|(k, f)| (k, f.interface)).collect();
+        // (the messages of a step are under way at the same time)
+        let mut longest = 0;
         let mut missed = Vec::new();
         let mut there: Vec<bool> = self.table.flows.iter().map(|f| s % f.period_steps.max(1) != f.phase_steps).collect();
         for (flow, i) in due {
@@ -2141,14 +2163,32 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                     missed.push(flow);
                     break;
                 }
+                if lost {
+                    longest = longest.max(attempts.saturating_mul(self.there_and_back_ns(&networks)));
+                }
                 if lost && attempts >= MOST_SENDS {
                     let f = &self.table.flows[flow];
                     return Err(SplitError::mode_unsupported("exact", std::format!("the message of step {s} from part {} to part {} did not arrive in {MOST_SENDS} sends; the synchronous mode cannot go on without it", f.from, f.to)));
                 }
             }
         }
+        self.took_longer(longest);
         let arrived = (losing && !realtime).then(|| ExchangeTable { flows: self.table.flows.iter().zip(&there).filter(|x| *x.1).map(|x| x.0.clone()).collect(), ..self.table.clone() });
         Ok((missed, arrived))
+    }
+
+    /// The time from sending a message over `networks` to having its acknowledgement: their latencies, twice.
+    fn there_and_back_ns(&self, networks: &[String]) -> u64 {
+        let all = self.keeper.resource().networks.iter().filter(|n| networks.contains(&n.id));
+        all.map(|n| (2.0 * n.latency_s.to_f64() * crate::clock::NS_PER_S as f64).round() as u64).sum()
+    }
+
+    /// The step that is being computed takes `ns` more than without losses.
+    fn took_longer(&mut self, ns: u64) {
+        self.stats.resend_wait_ns += ns;
+        if self.waits {
+            self.to_wait_ns += ns;
+        }
     }
 
     /// Whether messages get lost.
@@ -2185,6 +2225,9 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             self.sent_by_parts.insert((from, to), before + of_step.len() as u64);
             interface(from, to).map_or((None, Vec::new(), Vec::new()), |i| (Some(i.id), i.networks.clone(), of_step))
         }).collect();
+        // (a pair's messages follow each other, those of several pairs are under way at the same time: at least this long)
+        let longest = told.iter().map(|(_, networks, arrived)| arrived.iter().filter(|x| !**x).count() as u64 * self.there_and_back_ns(networks)).max();
+        self.took_longer(longest.unwrap_or(0));
         for (i, networks, arrived) in told {
             for &there in &arrived {
                 for n in &networks {
@@ -2215,6 +2258,8 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         let losing = self.losing();
         let Some(g) = self.plan().global.clone().filter(|_| losing && !missing && self.mode != "realtime" && self.stepper.corrects(s)) else { return Ok(true) };
         let mut all = true;
+        // (the sums of all parts at the same time, then the corrections)
+        let mut longest = [0; 2];
         let graph = self.keeper.resource().graph();
         let ways = crate::commands::Ways::of(self.plan(), &graph);
         // (a part on the global component's device sends nothing)
@@ -2239,9 +2284,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
                         return Err(SplitError::mode_unsupported("exact", std::format!("the {name} of step {s} of part {p} did not arrive in {MOST_SENDS} sends; the synchronous mode cannot go on without it")));
                     }
                 }
+                longest[way] = longest[way].max((attempts - 1) * self.there_and_back_ns(networks));
                 all &= there;
             }
         }
+        self.took_longer(longest[0] + longest[1]);
         Ok(all)
     }
 

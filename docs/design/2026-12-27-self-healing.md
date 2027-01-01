@@ -326,8 +326,13 @@ messages were only counted. Such a run reports the right events and cannot show 
 | the same for a dense network (`.dynm`) and for a coupling graph given directly | no: the sends are counted, and the computation does not use them |
 | sending lost sums and corrections of a global component again (`poisson`; since #663) | yes: without them a round has no correction, and the solve takes other iterations to other bits |
 | the same in the realtime mode | no: there the sums arrive late and are never lost |
-| all devices agree on a loss and on the step of a switch; a save arrives whole; what a resend takes in time | no: assumed |
+| all devices agree on a loss and on the step of a switch; a save arrives whole | no: assumed |
+| what sending again takes in time (since #663) | modelled: per lost message the latency of its path there and back, for the messages of a step at the same time. The step takes that much longer on the simulated clock, in whole rounds, and the statistics give the sum (`resend_wait_s`) |
 
 **A limit of the comparison.** On a small heat problem a part that holds little of the total can be replaced by zeros and the result stays
 within the tolerance of the realtime mode. Such a run does not show how good a reconstruction is; the test that compares it with the straight line between
 the values received does.
+
+**What the time of sending again leaves out** (#663): the time the bytes take on the network, a sender that waits longer than one way there and back before
+it sends again, and lost acknowledgements. In an inference and in training the messages of two devices follow each other, and those of different pairs count
+as sent at the same time, so the figure is a lower bound there. In the realtime mode nothing is sent again. With `clock: system` the time is only counted.
