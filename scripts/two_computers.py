@@ -11,7 +11,7 @@ Then here:
 What it does: splits each input over two devices, `here` and `there`, runs it with `dyne run --on`, and runs the same input
 on one device here. The two results must have the same SHA-256. With --engine the parts here are computed by another runtime
 (or the CUDA kernel), and the result must agree within the tolerance that the run states. The times are measured, and the
-table is kept in target/two-computers/results.md. It writes only below target/two-computers.
+table is kept in target/two-computers/results.md (results-cuda.md with --engine cuda). It writes only below target/two-computers.
 
 The devices' speeds in the map are not those of your computers: they are there so that both get work. So the run's line
 about the estimate says nothing here.
@@ -108,9 +108,11 @@ def main():
     for p in {program, runner}:
         if not os.path.exists(p):
             sys.exit(f'{p} is missing: see --help for how to build it')
-    shutil.rmtree(WORK, ignore_errors=True)
-    os.makedirs(WORK)
-    os.chdir(WORK)
+    inputs = os.path.join(WORK, 'inputs')
+    results = os.path.join(WORK, f'results{"-practice" if a.practice else ""}{"-" + a.engine if a.engine else ""}.md')
+    shutil.rmtree(inputs, ignore_errors=True)
+    os.makedirs(inputs)
+    os.chdir(inputs)
 
     def dyne(which, *args, kind=None):
         env = dict(os.environ)
@@ -160,7 +162,7 @@ def main():
             rows.append(row)
             print(f'{name}: {row[2]}; one computer {row[3]}, two computers {row[4]}, files sent and checked in {row[5]}, {row[6]} exchanged, {row[7]} connections made again', flush=True)
         head = ('case', 'split', 'result', 'one computer', 'two computers', 'files sent and checked', 'values exchanged', 'connections made again')
-        with open('results.md', 'w', encoding='utf-8') as f:
+        with open(results, 'w', encoding='utf-8') as f:
             f.write(f'Two computers{" (practice: both in one computer)" if a.practice else ""}{", engine " + a.engine if a.engine else ""}\n\n')
             for r in (head, ['---'] * len(head), *rows):
                 f.write('| ' + ' | '.join(r) + ' |\n')
@@ -168,7 +170,7 @@ def main():
         if node:
             node.kill()
             node.wait()
-    print(f'{len(cases) - bad} of {len(cases)} cases PASS{". This was practice: both nodes were in this computer" if a.practice else ""}; the table is in {os.path.join(WORK, "results.md")}')
+    print(f'{len(cases) - bad} of {len(cases)} cases PASS{". This was practice: both nodes were in this computer" if a.practice else ""}; the table is in {results}')
     sys.exit(1 if bad else 0)
 
 

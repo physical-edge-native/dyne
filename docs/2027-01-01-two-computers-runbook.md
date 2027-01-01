@@ -87,5 +87,5 @@ python scripts\two_computers.py <ノート>:4700 <鍵> --engine cuda
 
 ## 7. 記録する
 
-`target\two-computers\results.md` の中身を issue #625 に貼る。つなぎ方(有線か Wi-Fi か)を1行添える。アドレスと鍵は
+`target\two-computers\results.md`(手順 6 もしたら `results-cuda.md` も)の中身を issue #625 に貼る。つなぎ方(有線か Wi-Fi か)を1行添える。アドレスと鍵は
 入っていない。片づけは、ノートの `C:\dyne-node` を消し、ファイアウォールの許可(`dyne.exe`)を消すだけ。
