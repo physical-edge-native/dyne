@@ -165,13 +165,13 @@ fn the_other_parts_keep_their_bits_and_the_part_gives_the_solvers_step() {
 }
 
 #[test]
-fn with_many_rounds_the_strip_is_the_whole_part_and_the_command_says_that_little_is_saved() {
+fn with_many_rounds_the_strip_is_the_whole_part_and_the_command_says_so() {
     let dir = converted("whole", 9, &[]);
     let text = replace(&dir, "0").unwrap();
     let strip = plan(&dir).parts[0].strip.unwrap();
     assert_eq!(strip.vertices as usize, text_number(&text, "of the part's "));
     assert!(strip.work * 100 > strip.work_before * 75, "{strip:?}");
-    assert!(text.contains(&format!("whole part, so there is little to save: {} of {} operations", strip.work, strip.work_before)), "{text}");
+    assert!(text.contains(&format!("reaches the whole part, and only work after the last exchanges is saved: {} of {} operations", strip.work, strip.work_before)), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -263,7 +263,7 @@ pub fn replace(dir: &Path, part: usize, solver: &Path, values: Option<&str>, dat
     let share = 100.0 * s.work as f64 / s.work_before.max(1) as f64;
     let left = format!("{} of {} operations of the network are left ({share:.0} %), besides the solver's", s.work, s.work_before);
     // (what follows the last exchange is never needed by others, so a little is left out with any number of rounds)
-    let saved = if s.vertices == own as u64 { format!("the strip is the whole part, so there is little to save: {left}") } else { left };
+    let saved = if s.vertices == own as u64 { format!("the strip reaches the whole part, and only work after the last exchanges is saved: {left}") } else { left };
     Ok(format!(
         "part {part}: its outputs come from one step of the solver of {}\nthe network goes on in a strip for the other parts, which keep their values bit for bit: {} of the part's {own} vertices ({} rounds); {saved}\n{}: {} -> {}\n",
         solver.display(),
