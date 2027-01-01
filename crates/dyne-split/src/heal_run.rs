@@ -1007,12 +1007,18 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         if self.stepper.stateless() {
             return;
         }
-        let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device && self.frozen[u]).collect();
-        if units.is_empty() {
+        if !(0..self.owner.len()).any(|u| self.owner[u] == device && self.frozen[u]) {
             return;
         }
         self.blank.insert(device.to_string());
         self.stepper.lost(self.step, self.saved.0);
+        // (also what this device held of those that went before it)
+        self.blank.clone().iter().for_each(|d| self.keep_what_others_hold(d));
+    }
+
+    /// The rows of the units of `device`, which has lost its values.
+    fn keep_what_others_hold(&mut self, device: &str) {
+        let units: Vec<usize> = (0..self.owner.len()).filter(|&u| self.owner[u] == device && self.frozen[u]).collect();
         let (w, held) = (self.stepper.width(), self.held_by_others(device));
         let rows: Vec<(usize, Vec<f64>)> = units.iter().map(|&u| (u, held.get(&u).cloned().unwrap_or_default())).collect();
         for (u, row) in &rows {

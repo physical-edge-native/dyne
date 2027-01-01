@@ -505,3 +505,67 @@ fn a_networks_strength_falls_with_the_losses_and_returns_after_a_hundred_arrival
     let changes = run.stats().rewrites.iter().filter(|r| r.cause.name() == "strength_changed").count();
     assert_eq!(changes, 3, "{:?}", run.stats().rewrites);
 }
+
+/// The rod on three devices, `a` to `c` from one end to the other, run up to step 10 with `drops`; also the state before the last step, which is what it sent.
+fn rod_at_step_10(mode: &str, drops: dyne_split::heal_run::Drops) -> (HealRun<'static, MockClock, BuiltinStepper>, Vec<f64>, Vec<Vec<usize>>) {
+    let text = if mode == "realtime" { quick_rod() } else { ROD.to_string() };
+    let rod = dyne_split::problem_file::parse(&text).unwrap();
+    let input = Input::Problem { file: rod.clone(), text };
+    let settings = { let mut s = PartitionSettings::default(); s.mode = mode.to_string(); s };
+    let heal = HealSettings { recovery: Some(Recovery::Reconstruct), ..HealSettings::default() };
+    let clock = MockClock::new();
+    let devices = DeviceMapInput::from_yaml(&THREE.replace("kind: wired,", "kind: wired, latency_s: 0.000001,")).unwrap();
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    let part = prepared.partitioned.plan.part_of_units(48).unwrap();
+    let units = (0..3).map(|p| (0..48).filter(|&u| part[u] == p).collect()).collect();
+    let mut run = HealRun::new(prepared, devices, heal, BuiltinStepper::from_problem(&rod).unwrap(), clock.clone(), Box::new(move |d| partition_alone(&input, d, &settings))).unwrap();
+    run.set_drops(drops);
+    let mut sent = Vec::new();
+    while run.next_step() < 10 {
+        sent = run.state().to_vec();
+        run.step().unwrap();
+        clock.advance_ms(10);
+    }
+    (run, sent, units)
+}
+
+/// What is left of a device that stopped (issue #626): the values its neighbours received last, and nothing of the others, whatever recovery follows.
+#[test]
+fn only_what_others_received_is_left_of_a_stopped_device() {
+    for mode in ["exact", "realtime"] {
+        let (mut run, sent, units) = rod_at_step_10(mode, Default::default());
+        let before = run.state().to_vec();
+        let device = |run: &HealRun<MockClock, BuiltinStepper>, p: usize| run.plan().parts[p].device.clone();
+        let middle = units.iter().position(|u| u.contains(&24)).unwrap();
+        let (lo, hi) = (units[middle][0], *units[middle].last().unwrap());
+        let left_of = |p: usize| units.iter().position(|u| u.contains(&p)).unwrap();
+        run.lose(&device(&run, middle));
+        for &u in &units[middle] {
+            let now = run.state()[u];
+            if u == lo || u == hi {
+                assert!(now.to_bits() == sent[u].to_bits() && now.to_bits() != before[u].to_bits(), "{mode}, unit {u}: {now}, sent {}, computed since {}", sent[u], before[u]);
+            } else {
+                assert!(now.is_nan(), "{mode}, unit {u}: {now}");
+            }
+        }
+        assert!((0..48).filter(|u| !units[middle].contains(u)).all(|u| run.state()[u].to_bits() == before[u].to_bits()));
+        // the neighbour on one side stops as well: what it had received is gone with it, and it had sent its end to the middle only
+        let (other, end) = (left_of(lo - 1), lo - 1);
+        run.lose(&device(&run, other));
+        let now = run.state();
+        assert!(now[lo].is_nan() && now[end].is_nan() && now[hi].to_bits() == sent[hi].to_bits(), "{mode}: {} {} {}", now[lo], now[end], now[hi]);
+    }
+}
+
+/// In the realtime mode a lost message is not received: its receiver holds what came before it.
+#[test]
+fn what_is_left_is_older_where_messages_were_lost() {
+    let (mut run, sent, units) = rod_at_step_10("realtime", dyne_split::heal_run::Drops { rate: 1.0, ..Default::default() });
+    let middle = units.iter().position(|u| u.contains(&24)).unwrap();
+    let first = BuiltinStepper::from_problem(&dyne_split::problem_file::parse(&quick_rod()).unwrap()).unwrap().initial;
+    let device = run.plan().parts[middle].device.clone();
+    run.lose(&device);
+    let ends = [units[middle][0], *units[middle].last().unwrap()];
+    // (nothing came since the start, whose values everybody has; one of the ends has changed since)
+    assert!(ends.iter().all(|&u| run.state()[u].to_bits() == first[u].to_bits()) && ends.iter().any(|&u| first[u] != sent[u]), "{:?}", ends.map(|u| (run.state()[u], first[u], sent[u])));
+}
