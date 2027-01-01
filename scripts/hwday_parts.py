@@ -30,6 +30,7 @@ import json
 import os
 import subprocess
 import shutil
+import socket
 import sys
 import tempfile
 import time
@@ -38,7 +39,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import dyne_mqtt_lite  # noqa: E402
-from dyne_ota import guess_host  # noqa: E402
+from dyne_ota import guess_host, start_http  # noqa: E402
 from wave2d_cluster import Observer  # noqa: E402
 
 EXE = ".exe" if os.name == "nt" else ""
@@ -142,16 +143,15 @@ def run_case(a, obs, name, case, run):
     print("  sending " + ", ".join(f"part {b['part']} ({os.path.getsize(b['file'])} bytes) to board {b['node']}"
                                      for b in boards), flush=True)
 
-    def send(k_b):
-        k, b = k_b
+    def send(b):
         # (a job's name is its time in seconds: one per board, or they would take each other's answers)
         call([sys.executable, os.path.join(HERE, "dyne_ota.py"), "actor", "--broker", a.broker, "--mqtt-port",
               str(a.mqtt_port), "--nodes", str(b["node"]), "--wasm", b["file"], "--name", f"{name}{b['part']}",
               "--job", f"{name}-{b['node']}-{int(time.time())}", "--http-host", a.pc_ip, "--http-port",
-              str(a.http_port + k), "--timeout", str(a.ota_timeout)],
+              str(a.http_port), "--http-root", a.http_root, "--timeout", str(a.ota_timeout)],
              os.path.join(run, f"send-{b['node']}.log"), f"sending the file to board {b['node']}")
     with concurrent.futures.ThreadPoolExecutor(len(boards)) as pool:
-        list(pool.map(send, enumerate(boards)))
+        list(pool.map(send, boards))
     t0 = time.time()
     for b in boards:
         obs.publish(f"dyne/cfg/{b['node']}", b["message"])
@@ -248,6 +248,27 @@ def markdown(a, results, commit):
     return "\n".join(lines)
 
 
+def open_ports(a):
+    """This PC's two ports: one server with every board's files for the whole run, and the port of `model`, `demo` and
+    `poisson`. One that is refused is replaced by a free one. Returns the server."""
+    def replaced(what, option, old, new):
+        print(f"port {old} for {what} is in use by another program, or Windows has reserved it: using port {new} instead "
+              f"(to choose one yourself: {option})", flush=True)
+    a.http_root = tempfile.mkdtemp(prefix="dyne_files_")
+    server = start_http(a.http_root, "127.0.0.1" if a.pc_ip == "127.0.0.1" else "0.0.0.0", a.http_port)
+    if a.http_port not in (0, server.server_port):
+        replaced("the boards' files", "--http-port", a.http_port, server.server_port)
+    a.http_port = server.server_port
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.bind(("0.0.0.0", a.pc_port))
+        except OSError:
+            s.bind(("0.0.0.0", 0))
+            replaced("the values this PC exchanges with the boards", "--pc-port", a.pc_port, s.getsockname()[1])
+            a.pc_port = s.getsockname()[1]
+    return server
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--practice", action="store_true", help="three pretended boards on this PC, and nothing else needed")
@@ -261,7 +282,7 @@ def main():
     ap.add_argument("--udp-port", type=int, default=7777, help="the boards' data port (menuconfig)")
     ap.add_argument("--pc-ip", help="this PC's address as the boards see it (default: found from the broker's)")
     ap.add_argument("--pc-port", type=int, default=42100, help="this PC's UDP port for model, demo and poisson")
-    ap.add_argument("--http-port", type=int, default=8070, help="the first of one port per board")
+    ap.add_argument("--http-port", type=int, default=8070, help="this PC's port the boards fetch their files from")
     ap.add_argument("--programs", default=os.path.join(ROOT, "target", "release"), help="where dyne is")
     ap.add_argument("--out", help="directory of the results (default hwday_out/<time>_parts)")
     ap.add_argument("--rehearsal", action="store_true", help=argparse.SUPPRESS)  # scripts/tests/check_hwday_parts.py
@@ -284,6 +305,7 @@ def main():
         ap.error("--nodes takes 2 to 4 different ids, and --only names from " + ",".join(CASES))
     a.pc_ip = a.pc_ip or guess_host(a.broker)
     obs = Observer(dyne_mqtt_lite.pick("auto"), a.broker, a.mqtt_port)
+    server = None
     try:
         for p in ("dyne", "dyne-split-boards"):
             program(a, p)
@@ -299,6 +321,7 @@ def main():
         if missing:
             raise Stop(f"boards {missing} are not online (seen: {sorted(obs.status)}): is their power on, and the broker's "
                        "address the one in sdkconfig.local?")
+        server = open_ports(a)
         print(f"ready: boards {a.nodes} are online, this PC is {a.pc_ip}")
         if a.check:
             return 0
@@ -329,6 +352,10 @@ def main():
         return 2
     finally:
         obs.close()
+        if server:
+            server.shutdown()
+            server.server_close()
+            shutil.rmtree(a.http_root, ignore_errors=True)
         if broker:
             broker.stop()
             shutil.rmtree(Board.work, ignore_errors=True)
