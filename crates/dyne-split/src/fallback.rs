@@ -536,7 +536,7 @@ pub fn runs(device: &crate::device_graph::GraphDevice) -> bool {
 /// has the memory for it. `E_UNSUPPORTED_OP` with the block's operators and the reason in `details.reason`.
 pub fn check_placement(blocks: &[(u64, FallbackBlock)], devices: &crate::device_graph::DeviceGraph) -> SplitResult<()> {
     for (_, block) in blocks {
-        let able: Vec<&crate::device_graph::GraphDevice> = devices.devices.iter().filter(|d| d.alive && runs(d)).collect();
+        let able: Vec<&crate::device_graph::GraphDevice> = devices.devices.iter().filter(|d| d.alive && d.parts && runs(d)).collect();
         if able.is_empty() {
             return Err(no_device(block, NO_RUNTIME));
         }

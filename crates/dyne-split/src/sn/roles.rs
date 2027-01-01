@@ -528,9 +528,11 @@ const CUTS: usize = 200;
 /// Where the global model runs when it has no room beside the small model nearest to all: the places of the cuts
 /// ([`Divided::cut`]) and the device of every piece. The devices are taken from those that reach every small model, the one
 /// with the most room first, and wired networks join them. As few as possible; then the fewest bytes from piece to
-/// piece; then the smallest largest piece; then the earliest cuts. `E_INFEASIBLE_MEMORY` if all of them together are too small.
+/// piece; then the smallest largest piece; then the earliest cuts. Where the device map names devices for the global model,
+/// only those are used. `E_INFEASIBLE_MEMORY` if all of them together are too small.
 fn pieces_of(d: &Divided, supply: &Supply, small: &[usize], room: &dyn Fn(usize) -> u64) -> SplitResult<(Vec<usize>, Vec<usize>)> {
-    let mut devices: Vec<usize> = (0..supply.devices.len()).filter(|&x| supply.devices[x].alive && small.iter().all(|&p| p == x || supply.paths[p][x].is_some())).collect();
+    let named = |x: usize| if supply.global_model.is_empty() { supply.devices[x].parts } else { supply.global_model.contains(&supply.devices[x].id) };
+    let mut devices: Vec<usize> = (0..supply.devices.len()).filter(|&x| supply.devices[x].alive && named(x) && small.iter().all(|&p| p == x || supply.paths[p][x].is_some())).collect();
     devices.sort_by_key(|&x| (core::cmp::Reverse(room(x)), core::cmp::Reverse(supply.devices[x].flops), x));
     let wired = |a: usize, b: usize| supply.paths[a][b].as_ref().is_some_and(|p| p.networks.iter().all(|&n| !supply.networks[n].wireless));
     // groups that wired networks join, each begun with another device
@@ -750,7 +752,7 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
     let mut d = d;
     if chosen.is_none_or(|x| room(x) < memory_of_global(&d, d.roles.roles() as u8)) {
         let small: Vec<usize> = device_of_part.iter().filter_map(|id| part.supply.devices.iter().position(|x| x.id == *id)).collect();
-        let (cuts, devices) = pieces_of(&d, &part.supply, &small, &room)?;
+        let (cuts, devices) = pieces_of(&d, &part.supply, &small, &room).map_err(|e| crate::plan::on_named(&part.supply, e))?;
         d = d.cut(&cuts);
         starts.extend(cuts);
         let g = part.plan.global.as_mut().ok_or_else(|| SplitError::global_without_coarse("places"))?;

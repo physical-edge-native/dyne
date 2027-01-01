@@ -820,7 +820,7 @@ pub(crate) fn fill(plan: &mut PartitionPlan, facts: &Facts<'_>, supply: &Supply,
     if facts.has_global {
         let one = |m: &BTreeMap<usize, u64>| m.values().max().copied().unwrap_or(0);
         let (most_up, most_down) = (one(&facts.planned.summaries), one(&facts.planned.corrections));
-        let d = super::global_device(supply, &part_devices, bytes_of * (most_up + most_down), None, None).ok_or_else(|| SplitError::global_without_coarse("places"))?;
+        let d = super::global_device(supply, &part_devices, bytes_of * (most_up + most_down), None, None)?;
         let mut links = Vec::with_capacity(parts);
         for (k, &p) in part_devices.iter().enumerate() {
             if p == d {

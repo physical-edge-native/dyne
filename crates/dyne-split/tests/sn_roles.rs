@@ -227,3 +227,33 @@ fn a_global_model_too_large_for_a_device_is_cut() {
     assert_eq!(e.code, dyne_split::error::ErrorCode::InfeasibleMemory, "{e:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Where the device map names devices for the global model (issue #584), it is there and, if it has to be cut, on those only.
+#[test]
+fn the_global_model_is_on_the_devices_the_map_names() {
+    use dyne_split::plan::PartitionPlan;
+    let named = "encoder front images 0 6 on d0\nencoder side images 6 6 on d0\naction x_t on d1\naction time\nloop x_t v_t time 4\n";
+    let convert = |name: &str, yaml: String| {
+        let (dir, mut args) = scratch(name, named);
+        let device_yaml = dir.join("device.yaml");
+        std::fs::write(&device_yaml, yaml).unwrap();
+        let at = args.iter().position(|a| a == "--devices").unwrap();
+        args[at + 1] = device_yaml.to_str().unwrap().to_string();
+        let plan = dyne(&args).map(|_| {
+            on(&dir, "verify", &[]).unwrap();
+            assert!(on(&dir, "run", &["--verify-single"]).unwrap().contains("= 0e0, within 1e-4: yes"));
+            PartitionPlan::from_json(&std::fs::read_to_string(dir.join("out/plan.json")).unwrap()).unwrap()
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        plan
+    };
+    let g = convert("holds", format!("global_model: d5\n{}", map(&[4000; 6]))).unwrap().global.unwrap();
+    assert!(g.device == "d5" && g.pieces.is_empty());
+    let g = convert("pieces", format!("global_model: [d5, d4, d3, d2]\n{}", map(&[700; 6]))).unwrap().global.unwrap();
+    assert!(g.pieces.len() > 1 && g.pieces.iter().all(|p| ["d5", "d4", "d3", "d2"].contains(&p.device.as_str())), "{:?}", g.pieces);
+    let e = convert("small", format!("global_model: d5\n{}", map(&[700; 6]))).unwrap_err();
+    assert!(e.code.as_str() == "E_INFEASIBLE_MEMORY" && e.message.contains("`d5`"), "{}", e.message);
+    // a role cannot be put on a device that gets no part
+    let e = convert("no-part", map(&[4000; 6]).replace("{id: d1, class: cpu", "{id: d1, class: cpu, parts: false")).unwrap_err();
+    assert!(e.message.contains("d1") && e.message.contains("parts: false"), "{}", e.message);
+}
