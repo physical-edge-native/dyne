@@ -7,7 +7,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -180,6 +180,9 @@ pub struct Replayed {
 
 /// Computes the steps of a trial by the clock again, from every board's records in their order (`records[p]`: part `p`), and
 /// compares the checksums. The test picture is the only input, so nothing else is needed.
+///
+/// A board that is switched off within a step has sent its cells and published no record. Cells come from the board's own
+/// picture alone, so the ones that others say they got from such a step are computed here without one.
 pub fn replay(modules: &[PartModule], records: &[Vec<Record>]) -> Result<Replayed, SplitError> {
     let (_, areas) = areas(modules.len());
     // the messages that were sent: (from, link, call)
@@ -187,6 +190,13 @@ pub fn replay(modules: &[PartModule], records: &[Vec<Record>]) -> Result<Replaye
     let mut nodes: Vec<Option<PartNode>> = modules.iter().map(|_| None).collect();
     // per board: its place in the records, and the phase of that step (0: not begun)
     let mut at = std::vec![(0usize, 0usize); modules.len()];
+    // the steps of every board that others have a message of
+    let mut asked: Vec<BTreeSet<u32>> = std::vec![BTreeSet::new(); modules.len()];
+    for (p, r) in records.iter().enumerate().flat_map(|(p, list)| list.iter().map(move |r| (p, r))) {
+        for &(link, step) in r.took.iter().flatten() {
+            asked[other_end(&areas, p, link)].insert(step);
+        }
+    }
     let mut out = Replayed::default();
     loop {
         let mut moved = false;
@@ -219,6 +229,17 @@ pub fn replay(modules: &[PartModule], records: &[Vec<Record>]) -> Result<Replaye
                     let same = crc32(&node.values()?) == r.crc32;
                     (out.equal, out.different) = (out.equal + u64::from(same), out.different + u64::from(!same));
                     at[p] = (at[p].0 + 1, 0);
+                    // the end of a run: a step that was begun after it
+                    let next = records[p].get(at[p].0);
+                    if next.is_none_or(|n| n.first) {
+                        let until = next.map_or(u32::MAX, |n| n.step);
+                        if let Some(&step) = asked[p].range(r.step + 1..until.max(r.step + 1)).next() {
+                            node.set_step(u64::from(step))?;
+                            for (link, m) in node.outbox()? {
+                                sent.insert((p, link, step), m);
+                            }
+                        }
+                    }
                 }
             }
         }
