@@ -522,6 +522,20 @@ pub mod split {
     pub const MODEL_FOURTH_ORDER: u32 = 16;
     /// [`MODEL_FOURTH_ORDER`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
     pub const MODEL_FOURTH_ORDER_SINGLE: u32 = 17;
+    /// A field that drives another one (issue #575), in `f64`. The vertices of the source come first, then those of the
+    /// driven field, a grid each. The source changes in every step `s` with `(s + 1) % every == 0` ([`CFG_SOURCE_EVERY`]), by
+    /// the step of [`MODEL_DIFFUSION`] with [`CFG_SOURCE_R`] on every axis. The driven field takes that step with [`CFG_R`],
+    /// then adds [`CFG_DRIVE`] times the source's value at its place. Grid, boundary and initial values as for
+    /// [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`.
+    pub const MODEL_PAIR: u32 = 18;
+    /// [`MODEL_PAIR`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_PAIR_SINGLE: u32 = 19;
+    /// Configuration key ([`MODEL_PAIR`]): the source's `every · alpha · dt / h²`.
+    pub const CFG_SOURCE_R: u32 = 29;
+    /// Configuration key ([`MODEL_PAIR`]): the source changes every this many steps, at least 1.
+    pub const CFG_SOURCE_EVERY: u32 = 30;
+    /// Configuration key ([`MODEL_PAIR`]): `gamma · dt`.
+    pub const CFG_DRIVE: u32 = 31;
     /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2); for
     /// [`MODEL_DIFFUSION`] the axis's `alpha·dt/h²`.
     pub const CFG_COURANT: u32 = 22;

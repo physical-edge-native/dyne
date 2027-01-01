@@ -380,6 +380,16 @@ fn the_modules_of_the_fourth_order_equation_give_the_bits_of_the_solver_on_one_d
     as_on_one_device("fourth_order", &cases, |k| format!("[coefficients]\nkappa = {k}\n"));
 }
 
+/// A field that drives another one, the source changing in every step or in every third or fourth.
+#[test]
+fn the_modules_of_a_driven_field_give_the_bits_of_the_solver_on_one_device() {
+    let cases = [("[60]", 60, "1 0.5 0.3 2"), ("[10, 8]", 80, "3 0.3 0.1 0.7"), ("[5, 4, 6]", 120, "4 0.2 0.05 1"), ("[1, 60]", 60, "4 0.3 0.05 1"), ("[10, 8]", 80, "3 0.3 0 1"), ("[10, 8]", 80, "3 0.3 0.1 0")];
+    as_on_one_device("one_way_pair", &cases, |k| {
+        let k: Vec<&str> = k.split(' ').collect();
+        format!("source_every = {}\n[coefficients]\nalpha = {}\nalpha_source = {}\ngamma = {}\n", k[0], k[1], k[2], k[3])
+    });
+}
+
 /// The modules of `kind` in `f64` and in `f32`, over a network that loses messages: the bits of the PC's solver on one
 /// device. `cases`: the grid, its points and what `section` makes the equation's numbers of.
 fn as_on_one_device(kind: &str, cases: &[(&str, usize, &str)], section: impl Fn(&str) -> String) {
@@ -400,7 +410,8 @@ fn as_on_one_device(kind: &str, cases: &[(&str, usize, &str)], section: impl Fn(
             let mut file = parse(&text).unwrap();
             file.apply_initial(&bytes_of).unwrap();
             let problem = file.graph().unwrap().graph.to_problem();
-            let split = Split { device: (0..points).map(|v| v * 3 / points).collect() };
+            let units = problem.len(); // (a pair of fields has two per point)
+            let split = Split { device: (0..units).map(|v| v * 3 / units).collect() };
             let mut last = Vec::new();
             for arithmetic in [Arithmetic::F64, Arithmetic::F32] {
                 let modules = flux_part_modules_in(&actor, arithmetic, &file, &split).unwrap_or_else(|e| panic!("{}", e.to_json()));

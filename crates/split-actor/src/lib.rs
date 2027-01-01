@@ -18,6 +18,8 @@
 //!   [`CFG_COURANT`] and [`CFG_FLOW_NEGATIVE`] per axis in place of [`CFG_R`].
 //! - [`MODEL_DIFFUSION`] and, in `f32`, [`MODEL_DIFFUSION_SINGLE`] (issue #575): diffusion with a coefficient per axis
 //!   ([`CFG_COURANT`]). [`MODEL_FOURTH_ORDER`] and [`MODEL_FOURTH_ORDER_SINGLE`]: the fourth-order equation ([`CFG_R`]).
+//!   [`MODEL_PAIR`] and [`MODEL_PAIR_SINGLE`]: a field that drives another one ([`CFG_R`], [`CFG_SOURCE_R`], [`CFG_SOURCE_EVERY`],
+//!   [`CFG_DRIVE`]).
 //! - [`CFG_NU2`], [`CFG_H`], [`CFG_GAUSS_X0`] … [`CFG_GAUSS_AMP`]: the wave's `ν²` and its initial Gaussian bump
 //!   (point `(i, j)` at `(i·h, j·h)`).
 //! - [`CFG_NX`], [`CFG_NY`]: the global grid; vertex `v` is point `(v % nx, v / nx)`.
@@ -199,6 +201,10 @@ pub struct State {
     /// [`MODEL_UPWIND`] and [`MODEL_DIFFUSION`], per axis
     courant: [f64; 3],
     flow_negative: [bool; 3],
+    /// [`MODEL_PAIR`]: the source's coefficient and interval, and the drive
+    source_r: f64,
+    source_every: u64,
+    drive: f64,
     n_init: usize,
     leapfrog: bool,
     /// A value left the fixed-point format
@@ -250,6 +256,9 @@ static mut S: State = State {
     peer: [Format { int: 0, frac: 0 }; LINKS_MAX],
     courant: [0.0; 3],
     flow_negative: [false; 3],
+    source_r: 0.0,
+    source_every: 0,
+    drive: 0.0,
     n_init: 0,
     leapfrog: false,
     out_of_range: false,
@@ -312,6 +321,9 @@ impl State {
             CFG_INT_BITS => self.int_bits = v,
             CFG_FRAC_BITS => self.frac_bits = v,
             CFG_LEAPFROG => self.leapfrog = v != 0,
+            CFG_SOURCE_R => self.source_r = value,
+            CFG_SOURCE_EVERY => self.source_every = value as u64,
+            CFG_DRIVE => self.drive = value,
             k if (CFG_COURANT..CFG_COURANT + 3).contains(&k) => self.courant[(k - CFG_COURANT) as usize] = value,
             k if (CFG_FLOW_NEGATIVE..CFG_FLOW_NEGATIVE + 3).contains(&k) => self.flow_negative[(k - CFG_FLOW_NEGATIVE) as usize] = v != 0,
             k if (CFG_PEER_INT_BITS..CFG_PEER_INT_BITS + LINKS_MAX as u32).contains(&k) => self.peer[(k - CFG_PEER_INT_BITS) as usize].int = v,
@@ -382,6 +394,8 @@ impl State {
         self.out_of_range = false;
         let n = match self.model {
             MODEL_HEAT_FIXED if self.grid_ok() && self.peer.iter().all(|p| p.ok()) => self.nx * self.ny * self.nz,
+            MODEL_PAIR | MODEL_PAIR_SINGLE if self.grid_ok() && self.frac_bits == 0 && self.source_every > 0 => 2 * self.nx * self.ny * self.nz,
+            MODEL_PAIR | MODEL_PAIR_SINGLE => return -2,
             m if Self::on_a_grid(m) && self.grid_ok() && self.frac_bits == 0 => self.nx * self.ny * self.nz,
             MODEL_HEAT_GRID | MODEL_WAVE_GRID if self.nx >= 3 && self.ny >= 3 => self.nx * self.ny,
             #[cfg(feature = "mlp")]
@@ -417,7 +431,7 @@ impl State {
                 return INIT_BAD_PLAN;
             }
             for k in 0..self.n_own {
-                self.u[k] = if matches!(self.model, MODEL_FLUX_SINGLE | MODEL_UPWIND_SINGLE | MODEL_DIFFUSION_SINGLE | MODEL_FOURTH_ORDER_SINGLE) {
+                self.u[k] = if matches!(self.model, MODEL_FLUX_SINGLE | MODEL_UPWIND_SINGLE | MODEL_DIFFUSION_SINGLE | MODEL_FOURTH_ORDER_SINGLE | MODEL_PAIR_SINGLE) {
                     self.prev[k] as f32 as f64
                 } else if self.frac_bits == 0 {
                     self.prev[k]
@@ -674,7 +688,7 @@ impl State {
 
     /// The models computed in one floating-point format on a grid, from one value per own vertex.
     fn on_a_grid(model: u32) -> bool {
-        matches!(model, MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE | MODEL_DIFFUSION | MODEL_DIFFUSION_SINGLE | MODEL_FOURTH_ORDER | MODEL_FOURTH_ORDER_SINGLE)
+        matches!(model, MODEL_FLUX | MODEL_FLUX_SINGLE | MODEL_UPWIND | MODEL_UPWIND_SINGLE | MODEL_DIFFUSION | MODEL_DIFFUSION_SINGLE | MODEL_FOURTH_ORDER | MODEL_FOURTH_ORDER_SINGLE | MODEL_PAIR | MODEL_PAIR_SINGLE)
     }
 
     /// The value across the face of vertex `v` along axis `a`, whose own value is `u`.
@@ -735,6 +749,31 @@ impl State {
             }
         }
         u + total
+    }
+
+    /// The new value of the `k`-th own vertex ([`MODEL_PAIR`]; in `f32` as [`State::fourth_order_update`]).
+    #[inline(never)]
+    fn pair_update(&self, k: usize) -> f64 {
+        let (v, u) = (self.own[k] as usize, self.u[k]);
+        let single = self.model == MODEL_PAIR_SINGLE;
+        let n = |x: f64| if single { x as f32 as f64 } else { x };
+        let points = self.nx * self.ny * self.nz;
+        let driven = v >= points;
+        if !driven && (self.step + 1) % self.source_every != 0 {
+            return u;
+        }
+        let r = n(if driven { self.r } else { self.source_r });
+        let mut total = 0.0f64;
+        if r != 0.0 {
+            // (`across` counts within a vertex's own grid, whichever of the two it is)
+            for a in 0..self.ndim {
+                let [lower, upper] = [false, true].map(|up| n(self.beside(v, a, up, u) - u));
+                total = n(total + n(r * n(lower + upper)));
+            }
+        }
+        let new = n(u + total);
+        let drive = n(self.drive);
+        if driven && drive != 0.0 { n(new + n(drive * self.value(v - points))) } else { new }
     }
 
     /// The value at `steps` along the axes from vertex `v`, whose own value is `u`.
@@ -874,7 +913,8 @@ impl State {
                     MODEL_UPWIND_SINGLE => self.upwind_update_single(k) as f64,
                     MODEL_DIFFUSION => self.diffusion_update(k),
                     MODEL_DIFFUSION_SINGLE => self.diffusion_update_single(k) as f64,
-                    _ => self.fourth_order_update(k),
+                    MODEL_FOURTH_ORDER | MODEL_FOURTH_ORDER_SINGLE => self.fourth_order_update(k),
+                    _ => self.pair_update(k),
                 };
             }
             if self.leapfrog && matches!(self.model, MODEL_FLUX | MODEL_FLUX_SINGLE) {

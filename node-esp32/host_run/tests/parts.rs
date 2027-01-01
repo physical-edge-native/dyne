@@ -94,13 +94,14 @@ fn grid(kind: &str, coefficients: &str) -> String {
 
 #[test]
 fn heat_wave_vibration_diffusion_and_transport_have_the_bits_of_one_device() {
-    let cases: [(&str, &str, &[&str]); 8] = [
+    let cases: [(&str, &str, &[&str]); 9] = [
         ("heat", "alpha = 0.5", &["f64"; 3]),
         ("wave", "c = 1.0", &["f64"; 3]),
         ("vibration", "k = 1000\nm = 1", &["f32"; 3]),
         ("advection_upwind", "u_x = 1.5\nu_y = 0.5", &["f64"; 3]),
         ("anisotropic_diffusion", "alpha_x = 0.9\nalpha_y = 0.1", &["f32"; 3]),
         ("fourth_order", "kappa = 0.0005", &["f32"; 3]),
+        ("one_way_pair", "alpha = 0.5\nalpha_source = 0.3\ngamma = 2", &["f64"; 3]),
         ("heat", "alpha = 0.5", &["f32"; 4]),
         ("heat", "alpha = 0.5", &["q15.16", "f64", "q7.24"]),
     ];

@@ -181,6 +181,12 @@ impl GridSolver {
         matches!(self.step, Step::Upwind | Step::Diffusion | Step::FourthOrder).then_some((self.k, self.flow_negative))
     }
 
+    /// A field that drives another one: the driven field's `r`, the source's, its interval, and `gamma dt`.
+    #[cfg(feature = "std")]
+    pub(crate) fn pair(&self) -> Option<(f64, f64, u64, f64)> {
+        (self.step == Step::Pair).then_some((self.k[0], self.source_r, self.source_every, self.drive))
+    }
+
     /// Grid points of one field.
     fn points(&self) -> usize {
         self.dims[0] * self.dims[1] * self.dims[2]
