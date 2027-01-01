@@ -19,7 +19,7 @@ use std::vec::Vec;
 use crate::commands::Input;
 use crate::device_map::DeviceMapInput;
 use crate::error::{Json, SplitError, SplitResult};
-use crate::sn::{command, Converted, LinearModel};
+use crate::sn::{command, Converted, Original};
 
 /// The options of the conversion, in its output directory.
 pub const FILE: &str = "conversion.json";
@@ -133,13 +133,13 @@ pub fn files_of(options: &[(&str, &str)], flags: &[&str], input: &Input) -> Spli
 }
 
 /// One step of the problem in `text` ([`command::problem_step`]), in the number format of `c`, and the name of its equation.
-fn solver_of(text: &str, place: &str, c: &Converted) -> SplitResult<(LinearModel, String)> {
+fn solver_of(text: &str, place: &str, c: &Converted) -> SplitResult<(Original, String)> {
     let file = crate::problem_file::parse(text).map_err(SplitError::from)?;
-    let mut step = command::problem_step(&file).map_err(|mut e| {
+    let mut step = command::problem_model(&file).map_err(|mut e| {
         e.message = format!("{place}: {}", e.message);
         e
     })?;
-    step.round_to(c.model.format);
+    command::in_format(&mut step, c.model.format);
     Ok((step, file.kind))
 }
 
@@ -180,18 +180,18 @@ pub fn replace(dir: &Path, part: usize, solver: &Path) -> SplitResult<String> {
     let mut converted = command::partition(&input, &devices, &arguments, &settings.matcher)?;
     let declared = arguments.places_file.as_ref().map(|p| std::fs::read_to_string(p).map_err(|e| SplitError::io(Path::new(p), &e)).and_then(|t| crate::sn::Places::from_text(&t))).transpose()?;
     let (mut original, _, _) = command::original(&input, arguments.places, declared)?;
-    if let (crate::sn::Original::Linear(step), true) = (&mut original, converted.settings.problem) {
-        step.round_to(converted.model.format);
+    if converted.settings.problem {
+        command::in_format(&mut original, converted.model.format);
     }
     for (k, (part, problem)) in kept.replaced.iter().enumerate() {
-        converted = converted.replace_solver(*part, &solver_of(problem, &solver_file(k), &converted)?.0, &original)?;
+        converted = converted.replace_solver_by(*part, &solver_of(problem, &solver_file(k), &converted)?.0, &original)?;
     }
     if command::with_saves(converted.clone(), &options, &flags, !kept.replaced.is_empty())?.0.plan_json() != text("plan.json")? {
         return Err(SplitError::plan_invalid("REQ-DET-1", "plan.json", format!("converting the model again with the settings in {FILE} gives another plan: this one was changed, or another version of Dyne wrote it. Convert the model again with `dyne partition` into a new directory, and replace the part there")));
     }
     let problem = std::fs::read_to_string(solver).map_err(|e| SplitError::io(solver, &e))?;
     let (step, kind) = solver_of(&problem, &solver.display().to_string(), &converted)?;
-    let after = converted.replace_solver(part, &step, &original)?;
+    let after = converted.replace_solver_by(part, &step, &original)?;
     kept.replaced.push((part, problem));
     let (after, healing) = command::with_saves(after, &options, &flags, true)?;
     let unsaved = if command::saving(&options)?.is_some() && healing.is_none() {

@@ -128,6 +128,7 @@ pub fn model_gain(model: &Model) -> Result<Gain, String> {
     for i in 0..n {
         let w = match model.classical.get(&i).or(model.local.of_checked(i)) {
             Some(Weights::Linear(w)) => w,
+            Some(Weights::Air(_)) => return Err("a part computes airflow, whose step is no weighted sum: no gain is worked out for it".to_string()),
             _ => return Err("the small models are networks that sum over their neighbours: the product of spectral norms does not bound a network with branches".to_string()),
         };
         // the coefficients of the place's own values: `own` plus every neighbour's own-term, with the rounding

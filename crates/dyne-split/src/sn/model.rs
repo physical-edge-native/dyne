@@ -80,11 +80,71 @@ pub const fn psi_extra_inputs(values_in: usize, values_out: usize) -> usize {
     values_in + values_out + 2
 }
 
+/// One step of airflow (the lattice Boltzmann method) at a place, which is no weighted sum: a place holds the populations of its
+/// directions, 9 on a 2D grid and 19 on a 3D one. Population `k` of the next step is the collided population `k` of the
+/// place `from[k]`, or the place's own collided opposite one where there is a wall (`None`). So a place collides what it
+/// has of every neighbour itself, and gets the populations only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AirWeights {
+    pub tau: f64,
+    /// Per population; the first, at rest, comes from the place itself.
+    pub from: Vec<Option<usize>>,
+}
+
+impl AirWeights {
+    /// The next populations of the place, from those of any place, in `format`.
+    fn step<'u>(&self, format: Format, own: &[f64], of: &dyn Fn(usize) -> &'u [f64]) -> Vec<f64> {
+        let arithmetic = if format == Format::F32 { crate::builtin_run::Arithmetic::F32 } else { crate::builtin_run::Arithmetic::F64 };
+        let axes = if self.from.len() == crate::lattice::MOST { 3 } else { 2 };
+        let lattice = crate::lattice::Lattice::for_axes(axes).expect("2 or 3 axes");
+        let omega = arithmetic.omega(self.tau);
+        let mine = lattice.collide(arithmetic, own, omega);
+        self.from.iter().enumerate().map(|(k, from)| match from {
+            _ if k == 0 => mine[0],
+            None => mine[lattice.opp(k)],
+            Some(j) => lattice.collide(arithmetic, of(*j), omega)[k],
+        }).collect()
+    }
+}
+
 /// The weights of a place.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Weights {
     Linear(LinearWeights),
     Net(NetWeights),
+    Air(AirWeights),
+}
+
+/// One step of airflow over all places ([`AirWeights`]), as [`LinearModel`] is one of a linear equation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AirModel {
+    pub format: Format,
+    pub tau: f64,
+    /// Per place and population: the place it comes from, or `None` at a wall.
+    pub from: Vec<Vec<Option<usize>>>,
+}
+
+impl AirModel {
+    /// The populations of a place.
+    pub fn values(&self) -> usize {
+        self.from.first().map_or(0, Vec::len)
+    }
+
+    pub fn weights(&self, place: usize) -> Weights {
+        Weights::Air(AirWeights { tau: self.tau, from: self.from[place].clone() })
+    }
+
+    /// The places that `place` reads besides itself.
+    pub fn reads(&self, place: usize) -> impl Iterator<Item = usize> + '_ {
+        self.from[place].iter().skip(1).flatten().copied().filter(move |&j| j != place)
+    }
+
+    /// One step from the populations of all places.
+    pub fn eval(&self, x: &[f64]) -> Vec<f64> {
+        let q = self.values();
+        let x: Vec<f64> = x.iter().map(|&v| self.format.round(v)).collect();
+        (0..self.from.len()).flat_map(|i| AirWeights { tau: self.tau, from: self.from[i].clone() }.step(self.format, &x[i * q..(i + 1) * q], &|j| &x[j * q..(j + 1) * q])).collect()
+    }
 }
 
 /// Whether every place uses the same weights.
@@ -322,6 +382,8 @@ impl Model {
         let own = of(i);
         let g = if self.classical.contains_key(&i) { 0.0 } else { g };
         match self.weights_of(i) {
+            // (the step is the solver's: what comes from outside is in it, and no correction is added)
+            Weights::Air(w) => w.step(n, own, &of),
             Weights::Linear(w) => {
                 let mut sum = vec![0.0f64; co];
                 for &j in &self.neighbors[i] {
