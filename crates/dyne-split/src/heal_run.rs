@@ -1178,6 +1178,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         &self.state
     }
 
+    /// The last save: the step it was taken before, and its values, `units * width` as [`HealRun::state`]. What no device holds any more is not a number.
+    pub fn saved(&self) -> (u64, &[f64]) {
+        (self.saved.0, &self.saved.1)
+    }
+
     /// The next step to compute.
     pub fn next_step(&self) -> u64 {
         self.step
