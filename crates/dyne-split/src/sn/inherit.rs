@@ -594,7 +594,7 @@ pub(crate) fn measure(c: &Inherited, data: &Path) -> SplitResult<crate::plan::Ta
     }
     let (value, each) = crate::sn::data::by_group(&got, &want, &crate::sn::data::groups(&ports, &want));
     let groups = if ports.len() > 1 { each.into_iter().map(|(name, v)| (name, format!("{v:?}"))).collect() } else { Vec::new() };
-    Ok(crate::plan::TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups })
+    Ok(crate::plan::TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups, measured_at_revision: None })
 }
 
 /// The global model's edges, each counted once however many rounds have rows of their own for it.

@@ -616,6 +616,17 @@ pub struct Equivalence {
     pub steps: u64,
     /// The measure of every output tensor, when there are several ([`Settings::outputs`]).
     pub by_output: Vec<(String, f64)>,
+    /// `Some(r)`: the value does not hold for the present neighbours ([`crate::plan::TaskMetric::measured_at_revision`]);
+    /// [`Converted::measure_again`] gives the one that does.
+    pub measured_at_revision: Option<u64>,
+}
+
+/// With which neighbours a measure was made: each place's, and the parts the global model did not reach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MeasuredWith {
+    neighbors: Vec<Vec<usize>>,
+    degraded: Vec<usize>,
+    revision: u64,
 }
 
 /// How the weights came to be shared or not, for the plan.
@@ -674,6 +685,9 @@ pub struct Converted {
     /// `Some(n)` when the weights were trained or cut out on a domain of `n` places and then laid over this one
     /// ([`Converted::deploy`]); the measure in [`Converted::equivalence`] is then the one reached on that domain.
     pub deployed_from_places: Option<usize>,
+    /// What [`Converted::equivalence`] was measured with; `None` when that is not known (a directory that was written
+    /// after the neighbours had changed).
+    measured_with: Option<MeasuredWith>,
 }
 
 fn num(v: f64) -> J {
@@ -923,7 +937,7 @@ fn output_groups(outputs: &[(String, usize)], arrangement: &Arrangement, want: &
 
 /// The outputs of the original and of the converted model on the data set aside, and the measure. The samples
 /// are laid out for the converted model.
-fn measure(original: &Original, arrangement: &Arrangement, model: &Model, samples: &data::Samples, groups: &[data::Group]) -> SplitResult<Measured> {
+fn measure(original: &Original, arrangement: &Arrangement, model: &dyn Fn(&[f64]) -> SplitResult<Run>, samples: &data::Samples, groups: &[data::Group]) -> SplitResult<Measured> {
     let near = |got: &[Vec<f64>], want: &[Vec<f64>]| if groups.is_empty() { (data::one_minus_relative_l2(got, want), Vec::new()) } else { data::by_group(got, want, groups) };
     // a value a place does not have counts for nothing: zero on both sides
     let present = |mut y: Vec<f64>| {
@@ -933,7 +947,7 @@ fn measure(original: &Original, arrangement: &Arrangement, model: &Model, sample
     let answers: Option<Vec<Vec<f64>>> = samples.held_out_answers.as_ref().map(|a| a.iter().cloned().map(present).collect());
     let mut got = Vec::with_capacity(samples.held_out.len());
     for x in &samples.held_out {
-        let run = model.run(x)?;
+        let run = model(x)?;
         let mut y = run.outputs;
         y.extend(run.free_outputs);
         got.push(present(y));
@@ -1052,7 +1066,7 @@ pub(crate) fn divided(places: &Places, devices: &DeviceMapInput, settings: &Sett
 /// Converts `original` into small models and a global model over the devices of `devices`.
 ///
 /// Errors: `E_BAD_INPUT` when the places cannot be made into a graph or do not fit the model, or a setting is
-/// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads;
+/// out of range; `E_RECEPTIVE_FIELD` when [`Settings::target`] travels further in one step than the model reads ([`check::reach`]);
 /// `E_GLOBAL_WITHOUT_COARSE` when the global model is required and cannot be placed; `E_TASK_METRIC` when the
 /// measure does not reach the threshold within [`Settings::max_steps`]; `E_STABILITY_UNVERIFIED` for a
 /// [`Settings::recurrent`] model whose gain is not shown to be below 1; and the partitioner's errors.
@@ -1078,9 +1092,10 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     // how far the model reads in one step, against how far its target travels
     if let Some(target) = &settings.target {
         let required = target.required_reach()?;
-        let reach = u64::from(settings.halo) * u64::from(settings.rounds);
-        if reach < required {
-            return Err(SplitError::receptive_field(reach, required));
+        // (the halo and the rounds bound it from above; what the model does read is found below, before any training)
+        let most = u64::from(settings.halo) * u64::from(settings.rounds);
+        if most < required {
+            return Err(SplitError::receptive_field(most, required));
         }
     }
     let Layout { graph, coupling, mut part, part_of_place, device_of_part, by_hand, decided, resource } = layout(places, format, devices, settings, (values_in, values_out))?;
@@ -1157,11 +1172,23 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         },
         global,
     };
+    if !direct {
+        sharing.shared = true;
+        sharing.reason = if settings.share_weights == Some(true) { "setting" } else { "trained" }.to_string();
+        model.local = Local::Shared(Weights::Net(train::initial(format, settings.hidden, settings.seed, train::rel_scale(places, &graph), values_in, values_out)));
+    }
+    if let Some(target) = &settings.target {
+        // the structure of the model as it is: a wide halo helps only a model that reads that far
+        let (reach, required) = (u64::from(check::reach(&model, &places.graph(&settings.neighbors)?)), target.required_reach()?);
+        if reach < required {
+            return Err(SplitError::receptive_field(reach, required));
+        }
+    }
     let mut steps = 0u64;
     // without a threshold nothing stops training early and nothing fails
     let threshold = settings.metric_threshold.map_or(f64::INFINITY, |t| t.to_f64());
     let (metric, value, by_output) = if direct {
-        measure(original, &arrangement, &model, &samples, &[])?
+        measure(original, &arrangement, &|x| model.run(x), &samples, &[])?
     } else {
         if settings.rounds != 1 {
             return Err(SplitError::mode_unsupported("structure-native", "training with more than one round of exchange is not implemented"));
@@ -1169,9 +1196,6 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         if settings.share_weights == Some(false) {
             return Err(SplitError::mode_unsupported("structure-native", "trained weights are shared by every place; training one set per place is not implemented"));
         }
-        sharing.shared = true;
-        sharing.reason = if settings.share_weights == Some(true) { "setting" } else { "trained" }.to_string();
-        model.local = Local::Shared(Weights::Net(train::initial(format, settings.hidden, settings.seed, train::rel_scale(places, &graph), values_in, values_out)));
         let want = match (original, &samples.train_answers) {
             (Original::Recorded { .. }, Some(recorded)) => recorded.clone(),
             (Original::Recorded { .. }, None) => return Err(SplitError::bad_input("data", "a recorded model needs data with its outputs")),
@@ -1194,13 +1218,13 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         // a recorded model's outputs come in whatever units it has
         let scale = matches!(original, Original::Recorded { .. }).then(|| train::OutputScale::of(format, &want, n, values_out));
         let fit = train::fit(&mut model, &samples.train, &want, settings.batch, settings.max_steps, threshold, scale.as_ref(), weight.as_deref(), &mut |m: &Model| {
-            last = measure(original, &arrangement, m, &samples, &groups)?;
+            last = measure(original, &arrangement, &|x| m.run(x), &samples, &groups)?;
             Ok(last.1)
         })?;
         steps = fit.steps;
         if last.0.is_empty() {
             // no step was allowed: the measure of the initial weights
-            measure(original, &arrangement, &model, &samples, &groups)?
+            measure(original, &arrangement, &|x| model.run(x), &samples, &groups)?
         } else {
             last
         }
@@ -1228,7 +1252,7 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
     if !direct && settings.solver == "classical" {
         part.plan.parts.iter_mut().for_each(|p| p.solver = "neural".to_string());
     }
-    let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, batch: (!direct).then_some(settings.batch as u64), steps, by_output };
+    let equivalence = Equivalence { kind: "task_metric".to_string(), metric, value, threshold: settings.metric_threshold, data_sha256: samples.sha256.clone(), seed: settings.seed, batch: (!direct).then_some(settings.batch as u64), steps, by_output, measured_at_revision: None };
     model.neighbors = decided.place.clone();
     let mut out = Converted {
         plan: part.plan,
@@ -1252,8 +1276,10 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         settings: settings.clone(),
         arrangement,
         deployed_from_places: None,
+        measured_with: None,
     };
     out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
+    out.measured_with = Some(out.present());
     Ok(out)
 }
 
@@ -1297,7 +1323,7 @@ impl Converted {
         let wrong = |what: &str| SplitError::bad_input("plan.json", format!("{what} is missing or not of its form"));
         let plan = loaded.plan.clone();
         let m = plan.guarantees.task_metric.clone().ok_or_else(|| wrong("the measure of a converted model"))?;
-        let equivalence = Equivalence { kind: "task_metric".to_string(), value: m.value.parse().map_err(|_| wrong("the measure's value"))?, metric: m.metric, threshold: m.threshold, data_sha256: m.data_sha256, seed: m.seed, batch: m.batch, steps: m.steps, by_output: m.groups.iter().map(|(name, v)| Ok((name.clone(), v.parse().map_err(|_| wrong("the measure of an output"))?))).collect::<SplitResult<_>>()? };
+        let equivalence = Equivalence { kind: "task_metric".to_string(), value: m.value.parse().map_err(|_| wrong("the measure's value"))?, metric: m.metric, threshold: m.threshold, data_sha256: m.data_sha256, seed: m.seed, batch: m.batch, steps: m.steps, by_output: m.groups.iter().map(|(name, v)| Ok((name.clone(), v.parse().map_err(|_| wrong("the measure of an output"))?))).collect::<SplitResult<_>>()?, measured_at_revision: m.measured_at_revision };
         // how the weights came about: from the layout, whose hash was checked, and not from what the plan says of it
         let layout = crate::json::parse(&read(run::LAYOUT)?).map_err(|e| SplitError::bad_input(run::LAYOUT, format!("{e:?}")))?;
         let missing = |key: &str| SplitError::bad_input(run::LAYOUT, format!("{key:?} is missing"));
@@ -1365,7 +1391,11 @@ impl Converted {
             ..Settings::default()
         };
         let c = plan.structure_native;
+        // parts on a device that the global model does not reach have no way to it
+        let degraded: Vec<usize> = plan.global.as_ref().map_or(Vec::new(), |g| (0..g.links.len()).filter(|&p| g.links[p].is_empty()).collect());
+        let measured_with = equivalence.measured_at_revision.is_none().then(|| MeasuredWith { neighbors: model.neighbors.clone(), degraded, revision: decided.revision });
         Ok(Converted {
+            measured_with,
             kind: PlanKind::of(&Conditions { device_mapping: c.device_mapping, matching: c.matching, neighbor_only: c.neighbor_only, global_model: c.global_model }, true, plan.global.is_some()),
             conditions: Conditions { device_mapping: c.device_mapping, matching: c.matching, neighbor_only: c.neighbor_only, global_model: c.global_model },
             structure: check::check(&model, &decided.parts.iter().map(|p| (p.a, p.b)).collect::<Vec<_>>(), summary_limit),
@@ -1599,6 +1629,11 @@ impl Converted {
         self.plan.guarantees.equivalence = "task_metric".to_string();
         self.plan.guarantees.equivalence_reference = None;
         self.plan.guarantees.equivalence_tolerance = None;
+        // the measure is of the neighbours it was made with, and holds again when they are back
+        self.equivalence.measured_at_revision = match &self.measured_with {
+            Some(m) => (m.neighbors != self.model.neighbors || m.degraded != self.degraded).then_some(m.revision),
+            None => self.equivalence.measured_at_revision,
+        };
         let e = &self.equivalence;
         self.plan.guarantees.task_metric = Some(crate::plan::TaskMetric {
             metric: e.metric.clone(),
@@ -1609,6 +1644,7 @@ impl Converted {
             batch: e.batch,
             steps: e.steps,
             groups: e.by_output.iter().map(|(name, v)| (name.clone(), format!("{v:?}"))).collect(),
+            measured_at_revision: e.measured_at_revision,
         });
         // the structure, the conditions and the kind
         let pairs: Vec<(usize, usize)> = self.plan.interfaces.iter().map(|i| (i.a, i.b)).collect();
@@ -1643,7 +1679,12 @@ impl Converted {
     /// changes nothing, when the revision is the one the neighbours were decided for.
     ///
     /// The kind is about the structure, not about a passing state: it is computed again from the same four
-    /// conditions.
+    /// conditions, and a part that the global model does not reach at present is reported as `W_DEGRADED`.
+    ///
+    /// The measure against the original model was made with other neighbours. The plan says so
+    /// ([`crate::plan::TaskMetric::measured_at_revision`]) until the same neighbours are back or
+    /// [`Converted::measure_again`] is called. The bound that shows a model stable which reads its own output
+    /// ([`Settings::recurrent`]) needs no data, and is worked out again here.
     pub fn redecide(&mut self, resource: &Resource) -> SplitResult<bool> {
         let Some(decided) = neighbors::redecide(&self.decided, &self.graph, &self.model.part_of_place, &self.device_of_part, resource)? else {
             return Ok(false);
@@ -1655,8 +1696,45 @@ impl Converted {
         let halo = self.settings.halo;
         let rate = self.settings.rate_hz;
         self.plan.input.devices_sha256 = resource.sha256();
+        let said = &self.plan.guarantees.stability;
+        if stability::synchronous_method(said) == stability::METHOD {
+            let mut record = stability::record(&stability::model_gain(&self.model));
+            if said.method == stability::LATE {
+                record = stability::late(&record);
+            } else if said.evidence.iter().any(|(k, _)| k == stability::ALLOWED) {
+                stability::allow(&mut record);
+            }
+            self.plan.guarantees.stability = record;
+        }
         self.rebuild(resource, &supply, halo, rate, false)?;
         Ok(true)
+    }
+
+    fn present(&self) -> MeasuredWith {
+        MeasuredWith { neighbors: self.model.neighbors.clone(), degraded: self.degraded.clone(), revision: self.decided.revision }
+    }
+
+    /// Measures the model with its present neighbours against `original`, on the data set aside of the conversion, and
+    /// records the value in the plan; returns it. For use after [`Converted::redecide`]. The weights stay, and a value
+    /// below the conversion's threshold is no error here: the devices have changed, and the value says what that costs.
+    /// Needs the settings of the conversion ([`Converted::settings`]), which a directory that was read back does not
+    /// have (`E_BAD_INPUT` when `original` or the data do not fit).
+    pub fn measure_again(&mut self, original: &Original) -> SplitResult<f64> {
+        if original.elements()? != (self.arrangement.elements_in, self.arrangement.elements_out) {
+            return Err(SplitError::bad_input("model", "not the model this was converted from: it has other numbers of inputs or outputs"));
+        }
+        let samples = arranged_samples(&self.settings.data, &self.arrangement)?;
+        if samples.sha256 != self.equivalence.data_sha256 {
+            return Err(SplitError::bad_input("data", "not the data of the conversion"));
+        }
+        let groups = output_groups(&self.settings.outputs, &self.arrangement, samples.train_answers.as_deref().unwrap_or(&[]))?;
+        let (metric, value, by_output) = measure(original, &self.arrangement, &|x| self.run(x), &samples, &groups)?;
+        (self.equivalence.metric, self.equivalence.value, self.equivalence.by_output) = (metric, value, by_output);
+        self.measured_with = Some(self.present());
+        let resource = Resource::parse(&self.resource_yaml)?;
+        let supply = crate::matching::Supply::from_device_graph(&resource.graph());
+        self.rebuild(&resource, &supply, self.settings.halo, self.settings.rate_hz, false)?;
+        Ok(value)
     }
 
     /// Puts a classical solver in place of the small model of part `part`, and gives the new converted model;
@@ -1733,7 +1811,7 @@ impl Converted {
         out.plan.parts[part].solver = "classical".to_string();
         let samples = arranged_samples(&self.settings.data, &self.arrangement)?;
         let groups = output_groups(&self.settings.outputs, &self.arrangement, samples.train_answers.as_deref().unwrap_or(&[]))?;
-        let (metric, value, by_output) = measure(original, &self.arrangement, &out.model, &samples, &groups)?;
+        let (metric, value, by_output) = measure(original, &self.arrangement, &|x| out.run(x), &samples, &groups)?;
         if let Some(wanted) = self.settings.metric_threshold {
             if value.is_nan() || value < wanted.to_f64() {
                 return Err(task_metric_error(&metric, value, wanted, self.equivalence.steps));
@@ -1742,6 +1820,7 @@ impl Converted {
         out.equivalence.metric = metric;
         out.equivalence.value = value;
         out.equivalence.by_output = by_output;
+        out.measured_with = Some(out.present());
         if self.settings.recurrent {
             let record = stability::record(&stability::model_gain(&out.model));
             stability::require(&record, self.settings.allow_unverified)?;
@@ -1825,6 +1904,7 @@ impl Converted {
             settings: settings.clone(),
             arrangement: Arrangement::new(None, places.len(), places.len() * values.0, places.len() * values.1, false)?,
             deployed_from_places: Some(self.deployed_from_places.unwrap_or(self.model.len())),
+            measured_with: None,
         };
         // a gain belongs to one domain: more places have more neighbours. What was shown for the first domain is not
         // carried over; for a model that runs on its own output it is worked out again, on this one
@@ -1837,6 +1917,7 @@ impl Converted {
             stability::allow(&mut out.plan.guarantees.stability);
         }
         out.rebuild(&resource, &part.supply, settings.halo, settings.rate_hz, true)?;
+        out.measured_with = Some(out.present());
         Ok(out)
     }
 
