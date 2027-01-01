@@ -43,6 +43,7 @@ pub mod data;
 pub mod diagnose;
 pub mod direct;
 pub mod expected;
+pub mod feed;
 pub mod inherit;
 pub mod kept;
 pub mod limb_net;
