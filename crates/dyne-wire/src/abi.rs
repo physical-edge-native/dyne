@@ -78,6 +78,12 @@ pub mod field2d {
     /// Face: north (larger y).
     pub const FACE_N: u32 = 3;
 
+    /// Links of a solver without the export `dyne_max_links() -> u32`: its faces are 0 to 3, as above.
+    pub const LINKS_DEFAULT: usize = 4;
+    /// The most links a solver may state with `dyne_max_links` (issue #594; pena-meta, decision of 2027-01-01): eight
+    /// neighbours and a global model. Faces 4 and up have no direction; each is one link.
+    pub const LINKS_MAX: usize = 9;
+
     /// Face kind: fixed value (Dirichlet); the points on the face keep a fixed value.
     pub const BC_DIRICHLET: u32 = 0;
     /// Face kind: border shared with a neighbouring region (values exchanged as `IFACE_BAND`).
@@ -583,17 +589,17 @@ pub mod small_model {
     /// `LIST_SEND + face`, whole numbers: the own places whose values go over that face's link.
     pub const LIST_SEND: u32 = 3;
     /// Numbers: the input values of the own places.
-    pub const LIST_INPUT: u32 = 7;
+    pub const LIST_INPUT: u32 = 12;
     /// Numbers. Networks: the relative positions, three numbers each, then `phi` and `psi`, per layer the weights row
     /// by row and the biases. Linear: every set's matrix for the place itself, then per term the matrix for the place
     /// and the one for the neighbour.
-    pub const LIST_WEIGHTS: u32 = 8;
+    pub const LIST_WEIGHTS: u32 = 13;
     /// Numbers: what reaches every own place from outside the domain, one per output value.
-    pub const LIST_OUTSIDE: u32 = 9;
+    pub const LIST_OUTSIDE: u32 = 14;
     /// Numbers: the summary's projection (empty without a global model).
-    pub const LIST_PROJECTION: u32 = 10;
+    pub const LIST_PROJECTION: u32 = 15;
     /// How many lists there are.
-    pub const LISTS: usize = 11;
+    pub const LISTS: usize = 16;
 
     /// Input values per place.
     pub const SHAPE_VALUES_IN: usize = 0;
@@ -617,7 +623,7 @@ pub mod small_model {
     /// `SHAPE_RECEIVED + face`: the places whose values arrive over that face's link.
     pub const SHAPE_RECEIVED: usize = 9;
     /// How many of them there are.
-    pub const SHAPE_LEN: usize = 13;
+    pub const SHAPE_LEN: usize = 18;
 
     /// [`SHAPE_FORM`]: a small model with linear weights.
     pub const FORM_LINEAR: u32 = 0;
@@ -638,7 +644,7 @@ pub mod small_model {
     pub const ORDER_CORRECT: f64 = 2.0;
 
     /// [`SHAPE_GLOBAL_FACE`]: there is no global model.
-    pub const NO_GLOBAL: u32 = 4;
+    pub const NO_GLOBAL: u32 = super::field2d::LINKS_MAX as u32;
     /// The place is at the domain's boundary.
     pub const PLACE_BOUNDARY: u32 = 1;
     /// A classical solver's coefficients compute the place; the global model's correction is not applied.

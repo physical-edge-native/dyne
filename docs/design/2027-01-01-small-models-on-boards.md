@@ -17,9 +17,7 @@
 
 ## Limits
 
-- Four links per board. Beside the global model a small model can have three neighbours, so an inner part of a division in
-  two dimensions is refused, with the reason. Lifting this changes the interface between firmware and solver, which is a
-  contract between repositories and needs a proposal.
+- Nine links per board since issue #594 (docs/design/2027-01-01-nine-links.md): eight neighbours and the global model.
 - 170 values per message, and 1 MiB for weights, lists and values.
 - Not covered: models converted with their weights kept, and the small models of a body's parts.
 

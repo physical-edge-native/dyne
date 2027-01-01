@@ -18,7 +18,8 @@
 #include <stdint.h>
 
 #define DYNE_PART_SECTION   "dyne.split.part"
-#define DYNE_PART_MAX_LINKS 4
+/* the most a solver may state with dyne_max_links (issue #594); how many the loaded one takes is checked beside this */
+#define DYNE_PART_MAX_LINKS 9
 /* crates/dyne-wire/src/abi.rs, split::CFG_SUBSTEPS: calls of dyne_step per step of the problem */
 #define DYNE_PART_CFG_SUBSTEPS 28u
 /* split::CFG_CLEAR: empty the solver's lists, so that a second run can give them again */

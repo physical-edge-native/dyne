@@ -27,5 +27,5 @@ Not checked: a real board. An iteration needs three exchanges; at the median of 
 
 - `dyne partition` writes no file for these parts and says so in the plan; `dyne-split-boards` writes them from the plan.
   Putting them into the plan changes what a plan counts as memory, which is the partitioner's side.
-- A board has four links, so a part has at most three neighbours here.
+- A board has nine links (issue #594), so a part has at most eight neighbours here.
 - The other equations of #575.

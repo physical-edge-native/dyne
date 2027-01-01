@@ -27,7 +27,7 @@ use std::vec::Vec;
 use dyne_wire::abi::small_model::*;
 use dyne_wire::abi::split::{CFG_MODEL, CFG_SUBSTEPS};
 
-use crate::board::{BoardConfig, Val, MAX_LINKS, MAX_LINK_VALUES};
+use crate::board::{BoardConfig, Val, MAX_PART_LINKS, MAX_LINK_VALUES};
 use crate::builtin_run::Arithmetic;
 use crate::error::{SplitError, SplitResult};
 use crate::global::{arithmetic_of, convergence_of, solve_dense, solve_two_level_single, weights};
@@ -89,8 +89,8 @@ impl PoissonBoards {
             beside.push(links.iter().map(|l| l.1).collect::<Vec<_>>());
             global_links.push(((link.len() + p) as u32, p));
             links.push(((link.len() + p) as u32, parts));
-            if links.len() > MAX_LINKS {
-                return Err(no(format!("part {p} has {} neighbours and the global component, and a board has {MAX_LINKS} links", links.len() - 1)));
+            if links.len() > MAX_PART_LINKS {
+                return Err(no(format!("part {p} has {} neighbours and the global component, and a board has {MAX_PART_LINKS} links", links.len() - 1)));
             }
             // a slot per unit whose value the part holds: its own, then what every link brings
             let mut slot: BTreeMap<usize, usize> = own[p].iter().enumerate().map(|(k, &u)| (u, k)).collect();

@@ -385,6 +385,14 @@ fn make_board(engine: &wasmi::Engine, module: &wasmi::Module, c: &BoardConfig, b
     for &(k, v) in &c.cfg {
         board.call::<(u32, f64), ()>("dyne_cfg", (k, v))?;
     }
+    // as the firmware: a solver that does not say how many links it takes has four
+    let takes = match board.inst.get_typed_func::<(), u32>(&board.store, "dyne_max_links") {
+        Ok(_) => board.call::<(), u32>("dyne_max_links", ())? as usize,
+        Err(_) => dyne_wire::abi::field2d::LINKS_DEFAULT,
+    };
+    if c.links.len() > takes {
+        return Err(BoardsError::Module(format!("the part has {} links and its solver takes {takes}", c.links.len())));
+    }
     for (face, &(id, _)) in c.links.iter().enumerate() {
         board.call::<(u32, u32, u64), ()>("dyne_set_face", (face as u32, BC_INTERFACE, id as u64))?;
     }

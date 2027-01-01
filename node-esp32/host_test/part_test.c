@@ -77,7 +77,8 @@ int main(void)
     CHECK(bad("{\"version\":1,\"part\":0,\"units\":[[0,2],[2,4]],\"links\":[],\"cfg\":[]}"));
     CHECK(bad("{\"version\":1,\"part\":0,\"units\":[[0,0]],\"links\":[[0,0]],\"cfg\":[]}"));        /* itself */
     CHECK(bad("{\"version\":1,\"part\":0,\"units\":[[0,0]],\"links\":[[0,1],[0,2]],\"cfg\":[]}"));  /* one link twice */
-    CHECK(bad("{\"version\":1,\"part\":0,\"units\":[[0,0]],\"links\":[[0,1],[1,2],[2,3],[3,4],[4,5]],\"cfg\":[]}"));
+    CHECK(bad("{\"version\":1,\"part\":0,\"units\":[[0,0]],\"links\":[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8],[8,9],[9,10]],\"cfg\":[]}"));
+    CHECK(!bad("{\"version\":1,\"part\":0,\"units\":[[0,0]],\"links\":[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8],[8,9]],\"cfg\":[]}"));
     CHECK(bad("{\"version\":1,\"part\":0,\"units\":[[0,0]],\"links\":[],\"cfg\":[[28,0]]}"));       /* no call per step */
     CHECK(bad("{\"version\":1,\"part\":0,\"units\":[[0,0]],\"links\":[],\"cfg\":[[1,9007199254740993]]}"));
     CHECK(bad("{\"version\":1,\"part\":0,\"units\":[[0,0]],\"links\":[],\"cfg\":[[4294967296,1]]}"));

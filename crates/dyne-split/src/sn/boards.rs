@@ -14,8 +14,8 @@
 //! board steps when it has one on each link. Values travel as `f64`, 8 bytes each, also those of an `f32` model, where the
 //! plan counts 4.
 //!
-//! **Limits**: a board has four links, so a small model beside the global model has at most three neighbours; 170 values on a
-//! link; weights, lists and values within 1 MiB. The input is in the part's file, so another input needs new files. Not
+//! **Limits**: a board has nine links, so a small model beside the global model has at most eight neighbours; 170 values on a
+//! link and 680 on all links together; weights, lists and values within 1 MiB. The input is in the part's file, so another input needs new files. Not
 //! covered: models converted with their weights kept (`--convert-mode inherit`) and the parts of a body (`--limbs-file`).
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
@@ -40,7 +40,7 @@ use crate::sn::model::{GlobalModel, LinearWeights, Model, NetWeights, Weights};
 use crate::sn::run::Loaded;
 
 /// Most links of a board and most values on one.
-use crate::board::{MAX_LINKS, MAX_LINK_VALUES};
+use crate::board::{MAX_PART_LINKS, MAX_LINK_VALUES};
 
 /// The small models of a converted model as files for boards, and what the global model's device needs.
 #[derive(Clone, Debug)]
@@ -137,8 +137,8 @@ impl BoardModels {
         for (p, model) in loaded.parts.iter().enumerate() {
             let mut links: Vec<(u32, usize)> = link.iter().filter(|((a, b), _)| *a == p || *b == p).map(|(&(a, b), &id)| (id, if a == p { b } else { a })).collect();
             links.extend(global_links.iter().filter(|(_, q)| *q == p).map(|&(id, _)| (id, global_part)));
-            if links.len() > MAX_LINKS {
-                return Err(no(format!("part {p} has {} neighbours{}, and a board has {MAX_LINKS} links", links.len() - usize::from(loaded.reached[p]), if loaded.reached[p] { " and the global model" } else { "" })));
+            if links.len() > MAX_PART_LINKS {
+                return Err(no(format!("part {p} has {} neighbours{}, and a board has {MAX_PART_LINKS} links", links.len() - usize::from(loaded.reached[p]), if loaded.reached[p] { " and the global model" } else { "" })));
             }
             let config = config(model, p, &links, global_part, &borders, calls, &u[..n * ci])?;
             modules.push(smallest(&config)?);
@@ -505,4 +505,4 @@ pub fn one_device(loaded: &Loaded, x: &[f64], uses: u64) -> SplitResult<(Vec<f64
     Ok((all, free_outputs))
 }
 
-const _: () = assert!(BC_INTERFACE == 1 && MAX_LINKS == NO_GLOBAL as usize);
+const _: () = assert!(BC_INTERFACE == 1 && MAX_PART_LINKS == NO_GLOBAL as usize);
