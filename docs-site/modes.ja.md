@@ -74,6 +74,8 @@ python path/to/dyne/examples/structure-native/make_models.py models
 
 `policy.dynm` は、ロボットの歩行の制御モデルくらいの大きさのネットワークです。`models/` には、網目の上のネットワーク（`mesh.onnx`）と、ある場を次の時刻の場に変えるネットワーク（`field.onnx`）ができます。重みは乱数か、例のために作った値で、コマンドを示すためのものです。実際には、自分の `model.onnx` を渡してください。
 
+`--verify-single` は、分割した結果を1台の結果と比べます。このページで、機器を落とさずにこれを使う例では、部分どうしが必要な値を実際に受け渡しています。自分の ONNX モデルを厳密分割した場合は、まだそうなっていません（[実行で確かめていること](status.md#1台の-pc-での実行で確かめていること)）。
+
 ## ユーザー1
 
 上記の表のうち、ユーザー1は以下のフローチャートに沿ってDyneの実行モードを選択します。
@@ -394,7 +396,7 @@ relative L2 difference of the final state from one device: 2.275174049648792e-2 
 
 ### 機器が落ちたとき
 
-`runtime.yaml` は、ステップ100で機器 `pc1` を止める指定です。
+`runtime.yaml` は、ステップ100で機器 `pc1` を止める指定です。故障は模擬で、`pc1` が落ちたことを記録するだけで、値を実際に消してはいません。そのため、値が本当に失われたときにも復旧できることは、これらの実行ではまだ示せていません（[#626](https://github.com/physical-edge-native/dyne/issues/626)）。
 
 ```yaml runtime.yaml
 version: 1
