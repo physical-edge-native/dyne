@@ -739,7 +739,7 @@ mod output {
     }
 
     /// What Dyne writes into an output directory besides the copy of the input: made by a split or by a later command.
-    const GENERATED: [&str; 22] = [
+    const GENERATED: [&str; 24] = [
         "schedule.json",
         "plan.json",
         "resource.yaml",
@@ -762,6 +762,8 @@ mod output {
         "conversion.json",
         "conversion",
         "original.json",
+        "replaced.json",
+        "replaced",
     ];
 
     /// The copies of a split's input. The input itself can be one of them (`-o .`), so Dyne removes none.
