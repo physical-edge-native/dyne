@@ -69,6 +69,7 @@ use crate::products::{add_products, Real};
 use crate::run_list::RunList;
 use crate::train::TrainGuarantee;
 
+pub mod apart;
 pub mod turns;
 
 const FREE: u32 = u32::MAX;
@@ -740,6 +741,8 @@ struct State<'g> {
     /// two numbers of the row last computed for (node, first element of the row, device)
     row: Option<((usize, usize, u32), (f64, f64))>,
     err: Option<SplitError>,
+    /// in a step of devices that are apart: what becomes of the terms ([`apart`])
+    sink: Option<Box<apart::Sink>>,
 }
 
 /// How much of one stored tensor left in its file a run keeps in memory while a node reads it. A matrix read by its
@@ -965,6 +968,9 @@ impl<'g> State<'g> {
         }
         let (rv, re) = self.g.root(v, e);
         if self.grad[rv].len() == 0 {
+            return;
+        }
+        if self.sink.as_mut().is_some_and(|s| s.takes(rv, re, t)) {
             return;
         }
         if self.given.is_some() && self.elsewhere(d, rv, re) {
@@ -1377,9 +1383,10 @@ impl<'g> State<'g> {
             }
             Op::Softmax { x, base, offs } => {
                 // the slope of result i by input j is y[i] * ((i == j) - y[j]); the device computes y[j] again
-                // from the row it read, which gives the bits of the forward computation
+                // from the row it read, which gives the bits of the forward computation (here they are looked up, unless the
+                // devices are apart and the results of others are not there)
                 let b = base.at(i);
-                let again = if self.outside.is_some() { Some(self.soft_row(k, d, *x, b, offs)) } else { None };
+                let again = if self.outside.is_some() || self.sink.is_some() { Some(self.soft_row(k, d, *x, b, offs)) } else { None };
                 for &o in offs {
                     let j = b + o as usize;
                     let yj = match again {
@@ -1733,7 +1740,8 @@ impl<'g> State<'g> {
             let owner = |s: &Self, r: usize, col: usize| s.split.as_ref().map_or(FREE, |x| x.owner[node.out][(t * rows + r) * cols + col]);
             for (lines, across, by_row) in [(*rows, *cols, true), (*cols, *rows, false)] {
                 // (of a stored matrix a device reads whole columns: noted as such, and not number by number)
-                if let (true, false, Some(root)) = (self.only_reads, by_row, g.whole_stored(*b).filter(|_| g.values[*b].len() == inner * cols)) {
+                // (where a parameter's first reader counts, number by number)
+                if let (true, false, Some(root)) = (self.only_reads && self.split.as_ref().is_some_and(|s| s.home.iter().all(Vec::is_empty)), by_row, g.whole_stored(*b).filter(|_| g.values[*b].len() == inner * cols)) {
                     self.read_columns(k, t, root);
                     continue;
                 }
@@ -2613,7 +2621,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             last_of[first_reader[v].expect("a parameter is read by a node")].push(j);
         }
     }
-    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, graded: if train { g.graded() } else { Vec::new() }, last_of, release, tasks, takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, graded: if train { g.graded() } else { Vec::new() }, last_of, release, tasks, takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: None, runner: None, ran: Vec::new(), row: None, err: None, sink: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -2630,7 +2638,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: None, runner: None, ran: Vec::new(), row: None, err: None, sink: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -2742,11 +2750,8 @@ impl Step {
     }
 }
 
-/// The forward and the backward computation of a training step; returns the loss. `done` is called for the parameters of
-/// [`State::last_of`], by their place in [`OpGraph::params`], as soon as their gradient is complete.
-fn run_backward<'g>(st: &mut State<'g>, targets: &[Tensor], rate: f64, done: &mut dyn FnMut(&mut State<'g>, usize) -> SplitResult<()>) -> SplitResult<f64> {
-    let g = st.g;
-    let f = st.f;
+/// The number of output elements of a model that can be trained against `targets`, or why it cannot.
+fn checked_targets(g: &OpGraph, targets: &[Tensor]) -> SplitResult<usize> {
     if targets.len() != g.outputs.len() {
         return Err(bad("targets", format!("the model has {} outputs and {} targets were given", g.outputs.len(), targets.len())));
     }
@@ -2754,9 +2759,6 @@ fn run_backward<'g>(st: &mut State<'g>, targets: &[Tensor], rate: f64, done: &mu
         if t.dims != g.values[v].dims || g.values[v].int {
             return Err(bad(&format!("target of {}", g.values[v].name), format!("a tensor of shape {:?} for a floating-point output of shape {:?}", t.dims, g.values[v].dims)));
         }
-    }
-    if !rate.is_finite() {
-        return Err(bad("rate", "the learning rate must be a finite number"));
     }
     let count: usize = g.outputs.iter().map(|&v| g.values[v].len()).sum();
     if count == 0 {
@@ -2766,6 +2768,18 @@ fn run_backward<'g>(st: &mut State<'g>, targets: &[Tensor], rate: f64, done: &mu
     if let Some(block) = g.fallback.first() {
         return Err(crate::fallback::no_device(block, "the model is to be trained, and a part run by ONNX Runtime cannot be trained"));
     }
+    Ok(count)
+}
+
+/// The forward and the backward computation of a training step; returns the loss. `done` is called for the parameters of
+/// [`State::last_of`], by their place in [`OpGraph::params`], as soon as their gradient is complete.
+fn run_backward<'g>(st: &mut State<'g>, targets: &[Tensor], rate: f64, done: &mut dyn FnMut(&mut State<'g>, usize) -> SplitResult<()>) -> SplitResult<f64> {
+    let g = st.g;
+    let f = st.f;
+    if !rate.is_finite() {
+        return Err(bad("rate", "the learning rate must be a finite number"));
+    }
+    let count = checked_targets(g, targets)?;
     if let Some(s) = st.split.as_mut() {
         s.weigh(g.inputs.iter().copied());
     }
@@ -2824,19 +2838,8 @@ fn node_backward(st: &mut State<'_>, k: usize) {
     st.open_errors(out);
     st.gather(out);
     node.op.operands().into_iter().for_each(|v| st.open_errors(v));
-    let operands = node.op.operands();
-    let takes = |v: Option<&usize>| v.is_some_and(|&v| st.graded[v]);
-    st.takes = (takes(operands.first()), takes(operands.get(1)));
-    let by_blocks = !st.by_element && (st.products_back(k) || st.convolution_back(k) || st.softmax_back(k));
-    for i in 0..if by_blocks { 0 } else { g.values[out].len() } {
-        // (a result its own backward computation does not read may be gone)
-        let (y, gi) = (if st.val[out].len() > 0 { st.val[out].get(i) } else { f64::NAN }, st.grad[out].get(i));
-        let d = match &st.split {
-            None => 0,
-            Some(s) => s.owner[out][i],
-        };
-        st.backward(k, i, d, y, gi);
-    }
+    st.takes = st.takes_of(k);
+    st.terms_of(k);
     // nothing reads them again
     st.grad[out] = Held::NONE;
     if let Some(s) = &mut st.split {
@@ -2844,6 +2847,30 @@ fn node_backward(st: &mut State<'_>, k: usize) {
         s.close_errors(out);
         if st.val[out].len() == 0 {
             s.pack(out);
+        }
+    }
+}
+
+impl State<'_> {
+    /// [`State::takes`] for node `k`.
+    fn takes_of(&self, k: usize) -> (bool, bool) {
+        let operands = self.g.nodes[k].op.operands();
+        let takes = |v: Option<&usize>| v.is_some_and(|&v| self.graded[v]);
+        (takes(operands.first()), takes(operands.get(1)))
+    }
+
+    /// Gives the error terms of all results of node `k`, whose own are complete, by blocks where there is a way.
+    fn terms_of(&mut self, k: usize) {
+        let out = self.g.nodes[k].out;
+        let by_blocks = !self.by_element && (self.products_back(k) || self.convolution_back(k) || self.softmax_back(k));
+        for i in 0..if by_blocks { 0 } else { self.g.values[out].len() } {
+            // (a result its own backward computation does not read may be gone)
+            let (y, gi) = (if self.val[out].len() > 0 { self.val[out].get(i) } else { f64::NAN }, self.grad[out].get(i));
+            let d = match &self.split {
+                None => 0,
+                Some(s) => s.owner[out][i],
+            };
+            self.backward(k, i, d, y, gi);
         }
     }
 }
@@ -3224,7 +3251,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None, sink: None }
     }
 }
 

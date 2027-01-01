@@ -241,8 +241,11 @@ fn storage(on_disk: bool, file: &mut Option<NumbersFile>) -> Storage<'_> {
     }
 }
 
+/// What a training says before it compares, where every step was taken by parts that are apart too.
+const PARTS_APART: &str = "every step was taken again by every part by itself, with its own and received numbers, and compared\n";
+
 /// The note of a plan for training a model of operators: what its guarantee rests on.
-pub const ONE_COMPUTATION_NOTE: &str = "guarantees.training holds by construction and is not measured by a divided run: a training step of this model is one computation that counts what every part would hold and send";
+pub const ONE_COMPUTATION_NOTE: &str = "a training step of this model is one computation that counts what every part would hold and send, so guarantees.training holds by construction; a run with --verify-single takes every step again with every part by itself and compares, unless the parameters are on disk or the parts need too much memory for one computer, which it says";
 
 /// Which stored numbers a training step updates, for the plan's notes.
 pub(crate) fn trained_note(g: &OpGraph) -> String {
@@ -511,6 +514,10 @@ fn take_steps(
         state.powers = (a, b);
         text += &crate::schedule::resumed(found.done, run.steps, "steps");
     }
+    // the comparison runs every part by itself where there is room for it
+    let nd = 1 + part.runs().map(|r| *r.0).max().unwrap_or(0);
+    let apart = run.verify_single && !on_disk && nd > 1 && crate::oprun::apart::fits(graph, nd);
+    let mut uncounted = 0;
     let measured = (run.verify_single || guarantee == TrainGuarantee::Deterministic) && saves.is_none();
     let mut worst = Difference { loss_relative: 0.0, parameters_relative_l2: 0.0 };
     let mut now = worst;
@@ -538,7 +545,19 @@ fn take_steps(
                 (None, _) if equal => None,
                 (before, updated) => Some((advanced(before.map_or_else(|| model.clone(), |r| r.0), updated), single_next, single_file)),
             };
+            let divided = if apart {
+                let (divided, really) = crate::oprun::apart::advance_apart(&model, part.into(), &inputs, &targets, rate, &hyper, &mut before.clone(), guarantee)?;
+                let counted = sent.as_ref().expect("a split step");
+                if (&really.forward_bytes, &really.backward_bytes) != (&counted.forward_bytes, &counted.backward_bytes) {
+                    return Err(SplitError::plan_invalid("REQ-EXC-2", "traffic of a training step", "the parts by themselves sent other amounts than the split step counted"));
+                }
+                uncounted = really.uncounted;
+                Some(divided.same_bits(&step))
+            } else {
+                None
+            };
             let same = match guarantee {
+                TrainGuarantee::Deterministic if divided.is_some() => true,
                 TrainGuarantee::BitExact => equal,
                 TrainGuarantee::Deterministic if !run.verify_single => true,
                 TrainGuarantee::Deterministic => {
@@ -554,7 +573,7 @@ fn take_steps(
                     same
                 }
             };
-            verified = verified.map(|v| v && same);
+            verified = verified.map(|v| v && same && divided != Some(false));
         }
         model = advanced(model, step.updated);
         // (the file of the step before goes here)
@@ -616,7 +635,10 @@ fn take_steps(
     }
     verified = verified.map(|v| v && finite.holds());
     if let Some(v) = verified {
-        text += crate::oprun::ONE_COMPUTATION;
+        text += if apart { PARTS_APART } else { crate::oprun::ONE_COMPUTATION };
+        if uncounted > 0 {
+            text += &format!("note: the last step sent {uncounted} bytes more than the plan counts: terms for numbers that are computed from stored ones only, which every part computes for itself\n");
+        }
         match guarantee {
             TrainGuarantee::BitExact => text += &format!("equal to one device bit for bit (gradients, parameters, optimizer state, every step): {}\n", yes(v)),
             TrainGuarantee::Deterministic => text += &format!("a second split run gave the same bits: {}\n", yes(v)),
