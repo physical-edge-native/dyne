@@ -133,7 +133,7 @@ impl Actor {
     /// its start value between calls), this is a complete snapshot: [`Actor::memory_restore`] into
     /// a fresh instance of the same module continues bit-identically. Panics if the module
     /// exports no memory.
-    pub fn memory_snapshot(&self) -> Vec<u8> {
+    pub fn memory_snapshot(&self) -> alloc::vec::Vec<u8> {
         let m = self.memory.expect("the module exports no memory");
         m.data(&self.store).to_vec()
     }
