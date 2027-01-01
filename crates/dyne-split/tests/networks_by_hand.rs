@@ -127,3 +127,28 @@ fn the_error_of_a_late_value_is_its_strength_over_its_time_scale() {
     links.iter_mut().for_each(|l| l.1 = r(2, 1));
     assert_eq!(cut(&links).0, [3]);
 }
+
+/// A link that carries a sensor's raw data is never cut, even where every other place is worse.
+#[test]
+fn a_sensors_raw_data_stays_where_it_is_read() {
+    let map = devices(&[("wired", 1_000_000, "1e-9", "a, b")], &["a", "b"]);
+    for mode in [Mode::Exact, Mode::Realtime] {
+        let cut = |raw: bool| {
+            // units 5 and 6 exchange least, and the halves are equal there
+            let mut links = [(r(1, 1), r(2, 1)); 11];
+            links[5].0 = r(1, 100);
+            links[8].0 = r(1, 10);
+            let g = graph(&links, false, |_| None);
+            let couplings = g.couplings().iter().map(|c| Coupling { raw: raw && (c.src, c.dst) == (5, 6), ..c }).collect();
+            let g = CouplingGraph::new(g.fields().to_vec(), g.units().to_vec(), couplings).unwrap();
+            let settings = Settings { mode, balance_tolerance: (1, 2), ..Settings::default() };
+            let m = split(&g, &map, &settings).unwrap_or_else(|e| panic!("{}", e.to_json())).matching;
+            (0..11).filter(|&u| m.device[u] != m.device[u + 1]).collect::<Vec<usize>>()
+        };
+        assert_eq!(cut(false), [5], "{mode:?}");
+        // the halves stay equal (a unit more takes 10 ms, a second cut 3.2 ms and no other latency): the six units in the
+        // middle on one device, the weaker link after unit 8 at one of their ends. In the realtime mode the time
+        // decides nothing, and that link alone is cut
+        assert_eq!(cut(true), if mode == Mode::Exact { vec![2, 8] } else { vec![8] }, "{mode:?}");
+    }
+}
