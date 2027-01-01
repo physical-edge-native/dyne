@@ -3,9 +3,9 @@
 
     python scripts/parts_in_turns.py [--dyne target/release/dyne] [--folder FOLDER] [--runs 5] [--devices 1|2|3]
 
-Makes ONNX models with drawn weights (needs the packages numpy and onnx), measures this computer with `dyne measure`,
-lets `dyne partition --parts auto` cut each model for a device with too little memory, runs it and prints a Markdown
-table. Every run begins with the files out of the system's memory if the script may do that (Linux, as root); the table
+Makes ONNX models with drawn weights (needs the packages numpy and onnx) and physics problems, measures this computer with
+`dyne measure`, lets `dyne partition --parts auto` cut each for a device with a quarter of the memory that the weights, or
+the grid's state, take, runs it and prints a Markdown table. Every run begins with the files out of the system's memory if the script may do that (Linux, as root); the table
 says whether it did. The times are of the computer it runs on.
 
 Written by an AI assistant (Claude Code), 2027-01-01.
@@ -100,6 +100,14 @@ MODELS = [
     ("convolutions, 24 layers of 192, 48 x 48", convolutions, (24, 192, 48), False),
 ]
 
+# name, kind, grid, steps, coefficients, bytes of state per point, and whether the costs in grid_schedule.rs were fitted to it
+PROBLEMS = [
+    ("heat, 4096 x 4096, 32 steps", "heat", "4096, 4096", 32, "alpha = 0.2", 8, True),
+    ("heat, 192 x 192 x 400, 32 steps", "heat", "192, 192, 400", 32, "alpha = 0.1", 8, False),
+    ("wave, 2048 x 4096, 32 steps", "wave", "2048, 4096", 32, "c = 0.5", 16, False),
+    ("airflow (lattice Boltzmann), 64 x 64 x 128, 8 steps", "lbm", "64, 64, 128", 8, "tau = 0.8", 152, True),
+]
+
 
 def seconds(text):
     number, unit = text.split()
@@ -119,7 +127,11 @@ def main():
         path = a.folder / f"m{k}.onnx"
         if not path.exists():
             make(path, *sizes)
-        models.append((name, path, fitted))
+        models.append((name, path, fitted, path.with_suffix(".onnx.data").stat().st_size))
+    for k, (name, kind, grid, steps, coefficients, bytes_per_point, fitted) in enumerate(PROBLEMS):
+        path = a.folder / f"p{k}.toml"
+        path.write_text(f'[problem]\nkind = "{kind}"\ngrid = [{grid}]\nspacing = 1\ndt = 1\nsteps = {steps}\n\n[coefficients]\n{coefficients}\n')
+        models.append((name, path, fitted, int(np.prod([int(n) for n in grid.split(",")])) * bytes_per_point))
 
     def forget():
         try:
@@ -139,10 +151,9 @@ def main():
     lines = "".join(f"    {key}: {value}\n" for key, value in re.findall(r"(flops|storage_bytes_per_s): (\d+)", speeds))
     cold = forget()
     print(f"files read from the disk in every run: {'yes' if cold else 'not known'}; {a.runs} runs each, the median\n")
-    print("| model | weights | memory of a device | parts | estimated | measured (range) | estimated / measured | waiting for parts | computing | peak memory |")
+    print("| model or problem | weights or state | memory of a device | devices x turns | estimated | measured (range) | estimated / measured | waiting for parts | computing | peak memory |")
     print("|---|---|---|---|---|---|---|---|---|---|")
-    for name, path, fitted in models:
-        weights = path.with_suffix(".onnx.data").stat().st_size
+    for name, path, fitted, weights in models:
         memory = weights // 4
         ids = [f"d{i}" for i in range(a.devices)]
         text = f"networks:\n  - {{id: lan, kind: wired, bandwidth_bps: 1e10, latency_s: 0.00005, devices: [{', '.join(ids)}]}}\ndevices:\n"
@@ -162,11 +173,11 @@ def main():
             r.returncode = status
             if status:
                 sys.exit(said)
-            total, computing, waiting = map(seconds, re.search(r"measured time: (\S+ \S+) \(computing (\S+ \S+), waiting for parts to load (\S+ [a-z]+)", said).groups())
+            total, computing, waiting = map(seconds, re.search(r"measured time: (\S+ \S+) \(computing (\S+ \S+), waiting for parts to load(?: and store)? (\S+ [a-z]+)", said).groups())
             runs.append((total, computing, waiting, used.ru_maxrss * (1 if sys.platform == "darwin" else 1024)))
         total, computing, waiting, peak = (statistics.median(r[i] for r in runs) for i in range(4))
         low, high = min(r[0] for r in runs), max(r[0] for r in runs)
-        print(f"| {name}{' (fitted)' if fitted else ''} | {weights / 1e6:.0f} MB | {memory / 1e6:.0f} MB | {len(plan['devices'])} x {len(plan['turns'])} | {estimate:.2f} s "
+        print(f"| {name}{' (fitted)' if fitted else ''} | {weights / 1e6:.0f} MB | {memory / 1e6:.0f} MB | {len(plan['devices'])} x {plan['parts'] // len(plan['devices'])}{f", {plan['steps_per_load']} steps per load" if 'steps_per_load' in plan else ''} | {estimate:.2f} s "
               f"| {total:.2f} s ({low:.2f} to {high:.2f}) | {estimate / total:.2f} | {waiting:.2f} s | {computing:.2f} s | {peak / 1e6:.0f} MB |", flush=True)
 
 
