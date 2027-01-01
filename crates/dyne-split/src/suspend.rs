@@ -162,6 +162,7 @@ pub fn without(graph: &CouplingGraph, suspended: &[Suspended]) -> Result<(Coupli
     let reduced = if held.is_empty() { reduced } else { reduced.with_held(held).map_err(bad)? };
     let deliveries = graph.deliveries().iter().filter_map(|d| Some(crate::coupling::Delivery { unit: *new.get(&d.unit)?, ..d.clone() })).collect();
     let reduced = reduced.with_deliveries(deliveries).map_err(bad)?;
+    let reduced = reduced.with_reduction(graph.reduction()).map_err(bad)?;
     let reduced = reduced.with_weights(graph.weights().to_vec()).map_err(bad)?;
     Ok((reduced, old))
 }

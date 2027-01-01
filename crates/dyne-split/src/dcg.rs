@@ -44,6 +44,9 @@
 //! are not in the units' `memory` either.
 //! After it, also only when there are any, what devices' sensors say about the units' places
 //! ([`crate::coupling::Delivery`]): `"deliveries":[{"unit":U,"device":"a","bytes":B}]`, B bytes per update of the unit.
+//! After it, for a graph with a global model that is no unit ([`crate::coupling::Reduction`]), one entry:
+//! `"reduction":[{"up":3,"down":2,"bytes":4,"every":1}]`: every part sends it 3 numbers of 4 bytes at every step and gets 2
+//! back.
 //! After it, for an ONNX model read as a graph of operators, the numbers stored in the model that its units read, in
 //! the model's order ([`crate::coupling::StoredNumbers`]):
 //! `"weights":[{"count":N,"dtype":"f32","sha256":"…"}]`. So models with different weights have different hashes also
@@ -223,6 +226,10 @@ fn write_in_pieces(g: &CouplingGraph, labels: bool, written: &mut dyn FnMut(&mut
             let _ = write!(o, "{{\"unit\":{},\"device\":{},\"bytes\":{}}}", d.unit, crate::error::Json::Str(d.device.clone()).to_json(), d.bytes);
             written(&mut o);
         }
+    }
+    // and a global model that is no unit
+    if let Some(r) = g.reduction() {
+        let _ = write!(o, "\n],\n\"reduction\":[\n{{\"up\":{},\"down\":{},\"bytes\":{},\"every\":{}}}", r.up, r.down, r.bytes, r.every);
     }
     // and which numbers the model stores
     if !g.weights().is_empty() {
@@ -567,6 +574,15 @@ fn held_of(v: &Value, i: usize) -> Result<crate::coupling::Held, GraphError> {
     Ok(crate::coupling::Held { unit: int(v, &place, "unit")?, bytes: int(v, &place, "bytes")?, first: position("first")?, last: position("last")? })
 }
 
+fn reduction_of(v: &Value, i: usize) -> Result<crate::coupling::Reduction, GraphError> {
+    let place = format!("reduction[{i}]");
+    members(v, &place, &["up", "down", "bytes", "every"])?;
+    if i > 0 {
+        return bad(&place, "there is one global model");
+    }
+    Ok(crate::coupling::Reduction { up: int(v, &place, "up")?, down: int(v, &place, "down")?, bytes: int(v, &place, "bytes")?, every: int(v, &place, "every")? })
+}
+
 fn delivery_of(v: &Value, i: usize) -> Result<crate::coupling::Delivery, GraphError> {
     let place = format!("deliveries[{i}]");
     members(v, &place, &["unit", "device", "bytes"])?;
@@ -591,7 +607,7 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
         Ok(v) => v,
         Err(e) => return bad(&format!("line {}", e.line), e.reason),
     };
-    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared", "sends", "held", "deliveries", "weights"])?;
+    members(&v, "the graph", &["version", "fields", "units", "couplings", "blocks", "shared", "sends", "held", "deliveries", "reduction", "weights"])?;
     let version = int(&v, "the graph", "version")?;
     if version != VERSION {
         return bad("version", format!("version {version} is not supported (this reader reads version {VERSION})"));
@@ -621,6 +637,10 @@ pub fn from_text(text: &str) -> Result<CouplingGraph, GraphError> {
     }
     if v.get("deliveries").is_some() {
         g = g.with_deliveries(list("deliveries")?.iter().enumerate().map(|(i, x)| delivery_of(x, i)).collect::<Result<Vec<_>, _>>()?)?;
+    }
+    if v.get("reduction").is_some() {
+        let rows = list("reduction")?.iter().enumerate().map(|(i, x)| reduction_of(x, i)).collect::<Result<Vec<_>, _>>()?;
+        g = g.with_reduction(rows.first().copied())?;
     }
     if v.get("weights").is_some() {
         g = g.with_weights(list("weights")?.iter().enumerate().map(|(i, x)| weights_of(x, i)).collect::<Result<Vec<_>, _>>()?)?;
@@ -689,6 +709,7 @@ fn from_pieces(from: impl std::io::Read) -> Option<CouplingGraph> {
     let mut text = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let (mut fields, mut units, mut couplings) = (Vec::new(), Vec::new(), crate::pair_list::Collector::after(Default::default(), 0));
+    let mut reduction = None;
     let (mut blocks, mut shared, mut sends, mut held, mut deliveries, mut weights) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     if r.mark()? != b'{' {
         return None;
@@ -729,6 +750,7 @@ fn from_pieces(from: impl std::io::Read) -> Option<CouplingGraph> {
                     "sends" => sends.push(sends_of(&row, i).ok()?),
                     "held" => held.push(held_of(&row, i).ok()?),
                     "deliveries" => deliveries.push(delivery_of(&row, i).ok()?),
+                    "reduction" => reduction = Some(reduction_of(&row, i).ok()?),
                     "weights" => weights.push(weights_of(&row, i).ok()?),
                     _ => return None,
                 }
@@ -758,7 +780,7 @@ fn from_pieces(from: impl std::io::Read) -> Option<CouplingGraph> {
     }
     let couplings = couplings.finish();
     let g = if blocks.is_empty() { CouplingGraph::from_list(fields, units, couplings) } else { CouplingGraph::with_blocks(fields, units, couplings.to_vec(), blocks) };
-    g.and_then(|g| g.with_shared(shared)).and_then(|g| g.with_sends(sends)).and_then(|g| g.with_held(held)).and_then(|g| g.with_deliveries(deliveries)).and_then(|g| g.with_weights(weights)).ok()
+    g.and_then(|g| g.with_shared(shared)).and_then(|g| g.with_sends(sends)).and_then(|g| g.with_held(held)).and_then(|g| g.with_deliveries(deliveries)).and_then(|g| g.with_reduction(reduction)).and_then(|g| g.with_weights(weights)).ok()
 }
 
 /// Whether the file holds [`to_text`] of `g`, byte for byte. Nothing of it is kept: a graph that is there already need not
@@ -854,6 +876,13 @@ mod tests {
         let text = to_text(&g);
         let both = |text: &str| (from_pieces(Slow(text.as_bytes())), from_text(text).ok());
         assert_eq!(both(&text), (Some(g.clone()), Some(g.clone())));
+        // (a graph with a global model that is no unit has no field of that role)
+        let units = (0..2).map(|i| crate::coupling::Unit::new(i, 0, 1, 4, crate::rational::Rational::ONE)).collect();
+        let other = CouplingGraph::new(vec![crate::coupling::Field::new(0, crate::coupling::Reach::Finite { hops: 1 })], units, vec![])
+            .and_then(|g| g.with_reduction(Some(crate::coupling::Reduction { up: 3, down: 2, bytes: 4, every: 5 })))
+            .unwrap();
+        assert_eq!(both(&to_text(&other)), (Some(other.clone()), Some(other.clone())));
+        assert_eq!(both(&to_text(&other).replace("\"up\":3", "\"up\":0")), (None, None));
         // white space anywhere, and a name with every sign that has a meaning outside a string
         let spaced = text.replace(',', " ,\n\t").replace(':', " : ").replace('[', "[ ").replace("temperature", "a \\\\ ]}, [{ \\\"");
         let (pieces, whole) = both(&spaced);

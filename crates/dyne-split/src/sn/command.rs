@@ -19,6 +19,11 @@
 //! through recorded pairs, so `--data` must name a file with its inputs and outputs (`python -m
 //! dyne_export.pairs` writes one by running the model in ONNX Runtime).
 //!
+//! **`--convert-mode solvers`** is for a problem file (`heat`, `advection_upwind`, `lbm`, `wave`, `vibration`) and converts
+//! nothing: every part computes with the equation's own solver, and one global model balances what the parts exchange
+//! ([`crate::balance`]). In the synchronous mode the result is that of one device, bit for bit. The command line splits such
+//! a problem with [`crate::commands::partition`]; the only option is the setting `balance_every`.
+//!
 //! **`--convert-mode inherit`** keeps the trained weights and formulas of a message-passing model (a graph network
 //! over constant lists of edges, `.onnx`) and only divides the work anew ([`crate::sn::inherit`]); it is the default
 //! for such a model, and `train` for every other. `--representatives N`: the first N vertices of the mesh are its
@@ -73,7 +78,7 @@ pub const OPTIONS: [&str; 31] =
 pub const FLAGS: [&str; 2] = ["--recurrent", "--uneven-places"];
 
 /// The options as text for the usage line.
-pub const USAGE: &str = "[--convert-mode inherit|train] [--representatives N] [--representative-limit X] [--exchange-every N] [--global-exchange-every N] [--exchange-format f32|f16] [--rate-hz X] [--roles-file FILE] [--limbs-file FILE [--width N] [--message-dim N] [--learning-rate X] [--resume DIR] [--max-cpu-hours X]] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
+pub const USAGE: &str = "[--convert-mode inherit|train|solvers] [--representatives N] [--representative-limit X] [--exchange-every N] [--global-exchange-every N] [--exchange-format f32|f16] [--rate-hz X] [--roles-file FILE] [--limbs-file FILE [--width N] [--message-dim N] [--learning-rate X] [--resume DIR] [--max-cpu-hours X]] [--places NXxNYxNZ | --places-file FILE] [--elements-file FILE [--uneven-places]] [--neighbors coupling|knn:K|radius:R] [--halo H] [--pool P] [--rounds R] [--data FILE | --data-gen seed=S,count=N[,held_out=M][,distribution=normal|uniform]] [--metric-threshold X|none] [--max-steps N] [--summary-dim D] [--seed S] [--global require|forbid] [--direct-conversion allow|forbid] [--share-weights true|false] [--target kind=K,c=C,dt=T,spacing=S] [--recurrent]";
 
 fn bad(option: &str, reason: impl Into<String>) -> SplitError {
     SplitError::bad_input(option, reason)
@@ -636,6 +641,14 @@ pub(crate) fn with_saves(mut converted: Converted, options: &[(&str, &str)], fla
     let resource = crate::resource::Resource::parse(&converted.resource_yaml)?;
     converted.save_state(&heal, &resource)?;
     Ok((converted, Some(("healing.yaml".to_string(), crate::heal_cmd::healing_yaml(&heal, options, flags).into_bytes()))))
+}
+
+/// Whether `--convert-mode solvers` goes with the other options: nothing is converted, so none of the conversion's apply.
+pub(crate) fn only_solvers(options: &[(&str, &str)], flags: &[&str]) -> SplitResult<()> {
+    match options.iter().map(|(k, _)| *k).chain(flags.iter().copied()).find(|k| *k != "--convert-mode" && (OPTIONS.contains(k) || FLAGS.contains(k))) {
+        Some(k) => Err(bad(k, "--convert-mode solvers keeps the equation's own solver in every part and converts nothing, so this option has no effect (--set balance_every=N sets how often the global model balances)")),
+        None => Ok(()),
+    }
 }
 
 fn global_setting(option: &dyn Fn(&str) -> Option<String>) -> SplitResult<GlobalSetting> {

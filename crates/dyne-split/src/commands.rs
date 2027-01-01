@@ -130,6 +130,7 @@
 //! | `compute_format` | `f32` | every device's own `numeric` | a problem file: all devices compute in this format, so that devices of different formats take part in one exact split; the bits are those of one device in `f32` |
 //! | `solve_max_exchanges` | a whole number | `10000`, or twice the rounds that the grid and the tolerance ask for if that is more | the same: the most exchanges it may take |
 //! | `solve_rounds` | a whole number, at most `solve_max_exchanges` | one round | the same: the rounds of one step that load, deadline, power and traffic of the plan are counted for |
+//! | `balance_every` | a whole number above 0 | `50` | with `--ai-mode structure-native --convert-mode solvers`: the steps between two exchanges with the global model ([`crate::balance`]) |
 //! | `prune_zero_weights` | `true` or `false` | `false` | a dense network: a weight of exactly zero gives no coupling, and the run (split and on one device) does not read the value it would multiply |
 //! | `tolerance` | above 0, below 1 | `1/100000`; `1/1000` with a fixed-point device, and for `poisson` with all parts in f32 | realtime mode: the criterion for the relative L2 difference from one device, which the plan records and `run` reports against |
 //!
@@ -593,6 +594,9 @@ pub struct PartitionSettings {
     /// The same: the rounds of one step the plan's load, deadline, power and traffic are counted for (`--set
     /// solve_rounds`); `None`: one, and the plan says so.
     pub solve_rounds: Option<u64>,
+    /// For a problem computed by its own solvers: a global model that balances what the parts exchange, every so many
+    /// steps (`--convert-mode solvers`, `--set balance_every`; [`crate::balance`]). `None`: none.
+    pub balance_every: Option<u64>,
     /// For a dense network (`--set prune_zero_weights=true`): a weight of exactly zero gives no coupling, and no run
     /// reads the value it would multiply. The plan says so ([`crate::entries::PRUNED_NOTE`]) and the run goes by it.
     pub prune_zero_weights: bool,
@@ -641,6 +645,7 @@ impl Default for PartitionSettings {
             solve_tolerance: None,
             solve_max_exchanges: None,
             solve_rounds: None,
+            balance_every: None,
             prune_zero_weights: false,
             compute_format: None,
             tolerance: None,
@@ -775,6 +780,10 @@ impl PartitionSettings {
                 let n = value.parse::<u64>().ok().filter(|&n| n > 0);
                 self.solve_rounds = Some(n.ok_or_else(|| SplitError::bad_input(place, format!("a whole number above 0, not {value:?}")))?);
             }
+            "balance_every" => {
+                let n = value.parse::<u64>().ok().filter(|&n| n > 0);
+                self.balance_every = Some(n.ok_or_else(|| SplitError::bad_input(place, format!("a whole number above 0, not {value:?}")))?);
+            }
             "prune_zero_weights" => {
                 self.prune_zero_weights = match value {
                     "true" => true,
@@ -811,6 +820,9 @@ impl PartitionSettings {
         let mut text = self.solve_text().unwrap_or_default();
         if let Some(t) = self.tolerance {
             text += &format!("tolerance={}\n", t.text());
+        }
+        if let Some(n) = self.balance_every {
+            text += &format!("balance_every={n}\n");
         }
         if self.prune_zero_weights {
             text += "prune_zero_weights=true\n";
@@ -856,6 +868,7 @@ impl PartitionSettings {
         }
         plan_options.rounds_from_condition = self.solve_max_exchanges.is_none();
         plan_options.solve_rounds = self.solve_rounds;
+        plan_options.gathering = self.balance_every.map(|every| balance_of(file, every)).transpose()?;
         if !file.velocity_schedule.entries.is_empty() && file.instance.solid.is_none() {
             plan_options.next_to = crate::flow_run::next_to(&file.instance);
         }
@@ -1018,6 +1031,9 @@ fn partition_once(input: &Input, devices: &DeviceMapInput, settings: &PartitionS
         other => return Err(SplitError::bad_input("--ai-mode", format!("exact or structure-native, not {other:?}"))),
     }
     settings.refuse_unimplemented(realtime)?;
+    if settings.balance_every.is_some() && !matches!(input, Input::Problem { .. }) {
+        return Err(SplitError::bad_input("--convert-mode", "solvers: it is for a problem file, whose parts compute with the equation's own solver"));
+    }
     if settings.tolerance.is_some() && (!realtime || !matches!(input, Input::Problem { .. })) {
         return Err(SplitError::bad_input("--set tolerance", "it is the realtime mode's criterion for the difference from one device, for a problem file"));
     }
@@ -2701,6 +2717,52 @@ fn single_device_format(formats: &crate::formats::Formats) -> crate::builtin_run
     }
 }
 
+/// The global model that balances what the parts of `file` exchange, for its plan. `E_MODE_UNSUPPORTED` for an equation
+/// or a form of it that has no such balance.
+fn balance_of(file: &ProblemFile, every: u64) -> Result<crate::plan::Gathering, SplitError> {
+    let no = |why: String| SplitError::mode_unsupported("--convert-mode solvers", why);
+    if file.kind == "poisson" {
+        return Err(no("a Poisson problem has a global component of its own: split it without --ai-mode".to_string()));
+    }
+    let Some((quantity, can_grow)) = crate::balance::quantity_of(&file.kind) else {
+        return Err(no(format!("no balance is worked out for {:?}; it is for heat, advection_upwind, lbm, wave and vibration", file.kind)));
+    };
+    if file.instance.local_time_steps {
+        return Err(no("places with time steps of their own exchange more often than once a step, and this is not balanced yet".to_string()));
+    }
+    if !file.velocity_schedule.entries.is_empty() || file.kind == "advection_upwind" && crate::realtime_run::transport_solver(file).is_err() {
+        return Err(no("this flow is not balanced yet: it changes during the run, or has solid cells or a speed per place".to_string()));
+    }
+    Ok(crate::plan::Gathering::flux_balance(every, quantity, can_grow))
+}
+
+/// What the global model of a structure made only of solvers did, in words. Every difference is against one device.
+fn balance_text(device: &str, every: u64, b: &crate::balance::Balance) -> String {
+    let sum = |f: &dyn Fn(&crate::balance::Exchanges) -> u64| b.exchanges.iter().map(f).sum::<u64>();
+    let mut text = format!(
+        "the global model on {device} balanced what the parts exchange every {every} steps: {} summaries, {} answers, {} late, {} lost; largest change of a cell: {:e}\n",
+        sum(&|e| e.summaries),
+        sum(&|e| e.corrections),
+        sum(&|e| e.late),
+        sum(&|e| e.lost),
+        b.largest_correction
+    );
+    if let Some(s) = b.seen() {
+        text += &format!("the whole before step {}, as the global model saw it: total {:e}, values from {:e} to {:e}\n", s.step, s.total, s.least, s.largest);
+    }
+    text
+}
+
+/// The bytes the parts and a balancing global model sent each other in a run.
+fn with_balance(traffic: crate::plan::Traffic, plan: &PartitionPlan, b: &crate::balance::Balance, steps: u64, supply: &crate::matching::Supply, rate: Rational) -> Result<crate::plan::Traffic, SplitError> {
+    let bytes = |p: usize| {
+        let (up, down) = crate::balance::numbers(plan.interfaces.iter().filter(|i| i.a == p || i.b == p).count() as u64);
+        8 * (u128::from(up * b.exchanges[p].summaries) + u128::from(down * b.exchanges[p].corrections))
+    };
+    let sent: Vec<(usize, u128)> = (0..plan.parts.len()).map(|p| (p, bytes(p))).collect();
+    crate::traffic::with_summaries(traffic, plan, &sent, steps, supply, rate)
+}
+
 /// The line that says it.
 pub(crate) fn single_device_text(format: &str) -> String {
     format!("number format of the one device compared with: {format}\n")
@@ -2747,7 +2809,26 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     let tolerance = plan.guarantees.equivalence_tolerance.map_or(crate::realtime_run::TOLERANCE, |t| t.to_f64());
     let options = crate::realtime_run::RealtimeOptions { tolerance, arrival: &arrival };
     let mut conversion = String::new();
+    // a structure made only of solvers: its global model
+    let balancing = plan.global.as_ref().filter(|g| g.kind == crate::balance::KIND);
+    let to_global = match balancing {
+        Some(g) => to_and_from(plan, &g.device, &Ways::of(plan, &devices), pf.instance.dt)?,
+        None => Vec::new(),
+    };
+    let summary = summary_arrival(&to_global);
+    let mut balanced = None;
     let run = match formats {
+        crate::formats::Formats::WithFixed if balancing.is_some() => return Err(unsupported("parts in fixed point do not balance what they exchange yet")),
+        crate::formats::Formats::Floats(arithmetic) if balancing.is_some() => {
+            let o = crate::balance::BalanceOptions { every: balancing.map_or(1, |g| g.period_steps), arrival: &summary };
+            let (run, b) = if pf.kind == "advection_upwind" {
+                crate::realtime_run::run_transport_realtime_balanced(&arithmetic, pf, &table, steps, &options, &o)?
+            } else {
+                crate::realtime_run::run_builtin_realtime_balanced(&arithmetic, &pf.kind, &pf.instance, &initial, &table, steps, &options, &o)?
+            };
+            balanced = Some(b);
+            run
+        }
         crate::formats::Formats::WithFixed => {
             let model = crate::fixed_run::MixedDiffusion::new(pf, unit_formats(plan, n, &fixed_devices(resource_yaml)?))?;
             conversion = formats_text(plan) + &bound_text(&model, steps)?;
@@ -2767,6 +2848,9 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
     text += "mode realtime: every part goes on with the newest values that have arrived; a message arrives after its sender's computation and its path's latency\n";
     text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
     text += &deliveries_text(&run.deliveries, &delay, &compute);
+    if let (Some(g), Some(b)) = (balancing, &balanced) {
+        text += &balance_text(&g.device, g.period_steps, b);
+    }
     text += &single_device_text(reference);
     text += &format!(
         "relative L2 difference of the final state from one device: {:e} (largest over the steps {:e}); within the tolerance {:e}: {}\n",
@@ -2776,7 +2860,52 @@ fn run_realtime(plan: &PartitionPlan, out: &Output, model: &Model, resource_yaml
         yes(run.within)
     );
     let measured = messages_sent(plan, &run.deliveries);
-    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), single_device_format: Some(reference.to_string()), text, ..RunReport::default() }))
+    let rate = crate::traffic::step_rate(&out.demand);
+    let mut report = finished(plan, Some(rate), RunReport { values, values_sha256, steps, measured, equal_to_single: settings.verify_single.then_some(run.within), single_device_format: Some(reference.to_string()), text, ..RunReport::default() });
+    count_balance(&mut report, plan, balanced.as_ref(), &Ways::of(plan, &devices).supply(), rate)?;
+    Ok(report)
+}
+
+/// For every part, the delay and the computing time of a message to the global component on `device` and of its answer, in
+/// steps of `dt`. What the component computes counts as no time.
+fn to_and_from(plan: &PartitionPlan, device: &str, ways: &Ways, dt: Rational) -> Result<Vec<[(Rational, Rational); 2]>, SplitError> {
+    plan.parts.iter().map(|p| Ok([ways.message(&p.device, device, p.compute, dt)?, ways.message(device, &p.device, 0, dt)?])).collect()
+}
+
+/// When a message between a part and the global component is there ([`to_and_from`]).
+fn summary_arrival(both: &[[(Rational, Rational); 2]]) -> impl Fn(usize, crate::realtime_run::SummaryWay, u64) -> Option<u64> + '_ {
+    |part, way, s| {
+        let (delay, compute) = both[part][usize::from(way == crate::realtime_run::SummaryWay::Down)];
+        Some(crate::realtime_run::arrival_time(delay, compute, s))
+    }
+}
+
+/// Adds what a balancing global model and the parts sent each other to a report's traffic.
+fn count_balance(report: &mut RunReport, plan: &PartitionPlan, balance: Option<&crate::balance::Balance>, supply: &crate::matching::Supply, rate: Rational) -> Result<(), SplitError> {
+    let Some(b) = balance else { return Ok(()) };
+    if let Some(t) = report.traffic.take() {
+        report.traffic = Some(with_balance(t, plan, b, report.steps, supply, rate)?);
+    }
+    Ok(())
+}
+
+/// A synchronous run's global model that balances what the parts exchange ([`crate::balance`]): the same steps with the
+/// parts' own reckoning of what flows over their borders and every message in time. It must give `states` bit for bit and
+/// nothing back: anything else is a fault of the run.
+fn balanced_in_time(plan: &PartitionPlan, pf: &ProblemFile, arithmetic: crate::builtin_run::Arithmetic, initial: &[f64], table: &crate::exec::ExchangeTable, steps: u64, last: &[f64]) -> Result<Option<crate::balance::Balance>, SplitError> {
+    let Some(g) = plan.global.as_ref().filter(|g| g.kind == crate::balance::KIND) else { return Ok(None) };
+    let options = crate::realtime_run::RealtimeOptions { tolerance: 0.0, arrival: &|_, s| Some(s) };
+    let o = crate::balance::BalanceOptions { every: g.period_steps, arrival: &|_, _, s| Some(s) };
+    let formats = vec![arithmetic; table.parts];
+    let (run, b) = if pf.kind == "advection_upwind" {
+        crate::realtime_run::run_transport_realtime_balanced(&formats, pf, table, steps, &options, &o)?
+    } else {
+        crate::realtime_run::run_builtin_realtime_balanced(&formats, &pf.kind, &pf.instance, initial, table, steps, &options, &o)?
+    };
+    if b.largest_correction != 0.0 || run.states.last().is_some_and(|x| !same_bits(x, last)) {
+        return Err(SplitError::plan_invalid("REQ-SP-4", "global", "in the synchronous mode the parts' sums of what they exchange do not agree: a message was damaged, or a part computes something else"));
+    }
+    Ok(Some(b))
 }
 
 /// Whether the run of the equation `kind` takes a shape with solid cells: the built-in solvers of
@@ -2886,6 +3015,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     let (mut solve, mut substeps): (Option<SolveStats>, Option<u32>) = (None, None);
     let mut inferences = None;
     let mut single_device_format = None;
+    let mut balanced = None;
     if let Model::Problem(pf) = model {
         // a problem has no data type of its own: every part computes in its device's format, or nothing runs
         let arithmetic = match crate::formats::problem_run(plan, &pf.kind)? {
@@ -2955,6 +3085,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 // a plan counted in another form than this run exchanges in stops here with E_PLAN_INVALID
                 let split = crate::builtin_run::run_builtin_plan(&pf.kind, &pf.instance, &initial, &out.plan, &out.demand, steps)?;
                 values = split.states.last().cloned().unwrap_or(initial.clone());
+                balanced = balanced_in_time(plan, pf, arithmetic, &initial, &table, steps, &values)?;
                 measured = as_measured(&split.measured);
                 equal = if settings.verify_single {
                     let single = crate::builtin_run::run_builtin_single_in(arithmetic, &pf.kind, &pf.instance, &initial, steps)?;
@@ -3058,6 +3189,8 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 };
                 measured = as_measured(&split.measured);
                 values = split.run.values;
+                // (transport by a constant flow)
+                balanced = balanced_in_time(plan, pf, arithmetic, &pattern, &table, steps, &values)?;
             }
         }
     } else if let Model::Network(bytes) = model {
@@ -3095,6 +3228,9 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
     for (interface, from, to, bytes, exchanges) in &measured {
         text += &format!("interface {interface}, part {from} to part {to}: {exchanges} exchanges of {bytes} bytes\n");
     }
+    if let (Some(g), Some(b)) = (&plan.global, &balanced) {
+        text += &balance_text(&g.device, g.period_steps, b);
+    }
     if let (Some(why), None) = (&no_bound, fixed_check) {
         text += &format!("{why}\n");
     }
@@ -3104,14 +3240,20 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
             None => format!("within the bound of the fixed-point conversion: {}\n", yes(e)),
         };
     } else if let Some(e) = equal {
-        if out.plan.global.is_some() {
+        if out.plan.global.is_some() && balanced.is_none() {
             // another iteration than on one device: not the same bits (the plan's equivalence is a tolerance)
             text += &format!("with a global component the comparison is the plan's residual tolerance: {}\n", yes(e));
         } else {
             text += &format!("equal to one device bit for bit: {}\n", yes(e));
         }
     }
-    Ok(finished(plan, Some(crate::traffic::step_rate(&out.demand)), RunReport { values, values_sha256, steps, measured, equal_to_single: equal, single_device_format, text, solve, substeps, inferences, ..RunReport::default() }))
+    let rate = crate::traffic::step_rate(&out.demand);
+    let mut report = finished(plan, Some(rate), RunReport { values, values_sha256, steps, measured, equal_to_single: equal, single_device_format, text, solve, substeps, inferences, ..RunReport::default() });
+    if let (Some(_), Some(text)) = (&balanced, resource_yaml) {
+        let devices = crate::resource::Resource::parse(text)?.graph();
+        count_balance(&mut report, plan, balanced.as_ref(), &Ways::of(plan, &devices).supply(), rate)?;
+    }
+    Ok(report)
 }
 
 /// What [`run_tiled_lbm`] found.
@@ -3780,6 +3922,20 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
                 return Err(SplitError::bad_input(name, "it is for a split for training: give --task train"));
             }
             let wish = schedule_wish(&option, &set, &settings)?;
+            // a problem computed by its own solvers, with a global model that balances what they exchange: split as a problem is
+            let every = format!("balance_every={}", settings.balance_every.unwrap_or(crate::balance::EVERY));
+            let options: Vec<(&str, &str)> = if converts && option("--convert-mode") == Some("solvers") {
+                crate::sn::command::only_solvers(&options, &set)?;
+                settings.ai_mode = "exact".to_string();
+                settings.balance_every = settings.balance_every.or(Some(crate::balance::EVERY));
+                // (as the options that would give the same split without the two words)
+                let given = options.iter().any(|(k, v)| *k == "--set" && v.starts_with("balance_every="));
+                options.iter().copied().filter(|(k, _)| !["--convert-mode", "--ai-mode"].contains(k)).chain((!given).then_some(("--set", every.as_str()))).collect()
+            } else if settings.balance_every.is_some() {
+                return Err(SplitError::bad_input("--set balance_every", "it is for --ai-mode structure-native --convert-mode solvers"));
+            } else {
+                options.clone()
+            };
             settings.actor = option("--actor").map(|f| std::fs::read(f).map_err(|e| SplitError::io(Path::new(f), &e))).transpose()?;
             // an ONNX model that is converted from recorded pairs need not be read as a graph of operators: its
             // declared shapes are enough. Where the file declares none, the graph gives them
@@ -3854,6 +4010,14 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
             // warnings are in the plan's decisions and, as chapter 16 of the instructions says, on standard error
             report_warnings(&part.plan);
             let mut text = format!("{}: {} parts, {} interfaces, global component: {}\n", out.display(), part.plan.parts.len(), part.plan.interfaces.len(), if part.plan.global.is_some() { "yes" } else { "none" });
+            if let Some(g) = part.plan.global.as_ref().filter(|g| g.kind == crate::balance::KIND) {
+                text += &format!("kind {}: the parts compute with the equation's own solver; the global model on {} balances what they exchange every {} steps\n", part.plan.kind, g.device, g.period_steps);
+                let t = &part.plan.traffic.total;
+                text += &format!("its summaries and answers add {:.1} bytes per second to the {:.1} that the parts exchange: a split without a global model (--ai-mode exact) sends less\n", t.summary.to_f64(), t.interface.to_f64());
+                if part.plan.mode == "realtime" && matches!(&input, Input::Problem { file, .. } if crate::balance::quantity_of(&file.kind).is_some_and(|q| q.1)) {
+                    text += "warning: when messages are late this equation's values can grow without bound, with this global model and without: it balances sums and does not make the real-time mode stable\n";
+                }
+            }
             for p in &part.plan.parts {
                 let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
                 text += &format!("part {} on {}: {units} units\n", p.id, p.device);
