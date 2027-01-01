@@ -259,12 +259,14 @@ fn write_short(out: &mut Vec<u8>, x: &[u8]) {
     out.extend_from_slice(x);
 }
 
-/// Opens a connection as the one that calls. Gives what the other side has received.
-fn open(address: SocketAddr, key: &[u8], mine: &Hello) -> Result<Socket, Refused> {
-    let mut s = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
+/// Opens a connection as the one that calls, `within` a time. Gives what the other side has received.
+fn open(address: SocketAddr, key: &[u8], mine: &Hello, within: Duration) -> Result<Socket, Refused> {
+    let until = Instant::now() + within;
+    let left = || until.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(50), Duration::from_secs(5));
+    let mut s = TcpStream::connect_timeout(&address, left().min(Duration::from_secs(3)))?;
     s.set_nodelay(true)?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    s.set_read_timeout(Some(left()))?;
+    s.set_write_timeout(Some(left()))?;
     let a = random().map_err(Refused::Never)?;
     let mut out = OPENING.to_vec();
     out.extend_from_slice(&a);
@@ -276,6 +278,7 @@ fn open(address: SocketAddr, key: &[u8], mine: &Hello) -> Result<Socket, Refused
     write_short(&mut out, hello.as_bytes());
     s.write_all(&out)?;
     let mut answer = [0u8; 1];
+    s.set_read_timeout(Some(left()))?;
     s.read_exact(&mut answer)?;
     if answer[0] != 1 {
         let why = String::from_utf8_lossy(&read_short(&mut s)?).into_owned();
@@ -595,7 +598,7 @@ fn keep(shared: &Shared, line: &Line, way: &Way) {
     let mut made = false;
     while !line.ended() {
         let got = match way {
-            Way::Call { address, key, run } => open(*address, key, &Hello { version: version(), run: run.clone(), from: shared.me.load(Ordering::SeqCst), to: line.peer, received: line.received.load(Ordering::SeqCst) }),
+            Way::Call { address, key, run } => open(*address, key, &Hello { version: version(), run: run.clone(), from: shared.me.load(Ordering::SeqCst), to: line.peer, received: line.received.load(Ordering::SeqCst) }, LOST.saturating_sub(without.elapsed())),
             Way::Wait(r) => r.recv_timeout(Duration::from_millis(100)).map_err(|_| Refused::Later("it did not connect".to_string())),
         };
         match got {
@@ -1238,14 +1241,14 @@ mod tests {
         let (address, key) = node();
         let hello = |version: &str, from: usize| Hello { version: version.to_string(), run: "ab".repeat(16), from, to: 1, received: 0 };
         let started = Instant::now();
-        assert!(refused(open(address, &[7; 32], &hello(&version(), 0))).contains("the key is wrong"));
+        assert!(refused(open(address, &[7; 32], &hello(&version(), 0), LOST)).contains("the key is wrong"));
         assert!(started.elapsed() >= WRONG, "a wrong proof has to wait");
-        let other = refused(open(address, &key, &hello("0.0.1", 0)));
+        let other = refused(open(address, &key, &hello("0.0.1", 0), LOST));
         assert!(other.contains("both need the same version"), "{other}");
         // another node of a run that this one was not told of, and a run that it has forgotten
-        assert!(refused(open(address, &key, &hello(&version(), 2))).starts_with("later: "));
-        assert!(refused(open(address, &key, &Hello { received: 3, ..hello(&version(), 0) })).contains("is over there"));
-        assert_eq!(refused(open(address, &key, &hello(&version(), 0))), "taken");
+        assert!(refused(open(address, &key, &hello(&version(), 2), LOST)).starts_with("later: "));
+        assert!(refused(open(address, &key, &Hello { received: 3, ..hello(&version(), 0) }, LOST)).contains("is over there"));
+        assert_eq!(refused(open(address, &key, &hello(&version(), 0), LOST)), "taken");
     }
 
     #[test]
@@ -1264,7 +1267,7 @@ mod tests {
             s.write_all(&out).unwrap();
         });
         let mine = Hello { version: version(), run: "ab".repeat(16), from: 0, to: 1, received: 0 };
-        assert!(refused(open(address, &[7; 32], &mine)).contains("does not know the key"));
+        assert!(refused(open(address, &[7; 32], &mine, LOST)).contains("does not know the key"));
     }
 
     /// What a node says to instructions that are not those of a plan.

@@ -59,7 +59,10 @@ which others take over at once. Here a lost computer only ends a run, and a fals
 - **Nothing listens by default.** `dyne node` needs the address to listen on, and takes only addresses of a private network
   or of the computer itself. `--allow-any-address` lifts that and says what it means.
 - **A key.** `dyne node` makes a random one at each start and prints it. Both sides prove that they know it without sending
-  it (HMAC-SHA-256 over random numbers of both). Without the key nothing is read beyond the first short message.
+  it (HMAC-SHA-256 over random numbers of both). The numbers are new for every connection. Without the key
+  nothing is read beyond a hello of 256 bytes at most, a wrong proof has to wait a second for its answer, and 8 callers at a
+  time can be without a proof. The size of every later frame is checked before memory is taken for it. Two nodes of a run get a
+  key for that run, sent to them covered by their own.
 - **Not encrypted.** Whoever can read the network's traffic can read the model and the values, and whoever can change it can
   change them. The page for users says so: a network of one's own, or a tunnel (SSH, VPN).
 - A node computes plans and nothing else: it starts no program that comes over the network.
@@ -73,6 +76,13 @@ which others take over at once. Here a lost computer only ends a run, and a fals
 | C3 | A process that is killed ends the run on the others within 15 s, with an error that names it. |
 | C4 | A wrong key, another version of `dyne`, a changed file and an address that is not private are refused, each with its reason. |
 | C5 | Two real computers give the bits of one device. Time per inference or step and the time spent waiting are reported as measured, whatever they are. |
+
+## What was checked (2027-01-01)
+
+C1 to C4 hold, with processes on one Linux machine (`crates/dyne-split/tests/computers.rs`, and unit tests in
+`computers.rs` for the version and for files that do not arrive whole). In C2 the connections were broken 11 to 38 times per
+run. **C5 is open**: nothing has run on two real computers yet. The steps are in
+`docs/2027-01-01-two-computers-runbook.md`.
 
 ## Not in the first version
 
