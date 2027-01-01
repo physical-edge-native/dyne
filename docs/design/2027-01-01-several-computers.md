@@ -50,8 +50,9 @@ computer where `dyne run` was typed.
 
 Each connection carries a sign of life every second. After three missed ones the connection is given up and made again; if
 that does not succeed within 10 s, the computer is lost. The first version **ends the run on all computers, with an error
-that names the lost one**. It does not hand its parts to another computer. The interval and the count are those of the
-self-healing run (`heal`), which is where taking over belongs later.
+that names the lost one**. It does not hand its parts to another computer. Three missed signs is the rule of
+the self-healing run (`heal`) too, which is where taking over belongs later; its signs come every 100 ms, for devices of
+which others take over at once. Here a lost computer only ends a run, and a false alarm would cost more than a second.
 
 ## Who may connect
 
