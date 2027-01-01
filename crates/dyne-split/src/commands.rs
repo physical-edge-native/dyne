@@ -2481,6 +2481,12 @@ impl<'a> Ways<'a> {
         }
     }
 
+    /// The networks a message from device `from` to device `to` crosses; none on one device, or without a path.
+    pub(crate) fn networks(&self, from: &str, to: &str) -> Vec<String> {
+        let route = self.devices.device(from).zip(self.devices.device(to)).and_then(|(a, b)| self.route(a, b));
+        route.iter().flat_map(|r| &r.networks).map(|&k| self.devices.networks[k].id.clone()).collect()
+    }
+
     /// For a message from device `from` to device `to` after `work` operations there, in steps of `dt` seconds:
     /// the delay of the path, and the time of the work (a slow device's values leave late).
     pub(crate) fn message(&self, from: &str, to: &str, work: u64, dt: Rational) -> Result<(Rational, Rational), SplitError> {

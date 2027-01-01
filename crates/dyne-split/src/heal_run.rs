@@ -1827,6 +1827,11 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
             }
         }
         let (missed, arrived) = self.send_messages(s)?;
+        // (without every part's sum there is no correction)
+        let without_global = match without_global {
+            None if !self.send_sums(s, missing)? => Some(PartitionPlan { global: None, ..self.plan().clone() }),
+            given => given,
+        };
         let mut arrivals = Vec::new();
         let mut realtime = None;
         let mut own = None;
@@ -2135,6 +2140,42 @@ impl<'a, C: Clock, S: Stepper> HealRun<'a, C, S> {
         }
         let arrived = (losing && !realtime).then(|| ExchangeTable { flows: self.table.flows.iter().zip(&there).filter(|x| *x.1).map(|x| x.0.clone()).collect(), ..self.table.clone() });
         Ok((missed, arrived))
+    }
+
+    /// Synchronous mode: the sums of step `s` go to the global component and its corrections back, over networks that lose messages. A lost one is sent
+    /// again until it is there. Whether all arrived.
+    fn send_sums(&mut self, s: u64, missing: bool) -> Result<bool, SplitError> {
+        let losing = self.drops.rate > 0.0 || self.drops.every_nth.is_some();
+        let Some(g) = self.plan().global.clone().filter(|_| losing && !missing && self.mode != "realtime" && self.stepper.corrects(s)) else { return Ok(true) };
+        let mut all = true;
+        let graph = self.keeper.resource().graph();
+        let ways = crate::commands::Ways::of(self.plan(), &graph);
+        // (a part on the global component's device sends nothing)
+        let paths: Vec<(usize, Vec<String>)> = self.plan().parts.iter().enumerate().map(|(p, x)| (p, ways.networks(&x.device, &g.device))).collect();
+        for (p, networks) in paths.iter().filter(|x| !x.1.is_empty()) {
+            let p = *p;
+            if self.drops.network.as_ref().is_some_and(|n| !networks.contains(n)) {
+                continue;
+            }
+            for (way, name) in ["sum", "correction"].into_iter().enumerate() {
+                let (mut there, mut attempts) = (false, 0);
+                while !there {
+                    // (numbered from the end, apart from the interfaces)
+                    there = !self.is_lost(usize::MAX - 2 * p - way);
+                    attempts += 1;
+                    for n in networks {
+                        let change = self.keeper.delivery(n, there)?;
+                        self.queued.extend(change);
+                    }
+                    self.stats.sums_resent += u64::from(!there);
+                    if !there && attempts >= MOST_SENDS {
+                        return Err(SplitError::mode_unsupported("exact", std::format!("the {name} of step {s} of part {p} did not arrive in {MOST_SENDS} sends; the synchronous mode cannot go on without it")));
+                    }
+                }
+                all &= there;
+            }
+        }
+        Ok(all)
     }
 
     /// Whether the next message over interface `i` is lost.

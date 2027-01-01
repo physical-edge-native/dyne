@@ -391,6 +391,8 @@ pub struct RunStats {
     /// Per interface of the running plan that lost a message at the first try: `(interface, sent again, missed)`.
     /// A message is sent again in the synchronous mode and missed in the realtime mode.
     pub interfaces: Vec<(usize, u64, u64)>,
+    /// Synchronous mode: how often a sum for the global component, or a correction from it, was sent again because it was lost.
+    pub sums_resent: u64,
     /// The steps from which interfaces exchanged the other way because the flow ran against the direction the
     /// plan was made for. Not new splits: those are the [`Switch`]es with the cause [`Cause::FlowTurned`].
     pub direction_switches: Vec<u64>,

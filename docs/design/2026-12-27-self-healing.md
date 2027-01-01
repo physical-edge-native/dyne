@@ -322,7 +322,8 @@ messages were only counted. Such a run reports the right events and cannot show 
 | the same for converted models that read their own outputs, and for training | yes |
 | sending lost messages again (heat, wave, vibration, airflow, `poisson`) | yes: without the message the step cannot be computed |
 | sending lost messages again in an inference, in training, and for a coupling graph given directly | no: the sends are counted, and the computation does not use them |
-| the sums and corrections of a global component | no: they are not lost in the synchronous mode |
+| sending lost sums and corrections of a global component again (`poisson`; since #663) | yes: without them a round has no correction, and the solve takes other iterations to other bits |
+| the same in the realtime mode | no: there the sums arrive late and are never lost |
 | all devices agree on a loss and on the step of a switch; a save arrives whole; what a resend takes in time | no: assumed |
 
 **A limit of the comparison.** On a small heat problem a part that holds little of the total can be replaced by zeros and the result stays

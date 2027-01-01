@@ -1425,3 +1425,32 @@ fn lost_messages_are_sent_again_until_they_arrive() {
     assert!(!ok && said.contains("E_MODE_UNSUPPORTED") && said.contains("did not arrive"), "{said}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// In the synchronous mode the sums for the global component and its corrections can get lost too (issue #663). They are sent again, so a solve takes the
+/// same iterations to the same bits; the corrections are what makes it that short.
+#[test]
+fn lost_sums_of_the_global_component_are_sent_again() {
+    let dir = scratch("sums");
+    let (problem, out, file, stats) = (dir.join("poisson.toml"), dir.join("out"), dir.join("runtime.yaml"), dir.join("stats.json"));
+    std::fs::write(&problem, "[problem]\nkind = \"poisson\"\ngrid = [9, 7]\nspacing = 0.1\ndt = 0.02\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    ok(&["partition", s(&problem), "--devices", "3", "--set", "latency_factor=1", "-o", s(&out)]);
+    let run = |runtime: &str| {
+        std::fs::write(&file, runtime).unwrap();
+        let said = ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats), "--verify-single"]);
+        assert!(said.contains("equal to one device bit for bit: yes"), "{runtime}: {said}");
+        let t = read(&stats);
+        let of = |key: &str| t.split(&format!("\"{key}\":")).nth(1).unwrap().split(',').next().unwrap().to_string();
+        (of("iterations"), of("values_sha256"), of("sums_resent").parse::<u64>().unwrap())
+    };
+    let calm = run("step_s: 0.05\n");
+    assert_eq!(calm.2, 0);
+    let lossy = run("drop_rate: 0.3\nseed: 4\n");
+    assert_eq!((&lossy.0, &lossy.1), (&calm.0, &calm.1));
+    // two of the three parts are on other devices than the global component; each sends a sum and gets a correction in every iteration but the first
+    let messages = 4.0 * (calm.0.parse::<f64>().unwrap() - 1.0);
+    let share = lossy.2 as f64 / messages;
+    assert!(share > 0.25 && share < 0.65, "{} of {messages}", lossy.2);
+    std::fs::write(&file, "drop_pattern: every_nth\nn: 1\n").unwrap();
+    assert!(fails(&["run", s(&out), "--runtime", s(&file)], "E_MODE_UNSUPPORTED").contains("did not arrive"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
