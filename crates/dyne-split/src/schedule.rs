@@ -1016,27 +1016,11 @@ pub fn verify(dir: &Path) -> SplitResult<String> {
     Ok(format!("{}: the schedule is valid: {} parts, {}\n", dir.display(), c.schedule.parts(), c.schedule.form()))
 }
 
-/// Tells the system's allocator (glibc) to give the memory of freed buffers back to the system at once. Otherwise it keeps
-/// what a turn has freed, for every thread apart, and a run with several devices held twice the memory its parts need.
-/// For the whole process, so the command's runs call it and the library's do not.
-#[cold]
-fn give_freed_memory_back() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        extern "C" {
-            fn mallopt(parameter: core::ffi::c_int, value: core::ffi::c_int) -> core::ffi::c_int;
-        }
-        const M_MMAP_THRESHOLD: core::ffi::c_int = -3;
-        // (buffers from 256 KiB on are mapped one by one, and a freed one is unmapped)
-        // SAFETY: the C library's own function; it takes two numbers and may be called at any time.
-        unsafe { mallopt(M_MMAP_THRESHOLD, 256 << 10) };
-    }
-}
-
 /// `dyne run` of a directory with a schedule. `said` gets the estimate before anything is computed.
 #[cold]
 pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> SplitResult<RunReport> {
-    give_freed_memory_back();
+    // (buffers from 256 KiB on are mapped one by one, and a freed one is unmapped)
+    crate::commands::give_freed_memory_back(256 << 10);
     if let Some(v) = of_grid(dir)? {
         return crate::grid_schedule::run(dir, &v, settings, said);
     }

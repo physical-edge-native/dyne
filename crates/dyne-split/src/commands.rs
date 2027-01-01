@@ -276,6 +276,25 @@ pub enum Input {
     Onnx { path: PathBuf, net: crate::dense_stream::DenseStream },
 }
 
+/// Tells the system's allocator (glibc) to map buffers of at least `from` bytes one by one and to give them back to the
+/// system as soon as they are freed. Otherwise it keeps what was freed, for every thread apart: a run in turns with several
+/// devices held twice the memory its parts need. For the whole process, so the commands call it and the library's
+/// functions do not.
+#[cold]
+pub(crate) fn give_freed_memory_back(from: i32) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn mallopt(parameter: core::ffi::c_int, value: core::ffi::c_int) -> core::ffi::c_int;
+        }
+        const M_MMAP_THRESHOLD: core::ffi::c_int = -3;
+        // SAFETY: the C library's own function; it takes two numbers and may be called at any time.
+        unsafe { mallopt(M_MMAP_THRESHOLD, from) };
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = from;
+}
+
 /// The commands, as an unknown one is answered with.
 const COMMANDS: [&str; 10] = ["analyze", "partition", "train", "resource", "measure", "run", "verify", "onnx-coverage", "replay", "replace"];
 /// Where the errors of the command line point.
@@ -3826,6 +3845,10 @@ pub fn main(args: &[String]) -> Result<String, SplitError> {
             let mut settings = partition_settings(&options, &set)?;
             // (a conversion trains its small models: `--batch` is its samples per training step)
             let converts = settings.ai_mode == "structure-native";
+            if !converts {
+                // (a conversion trains its small models, with a new buffer in every step)
+                give_freed_memory_back(128 << 10);
+            }
             if let Some(name) = ["--batch", "--optimizer", "--recompute", "--parameters"].into_iter().find(|n| settings.task != "train" && option(n).is_some() && !(converts && *n == "--batch")) {
                 return Err(SplitError::bad_input(name, "it is for a split for training: give --task train"));
             }
