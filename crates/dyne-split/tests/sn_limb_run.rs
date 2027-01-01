@@ -184,6 +184,50 @@ fn late_and_lost_messages_do_not_stop_a_controller() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The training on late messages takes the very values of the run: on the answers a model gave in the realtime mode, its own first difference is zero,
+/// with the delay of that run and with no other.
+#[test]
+fn a_training_on_late_messages_uses_the_values_of_the_run() {
+    let dir = prepared("learn-late");
+    let (x, bytes) = inputs(40);
+    let answers = serve(&dir, "message_delay_s: 0.04\n", &bytes).outputs;
+    // two recorded runs: the same one twice, so that the second has steps before it that are not its own
+    let line = |(x, y): (&Vec<f32>, &Vec<f32>)| x.iter().chain(y).map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ");
+    let lines: Vec<String> = x.iter().zip(&answers).map(line).collect();
+    std::fs::write(dir.join("data.txt"), [&lines[..], &lines[..]].concat().join("\n") + "\n").unwrap();
+    std::fs::write(dir.join("runs.txt"), "40 40\n").unwrap();
+    let (from, runs) = (dir.join("exact"), dir.join("runs.txt"));
+    let first = |late: &str, lost: &str| -> f64 {
+        let out = dir.join("learnt");
+        let _ = std::fs::remove_dir_all(&out);
+        let paths = ["m.onnx", "limbs.txt", "data.txt", "map.yaml"].map(|n| dir.join(n));
+        let [model, limbs, data, map] = paths.each_ref().map(|p| s(p));
+        let (ok, said, wrong) = dyne(&["partition", model, "--ai-mode", "structure-native", "--convert-mode", "train", "--limbs-file", limbs, "--data", data, "--devices", map, "-o", s(&out), "--width", "16", "--summary-dim", "4", "--message-dim", "3", "--rate-hz", "50",
+            "--resume", s(&from), "--max-steps", "1", "--run-lengths", s(&runs), "--late-steps", late, "--lost-shares", lost], &[]);
+        assert!(ok, "{wrong}");
+        let said = String::from_utf8(said).unwrap();
+        said.split("mean squared difference ").nth(1).unwrap_or_else(|| panic!("{said}")).split(' ').next().unwrap().parse().unwrap()
+    };
+    assert!(first("2", "0") < 1e-10, "{}", first("2", "0"));
+    for (late, lost) in [("0", "0"), ("1", "0"), ("3", "0"), ("2", "0.5"), ("2", "1")] {
+        assert!(first(late, lost) > 1e-5, "{late} steps late, {lost} lost: {}", first(late, lost));
+    }
+    // what is refused
+    let refused = |more: &[&str]| {
+        let (ok, said) = split(&dir, "no", &[&["--max-steps", "1"], more].concat());
+        assert!(!ok && said.contains("E_BAD_INPUT"), "{more:?}: {said}");
+        said
+    };
+    assert!(refused(&["--late-steps", "1"]).contains("--run-lengths"));
+    assert!(refused(&["--run-lengths", s(&runs), "--late-steps", "65"]).contains("--late-steps"));
+    assert!(refused(&["--run-lengths", s(&runs), "--lost-shares", "1.1"]).contains("--lost-shares"));
+    for wrong in ["40 39", "40 41", "forty"] {
+        std::fs::write(&runs, wrong).unwrap();
+        assert!(refused(&["--run-lengths", s(&runs)]).contains("--run-lengths"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn others_take_over_when_a_device_stops() {
     let dir = prepared("stop");

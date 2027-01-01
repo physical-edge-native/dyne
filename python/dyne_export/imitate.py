@@ -21,6 +21,9 @@ which is the test. If it goes to the end, the work is done. If not, `--rolls` - 
 in turns, for 10 to 100 uses each, so that states from all of the motion are found; then the training goes on with `--steps` more steps on all states so far,
 the last quarter with a tenth of the learning rate. Every eighth state is never trained on.
 
+**Late and lost messages**: with `-- --late-steps 0,1,2 --lost-shares 0,0.1` the training takes the states in their order, with the messages of earlier steps
+as they come late or not at all (`dyne partition` needs the lengths of the rolls for that, and gets them). The rolls themselves are on time.
+
 **DIR** holds `rolls-NNNN.npy` (states with the original's answers) and `.json` (what the rolls gave), `model-NNNN` (the last model and the best one), `spent.json` and
 `log.txt`, a line per round. The same command goes on where it stopped, and gives the same models as without the stop. The processor time counts everything: rolls, the original,
 the trainings, also of what was interrupted (to about 10 s); `--max-cpu-hours` ends the work (the last model is still tested, one roll). Only a training that this limit cuts short depends on the machine's speed.
@@ -127,7 +130,7 @@ def roll(body, teacher, moves):
     said = dict(body.roll(answer))
     kept = np.array(rows, dtype=np.float32)
     kept = kept[np.isfinite(kept).all(axis=1)]
-    return kept, {"score": float(said.pop("score")), "completed": bool(said.pop("completed")), "uses": len(rows), **said}
+    return kept, {"score": float(said.pop("score")), "completed": bool(said.pop("completed")), "uses": len(rows), "rows": len(kept), **said}
 
 
 def first_rolls(body, teacher, inputs, count, noise, seed):
@@ -167,6 +170,13 @@ def next_rolls(body, teacher, student, count, seed, number):
     return rows, said
 
 
+def in_order(files, path):
+    """All rows in one file in their order, and beside it how many rows every roll has."""
+    np.save(path, np.concatenate([np.load(f) for f in files]))
+    lengths = [x["rows"] for f in files for x in json.load(open(f[: -len(".npy")] + ".json", encoding="utf-8"))]
+    replace(path + ".lengths", " ".join(map(str, lengths)) + "\n")
+
+
 def write_pairs(files, path):
     """All rows in one file, every eighth at its end: `dyne partition` sets the last eighth aside, so it is always the same rows and some of every round."""
     all_rows = np.concatenate([np.load(f) for f in files])
@@ -179,6 +189,8 @@ def train(args, clock, more, out, resume):
     """One training: its last quarter with a tenth of the learning rate. `False` if the limit of processor time does not allow it."""
     small = max(args.steps // 4, 1)
     pairs, middle = os.path.join(args.out, "pairs.npy"), out + ".first"
+    if os.path.exists(pairs + ".lengths"):
+        more = ["--run-lengths", pairs + ".lengths"] + more
     for steps, rate, to in [(max(args.steps - small, 1), args.learning_rate, middle), (small, args.learning_rate / 10, out)]:
         shutil.rmtree(to, ignore_errors=True)
         command = [args.dyne, "partition", args.model, "--ai-mode", "structure-native", "--convert-mode", "train", "--limbs-file", args.limbs_file, "--devices", args.devices]
@@ -252,7 +264,8 @@ def imitate(args, body, teacher, inputs, more):
         if number and said[0]["completed"] or number == args.max_rounds:
             break
         if not os.path.exists(at(f"rolls-{number + 1:04}.json")) and not os.path.exists(os.path.join(out, "plan.json")):
-            write_pairs([at(f"rolls-{k:04}.npy") for k in range(number + 1)], at("pairs.npy"))
+            late = any(o in more for o in ("--late-steps", "--lost-shares"))
+            (in_order if late else write_pairs)([at(f"rolls-{k:04}.npy") for k in range(number + 1)], at("pairs.npy"))
             if not train(args, clock, more, out, last if number else None):
                 break
         if number and last != best[0]:

@@ -29,6 +29,9 @@
 //! number of outputs. `--resume DIR` goes on from an earlier conversion with the same sizes: its weights, the optimiser's state, the scales and the
 //! count of processor time, which `--max-cpu-hours` limits over all trainings together.
 //!
+//! `--run-lengths FILE --late-steps 0,1,2 --lost-shares 0,0.1` trains on messages that come late or are lost ([`crate::sn::limb_late`]). The rows of the data
+//! are then consecutive steps of recorded runs, whose numbers of rows the file holds, and every eighth row is set aside instead of the last eighth.
+//!
 //! `--mode realtime` (with `--allow-unverified`: nothing shows that the closed loop is stable) makes the plan for messages that can be late or lost; `dyne run
 //! --serve` then runs it as [`crate::sn::limb_run`] says. `--resume DIR --max-steps 0` takes the weights of `DIR` as they are.
 //!
@@ -53,6 +56,7 @@ use crate::plan::{PartitionPlan, Provenance, TaskMetric, J};
 use crate::rational::Rational;
 use crate::sha256::sha256_hex;
 use crate::sn::inherit::{self, Facts, FILE};
+use crate::sn::limb_late::{self, Late, Places, Rows};
 use crate::sn::limb_net::{self, Net, Progress, Samples, Shape, Training};
 use crate::sn::neighbors::{self, Decided};
 use crate::sn::places::PlaceGraph;
@@ -272,6 +276,8 @@ pub struct Settings {
     pub rounds: usize,
     pub global: bool,
     pub training: Training,
+    /// Train on messages that come late or are lost, and the file with the numbers of rows of the recorded runs in the data.
+    pub late: Option<(Late, std::path::PathBuf)>,
     pub rate_hz: Rational,
     pub matcher: crate::matching::Settings,
 }
@@ -285,6 +291,7 @@ impl Default for Settings {
             rounds: 2,
             global: true,
             training: Training { steps: 1000, batch: 256, rate: 1e-3, seed: 0, cpu_seconds: None },
+            late: None,
             rate_hz: Rational::ONE,
             matcher: crate::matching::Settings::default(),
         }
@@ -500,6 +507,24 @@ fn pairs(limbs: &Limbs, original: &Original<'_>, data: &Path) -> SplitResult<Pai
     Ok(Pairs { x, y, train: count - (count / 8).max(1), count, sha256 })
 }
 
+/// The row at which the recorded run of every row starts, from the numbers of rows of the runs.
+fn starts(text: &str, rows: usize) -> SplitResult<Vec<usize>> {
+    let wrong = |why: String| SplitError::bad_input("--run-lengths", why);
+    let mut out = Vec::with_capacity(rows);
+    for word in text.split_whitespace() {
+        let n: usize = word.parse().map_err(|_| wrong(format!("a number of rows, not {word:?}")))?;
+        let start = out.len();
+        if n > rows - start {
+            return Err(wrong(format!("the recorded runs have more rows than the {rows} of the data")));
+        }
+        out.resize(start + n, start);
+    }
+    if out.len() != rows {
+        return Err(wrong(format!("the recorded runs have {} rows, the data {rows}", out.len())));
+    }
+    Ok(out)
+}
+
 /// Trains the small models of the parts of the body and the global model on `data` and writes the output directory; returns the plan and what
 /// `dyne partition` prints. `resume`: the directory of an earlier conversion to go on from.
 #[allow(clippy::too_many_arguments)]
@@ -547,13 +572,25 @@ pub fn convert_file(original: &Original<'_>, limbs_file: &Path, devices: &Device
         }
     };
     let (before, spent) = (progress.steps, progress.cpu_seconds);
-    let loss = limb_net::fit(&mut net, &mut progress, &Samples { x: &pairs.x[..pairs.train * nx], y: &pairs.y[..pairs.train * ny] }, &settings.training);
+    // with recorded runs the rows stay in their order, and every eighth is set aside
+    let runs = settings.late.as_ref().map(|(late, file)| Ok::<_, SplitError>((late, starts(&read(file)?, pairs.count)?))).transpose()?;
+    let (targets, aside): (Vec<usize>, Vec<usize>) = if runs.is_some() { (0..pairs.count).partition(|k| k % 8 != 7) } else { (Vec::new(), (pairs.train..pairs.count).collect()) };
+    let loss = match &runs {
+        Some((late, start)) => {
+            // where the global model is, the finished plan says: it is the same one with the weights as they are now
+            let metric = TaskMetric { metric: String::new(), value: "0".to_string(), threshold: None, data_sha256: String::new(), seed: 0, batch: None, steps: 0, groups: Vec::new() };
+            let plan = finish(&limbs, (&text, &xml), &net, coupling.clone(), &original.sha256, metric, devices, settings, &device_of)?.plan;
+            let global = plan.global.as_ref().and_then(|g| device_of_part.iter().position(|d| *d == g.device)).unwrap_or(device_of_part.len());
+            limb_late::fit(&mut net, &mut progress, &Rows { x: &pairs.x, y: &pairs.y, start, targets: &targets }, &Places { part: part_of.clone(), global }, late, &settings.training)
+        }
+        None => limb_net::fit(&mut net, &mut progress, &Samples { x: &pairs.x[..pairs.train * nx], y: &pairs.y[..pairs.train * ny] }, &settings.training),
+    };
     if net.v.iter().any(|v| !v.is_finite()) {
         return Err(SplitError::bad_input("--learning-rate", format!("the weights did not stay finite (mean squared difference {loss:e}): a smaller step is needed")));
     }
     // the measure, on the samples set aside
     let (mut got, mut want) = (Vec::new(), Vec::new());
-    for k in pairs.train..pairs.count {
+    for &k in &aside {
         got.push(net.run(&pairs.x[k * nx..(k + 1) * nx], false).into_iter().map(f64::from).collect::<Vec<f64>>());
         want.push(pairs.y[k * ny..(k + 1) * ny].iter().map(|&v| f64::from(v)).collect::<Vec<f64>>());
     }
@@ -579,7 +616,7 @@ pub fn convert_file(original: &Original<'_>, limbs_file: &Path, devices: &Device
     staged.commit_output()?;
     let mut said = format!("{}: kind {}, {} small models, {} neighbour pairs, global model: {}\n", out.display(), c.kind.name(), c.plan.parts.len(), c.plan.interfaces.len(), c.plan.global.as_ref().map_or("none".to_string(), |g| format!("on {}", g.device)));
     said += "computes in f32\n";
-    said += &format!("weights trained: {} steps ({} now) on {} samples, mean squared difference {loss:.3e} of the outputs' variance; one_minus_relative_l2 = {value:?} on the {} set aside\n", progress.steps, progress.steps - before, pairs.train, pairs.count - pairs.train);
+    said += &format!("weights trained: {} steps ({} now) on {} samples{}, mean squared difference {loss:.3e} of the outputs' variance; one_minus_relative_l2 = {value:?} on the {} set aside\n", progress.steps, progress.steps - before, pairs.count - aside.len(), settings.late.as_ref().map_or(String::new(), |(l, _)| format!(" with messages {:?} steps late and {:?} of them lost", l.steps, l.drops)), aside.len());
     said += &format!("processor time of all trainings: {:.3} h ({:.3} h now)\n", progress.cpu_seconds / 3600.0, (progress.cpu_seconds - spent) / 3600.0);
     if let Some(t) = c.plan.traffic.per_inference {
         said += &format!("bytes per use: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);
