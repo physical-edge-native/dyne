@@ -1,0 +1,13 @@
+# Level 3: eight microcontrollers of 262144 bytes each (the RAM of a common chip) on one radio network. A part there is
+# a module that holds at most 2048 of the 3072 points, so one board alone cannot take the model.
+networks:
+  - {id: net, kind: wireless, devices: [mcu0, mcu1, mcu2, mcu3, mcu4, mcu5, mcu6, mcu7]}
+devices:
+  - {id: mcu0, class: mcu, memory_bytes: 262144}
+  - {id: mcu1, class: mcu, memory_bytes: 262144}
+  - {id: mcu2, class: mcu, memory_bytes: 262144}
+  - {id: mcu3, class: mcu, memory_bytes: 262144}
+  - {id: mcu4, class: mcu, memory_bytes: 262144}
+  - {id: mcu5, class: mcu, memory_bytes: 262144}
+  - {id: mcu6, class: mcu, memory_bytes: 262144}
+  - {id: mcu7, class: mcu, memory_bytes: 262144}

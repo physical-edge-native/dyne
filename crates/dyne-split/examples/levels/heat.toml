@@ -1,0 +1,10 @@
+# A heat problem of 64 x 48 points: the model of the three levels.
+[problem]
+kind = "heat"
+grid = [64, 48]
+spacing = 0.05
+dt = 0.001
+steps = 50
+
+[coefficients]
+alpha = 0.5

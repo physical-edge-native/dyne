@@ -28,6 +28,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod board;
+pub mod single;
 
 /// Number of lattice velocities.
 pub const Q: usize = 19;
@@ -220,3 +221,6 @@ pub fn room_cell(n: [usize; 3], p: [usize; 3]) -> Cell {
     }
     Cell::Fluid
 }
+
+// (at the end, so that no line above moves: the boards' solver carries line numbers of its panics)
+pub mod d2q9;

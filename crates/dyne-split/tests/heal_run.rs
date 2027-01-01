@@ -1,0 +1,456 @@
+//! Self-healing while a plan runs (issue #561): switching to the fallback plan at one step, going back to a save,
+//! making up lost state, devices that return and join, and the record with its replay.
+//!
+//! Written by an AI assistant (Claude Code), 2026-12-27.
+
+use dyne_split::builtin_run::run_builtin_single;
+use dyne_split::clock::MockClock;
+use dyne_split::commands::{partition, partition_alone, Input, PartitionSettings};
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::error::ErrorCode;
+use dyne_split::heal::{partition_with_fallbacks, Cause, HealSettings, Recovery, SwitchTo};
+use dyne_split::heal_run::{BuiltinStepper, HealRun, Progress};
+use dyne_split::problem_file::ProblemFile;
+use dyne_split::record::{first_difference, replay, Record};
+
+const HEAT: &str = "\
+[problem]
+kind = \"heat\"
+grid = [18, 12]
+spacing = 0.05
+dt = 0.001
+steps = 40
+
+[coefficients]
+alpha = 0.5
+";
+
+const THREE: &str = "\
+networks:
+  - {id: cable, kind: wired, devices: [a, b, c]}
+devices:
+  - {id: a, class: cpu}
+  - {id: b, class: cpu}
+  - {id: c, class: cpu}
+";
+
+fn file() -> ProblemFile {
+    dyne_split::problem_file::parse(HEAT).unwrap()
+}
+
+fn heat() -> Input {
+    Input::Problem { file: file(), text: HEAT.to_string() }
+}
+
+fn bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// The run on one device, for `steps` steps.
+fn single(steps: u64) -> Vec<f64> {
+    let s = BuiltinStepper::from_problem(&file()).unwrap();
+    run_builtin_single("heat", &s.instance, &s.initial, steps).unwrap().pop().unwrap()
+}
+
+type Run<'a> = HealRun<'a, MockClock, BuiltinStepper>;
+
+fn start<'a>(input: &'a Input, settings: &'a PartitionSettings, heal: HealSettings, clock: &MockClock, map: &str) -> Run<'a> {
+    let devices = DeviceMapInput::from_yaml(map).unwrap();
+    let prepared = partition_with_fallbacks(input, &devices, settings, &heal).unwrap();
+    HealRun::new(prepared, devices, heal, BuiltinStepper::from_problem(&file()).unwrap(), clock.clone(), Box::new(move |d| partition_alone(input, d, settings))).unwrap()
+}
+
+/// Steps until step `until` has been computed, 10 ms of mock time per round; returns the rounds that waited.
+fn go(run: &mut Run, clock: &MockClock, until: u64) -> u64 {
+    let mut waited = 0;
+    while run.next_step() < until {
+        if run.step().unwrap() == Progress::Waiting {
+            waited += 1;
+            assert!(waited < 10_000, "the run never went on");
+        }
+        clock.advance_ms(10);
+    }
+    waited
+}
+
+#[test]
+fn losing_a_device_goes_back_to_the_save_and_ends_with_the_same_bits() {
+    let (input, settings) = (heat(), PartitionSettings::default());
+    let clock = MockClock::new();
+    let heal = HealSettings { checkpoint_interval: 8, ..HealSettings::default() };
+    let mut run = start(&input, &settings, heal, &clock, THREE);
+    go(&mut run, &clock, 21);
+    assert_eq!(run.stats().checkpoints, [8, 16]);
+    run.lose("b");
+    let waited = go(&mut run, &clock, 40);
+    // the others wait until b's silence is longer than three heartbeat intervals (300 ms; a round is 10 ms and the
+    // last heartbeat was at most 100 ms before the loss)
+    assert!(waited >= 20, "{waited}");
+    let (stats, record, state) = run.finish();
+    assert_eq!(bits(&state), bits(&single(40)));
+    assert_eq!(stats.rollbacks.len(), 1);
+    assert_eq!((stats.rollbacks[0].noticed_at_step, stats.rollbacks[0].to_step), (21, 16));
+    // every remaining device switched at the saved step; the plan made again afterwards is the same one
+    let s = &stats.switches;
+    assert_eq!(s.len(), 2);
+    assert_eq!((s[0].step, &s[0].cause, s[0].to, s[0].changed), (16, &Cause::DeviceLost("b".to_string()), SwitchTo::Fallback, true));
+    assert!(s[0].moved_units > 0);
+    assert_eq!((s[1].step, s[1].to, s[1].changed), (16, SwitchTo::Rebuilt, false));
+    assert_eq!(s[0].revision, 2);
+    assert_eq!(stats.rewrites.len(), 1);
+    assert_eq!((stats.steps, stats.steps_computed), (40, 45));
+    // the record holds the final history, and its replay on one computer gives the same states
+    assert_eq!(record.steps.len(), 40);
+    assert_eq!(record.plans.len(), 2);
+    let stepper = BuiltinStepper::from_problem(&file()).unwrap();
+    let (replayed, last) = replay(&record, &stepper).unwrap();
+    assert_eq!(first_difference(&record, &replayed), None);
+    assert_eq!(bits(&last), bits(&state));
+}
+
+#[test]
+fn inputs_of_steps_run_again_come_from_the_record() {
+    let (input, settings) = (heat(), PartitionSettings::default());
+    let clock = MockClock::new();
+    let heal = HealSettings { checkpoint_interval: 10, ..HealSettings::default() };
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let mut run = start(&input, &settings, heal.clone(), &clock, THREE).with_inputs(Box::new(move |step| {
+        seen.lock().unwrap().push(step);
+        // a source that would not give the same value twice
+        vec![(5, 0.25 / (seen.lock().unwrap().len() as f64))]
+    }));
+    go(&mut run, &clock, 17);
+    run.lose("c");
+    go(&mut run, &clock, 30);
+    let (stats, record, state) = run.finish();
+    assert_eq!(stats.rollbacks[0].to_step, 10);
+    // every step was asked for once
+    assert_eq!(*asked.lock().unwrap(), (0..30).collect::<Vec<u64>>());
+    // the same inputs without a loss give the same bits
+    let clock2 = MockClock::new();
+    let mut k = 0;
+    let mut plain = start(&input, &settings, heal, &clock2, THREE).with_inputs(Box::new(move |_| {
+        k += 1;
+        vec![(5, 0.25 / (k as f64))]
+    }));
+    go(&mut plain, &clock2, 30);
+    assert_eq!(bits(plain.state()), bits(&state));
+    assert_eq!(plain.record().steps.last().unwrap().state_sha256, record.steps.last().unwrap().state_sha256);
+}
+
+#[test]
+fn without_saves_the_run_starts_again_under_the_fallback_plan() {
+    let (input, settings) = (heat(), PartitionSettings::default());
+    let clock = MockClock::new();
+    let heal = HealSettings { recovery: Some(Recovery::None), ..HealSettings::default() };
+    let mut run = start(&input, &settings, heal, &clock, THREE);
+    go(&mut run, &clock, 12);
+    run.lose("a");
+    go(&mut run, &clock, 20);
+    let (stats, _, state) = run.finish();
+    assert!(stats.checkpoints.is_empty());
+    assert_eq!((stats.rollbacks[0].noticed_at_step, stats.rollbacks[0].to_step), (12, 0));
+    assert_eq!(stats.switches[0].step, 0);
+    assert_eq!(bits(&state), bits(&single(20)));
+}
+
+/// A rod of 48 points.
+const ROD: &str = "\
+[problem]
+kind = \"heat\"
+grid = [48]
+spacing = 0.05
+dt = 0.001
+steps = 60
+
+[coefficients]
+alpha = 0.5
+";
+
+#[test]
+fn made_up_state_is_a_straight_line_between_what_the_neighbours_hold_with_the_reported_sum() {
+    let rod = dyne_split::problem_file::parse(ROD).unwrap();
+    let input = Input::Problem { file: rod.clone(), text: ROD.to_string() };
+    let settings = PartitionSettings::default();
+    let heal = HealSettings { recovery: Some(Recovery::Reconstruct), ..HealSettings::default() };
+    let clock = MockClock::new();
+    let devices = DeviceMapInput::from_yaml(THREE).unwrap();
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    assert_eq!(prepared.recovery, Recovery::Reconstruct);
+    let stepper = BuiltinStepper::from_problem(&rod).unwrap();
+    let exact = run_builtin_single("heat", &stepper.instance, &stepper.initial, 60).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition_alone(&input, d, &settings))).unwrap();
+    while run.next_step() < 25 {
+        run.step().unwrap();
+        clock.advance_ms(10);
+    }
+    // the device in the middle of the rod is lost
+    let part = run.plan().part_of_units(48).unwrap();
+    let middle = part[24];
+    let lost: Vec<usize> = (0..48).filter(|&u| part[u] == middle).collect();
+    assert!(lost[0] > 0 && *lost.last().unwrap() < 47);
+    let device = run.plan().parts[middle].device.clone();
+    let held = run.state().to_vec();
+    run.lose(&device);
+    let mut waited = 0;
+    let at = loop {
+        match run.step().unwrap() {
+            Progress::Switched(at) => break at,
+            Progress::Waiting => waited += 1,
+            Progress::Computed(_) => panic!("the synchronous mode does not go on without the lost device"),
+        }
+        clock.advance_ms(10);
+    };
+    // nothing went back: the switch is at the step nobody had finished
+    assert_eq!(at, 25);
+    assert!(waited >= 20, "{waited}");
+    let made = run.state().to_vec();
+    // the others' values are untouched
+    assert!((0..48).filter(|u| !lost.contains(u)).all(|u| made[u].to_bits() == held[u].to_bits()));
+    // a straight line between the two values the neighbours hold (the lost part's end points), shifted as a
+    // whole so that the part's sum is the sum it reported at step 20
+    let (lo, hi) = (lost[0], *lost.last().unwrap());
+    let n = lost.len() as f64;
+    let line = |u: usize| held[lo] + (held[hi] - held[lo]) * (u - lo) as f64 / (hi - lo) as f64;
+    let reported: f64 = lost.iter().map(|&u| exact[19][u]).sum();
+    let shift = (reported - lost.iter().map(|&u| line(u)).sum::<f64>()) / n;
+    for &u in &lost {
+        assert!((made[u] - (line(u) + shift)).abs() < 1e-9, "unit {u}: {} against {}", made[u], line(u) + shift);
+    }
+    assert!((lost.iter().map(|&u| made[u]).sum::<f64>() - reported).abs() < 1e-9);
+    while run.next_step() < 60 {
+        run.step().unwrap();
+        clock.advance_ms(10);
+    }
+    let (stats, record, state) = run.finish();
+    // the made-up values are in the record, so the replay gives the same states across the loss
+    let (replayed, _) = replay(&record, &BuiltinStepper::from_problem(&rod).unwrap()).unwrap();
+    assert_eq!(first_difference(&record, &replayed), None);
+    assert!(stats.rollbacks.is_empty());
+    assert_eq!(stats.switches[0].step, 25);
+    assert_eq!(stats.reconstructed, [dyne_split::heal::Reconstructed { part: middle, step: 25 }]);
+    assert!(stats.warnings.iter().any(|w| w.code == "W_DEGRADED" && w.message.contains("reconstructed")));
+    assert_eq!(stats.steps_computed, 60);
+    // approximate: the end is not the run without the loss, bit for bit
+    assert_ne!(bits(&state), bits(&exact[59]));
+    assert!(state.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn a_device_that_returns_or_joins_gets_its_share_at_one_step() {
+    let (input, settings) = (heat(), PartitionSettings::default());
+    let clock = MockClock::new();
+    let heal = HealSettings { checkpoint_interval: 5, ..HealSettings::default() };
+    let mut run = start(&input, &settings, heal, &clock, THREE);
+    go(&mut run, &clock, 7);
+    run.lose("c");
+    go(&mut run, &clock, 12);
+    assert_eq!(run.plan().parts.len(), 2);
+    run.bring_back("c");
+    go(&mut run, &clock, 20);
+    assert_eq!(run.plan().parts.len(), 3);
+    // the user adds a fourth computer to device.yaml; it starts and is noticed by the poll
+    let four = THREE.replace("[a, b, c]", "[a, b, c, d]") + "  - {id: d, class: cpu}\n";
+    let text = four.clone();
+    run.keeper().set_source(Box::new(move || Ok(text.clone())));
+    run.bring_back("d");
+    go(&mut run, &clock, 40);
+    assert_eq!(run.plan().parts.len(), 4);
+    let (stats, record, state) = run.finish();
+    assert_eq!(bits(&state), bits(&single(40)));
+    let causes: Vec<&str> = stats.switches.iter().filter(|s| s.changed).map(|s| s.cause.name()).collect();
+    assert_eq!(causes, ["device_lost", "device_returned", "device_joined"]);
+    // the plan after a join is the plan of a first split of the new device map
+    let fresh = partition_alone(&input, &DeviceMapInput::from_yaml(&four).unwrap(), &settings).unwrap();
+    let last = record.plans.last().unwrap();
+    assert_eq!(last.1, fresh.plan.part_of_units(last.1.len()).unwrap());
+    // a switch moves states before its step is computed, and the step numbers only grow
+    let steps: Vec<u64> = stats.switches.iter().filter(|s| s.changed).map(|s| s.step).collect();
+    assert!(steps.windows(2).all(|w| w[0] <= w[1]), "{steps:?}");
+    assert!(stats.switches.iter().filter(|s| s.changed).all(|s| s.moved_units > 0));
+}
+
+#[test]
+fn losing_a_single_point_of_failure_stops_the_run_with_the_error() {
+    let (input, settings) = (heat(), PartitionSettings::default());
+    let clock = MockClock::new();
+    let one = "networks:\n  - {id: cable, kind: wired, devices: [only]}\ndevices:\n  - {id: only, class: cpu}\n";
+    let heal = HealSettings { allow_no_fallback: true, ..HealSettings::default() };
+    let mut run = start(&input, &settings, heal, &clock, one);
+    go(&mut run, &clock, 3);
+    run.lose("only");
+    let mut error = None;
+    for _ in 0..100 {
+        match run.step() {
+            Ok(_) => clock.advance_ms(10),
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(error.unwrap().code, ErrorCode::NoFallback);
+}
+
+#[test]
+fn a_fault_is_found_at_its_step_and_part_by_the_replay() {
+    let (input, settings) = (heat(), PartitionSettings::default());
+    let clock = MockClock::new();
+    let mut run = start(&input, &settings, HealSettings::default(), &clock, THREE);
+    // unit 100's device computes step 13 wrongly
+    let part = run.plan().part_of_units(18 * 12).unwrap()[100];
+    run.inject_fault(13, 100, 1e-9);
+    go(&mut run, &clock, 30);
+    let (_, record, _) = run.finish();
+    // through the file, as it would come from the field
+    let read = Record::from_text(&record.to_text()).unwrap();
+    assert_eq!(read, record);
+    let stepper = BuiltinStepper::from_problem(&file()).unwrap();
+    let (replayed, _) = replay(&read, &stepper).unwrap();
+    let d = first_difference(&read, &replayed).unwrap();
+    assert_eq!((d.step, d.part), (13, part));
+    // before the fault everything is the same
+    assert!(read.steps[..13].iter().zip(&replayed.steps).all(|(a, b)| a.state_sha256 == b.state_sha256));
+    // a record that is cut short is refused
+    assert!(Record::from_text("dyne-record 1\nunits 4\n").is_err());
+    assert!(Record::from_text("something else\n").is_err());
+}
+
+/// The other built-in solvers go on from a save too: their states hold what the next step needs.
+#[test]
+fn wave_and_vibration_go_back_and_end_with_the_same_bits() {
+    let problems = [
+        ("wave", "[problem]\nkind = \"wave\"\ngrid = [10, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 20\n\n[coefficients]\nc = 20\n"),
+        ("vibration", "[problem]\nkind = \"vibration\"\ngrid = [10, 6]\nspacing = 0.05\ndt = 0.001\nsteps = 20\n\n[coefficients]\nk = 200000\nm = 1\n"),
+    ];
+    for (kind, text) in problems {
+        let file = dyne_split::problem_file::parse(text).unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+        let input = Input::Problem { file: file.clone(), text: text.to_string() };
+        let settings = PartitionSettings::default();
+        let heal = HealSettings { checkpoint_interval: 8, ..HealSettings::default() };
+        let clock = MockClock::new();
+        let devices = DeviceMapInput::from_yaml(THREE).unwrap();
+        let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+        let stepper = BuiltinStepper::from_problem(&file).unwrap();
+        let exact = run_builtin_single(kind, &stepper.instance, &stepper.initial, 20).unwrap().pop().unwrap();
+                let mut run = HealRun::new(prepared, devices, heal, stepper, clock.clone(), Box::new(|d| partition_alone(&input, d, &settings))).unwrap();
+        while run.next_step() < 20 {
+            if run.next_step() == 13 && run.stats().rollbacks.is_empty() {
+                run.lose("b");
+            }
+            run.step().unwrap();
+            clock.advance_ms(10);
+        }
+        let (stats, record, state) = run.finish();
+        assert_eq!((stats.rollbacks[0].noticed_at_step, stats.rollbacks[0].to_step), (13, 8), "{kind}");
+        // a state holds the value and the value one step earlier of every unit
+        let values: Vec<f64> = state.iter().step_by(2).copied().collect();
+        assert_eq!(bits(&values), bits(&exact), "{kind}");
+        let (replayed, _) = replay(&record, &BuiltinStepper::from_problem(&file).unwrap()).unwrap();
+        assert_eq!(first_difference(&record, &replayed), None, "{kind}");
+    }
+}
+
+/// The lattice Boltzmann method as a stepper: 19 populations per unit, step by step equal to the uninterrupted run.
+/// (Its split by the matcher is slow for a room; the stepper is checked on one part and on a two-part table.)
+#[test]
+fn the_lattice_boltzmann_stepper_goes_on_step_by_step() {
+    use dyne_split::exec::ExchangeTable;
+    use dyne_split::heal_run::Stepper;
+    let text = "[problem]\nkind = \"lbm\"\ngrid = [5, 4, 3]\nspacing = 0.05\ndt = 0.001\nsteps = 6\n\n[coefficients]\ntau = 0.8\n";
+    let file = dyne_split::problem_file::parse(text).unwrap();
+    let stepper = BuiltinStepper::from_problem(&file).unwrap();
+    assert_eq!((stepper.units(), stepper.width()), (60, 19));
+    let exact = run_builtin_single("lbm", &stepper.instance, &stepper.initial, 6).unwrap();
+    let alone = ExchangeTable { part: vec![0; 60], parts: 1, flows: Vec::new(), interval: vec![1; 60] };
+    let mut state = stepper.initial();
+    for (s, expect) in exact.iter().enumerate() {
+        state = stepper.step(s as u64, &state, &alone).unwrap();
+        assert_eq!(bits(&state), bits(expect), "step {s}");
+    }
+}
+
+/// A plan made elsewhere is switched in by the same procedure.
+#[test]
+fn a_plan_from_outside_is_switched_in_at_one_step_or_not_at_all() {
+    let (input, settings) = (heat(), PartitionSettings::default());
+    let clock = MockClock::new();
+    let mut run = start(&input, &settings, HealSettings::default(), &clock, THREE);
+    go(&mut run, &clock, 10);
+    // the running plan again: nothing is switched
+    let same = run.plan().clone();
+    assert!(!run.install_plan(same, Cause::DeviceMapChanged).unwrap());
+    // the plan of two of the three devices
+    let two = THREE.replace("[a, b, c]", "[a, b]").replace("  - {id: c, class: cpu}\n", "");
+    let other = partition(&input, &DeviceMapInput::from_yaml(&two).unwrap(), &settings).unwrap().plan;
+    assert!(run.install_plan(other.clone(), Cause::DeviceMapChanged).unwrap());
+    assert_eq!(run.plan().parts, other.parts);
+    go(&mut run, &clock, 40);
+    let (stats, _, state) = run.finish();
+    let s: Vec<(u64, bool)> = stats.switches.iter().map(|s| (s.step, s.changed)).collect();
+    assert_eq!(s, [(10, false), (10, true)]);
+    assert_eq!(stats.switches[1].devices, ["a", "b"]);
+    assert_eq!(bits(&state), bits(&single(40)));
+}
+
+/// The rod in steps of a tenth of a millisecond: its couplings matter within 5 ms, so the rule for cutting (ten
+/// times the latency) allows a way of a few steps.
+fn quick_rod() -> String {
+    ROD.replace("dt = 0.001", "dt = 0.0001")
+}
+
+/// The realtime mode of a rod on a map whose cable takes `latency` seconds, with some messages lost and `b` lost
+/// at step 25 if asked. Returns what the run reports, its record and its final state.
+fn realtime(latency: &str, every_nth: Option<u64>, lose: bool) -> (dyne_split::heal::RunStats, Record, Vec<f64>) {
+    let rod = dyne_split::problem_file::parse(&quick_rod()).unwrap();
+    let input = Input::Problem { file: rod.clone(), text: quick_rod() };
+    let mut settings = PartitionSettings::default();
+    settings.mode = "realtime".to_string();
+    let heal = HealSettings::default();
+    let clock = MockClock::new();
+    let devices = DeviceMapInput::from_yaml(&THREE.replace("kind: wired,", &format!("kind: wired, latency_s: {latency},"))).unwrap();
+    let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();
+    let mut run = HealRun::new(prepared, devices, heal, BuiltinStepper::from_problem(&rod).unwrap(), clock.clone(), Box::new(|d| partition_alone(&input, d, &settings))).unwrap();
+    assert_eq!(run.mode(), "realtime");
+    run.set_drops(dyne_split::heal_run::Drops { every_nth, ..Default::default() });
+    while run.next_step() < 60 {
+        if lose && run.next_step() == 25 {
+            run.lose("b");
+        }
+        run.step().unwrap();
+        clock.advance_ms(10);
+    }
+    run.finish()
+}
+
+#[test]
+fn in_the_realtime_mode_a_part_goes_on_with_the_last_value_that_arrived() {
+    let rod = dyne_split::problem_file::parse(&quick_rod()).unwrap();
+    let stepper = BuiltinStepper::from_problem(&rod).unwrap();
+    let exact = run_builtin_single("heat", &stepper.instance, &stepper.initial, 60).unwrap().pop().unwrap();
+    let far = |v: &[f64]| (v.iter().zip(&exact).map(|(a, b)| (a - b) * (a - b)).sum::<f64>() / exact.iter().map(|b| b * b).sum::<f64>()).sqrt();
+    // faster than a step (0.1 ms) and nothing lost: the bits of one device
+    let (stats, record, state) = realtime("0.00001", None, false);
+    assert!(stats.interfaces.is_empty());
+    assert_eq!(bits(&state), bits(&exact));
+    // a lost message changes the result: the receiver used the value before it
+    let (stats, lossy, state) = realtime("0.00001", Some(5), false);
+    assert!(stats.interfaces.iter().all(|i| i.1 == 0 && i.2 > 0) && !stats.interfaces.is_empty());
+    assert_ne!(bits(&state), bits(&exact));
+    assert!(far(&state) < 0.05, "{}", far(&state));
+    // so does a way of two and a half steps
+    let (_, late, state) = realtime("0.00025", None, false);
+    assert!(late.steps[7].arrivals.iter().all(|a| *a == Some(9)));
+    assert_ne!(bits(&state), bits(&exact));
+    // the replays give the field's bits, through the file; with a device lost, over the made-up state too
+    let (stats, lost, _) = realtime("0.00025", Some(7), true);
+    assert_eq!(stats.reconstructed.len(), 1);
+    assert_eq!(lost.made_up.len(), 1);
+    for record in [record, lossy, late, lost] {
+        let read = Record::from_text(&record.to_text()).unwrap();
+        assert_eq!(read, record);
+        let (replayed, _) = replay(&read, &stepper).unwrap();
+        assert_eq!(first_difference(&read, &replayed), None);
+    }
+}

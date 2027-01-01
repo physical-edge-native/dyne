@@ -149,7 +149,7 @@
 #      scripts/wave2d_cluster.py --configs reads them into each board's payload (scripts/tests/check_cluster_configs.py).
 #      The mlp build (a 67-48-48-8 network built in, models/ written by scripts/make_split_test_model.py) on the
 #      devices gives mlp-core's output bits on row and greedy splits of the network.
-#      dyne-split-plan --split best --check-wasm (issue #409) runs the heat, wave (#411) and network plans on simulated boards
+#      dyne-split-plan --split best --devices 4 --check-wasm (issue #409; --devices since #561) runs the heat, wave (#411) and network plans on simulated boards
 #      (split-actor.wasm over a lossy network) before writing them, and refuses a plan for another build (exit 3).
 #      dyne-split-plan --split multilevel:9 (issue #453) keeps all 9 boards within node-esp32's 4 neighbours, checked on
 #      simulated boards.
@@ -316,10 +316,11 @@
 #      bit with the direct and the relayed halo schedules (L-H1), the relayed one within 4 neighbours (L-H2), the
 #      traffic and the memory per device (L-H3, L-H4). Fixed-seed weights until stokes's trained model arrives.
 #  80. from a trained network to a split run in one command (issue #531, G5): dyne-split-run on
-#      crates/split-actor/models/test-67-48-48-8.dynm over 3 devices prints exactly
-#      crates/dyne-split/examples/dyne_split_run.txt, every split bit-exact; and scripts/dyne_split_onnx.py runs an
-#      ONNX network built with onnx_check.py's helper through the same path, every split bit-exact (needs numpy and
-#      onnx; required when REQUIRE_ONNX=1, CI).
+#      crates/split-actor/models/test-67-48-48-8.dynm over 3 devices (the shorthand that generates a device map) prints
+#      exactly crates/dyne-split/examples/dyne_split_run.txt, the split matched against that map, bit-exact; and
+#      scripts/dyne_split_onnx.py runs an ONNX network built with onnx_check.py's helper through the same path, the
+#      matched split and with --split all the four older forms, bit-exact (needs numpy and onnx; required when
+#      REQUIRE_ONNX=1, CI). Issue #561 made the matched split the default.
 #  81. G2 (issue #528) with stokes's trained A2 heat model: the example g2_a2_handoff prints exactly
 #      crates/dyne-native/examples/g2_a2_handoff.txt: the handoff files (crates/dyne-native/tests/data/a2-heat/, from
 #      stokes 80b5c0f, the corrected handoff with the fitted scales, #545) match their SHA-256, dyne's one step equals
@@ -363,15 +364,57 @@
 #      theory/guarantee/measured_jacobian.py: the assembly with the idealised block gives the checker's r* (MJ-H0
 #      held), and the fresh-start linearisation does not predict the simulator's limits (MJ-H1 refuted: it is
 #      unstable at every r measured). The result is pinned: a change that flips either fails here.
-#  90. G4 (issue #559): the warm learned actor's linearisation along the chain's trajectory
+#
+# Usage (from the repository root):  bash scripts/ci-check.sh
+#  90. unsupported ONNX operators stop with a structured error (issue #561): scripts/onnx_unsupported_check.py runs
+#      scripts/onnx_import.py on a model with three unsupported operators and wants exit status 1, one line of JSON
+#      on standard error with the code E_UNSUPPORTED_OP that lists every operator with its count and first node, and
+#      no output file; the check itself is Rust (dyne-onnx-ops, crates/dyne-split/src/onnx_ops.rs). Needs numpy and
+#      onnx; required when REQUIRE_ONNX=1 (CI).
+#  91. dyne-core without the standard library (issue #561): `cargo build -p dyne-core --no-default-features` for
+#      wasm32-unknown-unknown (the target this check already needs; a microcontroller target such as
+#      thumbv7em-none-eabihf builds the same way).
+#  92. the supported ONNX operators against the ONNX project's test data for single nodes (issue #561):
+#      scripts/onnx_node_check.py runs dyne-onnx-run (crates/dyne-split/src/onnx_run.rs) on every node case of a
+#      supported operator that the onnx package builds; none may fail, and the plain 32-bit cases of Gemm, MatMul,
+#      Add, Relu, Tanh and Sigmoid must pass. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
+#      On Linux also scripts/onnx_operator_audit.py: models of one node of every supported operator, for all number types and
+#      many attributes, against ONNX Runtime on random inputs: equal or refused with an error code, never different.
+#  93. the one command and its Python package (issue #561): python/tests/test_dyne.py drives `dyne` through
+#      python/dyne (partition, resource, analyze, run with the one-device check, verify) and compares the files with
+#      those of the command itself; the errors arrive as DyneError with the command's code. Needs Python only.
+#  94. a part of a model without an implementation of Dyne's own (issue #561): tests/fallback_{blocks,command}.rs with the
+#      Cargo feature onnxruntime, which runs a block of two operators through ONNX Runtime (CPU, optimisations
+#      off) by way of a Python that has numpy, onnx and onnxruntime; skipped without them unless REQUIRE_ONNX=1
+#  95. a large dense ONNX model with its weights in a separate file (issue #561): the test
+#      crates/dyne-split/tests/dense_stream_memory.rs writes a model of 225 MiB of weights to the temporary
+#      directory, reads it in a stream, splits it over two devices and runs it, and counts every allocation: the
+#      peak must stay under 24 MiB (one layer is 64 MiB) and the split run must have the bits of the run on one
+#      device. Release build; the model is generated, nothing is downloaded.
+#  96. the export helpers and the reference from ONNX Runtime (python/dyne_export, issue #561): the rule
+#      |got - expected| <= 1e-4 * (1 + |expected|) on written examples, the operator table, and, with onnx and
+#      onnxruntime installed (required when REQUIRE_ONNX=1), the export of a model made in the test (fixed shapes,
+#      weights in a separate file, check against the original, the record) and dyne-onnx-run against a reference
+#      made by ONNX Runtime with graph optimisations off. Nothing is downloaded.
+#  97. the microcontrollers' solver that dyne-split's build puts into the library (crates/dyne-split/build.rs, issue
+#      #561), built with the pinned toolchain of step 49: its SHA-256 and size equal
+#      crates/dyne-split/data/solver_sha256.txt (a line per build: parts of up to 2048 units, up to 1024, then
+#      the lattice Boltzmann solver for up to 640, 256 and 96 cells) on every system and from every directory. A change of
+#      crates/split-actor, crates/lbm-actor, flow3d-core or dyne-wire changes the file: write the new line with
+#      `cargo +1.97.0 run -q -p dyne-split --example solver_sha256 > crates/dyne-split/data/solver_sha256.txt`;
+#      a difference between systems is a fault of the build
+#  98. a split lattice Boltzmann problem on microcontrollers (crates/lbm-actor, issue #561): its modules on simulated
+#      boards over a lossy, reordering network against the run on one device, in f64 and f32, bit for bit; its three
+#      builds hold the cells they say in 1, 2 and 4 pages; and `dyne partition`, `verify`, `run --verify-single`
+#  99. the unit tests of the actors outside the workspace that no other step runs: heat1d-pinn-actor,
+#      heat2d-mlp-actor, imu-fusion-actor and swarm-agent-actor (issue #561)
+# 101. G4 (issue #559): the warm learned actor's linearisation along the chain's trajectory
 #      (crates/dyne-core/examples/learned_warm_jacobian.rs; its table reduced and pinned in
 #      theory/guarantee/warm_jacobian.txt by theory/guarantee/warm_jacobian.py). The harness: a restored memory
 #      snapshot continues bit-identically (WJ-H0a), and the in-process chain equals dyne-sim's field bit for bit after
 #      101 steps (WJ-H0b). One line (L31 | F3 | L31, r = 0.55, 2000 steps) is recomputed and must equal
 #      theory/guarantee/warm_jacobian_line.txt, and the pinned result must stay: the frozen-history radius is not below 1 at r = 0.50 for every chain
 #      (WJ-H1 refuted) and its crossing does not predict the limits (WJ-H2 refuted).
-#
-# Usage (from the repository root):  bash scripts/ci-check.sh
 set -euo pipefail
 
 EXE=""
@@ -1109,7 +1152,7 @@ if (cd crates/split-actor && cargo build --release --quiet --target wasm32-unkno
     && cargo build --release --quiet --target wasm32-unknown-unknown --features mlp --target-dir target-mlp \
        >> ../../target/ci-split-actor.log 2>&1 \
     && cargo test --release --quiet >> ../../target/ci-split-actor.log 2>&1); then
-  echo "split-actor      PASS (heat and waves: rectangles and greedy regions, shuffled/stale/duplicated messages, bit-exact against exec::run, plans fit the firmware; network 67-48-48-8: mlp-core's output bits on row and greedy splits)"
+  echo "split-actor      PASS (heat and waves: rectangles and greedy regions, shuffled/stale/duplicated messages, bit-exact against exec::run, plans fit the firmware; network 67-48-48-8: mlp-core's output bits on row and greedy splits; one module per part: heat in fixed point and f64 bit-exact against MixedDiffusion, heat, wave and vibration in f64 and in f32 bit-exact against run_builtin_single_in; transport by a flow in both against GridSolver)"
 else
   cat target/ci-split-actor.log; echo "split-actor      FAIL"; fail=1
 fi
@@ -1172,12 +1215,12 @@ if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL" --s
   SAW=crates/split-actor/target/wasm32-unknown-unknown/release/split_actor.wasm
   SAWM=crates/split-actor/target-mlp/wasm32-unknown-unknown/release/split_actor.wasm
   rm -rf "$PL-best" "$PL-wrong" "$PL-mlpbest" "$PL-wave"
-  if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL-best" --split best --check-wasm "$SAW" > "$PL-best.log" 2>&1 \
+  if cargo run -q --release -p dyne-split --bin dyne-split-plan -- --out "$PL-best" --split best --devices 4 --check-wasm "$SAW" > "$PL-best.log" 2>&1 \
      && grep -q '^split best: .*bit-exact with one device: yes' "$PL-best.log" \
      && grep -q '^# checked on simulated boards: every board reports its expected checksum' "$PL-best/expected.txt" \
-     && cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model mlp --out "$PL-mlpbest" --split best --check-wasm "$SAWM" > "$PL-mlpbest.log" 2>&1 \
+     && cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model mlp --out "$PL-mlpbest" --split best --devices 4 --check-wasm "$SAWM" > "$PL-mlpbest.log" 2>&1 \
      && grep -q '^# checked on simulated boards' "$PL-mlpbest/expected.txt" \
-     && cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model wave --out "$PL-wave" --split best --check-wasm "$SAW" > "$PL-wave.log" 2>&1 \
+     && cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model wave --out "$PL-wave" --split best --devices 4 --check-wasm "$SAW" > "$PL-wave.log" 2>&1 \
      && grep -q '^# checked on simulated boards' "$PL-wave/expected.txt" && [ "$(grep -c '^idx .* crc32 0x' "$PL-wave/expected.txt")" -eq 4 ]; then
     set +e
     cargo run -q --release -p dyne-split --bin dyne-split-plan -- --model mlp --out "$PL-wrong" --split rows:3 --check-wasm "$SAW" > "$PL-wrong.log" 2>&1
@@ -1743,19 +1786,21 @@ if [ "$DR_GOT" = "$(tr -d '\r' < "$DR")" ]; then
 else
   printf '%s\n' "$DR_GOT"; echo "split-run       FAIL (want the output in $DR; issue #531)"; fail=1
 fi
-if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx, onnxruntime, wasmtime" > /dev/null 2>&1; then  # onnx_check.py, loaded for its model, imports all four
   OD="target/ci-531"; rm -rf "$OD"; mkdir -p "$OD"
   "$PY" -c "import sys, numpy as np, onnx; sys.path.insert(0, 'scripts'); import onnx_check; from onnx import TensorProto; onnx.save(onnx_check.model_gemm_tanh(np.random.default_rng(531), [12, 32, 32, 4], np.float64, TensorProto.DOUBLE), sys.argv[1])" "$OD/net.onnx"
   if OX=$("$PY" scripts/dyne_split_onnx.py "$OD/net.onnx" --devices 2 --bin "$DSR" 2>&1) \
-     && [ "$(printf '%s\n' "$OX" | grep -c 'bit for bit: yes$')" = "4" ]; then
-    echo "split-run-onnx  PASS (an ONNX network to a split run in one command, every split bit-exact)"
+     && [ "$(printf '%s\n' "$OX" | grep -c '^  matched against the device map .*bit for bit: yes$')" = "1" ] \
+     && OXA=$("$PY" scripts/dyne_split_onnx.py "$OD/net.onnx" --devices 2 --split all --bin "$DSR" 2>&1) \
+     && [ "$(printf '%s\n' "$OXA" | grep -c 'bit for bit: yes$')" = "4" ]; then
+    echo "split-run-onnx  PASS (an ONNX network to a split run in one command: the matched split and the four baselines, bit-exact)"
   else
-    printf '%s\n' "$OX"; echo "split-run-onnx  FAIL (issue #531)"; fail=1
+    printf '%s\n' "$OX" "${OXA:-}"; echo "split-run-onnx  FAIL (issue #531)"; fail=1
   fi
 elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
-  echo "split-run-onnx  FAIL (needs: pip install numpy onnx)"; fail=1
+  echo "split-run-onnx  FAIL (needs: pip install numpy onnx onnxruntime wasmtime)"; fail=1
 else
-  echo "split-run-onnx  SKIP (numpy or onnx not installed)"
+  echo "split-run-onnx  SKIP (numpy, onnx, onnxruntime or wasmtime not installed)"
 fi
 
 echo "== [81] G2: stokes's trained A2 model, against stokes and split (issue #528) =="
@@ -1893,7 +1938,133 @@ else
   echo "measured-jac    SKIP (numpy not installed)"
 fi
 
-echo "== [90] G4: the warm learned actor's linearisation along the trajectory (issue #559) =="
+echo "== [90] unsupported ONNX operators stop with a structured error (issue #561) =="
+cargo build -q --release -p dyne-split --bin dyne-onnx-ops
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+  UO="target/ci-561-onnx"; rm -rf "$UO"; mkdir -p "$UO"
+  if UO_GOT=$("$PY" scripts/onnx_unsupported_check.py --out "$UO" --ops-bin "target/release/dyne-onnx-ops${EXE}" 2>&1) \
+     && ! printf '%s\n' "$UO_GOT" | grep -q '^FAIL'; then
+    echo "onnx-unsupported PASS (E_UNSUPPORTED_OP as JSON, every operator listed, no partial output)"
+  else
+    printf '%s\n' "$UO_GOT"; echo "onnx-unsupported FAIL (issue #561)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "onnx-unsupported FAIL (needs: pip install numpy onnx)"; fail=1
+else
+  echo "onnx-unsupported SKIP (numpy or onnx not installed)"
+fi
+
+echo "== [91] dyne-core without the standard library (issue #561) =="
+if cargo build -q -p dyne-core --no-default-features --target wasm32-unknown-unknown; then
+  echo "dyne-core no_std PASS (builds for wasm32-unknown-unknown without the std feature)"
+else
+  echo "dyne-core no_std FAIL (issue #561)"; fail=1
+fi
+
+echo "== [92] supported ONNX operators against the ONNX project's node test data (issue #561) =="
+cargo build -q --release -p dyne-split --bin dyne-onnx-run
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
+  NC="target/ci-561-node"; rm -rf "$NC"; mkdir -p "$NC"
+  if NC_GOT=$("$PY" scripts/onnx_node_check.py --out "$NC" ${REQUIRE_ONNX:+--require-ort} --run-bin "target/release/dyne-onnx-run${EXE}" 2>&1); then
+    echo "onnx-node-cases  PASS ($(printf '%s\n' "$NC_GOT" | tail -1))"
+  else
+    printf '%s\n' "$NC_GOT"; echo "onnx-node-cases  FAIL (issue #561)"; fail=1
+  fi
+  if [ "$(uname -s)" != "Linux" ]; then
+    echo "onnx-audit       SKIP (compared with ONNX Runtime on Linux only)"
+  elif "$PY" -c "import onnxruntime" > /dev/null 2>&1; then
+    if NC_GOT=$("$PY" scripts/onnx_operator_audit.py --out target/ci-561-audit --run-bin "target/release/dyne-onnx-run" 2>&1); then
+      echo "onnx-audit       PASS (equal, refused, wrong, no reference: $(printf '%s\n' "$NC_GOT" | tail -1 | tr -s ' '))"
+    else
+      printf '%s\n' "$NC_GOT"; echo "onnx-audit       FAIL (issue #561)"; fail=1
+    fi
+  elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+    echo "onnx-audit       FAIL (needs: pip install onnxruntime)"; fail=1
+  else
+    echo "onnx-audit       SKIP (onnxruntime not installed)"
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "onnx-node-cases  FAIL (needs: pip install numpy onnx)"; fail=1
+else
+  echo "onnx-node-cases  SKIP (numpy or onnx not installed)"
+fi
+
+echo "== [93] the one command dyne and its Python package (issue #561) =="
+cargo build -q --release -p dyne-split --bin dyne
+if [ -n "$PY" ]; then
+  if DY_GOT=$(DYNE_BIN="target/release/dyne${EXE}" "$PY" -m unittest python/tests/test_dyne.py 2>&1); then
+    echo "dyne-python      PASS (the Python package gives the command's bytes; errors carry the command's code)"
+  else
+    printf '%s\n' "$DY_GOT"; echo "dyne-python      FAIL (issue #561)"; fail=1
+  fi
+else
+  echo "dyne-python      SKIP (no Python 3.8 or later)"
+fi
+
+echo "== [94] a part of a model without an implementation of Dyne's own, run by ONNX Runtime (issue #561) =="
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnx, onnxruntime" > /dev/null 2>&1; then
+  if FB_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-split --features onnxruntime --test fallback_blocks --test fallback_command 2>&1); then
+    echo "onnx-fallback    PASS (the blocks are found and sized; ONNX Runtime runs one through the optional feature)"
+  else
+    printf '%s\n' "$FB_GOT"; echo "onnx-fallback    FAIL (issue #561)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "onnx-fallback    FAIL (needs: pip install numpy onnx onnxruntime)"; fail=1
+else
+  echo "onnx-fallback    SKIP (numpy, onnx or onnxruntime not installed; the default build's tests of the blocks ran with cargo test)"
+fi
+
+echo "== [95] a dense ONNX model of 225 MiB of weights in a separate file, within 24 MiB (issue #561) =="
+if LM_GOT=$(cargo test -q --release -p dyne-split --test dense_stream_memory -- --ignored --nocapture 2>&1); then
+  echo "onnx-large       PASS ($(printf '%s\n' "$LM_GOT" | grep '^memory-large:' | head -1))"
+else
+  printf '%s\n' "$LM_GOT"; echo "onnx-large       FAIL (issue #561)"; fail=1
+fi
+
+echo "== [96] export helpers and the reference from ONNX Runtime (issue #561) =="
+cargo build -q --release -p dyne-split --bin dyne-onnx-run
+if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
+  if DE_GOT=$(cd python && "$PY" -m unittest tests/test_dyne_export.py 2>&1) \
+     && DE_REF=$(cd python && "$PY" -m dyne_export.reference selftest --out ../target/ci-561-reference --run-bin "../target/release/dyne-onnx-run${EXE}" ${REQUIRE_ONNX:+--require-ort} 2>&1); then
+    echo "dyne-export      PASS ($(printf '%s\n' "$DE_GOT" | grep -E '^(Ran|OK)' | tr '\n' ' '); $(printf '%s\n' "$DE_REF" | sed -n 2p))"
+  else
+    printf '%s\n%s\n' "${DE_GOT:-}" "${DE_REF:-}"; echo "dyne-export      FAIL (issue #561)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "dyne-export      FAIL (needs: pip install numpy onnx onnxruntime)"; fail=1
+else
+  echo "dyne-export      SKIP (numpy not installed)"
+fi
+
+echo "== [97] the solver inside dyne-split has the same bytes on every system (issue #561) =="
+SV_WANT=$(tr -d '\r' < crates/dyne-split/data/solver_sha256.txt)
+if [ "$FUEL_OK" -eq 0 ]; then
+  echo "solver-bytes     SKIP (needs rustc $FUEL_TOOLCHAIN, see step 49)"
+elif SV_GOT=$("${FUEL_CARGO[@]}" run -q -p dyne-split --target-dir target/fuel-lib --example solver_sha256 2>&1 | tr -d '\r') \
+   && [ "$SV_GOT" = "$SV_WANT" ]; then
+  echo "solver-bytes     PASS (rustc $FUEL_TOOLCHAIN: $SV_GOT, as in crates/dyne-split/data/solver_sha256.txt)"
+else
+  printf '%s\n' "${SV_GOT:-}"; echo "solver-bytes     FAIL (want $SV_WANT; issue #561)"; fail=1
+fi
+
+echo "== [98] a split lattice Boltzmann problem as modules on simulated boards (issue #561) =="
+if (cd crates/lbm-actor && cargo test --release --quiet > ../../target/ci-lbm-actor.log 2>&1); then
+  echo "lbm-actor        PASS (f64 and f32, walls and periodic, slabs, pillars and scattered parts, 20 % loss: the bits of the run on one device)"
+else
+  cat target/ci-lbm-actor.log; echo "lbm-actor        FAIL (issue #561)"; fail=1
+fi
+
+echo "== [99] unit tests of the actors outside the workspace (issue #561) =="
+for c in heat1d-pinn-actor heat2d-mlp-actor imu-fusion-actor swarm-agent-actor; do
+  if (cd "crates/$c" && cargo test --release --quiet > "../../target/ci-$c.log" 2>&1) \
+     && N=$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "target/ci-$c.log" | awk '{n+=$1}END{print n+0}') && [ "$N" -gt 0 ]; then
+    printf '%-16s PASS (%s unit tests)\n' "$c" "$N"
+  else
+    cat "target/ci-$c.log"; echo "$c FAIL (unit tests; issue #561)"; fail=1
+  fi
+done
+
+echo "== [101] G4: the warm learned actor's linearisation along the trajectory (issue #559) =="
 WJ_FD=crates/heat1d-actor/target/wasm32-unknown-unknown/release/heat1d_actor.wasm
 WJ_LW=crates/heat1d-pinn-actor/target/wasm32-unknown-unknown/release/heat1d_pinn_actor.wasm
 cargo build -q --release -p dyne-core --example learned_warm_jacobian
