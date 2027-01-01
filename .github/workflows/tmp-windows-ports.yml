@@ -1,0 +1,44 @@
+# temporary (#581): step 101 of ci-check alone, on Windows; not for main
+name: tmp windows ports
+on:
+  push:
+    branches: [tmp-windows-ports]
+permissions:
+  contents: read
+jobs:
+  ports:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: what Windows answers
+        run: |
+          netsh int ipv4 show excludedportrange protocol=tcp
+          cat > probe.py <<'P'
+          import socket
+          def s(): return socket.socket()
+          l = s(); l.bind(("127.0.0.1", 0)); l.listen(); print("listener", l.getsockname()[1])
+          f = s(); f.bind(("127.0.0.1", 0)); free = f.getsockname()[1]; f.close(); print("free port", free)
+          c = s(); c.connect(l.getsockname()); mine = c.getsockname()[1]; print("next connection has port", mine)
+          for name, port in (("of a connection", mine), ("of a listener", l.getsockname()[1])):
+              for reuse in (0, 1):
+                  for host in ("127.0.0.1", "0.0.0.0"):
+                      t = s(); t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse)
+                      try: t.bind((host, port)); t.listen(); r = "accepted"
+                      except OSError as e: r = str(e)
+                      t.close(); print(f"bind {host}, port {name}, reuse {reuse}: {r}")
+          P
+          python probe.py
+      - run: cargo build --release -q -p dyne-split --bins
+      - run: python scripts/tests/check_hwday_parts.py - target/release target/ci-hwday-parts
+      - run: python scripts/hwday_parts.py --practice --only heat,model
