@@ -761,6 +761,8 @@ mod output {
         "conversion.json",
         "conversion",
         "original.json",
+        "replaced.json",
+        "replaced",
     ];
 
     /// The copies of a split's input. The input itself can be one of them (`-o .`), so Dyne removes none.

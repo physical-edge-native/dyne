@@ -197,6 +197,11 @@ fn two_parts_can_have_solvers() {
     let y = Tensor::from_file(dir.join("res/output_0.pb")).unwrap();
     let (_, program, division) = read_dir(&dir.join("out")).unwrap();
     assert!([0, 3].iter().flat_map(|&p: &usize| &division.parts[p].rows[program.shape_of(0).0]).all(|&v| y.data[v as usize].abs() < 2e-4));
+    // converted again into the same directory: nothing of the solvers stays
+    let at = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    dyne(&["partition", &at("m.onnx"), "--ai-mode", "structure-native", "--convert-mode", "inherit", "--places-file", &at("places.txt"), "--representatives", "6", "--devices", "4", "-o", &at("out")]).unwrap();
+    assert!(!dir.join("out/replaced.json").exists() && !dir.join("out/replaced").exists());
+    dyne(&["verify", &at("out")]).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
