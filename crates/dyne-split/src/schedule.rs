@@ -1111,7 +1111,7 @@ fn go_with<'g>(c: &mut Computers, g: &'g OpGraph, trace: Option<&Trace>, turns: 
         c.tell_values(p, "inputs", &live.of_device(g, trace, d, &g.inputs));
     }
     let count = turns.turns.len();
-    let (mut live, mut spent) = crate::oprun::turns::go(g, trace, turns, (0, count), group, live, &mut Hooks { engines: by, away: Some(c.away()) })?;
+    let (mut live, mut spent) = crate::oprun::turns::go(g, trace, turns, (0, count), group, live, &mut Hooks { engines: by, away: Some(c.away()), ..Hooks::default() })?;
     let outputs = crate::oprun::turns::output_values(g);
     for &(p, d) in &elsewhere {
         live.put(g, trace, d, &outputs, group.len(), &c.take_values(p, "outputs")?)?;
@@ -1172,7 +1172,7 @@ pub fn take_part(dir: &Path, c: &mut Computers, job: &Job, make: &mut dyn Engine
         for &d in &here {
             live.put(&g, trace, d, &g.inputs, n, &c.take_values(0, "inputs")?)?;
         }
-        let (live, spent) = crate::oprun::turns::go(&g, trace, &schedule.turns, (0, schedule.turns.turns.len()), &vec![blank.clone(); n], live, &mut Hooks { engines: &mut by, away: Some(c.away()) })?;
+        let (live, spent) = crate::oprun::turns::go(&g, trace, &schedule.turns, (0, schedule.turns.turns.len()), &vec![blank.clone(); n], live, &mut Hooks { engines: &mut by, away: Some(c.away()), ..Hooks::default() })?;
         for &d in &here {
             c.tell_values(0, "outputs", &live.of_device(&g, trace, d, &outputs));
             c.tell_values(0, "times", &spent.iter().flat_map(|t| times_of(&t[d])).collect::<Vec<f64>>());
@@ -1306,7 +1306,7 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str), engin
             let range = (t, (t + next).min(count));
             let from = Instant::now();
             let (after, times) = match &mut computers {
-                None => crate::oprun::turns::go(&g, traced.as_ref(), &schedule.turns, range, group, now, &mut Hooks { engines: &mut by, away: None })?,
+                None => crate::oprun::turns::go(&g, traced.as_ref(), &schedule.turns, range, group, now, &mut Hooks { engines: &mut by, ..Hooks::default() })?,
                 Some(c) => {
                     let done = go_with(c, &g, traced.as_ref(), &schedule.turns, group, now, &mut by);
                     done.map_err(|e| c.fail(e))?

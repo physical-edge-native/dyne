@@ -54,6 +54,12 @@ fn check(onnx: &[u8], agreement: Agreement, with: &[bool], most: usize, new: &mu
                     assert!(got.dims == one.dims && agreement.holds(&got.data, &one.data), "assignment {a}, {count} turns: {}", dyne_gpu::backend::difference(&got.data, &one.data));
                 }
                 assert_eq!(r.bytes, plain.bytes);
+                // what an engine is given is its device's own and what was sent to it (issue #636): all else is NaN here
+                let mut engines: Vec<Option<Box<dyn Engine>>> = (0..nd).map(|d| (nd == 1 || with[d % with.len()]).then(&mut *new)).collect();
+                let marked = run_with(&g, of, &turns(&g, count, a % 2 == 0), &sets, &mut Hooks { engines: &mut engines, mark_missing: true, ..Hooks::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()));
+                for (got, one) in marked.outputs.iter().flatten().zip(r.outputs.iter().flatten()) {
+                    assert!(common::same_bits(std::slice::from_ref(got), std::slice::from_ref(one)), "assignment {a}, {count} turns: an engine reads what its device was not sent");
+                }
                 assert_eq!((r.spent.len(), r.spent[0].len()), (count, nd));
             }
         }
@@ -69,6 +75,32 @@ fn engines_with_dynes_own_arithmetic_give_the_bits() {
         check(&common::encoder(3, k == 1, true), Agreement::BitExact, &[false, true, true], usize::MAX, &mut dyne);
         check(&common::graph_network(k == 1), Agreement::BitExact, &[true, true, false], usize::MAX, &mut dyne);
     }
+}
+
+/// The other side: an element left out of a message to a device with an engine shows.
+#[test]
+fn an_element_that_was_not_sent_to_an_engine_shows() {
+    let m = models::dense(Format::F32, 2, 6, 3);
+    let g = OpGraph::from_onnx(&m.onnx, &[]).unwrap();
+    let sets = [input(&g, 1)];
+    let one = infer(&g, &sets[0]).unwrap();
+    let devices = common::assignments(g.points()).into_iter().next_back().unwrap();
+    let whole = trace(&g, Devices::from(&devices)).unwrap();
+    let mut messages = 0;
+    for v in 0..whole.sent.len() {
+        for k in 0..whole.sent[v].len() {
+            let mut less = whole.clone();
+            let elements = &mut less.sent[v][k].2;
+            elements.last_mut().unwrap().1 -= 1;
+            elements.retain(|s| s.0 < s.1);
+            let mut engines: Vec<Option<Box<dyn Engine>>> = (0..less.devices).map(|_| Some(dyne())).collect();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_with(&g, Some(&less), &turns(&g, 1, false), &sets, &mut Hooks { engines: &mut engines, mark_missing: true, ..Hooks::default() })));
+            let same = matches!(r, Ok(Ok(r)) if common::same_bits(&r.outputs[0], &one));
+            assert!(!same, "value {v}, message {k}");
+            messages += 1;
+        }
+    }
+    assert!(messages > 3, "{messages}");
 }
 
 #[cfg(feature = "onnxruntime")]

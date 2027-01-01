@@ -1025,7 +1025,8 @@ struct Folder(PathBuf);
 impl Folder {
     /// (only a folder that was made here is deleted; two nodes of one computer have one each)
     fn new(parent: &Path, run: &str) -> SplitResult<Folder> {
-        let path = parent.join(format!("dyne-node-{}-{run}", std::process::id()));
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let path = parent.join(format!("dyne-node-{}-{}-{run}", std::process::id(), MADE.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir(&path).map_err(|e| SplitError::io(&path, &e))?;
         Ok(Folder(path))
     }
@@ -1216,8 +1217,14 @@ mod tests {
 
     /// A node as a thread of this test, for one run; its address and key.
     fn node() -> (SocketAddr, Vec<u8>) {
+        node_marking(0)
+    }
+
+    /// The same with [`crate::grid_turns::MARK_MISSING`].
+    fn node_marking(mark: u8) -> (SocketAddr, Vec<u8>) {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
+            crate::grid_turns::MARK_MISSING.set(mark);
             let settings = NodeSettings { listen: "127.0.0.1:0".parse().unwrap(), any_address: false, folder: None, once: true };
             let _ = serve(&settings, &mut NoEngines, &mut |text| {
                 let _ = tx.send(text.to_string());
@@ -1326,5 +1333,35 @@ mod tests {
         let away = c.away();
         two.extend(gather(&away.receive[&(1, 0)], 2).unwrap());
         assert_eq!(two, [1.5, 1.5]);
+    }
+
+    /// A computer reads only the layers it computed and those it was sent (issue #636): all others are NaN here, and the bits are
+    /// those of one device. When a computer does not take in the last layer of its messages, that shows.
+    #[test]
+    fn a_computer_reads_no_layer_that_it_was_not_sent() {
+        let dir = std::env::temp_dir().join(format!("dyne-computers-layers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).display().to_string();
+        let dyne = |args: &[&str]| crate::commands::main(&args.iter().map(ToString::to_string).collect::<Vec<_>>());
+        let map: String = ["a", "b", "c"].iter().map(|d| format!("  - {{id: {d}, class: cpu, memory_bytes: 12000, flops: 1000000, storage_bytes_per_s: 1000000000}}\n")).collect();
+        std::fs::write(path("device.yaml"), format!("networks:\n  - {{id: lan, kind: wired, devices: [a, b, c]}}\ndevices:\n{map}")).unwrap();
+        for (kind, coefficient, boundary) in [("heat", "alpha = 0.15", "periodic"), ("heat", "alpha = 0.15", "insulated"), ("wave", "c = 0.5", "periodic")] {
+            std::fs::write(path("p.toml"), format!("[problem]\nkind = \"{kind}\"\ngrid = [12, 48]\nspacing = 1\ndt = 1\nsteps = 31\n\n[coefficients]\n{coefficient}\n\n[boundary]\nkind = \"{boundary}\"\n")).unwrap();
+            let _ = std::fs::remove_dir_all(dir.join("out"));
+            dyne(&["partition", &path("p.toml"), "--devices", &path("device.yaml"), "--parts", "9", "-o", &path("out")]).unwrap();
+            for (here, there, same) in [(1, 1, true), (1, 2, false), (2, 1, false)] {
+                let places: String = ["b", "c"].iter().map(|d| (node_marking(there), d)).map(|((address, key), d)| format!("{d} {address} {}\n", hex(&key))).collect();
+                std::fs::write(path("computers.txt"), format!("a here\n{places}")).unwrap();
+                crate::grid_turns::MARK_MISSING.set(here);
+                let r = dyne(&["run", &path("out"), "--on", &path("computers.txt"), "--verify-single"]);
+                crate::grid_turns::MARK_MISSING.set(0);
+                match r {
+                    Ok(text) => assert!(same && text.contains("bit for bit: yes"), "{kind} {boundary} {here} {there}: {text}"),
+                    Err(e) => assert!(!same && e.message.contains("does not agree with one device"), "{kind} {boundary} {here} {there}: {}", e.message),
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

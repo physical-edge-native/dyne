@@ -733,6 +733,8 @@ struct State<'g> {
     columns: BTreeMap<(usize, usize), Vec<Vec<turns::Stretch>>>,
     /// how much of a right side is copied at one time, in bytes ([`PIECE_BYTES`])
     piece: usize,
+    /// What an element holds that the device neither computed nor was sent (0; in tests a mark, [`turns::Hooks::mark_missing`]).
+    unsent: f64,
     outside: Option<Outside<'g>>,
     /// what runs fallback blocks, and which blocks have been run
     runner: Option<&'g dyn Runner>,
@@ -774,6 +776,18 @@ impl<'g> Held<'g> {
             Held::Narrow(Cow::Owned(x.iter().map(|&x| x as f32).collect()))
         } else {
             Held::Wide(Cow::Owned(if value.int { x.to_vec() } else { x.iter().map(|&x| f.r(x)).collect() }))
+        }
+    }
+
+    /// Every element is `x`; for a mark that is not a number, whole numbers are one that is no index of anything.
+    #[cold]
+    fn filled(f: Format, value: &crate::opgraph::Value, x: f64) -> Held<'g> {
+        if x == 0.0 {
+            Held::zeros(f, value)
+        } else if Held::narrow(f, value) {
+            Held::Narrow(Cow::Owned(vec![x as f32; value.len()]))
+        } else {
+            Held::Wide(Cow::Owned(vec![if value.int && x.is_nan() { 9007199254740991.0 } else { x }; value.len()]))
         }
     }
 
@@ -2562,7 +2576,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             last_of[first_reader[v].expect("a parameter is read by a node")].push(j);
         }
     }
-    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, graded: if train { g.graded() } else { Vec::new() }, last_of, release, tasks, takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, graded: if train { g.graded() } else { Vec::new() }, last_of, release, tasks, takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, unsent: 0.0, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -2579,7 +2593,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, unsent: 0.0, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -3168,7 +3182,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, unsent: 0.0, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
     }
 }
 

@@ -576,8 +576,12 @@ pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: 
                 (first..first + n as isize).map(|l| l.rem_euclid(p.layers as isize) as usize).collect::<Vec<_>>()
             };
             let needed: std::collections::BTreeSet<usize> = here.iter().flat_map(near).collect();
-            for l in needed {
+            for &l in &needed {
                 write_layers(&p, &mut file, &state_file(dir, 0), l, &p.start(pf, l, l + 1))?;
+            }
+            #[cfg(test)]
+            if MARK_MISSING.get() > 0 {
+                mark_missing(&p, &state_file(dir, 0), |l| needed.contains(&l))?;
             }
         }
     }
@@ -634,6 +638,20 @@ pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: 
     Ok(result.done(spent, bytes, round))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// For the tests of what a computer may read (issue #636): with 1 or 2, every layer that the devices of this thread's run neither
+    /// computed nor were sent is NaN; with 2 the last layer of every message is not taken in either.
+    pub(crate) static MARK_MISSING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Every layer in the file that is not in `have` is NaN ([`MARK_MISSING`]).
+#[cfg(test)]
+fn mark_missing(p: &GridProblem<'_>, path: &Path, have: impl Fn(usize) -> bool) -> SplitResult<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).map_err(|e| SplitError::io(path, &e))?;
+    (0..p.layers).filter(|&l| !have(l)).try_for_each(|l| write_layers(p, &mut file, path, l, &vec![f64::NAN; p.layer * p.kept()]))
+}
+
 /// Between two rounds: the layers in the file `path` that the borders of devices on other computers need for the next `count`
 /// steps go there, and theirs come. Every computer knows from the slabs which these are.
 #[cold]
@@ -653,6 +671,10 @@ fn exchange(p: &GridProblem<'_>, slabs: &Slabs, c: &mut Computers, path: &Path, 
         }
     }
     let per = p.layer * p.kept();
+    #[cfg(test)]
+    if MARK_MISSING.get() > 0 {
+        mark_missing(p, path, |l| away.here.iter().any(|&d| slabs.slabs[d].iter().any(|s| (s.0..s.1).contains(&l))))?;
+    }
     for &b in &there {
         for &a in &away.here {
             let layers = slabs.border(p, b, a, count);
@@ -661,6 +683,8 @@ fn exchange(p: &GridProblem<'_>, slabs: &Slabs, c: &mut Computers, path: &Path, 
             }
             let x = away.receive.get(&(b, a)).and_then(|r| gather(r, layers.len() * per)).filter(|x| x.len() == layers.len() * per);
             let x = x.ok_or_else(|| SplitError::bad_input("computers", "the layers of a border did not come"))?;
+            #[cfg(test)]
+            let layers = if MARK_MISSING.get() == 2 { layers[..layers.len() - 1].to_vec() } else { layers };
             for (l, x) in layers.into_iter().zip(x.chunks(per)) {
                 write_layers(p, &mut file, path, l, x)?;
             }

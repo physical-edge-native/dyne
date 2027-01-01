@@ -51,6 +51,7 @@ pub struct Turns {
 }
 
 /// Who computes, sends and reads what on several devices.
+#[derive(Clone)]
 pub struct Trace {
     pub devices: usize,
     /// per input and computed value and device: the elements the device computes (an element computed from stored numbers
@@ -406,7 +407,7 @@ impl<'g> State<'g> {
             return self.compute(k, true);
         }
         if self.val[out].len() == 0 {
-            self.val[out] = Held::zeros(self.f, &g.values[out]);
+            self.val[out] = Held::filled(self.f, &g.values[out], self.unsent);
         }
         let done = match self.f {
             Format::F32 => self.blocks_in::<f32>(k, own),
@@ -678,6 +679,8 @@ pub struct Hooks<'h> {
     pub engines: &'h mut [Option<Box<dyn Engine>>],
     /// The devices that other computers compute ([`crate::computers`]); `None`: all are threads here.
     pub away: Option<Away<'h>>,
+    /// For tests: an element that a device neither computed nor was sent is NaN there and not 0, so that reading it shows.
+    pub mark_missing: bool,
 }
 
 /// Where a device's messages to another one go.
@@ -736,7 +739,7 @@ impl<'g> Worker<'g, '_> {
             let message = message.ok_or_else(|| bad("a run in turns", GONE))?;
             spent.waiting += started.elapsed().as_secs_f64();
             if self.st.val[v].len() == 0 {
-                self.st.val[v] = Held::zeros(self.st.f, &self.g.values[v]);
+                self.st.val[v] = Held::filled(self.st.f, &self.g.values[v], self.st.unsent);
             }
             self.st.val[v].give(stretches, &message.numbers);
         }
@@ -818,7 +821,7 @@ impl<'g> Worker<'g, '_> {
                 if t.data.len() != share.len() {
                     return Err(wrong("another number of elements"));
                 }
-                let mut x = Held::zeros(g.format, &g.values[share.value]);
+                let mut x = Held::filled(g.format, &g.values[share.value], self.st.unsent);
                 x.give(&share.elements, &Held::Wide(Cow::Owned(t.data)));
                 self.st.val[share.value] = x;
             }
@@ -983,6 +986,7 @@ pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usiz
     }
     let is_here: Vec<bool> = (0..nd).map(|d| hooks.is_here(d)).collect();
     let is_here = &is_here;
+    let mark = hooks.mark_missing;
     let engines = hooks.engines.iter_mut().map(Option::as_mut).chain(std::iter::repeat_with(|| None)).take(nd);
     // a channel for every ordered pair of devices, or a connection to a device elsewhere
     let (send, mut receive) = match &mut hooks.away {
@@ -1009,6 +1013,7 @@ pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usiz
         }
         let mut st = prepare(g, &sets[0], None, None, false)?;
         st.piece = turns.piece;
+        st.unsent = if mark { f64::NAN } else { 0.0 };
         g.inputs.iter().for_each(|&v| st.val[v] = Held::NONE);
         let mut w = Worker { g, d, trace, turns, range, st, sets: mine, to, from, done: done.clone(), spent: Vec::new(), engine };
         w.run()?;
@@ -1091,6 +1096,18 @@ pub fn blank(g: &OpGraph) -> SplitResult<Vec<Tensor>> {
 }
 
 impl<'g> Live<'g> {
+    /// The inputs' elements that a device does not have are NaN ([`Hooks::mark_missing`]).
+    #[cold]
+    fn mark_inputs(&mut self, g: &'g OpGraph, t: &Trace) {
+        for (d, sets) in self.devices.iter_mut().enumerate() {
+            for (&v, x) in sets.iter_mut().flatten() {
+                let mut y = Held::filled(g.format, &g.values[v], f64::NAN);
+                y.give(&t.own[v][d], &x.taken(&t.own[v][d]));
+                *x = y;
+            }
+        }
+    }
+
     /// Nothing for any device.
     #[cold]
     pub fn none(trace: Option<&Trace>) -> Live<'g> {
@@ -1212,7 +1229,10 @@ pub fn run(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor
 /// [`run`] with what `hooks` says. With an engine the outputs have the bits of [`super::infer`] only if the engine's do.
 #[cold]
 pub fn run_with(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<Tensor>], hooks: &mut Hooks<'_>) -> SplitResult<TurnsRun> {
-    let live = begin(g, trace, sets)?;
+    let mut live = begin(g, trace, sets)?;
+    if let (true, Some(t)) = (hooks.mark_missing, trace) {
+        live.mark_inputs(g, t);
+    }
     let (live, spent) = go(g, trace, turns, (0, turns.turns.len()), sets, live, hooks)?;
     Ok(TurnsRun { outputs: end(g, trace, sets, live)?, bytes: bytes_of(g, trace, sets.len()), spent })
 }

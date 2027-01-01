@@ -85,7 +85,9 @@ can go back to.
 ## What was checked (2027-01-01)
 
 C1 to C4 hold, with processes on one Linux machine (`crates/dyne-split/tests/computers.rs`, and unit tests in
-`computers.rs` for the version and for files that do not arrive whole). In C2 the connections were broken 11 to 38 times per
+`computers.rs` for the version and for files that do not arrive whole). Every device of a model has a state of its own, and every
+computer has its own files of a grid. Tests make each element or layer NaN that was neither computed there nor sent there: the bits stay those
+of one device. A message that lacks its last element or layer then shows in every case tried (issue #636). In C2 the connections were broken 11 to 38 times per
 run. **C5 is open**: nothing has run on two real computers yet. The steps are in
 `docs/2027-01-01-two-computers-runbook.md`.
 
