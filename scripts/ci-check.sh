@@ -411,6 +411,10 @@
 #  100. the commands with an ONNX model on the documentation's page "Modes" (issue #578): scripts/docs_modes_check.py makes
 #      the two small models of examples/structure-native, runs the commands in both languages and compares what they
 #      print. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
+# 100. the parts of a plan through the firmware's own C code (node-esp32/host_run, issue #573): node_v2.c and the files
+#      it uses, compiled here, one process per board, UDP between them. Heat, waves, vibration, transport and the 3D
+#      airflow, in f64, f32 and mixed fixed point, with and without 30 % of the datagrams dropped: the checksum of the
+#      run on one device. Linux and macOS
 set -euo pipefail
 
 EXE=""
@@ -574,6 +578,7 @@ if [ -z "$cc_bin" ]; then
   echo "wire2            SKIP (no C compiler)"
   echo "wire2_malformed  SKIP (no C compiler)"
   echo "energy           SKIP (no C compiler)"
+  echo "part             SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -588,6 +593,8 @@ else
   host_test wire2_malformed node-esp32/host_test/wire2_malformed_test.c node-esp32/main/dyne_wire2.c
   # issue #310: schedule of the energy measurement's sending state (rate exact over time, request limits)
   host_test energy node-esp32/host_test/energy_test.c node-esp32/main/dyne_energy_core.c
+  # issue #573: the part of a split plan in a solver's file, whole and damaged
+  host_test part node-esp32/host_test/part_test.c node-esp32/main/dyne_part_core.c
   rm -rf "$tdir"
 fi
 
@@ -2068,6 +2075,13 @@ elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
   echo "docs-modes FAIL (needs: pip install numpy onnx)"; fail=1
 else
   echo "docs-modes SKIP (numpy or onnx not installed)"
+echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issue #573) =="
+if [ -n "$EXE" ]; then
+  echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
+elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
+  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals: the bits of the run on one device)"
+else
+  cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi

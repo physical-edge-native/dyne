@@ -35,6 +35,21 @@ m2-esp32 はマイルストーン成果物として凍結し、以後の実機�
 6. 復旧(ストール・離脱時): `python scripts/mqtt_config.py --broker localhost --stop`
    → 再設定(手順4)→ start(規約§3.5の stop→再設定→再start)。
 
+## 分割の計画の部分を動かす(issue #573、2027-01-01)
+
+`dyne partition` が書いた部分のファイル(`parts/part-NNNN.wasm`)を、そのまま動かせる。部分の設定(担当する点、
+初期値、隣との受け渡し)はファイルの中にあり、ファームはフラッシュから読む。MQTT で渡すのはステップ数と隣のアドレスだけ。
+
+1. `dyne partition problem.toml --devices device.yaml -o out/`(全部の部分が `class: mcu` の機器にあること)
+2. `dyne-split-boards out/ --addresses boards.txt -o messages/`。`boards.txt` は1行に1台、機器の名前と `IP:ポート`(ポートは menuconfig の値)。
+   各台への設定(`messages/part-NNNN.json`)と、報告されるべき CRC-32(`messages/expected.json`)を書く。
+   CRC-32 は PC での実行の値で、1台で計算した結果とビット一致することを確かめてから書く。
+3. 各台へ `scripts/dyne_ota.py actor` で部分のファイルを送り、再起動のあと `messages/part-NNNN.json` を
+   `dyne/cfg/<番号>` へ、`{"cmd":"start"}` を `dyne/ctl/<番号>` へ送る。`done` の `crc32` を表と照合する。
+
+別の部分や別の計画のファイルを持つ台は、設定を断る。**実機ではまだ確かめていない。** ファームの C のコードは、PC で
+1台を1プロセスとして動かして確かめている(`host_run/`、CI の 100 番)。
+
 ## 備考
 
 - **WASMは縮小版 heat1d_actor_small.wasm(線形メモリ1ページ=64KB)を使う**

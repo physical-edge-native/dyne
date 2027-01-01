@@ -36,8 +36,8 @@
 //! eight cells, so one step of the method is several calls of `dyne_step`.
 //!
 //! Limits, the solver's: 2048 units per part, 4 neighbouring parts, 170 values per link; uniform coefficients, no
-//! solid cells; fixed point for heat only. `node-esp32` does not read the section: it takes the same configuration
-//! as a message, of at most 4 KB ([`crate::board::MAX_CONFIG_BYTES`]).
+//! solid cells; fixed point for heat only. `node-esp32` reads the section from the file (issue #573); what a run needs
+//! besides it, the steps and the boards' addresses, is a short message ([`crate::part_boards`]).
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-28.
 
@@ -387,6 +387,11 @@ pub fn read_part_module(bytes: &[u8]) -> Result<BoardConfig, SplitError> {
         links: two("links")?.into_iter().map(|(id, e)| (id as u32, e as usize)).collect(),
         cfg: two("cfg")?.into_iter().map(|(k, x)| (k as u32, x as f64)).collect(),
     })
+}
+
+/// The configuration's text in a part's module, as the firmware reads it ([`crate::part_boards`]).
+pub fn section_of(module: &[u8]) -> Result<&[u8], SplitError> {
+    Ok(find_section(module)?.ok_or_else(|| bad("module", format!("it has no section {SECTION}: it is not a part of a plan")))?.1)
 }
 
 /// The solver in a part's module: the bytes before the section with its configuration.
