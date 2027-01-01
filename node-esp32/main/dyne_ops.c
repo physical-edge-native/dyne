@@ -40,6 +40,7 @@
 #include "dyne_node.h"
 #include "dyne_ops.h"
 #include "dyne_timesync.h"
+#include "dyne_part_core.h"
 
 static const char *TAG = "dyne-ops";
 
@@ -273,8 +274,48 @@ int dyne_actor_candidates(dyne_actor_cand_t *out, int max)
     return k;
 }
 
+/* 2027-01-01 (issue #573): the part of a split plan in the file read last. Its configuration has a pair per initial
+ * value, so it stays in flash, mapped into the address space, and only the solver before it is copied to RAM */
+static const uint8_t *s_part_text;
+static uint32_t s_part_len;
+static esp_partition_mmap_handle_t s_part_map;
+static bool s_part_mapped;
+
+const uint8_t *dyne_actor_part(uint32_t *len)
+{
+    *len = s_part_len;
+    return s_part_text;
+}
+
+static void part_drop(void)
+{
+    if (s_part_mapped) esp_partition_munmap(s_part_map);
+    s_part_mapped = false;
+    s_part_text = NULL;
+    s_part_len = 0;
+}
+
+/* Maps the .wasm file at `off` if it holds a part: *solver = the length of the solver before the section. false: it
+ * holds none, or cannot be mapped or is damaged (then the caller reads the file the other way, which reports it) */
+static bool part_map(const esp_partition_t *p, uint32_t off, uint32_t size, const uint8_t want[32],
+                     const uint8_t **file, uint32_t *solver)
+{
+    const void *at;
+    uint8_t got[32];
+    if (esp_partition_mmap(p, off, size, ESP_PARTITION_MMAP_DATA, &at, &s_part_map) != ESP_OK) return false;
+    s_part_mapped = true;
+    if (dyne_part_find(at, size, &s_part_text, &s_part_len, solver) == 0 && mbedtls_sha256(at, size, got, 0) == 0
+        && memcmp(got, want, 32) == 0) {
+        *file = at;
+        return true;
+    }
+    part_drop();
+    return false;
+}
+
 uint8_t *dyne_actor_read(const dyne_actor_cand_t *c, uint32_t *len)
 {
+    part_drop();
     uint32_t ss;
     const esp_partition_t *p = act_part(&ss);
     if (!p) return NULL;
@@ -287,9 +328,25 @@ uint8_t *dyne_actor_read(const dyne_actor_cand_t *c, uint32_t *len)
     uint32_t size = c->aot ? hh->aot_size : hh->wasm_size;
     uint32_t off = (uint32_t)c->slot * ss + (c->aot ? dyne_act_aot_off(hh) : dyne_act_wasm_off(hh));
     const uint8_t *want = c->aot ? hh->aot_sha : hh->wasm_sha;
+    if (hh->wasm_size) { /* 2027-01-01 (issue #573) (the part of a solver compiled ahead is in the .wasm beside it) */
+        const uint8_t *file;
+        uint32_t solver;
+        if (part_map(p, (uint32_t)c->slot * ss + dyne_act_wasm_off(hh), hh->wasm_size, hh->wasm_sha, &file, &solver)) {
+            printf("[dyne] actor slot%d holds a part of a plan (%u bytes of configuration, left in flash)\n", c->slot,
+                   (unsigned)s_part_len);
+            if (!c->aot) {
+                uint8_t *copy = dyne_malloc_int_first(solver);
+                if (!copy) { part_drop(); return NULL; }
+                memcpy(copy, file, solver);
+                *len = solver;
+                return copy;
+            }
+        }
+    }
     uint8_t *buf = dyne_malloc_int_first(size); /* 2026-11-13: 内部RAMを先に (main.c) */
     if (!buf) {
         printf("[dyne] actor slot%d %s: malloc %u failed\n", c->slot, c->aot ? "aot" : "wasm", (unsigned)size);
+        part_drop();
         return NULL;
     }
     uint8_t got[32];
@@ -297,9 +354,13 @@ uint8_t *dyne_actor_read(const dyne_actor_cand_t *c, uint32_t *len)
         || memcmp(got, want, 32) != 0) {
         printf("[dyne] actor slot%d %s: read/sha256 mismatch\n", c->slot, c->aot ? "aot" : "wasm");
         free(buf);
+        part_drop();
         return NULL;
     }
     *len = size;
+    /* (a part that could not be mapped: it stays in RAM, behind the solver) */
+    uint32_t solver;
+    if (!c->aot && dyne_part_find(buf, size, &s_part_text, &s_part_len, &solver) == 0) *len = solver;
     return buf;
 }
 

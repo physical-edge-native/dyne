@@ -1,7 +1,7 @@
-# Hardware
+# ESP32 boards
 
 !!! warning "Needs hardware"
-    This page needs ESP32 boards. Everything else can be tried with the simulator.
+    This page needs ESP32 boards. Everything else can be tried on a PC. It is about the firmware and solvers from before the `dyne` command; running the parts that `dyne` writes on boards is in progress.
 
 Parts used in the 2026-11-21 room run, per device: an ESP32 development board, a VL53L5CX 8×8-zone distance sensor
 on an SG90-class pan servo, a breadboard, and two AA battery boxes (one for the board, one for the servo).

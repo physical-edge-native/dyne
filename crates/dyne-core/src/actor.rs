@@ -66,6 +66,8 @@ pub struct Actor {
     pub observe: Option<wasmi::TypedFunc<(u32, f64, f64), f64>>,
     /// Linear memory of the module in 64 KiB pages (to check that it fits a device).
     pub memory_pages: u64,
+    /// The instance's exported linear memory, if any (for [`Actor::memory_snapshot`]).
+    pub memory: Option<wasmi::Memory>,
 }
 
 impl Actor {
@@ -78,10 +80,8 @@ impl Actor {
             .expect("instantiate")
             .start(&mut store)
             .expect("start");
-        let memory_pages = instance
-            .get_memory(&store, "memory")
-            .map(|m| m.size(&store) as u64)
-            .unwrap_or(0);
+        let memory = instance.get_memory(&store, "memory");
+        let memory_pages = memory.map(|m| m.size(&store) as u64).unwrap_or(0);
         macro_rules! func {
             ($name:literal, $p:ty, $r:ty) => {
                 instance.get_typed_func::<$p, $r>(&store, $name).expect($name)
@@ -112,6 +112,7 @@ impl Actor {
                 .ok(),
             store,
             memory_pages,
+            memory,
         }
     }
 
@@ -125,6 +126,33 @@ impl Actor {
             }
         }
         a
+    }
+
+    /// A copy of the instance's whole linear memory. For a solver that keeps all its state in
+    /// linear memory (statics, no mutable globals other than the stack pointer, which is back at
+    /// its start value between calls), this is a complete snapshot: [`Actor::memory_restore`] into
+    /// a fresh instance of the same module continues bit-identically. Panics if the module
+    /// exports no memory.
+    pub fn memory_snapshot(&self) -> alloc::vec::Vec<u8> {
+        let m = self.memory.expect("the module exports no memory");
+        m.data(&self.store).to_vec()
+    }
+
+    /// Overwrite the linear memory with `snap` from [`Actor::memory_snapshot`] of the same
+    /// module, growing it first if `snap` is larger. Panics if the module exports no memory, if
+    /// it cannot grow, or if `snap` is not a whole number of 64 KiB pages.
+    pub fn memory_restore(&mut self, snap: &[u8]) {
+        const PAGE: usize = 65536;
+        assert_eq!(snap.len() % PAGE, 0, "a snapshot is whole 64 KiB pages");
+        let m = self.memory.expect("the module exports no memory");
+        let have = m.data(&self.store).len();
+        if snap.len() > have {
+            m.grow(&mut self.store, ((snap.len() - have) / PAGE) as u64)
+                .expect("grow memory");
+        }
+        let data = m.data_mut(&mut self.store);
+        data[..snap.len()].copy_from_slice(snap);
+        data[snap.len()..].fill(0);
     }
 
     /// Whether this is a learned solver (it exports `dyne_cfg`).

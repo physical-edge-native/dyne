@@ -33,7 +33,7 @@
 //!   its `f64` bits (integers, so no decimal parsing is involved; the default of `dyne-split-plan`).
 //!
 //! Each neighbouring device is one link, set with `dyne_set_face(face, BC_INTERFACE, link id)`; a device has at
-//! most four. Each step the outbox holds one `KIND_IFACE_BAND` message per link with the values of its send list,
+//! most nine ([`LINKS_MAX`]), which share the room for 680 values each way. Each step the outbox holds one `KIND_IFACE_BAND` message per link with the values of its send list,
 //! in that order; the receiver knows the same order from its receive list, so no vertex numbers travel.
 //!
 //! # Bit-exactness
@@ -77,12 +77,53 @@ pub const SLOT_MAX: usize = 2048;
 /// See above: the build with the network.
 #[cfg(feature = "mlp")]
 pub const SLOT_MAX: usize = 2048;
-/// A table entry for a received value: this bit, the link in bits 9..11, the index in the link's list in bits 0..9
-/// (entries are 16 bits: an own index is at most [`OWN_MAX`] = 2^11, a received index below [`LINK_MAX`] = 2^9).
+/// Most vertices sent, and most received, over all links together.
+pub const POOL_MAX: usize = 4 * LINK_MAX;
+/// A table entry for a received value: this bit, and its index among all received values (entries are 16 bits: an own
+/// index is at most [`OWN_MAX`] = 2^11, a received one below [`POOL_MAX`] = 680).
 const SLOT_GHOST: u16 = 1 << 15;
-const _: () = assert!(OWN_MAX < 1 << 15 && LINK_MAX <= 1 << 9);
-/// The work area for messages: 4 links × (frame 4 + header 24 + count 8 + 8 per value).
-const SCRATCH_CAP: usize = 4 * (4 + 24 + 8 + 8 * LINK_MAX) + 4;
+const _: () = assert!(OWN_MAX < 1 << 15 && POOL_MAX < 1 << 15);
+/// The work area for messages: per link frame 4 + header 24 + count 8, and 8 per value.
+const SCRATCH_CAP: usize = LINKS_MAX * (4 + 24 + 8) + 8 * POOL_MAX + 4;
+
+/// The vertices of every link, link after link in one array of `N` (issue #594): the room is shared, so a part may have many
+/// links with few vertices or few with many.
+struct Lists<const N: usize> {
+    at: [u16; LINKS_MAX + 1],
+    vertices: [u32; N],
+    /// Entries given that had no room, and that made a list longer than one message holds
+    refused: bool,
+}
+
+impl<const N: usize> Lists<N> {
+    const NEW: Self = Lists { at: [0; LINKS_MAX + 1], vertices: [0; N], refused: false };
+
+    fn range(&self, f: usize) -> core::ops::Range<usize> {
+        self.at[f] as usize..self.at[f + 1] as usize
+    }
+
+    fn of(&self, f: usize) -> &[u32] {
+        &self.vertices[self.range(f)]
+    }
+
+    /// Appends to link `f`'s list. The links may be given in any order: what stands behind moves on.
+    fn push(&mut self, f: usize, v: u32) {
+        let (end, all) = (self.at[f + 1] as usize, self.at[LINKS_MAX] as usize);
+        if all >= N || end - self.at[f] as usize >= LINK_MAX {
+            self.refused = true;
+            return;
+        }
+        self.vertices.copy_within(end..all, end + 1);
+        self.vertices[end] = v;
+        for at in &mut self.at[f + 1..] {
+            *at += 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        (self.at, self.refused) = ([0; LINKS_MAX + 1], false);
+    }
+}
 
 /// A number format: `q<int>.<frac>`, or `f64` when `frac` is 0.
 #[derive(Clone, Copy, PartialEq)]
@@ -152,7 +193,7 @@ pub struct State {
     int_bits: u32,
     frac_bits: u32,
     /// The formats of the devices at the links' other ends (`frac` 0: `f64`)
-    peer: [Format; 4],
+    peer: [Format; LINKS_MAX],
     /// [`MODEL_UPWIND`], per axis
     courant: [f64; 3],
     flow_negative: [bool; 3],
@@ -163,21 +204,20 @@ pub struct State {
     inputs: [f64; INPUT_MAX],
     own: [u32; OWN_MAX],
     n_own: usize,
-    send: [[u32; LINK_MAX]; 4],
-    n_send: [usize; 4],
-    recv: [[u32; LINK_MAX]; 4],
-    n_recv: [usize; 4],
-    kind: [u32; 4],
-    param: [u64; 4],
+    send: Lists<POOL_MAX>,
+    recv: Lists<POOL_MAX>,
+    kind: [u32; LINKS_MAX],
+    param: [u64; LINKS_MAX],
     u: [f64; OWN_MAX],
     next: [f64; OWN_MAX],
     /// The previous level `u^{n-1}` (waves); the initial values as configured ([`MODEL_HEAT_FIXED`])
     prev: [f64; OWN_MAX],
-    ghost: [[f64; LINK_MAX]; 4],
-    got: [bool; 4],
+    /// The received values, in the order of `recv`
+    ghost: [f64; POOL_MAX],
+    got: [bool; LINKS_MAX],
     ready: bool,
-    /// From vertex `slot_lo + i` to where its value is: 0 none, `1 + k` own vertex k, [`SLOT_GHOST`] | link << 9 | k
-    /// the k-th value received on that link; `slot_len` 0 when the range is wider than [`SLOT_MAX`] (issue #421)
+    /// From vertex `slot_lo + i` to where its value is: 0 none, `1 + k` own vertex k, [`SLOT_GHOST`] | k
+    /// the k-th received value; `slot_len` 0 when the range is wider than [`SLOT_MAX`] (issue #421)
     slot: [u16; SLOT_MAX],
     slot_lo: usize,
     slot_len: usize,
@@ -205,7 +245,7 @@ static mut S: State = State {
     boundary: 0,
     int_bits: 0,
     frac_bits: 0,
-    peer: [Format { int: 0, frac: 0 }; 4],
+    peer: [Format { int: 0, frac: 0 }; LINKS_MAX],
     courant: [0.0; 3],
     flow_negative: [false; 3],
     n_init: 0,
@@ -214,17 +254,15 @@ static mut S: State = State {
     inputs: [0.0; INPUT_MAX],
     own: [0; OWN_MAX],
     n_own: 0,
-    send: [[0; LINK_MAX]; 4],
-    n_send: [0; 4],
-    recv: [[0; LINK_MAX]; 4],
-    n_recv: [0; 4],
-    kind: [BC_DIRICHLET; 4], // any kind but BC_INTERFACE: no link (0, so the state starts as zeros)
-    param: [0; 4],
+    send: Lists::NEW,
+    recv: Lists::NEW,
+    kind: [BC_DIRICHLET; LINKS_MAX], // any kind but BC_INTERFACE: no link (0, so the state starts as zeros)
+    param: [0; LINKS_MAX],
     u: [0.0; OWN_MAX],
     next: [0.0; OWN_MAX],
     prev: [0.0; OWN_MAX],
-    ghost: [[0.0; LINK_MAX]; 4],
-    got: [false; 4],
+    ghost: [0.0; POOL_MAX],
+    got: [false; LINKS_MAX],
     ready: false,
     slot: [0; SLOT_MAX],
     slot_lo: 0,
@@ -274,8 +312,8 @@ impl State {
             CFG_LEAPFROG => self.leapfrog = v != 0,
             k if (CFG_COURANT..CFG_COURANT + 3).contains(&k) => self.courant[(k - CFG_COURANT) as usize] = value,
             k if (CFG_FLOW_NEGATIVE..CFG_FLOW_NEGATIVE + 3).contains(&k) => self.flow_negative[(k - CFG_FLOW_NEGATIVE) as usize] = v != 0,
-            k if (CFG_PEER_INT_BITS..CFG_PEER_INT_BITS + 4).contains(&k) => self.peer[(k - CFG_PEER_INT_BITS) as usize].int = v,
-            k if (CFG_PEER_FRAC_BITS..CFG_PEER_FRAC_BITS + 4).contains(&k) => self.peer[(k - CFG_PEER_FRAC_BITS) as usize].frac = v,
+            k if (CFG_PEER_INT_BITS..CFG_PEER_INT_BITS + LINKS_MAX as u32).contains(&k) => self.peer[(k - CFG_PEER_INT_BITS) as usize].int = v,
+            k if (CFG_PEER_FRAC_BITS..CFG_PEER_FRAC_BITS + LINKS_MAX as u32).contains(&k) => self.peer[(k - CFG_PEER_FRAC_BITS) as usize].frac = v,
             CFG_INIT => {
                 if self.n_init < OWN_MAX {
                     self.prev[self.n_init] = value;
@@ -298,19 +336,11 @@ impl State {
                 }
                 self.n_own += 1;
             }
-            k if (CFG_SEND..CFG_SEND + 4).contains(&k) => {
-                let f = (k - CFG_SEND) as usize;
-                if self.n_send[f] < LINK_MAX {
-                    self.send[f][self.n_send[f]] = v;
-                }
-                self.n_send[f] += 1;
+            k if (CFG_SEND..CFG_SEND + LINKS_MAX as u32).contains(&k) => {
+                self.send.push((k - CFG_SEND) as usize, v);
             }
-            k if (CFG_RECV..CFG_RECV + 4).contains(&k) => {
-                let f = (k - CFG_RECV) as usize;
-                if self.n_recv[f] < LINK_MAX {
-                    self.recv[f][self.n_recv[f]] = v;
-                }
-                self.n_recv[f] += 1;
+            k if (CFG_RECV..CFG_RECV + LINKS_MAX as u32).contains(&k) => {
+                self.recv.push((k - CFG_RECV) as usize, v);
             }
             CFG_OWN_RUN => {
                 let (first, len) = (value as u64 % RUN_SCALE as u64, value as u64 / RUN_SCALE as u64);
@@ -318,13 +348,13 @@ impl State {
                     self.cfg(CFG_OWN, (first + k) as f64);
                 }
             }
-            k if (CFG_SEND_RUN..CFG_SEND_RUN + 4).contains(&k) => {
+            k if (CFG_SEND_RUN..CFG_SEND_RUN + LINKS_MAX as u32).contains(&k) => {
                 let (first, len) = (value as u64 % RUN_SCALE as u64, value as u64 / RUN_SCALE as u64);
                 for i in 0..len {
                     self.cfg(CFG_SEND + (k - CFG_SEND_RUN), (first + i) as f64);
                 }
             }
-            k if (CFG_RECV_RUN..CFG_RECV_RUN + 4).contains(&k) => {
+            k if (CFG_RECV_RUN..CFG_RECV_RUN + LINKS_MAX as u32).contains(&k) => {
                 let (first, len) = (value as u64 % RUN_SCALE as u64, value as u64 / RUN_SCALE as u64);
                 for i in 0..len {
                     self.cfg(CFG_RECV + (k - CFG_RECV_RUN), (first + i) as f64);
@@ -334,8 +364,8 @@ impl State {
             CFG_CLEAR => {
                 self.n_own = 0;
                 self.n_init = 0;
-                self.n_send = [0; 4];
-                self.n_recv = [0; 4];
+                self.send.clear();
+                self.recv.clear();
             }
             _ => {}
         }
@@ -346,7 +376,7 @@ impl State {
         self.ready = false;
         self.stepped = false;
         self.step = 0;
-        self.got = [false; 4];
+        self.got = [false; LINKS_MAX];
         self.out_of_range = false;
         let n = match self.model {
             MODEL_HEAT_FIXED if self.grid_ok() && self.peer.iter().all(|p| p.ok()) => self.nx * self.ny * self.nz,
@@ -359,15 +389,15 @@ impl State {
             },
             _ => return -2,
         };
-        if self.n_own > OWN_MAX || self.n_send.iter().chain(&self.n_recv).any(|&c| c > LINK_MAX) {
+        if self.n_own > OWN_MAX || self.send.refused || self.recv.refused {
             return -1;
         }
         let own = &self.own[..self.n_own];
         if !increasing(own) || own.iter().any(|&v| v as usize >= n) {
             return INIT_BAD_PLAN;
         }
-        for f in 0..4 {
-            let (s, r) = (&self.send[f][..self.n_send[f]], &self.recv[f][..self.n_recv[f]]);
+        for f in 0..LINKS_MAX {
+            let (s, r) = (self.send.of(f), self.recv.of(f));
             let link = self.kind[f] == BC_INTERFACE;
             if (!link && (!s.is_empty() || !r.is_empty())) || !increasing(s) || !increasing(r) {
                 return INIT_BAD_PLAN;
@@ -438,13 +468,14 @@ impl State {
         let cap = cap.min(SCRATCH_CAP);
         let mut used = 0usize;
         let mut band = [0u8; 8 * LINK_MAX];
-        for f in 0..4 {
+        for f in 0..LINKS_MAX {
             if self.kind[f] != BC_INTERFACE {
                 continue;
             }
-            let n = self.n_send[f];
-            for k in 0..n {
-                let idx = self.own[..self.n_own].binary_search(&self.send[f][k]).unwrap_or(0);
+            let list = self.send.of(f);
+            let n = list.len();
+            for (k, v) in list.iter().enumerate() {
+                let idx = self.own[..self.n_own].binary_search(v).unwrap_or(0);
                 band[8 * k..8 * k + 8].copy_from_slice(&self.u[idx].to_bits().to_le_bytes());
             }
             let hdr = wire::Header {
@@ -488,9 +519,9 @@ impl State {
                 result = INBOX_REJECTED;
                 continue;
             };
-            let face = (0..4).find(|&f| self.kind[f] == BC_INTERFACE && self.param[f] as u32 == hdr.src);
+            let face = (0..LINKS_MAX).find(|&f| self.kind[f] == BC_INTERFACE && self.param[f] as u32 == hdr.src);
             let ok = match face {
-                Some(f) => hdr.step == self.step && count as usize == self.n_recv[f],
+                Some(f) => hdr.step == self.step && count as usize == self.recv.of(f).len(),
                 None => false,
             };
             if !ok {
@@ -499,8 +530,9 @@ impl State {
                 continue;
             }
             let f = face.unwrap();
+            let at = self.recv.range(f).start;
             for k in 0..count as usize {
-                self.ghost[f][k] = wire::band_get(data, k * per_point as usize);
+                self.ghost[at + k] = wire::band_get(data, k * per_point as usize);
             }
             self.got[f] = true;
         }
@@ -514,7 +546,7 @@ impl State {
     fn build_slots(&mut self) {
         self.slot_len = 0;
         let own = &self.own[..self.n_own];
-        let recv = (0..4).flat_map(|f| self.recv[f][..self.n_recv[f]].iter());
+        let recv = &self.recv.vertices[..self.recv.at[LINKS_MAX] as usize];
         let (mut lo, mut hi) = (usize::MAX, 0usize);
         for &v in own.iter().chain(recv) {
             lo = lo.min(v as usize);
@@ -528,10 +560,8 @@ impl State {
         for (k, &v) in self.own[..self.n_own].iter().enumerate() {
             self.slot[v as usize - lo] = 1 + k as u16;
         }
-        for f in 0..4 {
-            for (k, &v) in self.recv[f][..self.n_recv[f]].iter().enumerate() {
-                self.slot[v as usize - lo] = SLOT_GHOST | (f as u16) << 9 | k as u16;
-            }
+        for (k, &v) in recv.iter().enumerate() {
+            self.slot[v as usize - lo] = SLOT_GHOST | k as u16;
         }
         self.slot_lo = lo;
         self.slot_len = len;
@@ -548,21 +578,19 @@ impl State {
             } else if e & SLOT_GHOST == 0 {
                 self.u[(e - 1) as usize]
             } else {
-                {
-                    let (f, k) = (((e >> 9) & 3) as usize, (e & 0x1FF) as usize);
-                    // SAFETY: build_slots writes k below n_recv[f] <= LINK_MAX (issue #429: with LINK_MAX not a power
-                    // of two the compiler cannot drop this bounds check, which cost about 3 % of a step)
-                    debug_assert!(k < LINK_MAX);
-                    unsafe { *self.ghost[f].get_unchecked(k) }
-                }
+                let k = (e & !SLOT_GHOST) as usize;
+                // SAFETY: build_slots writes k below the number of received values, at most POOL_MAX (issue #429: the
+                // compiler cannot drop this bounds check, which cost about 3 % of a step)
+                debug_assert!(k < POOL_MAX);
+                unsafe { *self.ghost.get_unchecked(k) }
             };
         }
         if let Ok(k) = self.own[..self.n_own].binary_search(&(v as u32)) {
             return self.u[k];
         }
-        for f in 0..4 {
-            if let Ok(k) = self.recv[f][..self.n_recv[f]].binary_search(&(v as u32)) {
-                return self.ghost[f][k];
+        for f in 0..LINKS_MAX {
+            if let Ok(k) = self.recv.of(f).binary_search(&(v as u32)) {
+                return self.ghost[self.recv.range(f).start + k];
             }
         }
         f64::NAN
@@ -589,7 +617,7 @@ impl State {
         if self.own[..self.n_own].binary_search(&(v as u32)).is_ok() {
             return self.format();
         }
-        (0..4).find(|&f| self.recv[f][..self.n_recv[f]].binary_search(&(v as u32)).is_ok()).map_or(self.format(), |f| self.peer[f])
+        (0..LINKS_MAX).find(|&f| self.recv.of(f).binary_search(&(v as u32)).is_ok()).map_or(self.format(), |f| self.peer[f])
     }
 
     /// The vertex across the face of `v` along axis `a`; `Err(true)`: a fixed edge, `Err(false)`: no face.
@@ -759,7 +787,7 @@ impl State {
                 self.prev[..self.n_own].copy_from_slice(&self.u[..self.n_own]);
                 self.n_init = 0;
             }
-            let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
+            let missing = (0..LINKS_MAX).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
             return self.finish_step(missing);
         }
         if self.model == MODEL_HEAT_FIXED {
@@ -772,10 +800,10 @@ impl State {
                     }
                 }
             }
-            let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
+            let missing = (0..LINKS_MAX).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
             return self.finish_step(missing);
         }
-        let missing = (0..4).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
+        let missing = (0..LINKS_MAX).any(|f| self.kind[f] == BC_INTERFACE && !self.got[f]);
         let (nx, ny, r) = (self.nx, self.ny, self.r);
         let (nu2, half_nu2, first) = (self.nu2, 0.5 * self.nu2, self.step == 0);
         for k in 0..self.n_own {
@@ -817,7 +845,7 @@ impl State {
 
     fn finish_step(&mut self, missing: bool) -> i32 {
         self.u[..self.n_own].copy_from_slice(&self.next[..self.n_own]);
-        self.got = [false; 4];
+        self.got = [false; LINKS_MAX];
         self.step += 1;
         self.stepped = true;
         if missing {
@@ -920,11 +948,17 @@ pub extern "C" fn dyne_cfg(key: u32, value: f64) {
 #[no_mangle]
 pub extern "C" fn dyne_set_face(face: u32, kind: u32, param: u64) {
     let s = state();
-    if face < 4 {
+    if (face as usize) < LINKS_MAX {
         s.kind[face as usize] = kind;
         s.param[face as usize] = param;
         s.ready = false;
     }
+}
+
+/// The most links this solver takes (issue #594): more than the four of a solver without this export.
+#[no_mangle]
+pub extern "C" fn dyne_max_links() -> u32 {
+    LINKS_MAX as u32
 }
 
 /// Checks the plan and sets the initial field. The block arguments of the 2D interface are not used: the plan

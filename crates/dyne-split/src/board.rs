@@ -192,8 +192,8 @@ pub struct BoardConfig {
 /// A plan the firmware cannot carry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoardError {
-    /// Device `device` has `neighbours` neighbouring devices (at most 4).
-    TooManyNeighbours { device: usize, neighbours: usize },
+    /// Device `device` has `neighbours` neighbouring devices (at most `most`).
+    TooManyNeighbours { device: usize, neighbours: usize, most: usize },
     /// A link of device `device` carries `values` values (at most 170).
     LinkTooLong { device: usize, values: usize },
     /// The configuration of device `device` is `bytes` bytes (at most 4096).
@@ -208,10 +208,10 @@ impl core::fmt::Display for BoardError {
     /// A readable reason (issue #445), for example "board 3 would exchange with 6 boards; node-esp32 allows at most 4".
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
-            BoardError::TooManyNeighbours { device, neighbours } => write!(
+            BoardError::TooManyNeighbours { device, neighbours, most } => write!(
                 f,
-                "board {device} would exchange with {neighbours} boards; node-esp32 allows at most {MAX_LINKS} \
-                 (split with fewer neighbours, for example multilevel with max_neighbours: Some({MAX_LINKS}))"
+                "board {device} would exchange with {neighbours} boards; node-esp32 allows at most {most} \
+                 (split with fewer neighbours, for example multilevel with max_neighbours: Some({most}))"
             ),
             BoardError::LinkTooLong { device, values } => write!(
                 f,
@@ -246,7 +246,13 @@ pub fn most_neighbours(problem: &Problem, split: &Split) -> usize {
 }
 
 /// Most neighbouring devices of a board (`V2_MAX_IFACES` in `node-esp32`).
+///
+/// This is the limit of the configurations this module writes, whose faces have names of directions. A part's own file
+/// ([`crate::part_module`]) may have up to [`MAX_PART_LINKS`].
 pub const MAX_LINKS: usize = 4;
+/// Most neighbouring devices of a part with a file of its own, the global model's device among them (issue #594): for a solver
+/// that exports `dyne_max_links`, as those inside this library do.
+pub const MAX_PART_LINKS: usize = dyne_wire::abi::field2d::LINKS_MAX;
 /// Most values per link: one datagram of at most 1436 bytes.
 pub const MAX_LINK_VALUES: usize = 170;
 /// Most bytes of a configuration: one MQTT message of `node-esp32`.
@@ -427,8 +433,10 @@ pub(crate) fn configs(
                 (id, e, send, recv)
             })
             .collect();
-        if links.len() > MAX_LINKS {
-            return Err(BoardError::TooManyNeighbours { device: d, neighbours: links.len() });
+        // (a configuration without a limit on its length is that of a part's file)
+        let most = if max_json == usize::MAX { MAX_PART_LINKS } else { MAX_LINKS };
+        if links.len() > most {
+            return Err(BoardError::TooManyNeighbours { device: d, neighbours: links.len(), most });
         }
         if let Some(n) = links.iter().map(|l| l.2.len().max(l.3.len())).find(|&n| n > MAX_LINK_VALUES) {
             return Err(BoardError::LinkTooLong { device: d, values: n });

@@ -5,6 +5,16 @@
 //! hand. This module holds the map as the user wrote it ([`DeviceMap`]): blanks stay blank here and are filled with
 //! defaults in [`crate::resource`], which also derives what the split uses. Dyne never writes `device.yaml`.
 //!
+//! Two items say what a device is for (issue #584); without them nothing changes:
+//!
+//! - `parts: false` on a device: it gets no part of a split (no small model, no subdomain), also when another device is
+//!   lost. It still passes messages on.
+//! - `global_model: server`, or `global_model: [server, pc]` in order of preference, at the top: the devices that may have
+//!   the global model, or a solver's global component. The first is used; the next ones are for when it is lost while
+//!   running. When none is left, the small models go on without corrections and the run reports it (`W_DEGRADED`). A
+//!   device in the list has a part as well unless it says `parts: false`. Without the list, Dyne chooses among the devices that
+//!   may have a part.
+//!
 //! Without a device map nothing is split ([`DeviceMapInput::resolve`] stops with `E_NO_DEVICE_MAP`). A bare number
 //! of devices (`--nodes N`, `--parts NxMxK`) is kept only as a shorthand that **generates** a device map of N
 //! identical devices on one wired network ([`DeviceMap::identical`]); the generated text is kept so that the
@@ -114,6 +124,9 @@ pub struct DeviceDecl {
     /// How fast the device reads its storage (a disk, a flash memory), in bytes per second: for parts that are computed
     /// one after another ([`crate::schedule`]). Blank: a round figure by class, where it is needed.
     pub storage_bytes_per_s: Option<Rational>,
+    /// `false`: the device gets no part of a split (no small model, no subdomain). It still passes messages on, and
+    /// it has the global model if [`DeviceMap::global_model`] names it.
+    pub parts: Option<bool>,
     pub location: Option<Location>,
 }
 
@@ -121,6 +134,9 @@ pub struct DeviceDecl {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceMap {
     pub version: u32,
+    /// The devices that may have the global model (or a solver's global component), in order of preference, as
+    /// written: one id or a list. Empty: not given, and Dyne chooses among the devices that may have a part.
+    pub global_model: Vec<String>,
     pub networks: Vec<NetworkDecl>,
     pub devices: Vec<DeviceDecl>,
 }
@@ -311,6 +327,18 @@ pub(crate) fn yaml_list(items: impl Iterator<Item = String>) -> String {
     s
 }
 
+/// Why a device map whose devices all say `parts: false` is refused.
+pub(crate) const NO_DEVICE_FOR_PARTS: &str = "every device says `parts: false`: at least one must be able to have a part";
+
+/// The line `global_model` of `device.yaml` and `resource.yaml`; nothing when no device is named.
+pub(crate) fn global_model_yaml(named: &[String]) -> String {
+    match named {
+        [] => String::new(),
+        [one] => format!("global_model: {}\n", yaml_str(one)),
+        more => format!("global_model: {}\n", yaml_list(more.iter().map(|d| yaml_str(d)))),
+    }
+}
+
 /// The entries of one YAML mapping while its keys are read: every key must be asked for, so that a key Dyne does
 /// not know is an error and not silently dropped.
 pub(crate) struct Fields<'a> {
@@ -419,6 +447,15 @@ impl<'a> Fields<'a> {
     }
 
     /// Three numbers with signs.
+    /// One text or a list of at least one; empty when the key is not there.
+    pub(crate) fn names(&mut self, key: &str) -> Result<Vec<String>, SplitError> {
+        let found = match self.entries.iter().find(|(k, _)| k == key).map(|(_, n)| &n.value) {
+            Some(Value::Seq(_)) => self.strings(key)?,
+            _ => return Ok(self.string(key)?.into_iter().collect()),
+        };
+        found.filter(|f| !f.is_empty()).ok_or_else(|| bad_input(&self.at(key), None, "expected the id of a device, or a list of at least one"))
+    }
+
     pub(crate) fn position(&mut self, key: &str) -> Result<Option<[Signed; 3]>, SplitError> {
         let Some(node) = self.get(key) else { return Ok(None) };
         let bad = || bad_input(&self.at(key), Some(node.line), "expected three numbers in metres (`[x, y, z]`)");
@@ -518,6 +555,7 @@ impl DeviceMap {
                 sensors: f.strings("sensors")?,
                 runtimes: f.strings("runtimes")?,
                 storage_bytes_per_s: storage(f.number("storage_bytes_per_s")?, &place)?,
+                parts: f.boolean("parts")?,
                 location: f.word("location", Location::from_name, "`site`, `robot` or `cloud`")?,
             };
             f.finish()?;
@@ -525,6 +563,19 @@ impl DeviceMap {
         }
         if devices.is_empty() {
             return Err(bad_input("devices", None, "a device map needs at least one device"));
+        }
+        if devices.iter().all(|d| d.parts == Some(false)) {
+            return Err(bad_input("devices", None, NO_DEVICE_FOR_PARTS));
+        }
+        let global_model = top.names("global_model")?;
+        for (i, id) in global_model.iter().enumerate() {
+            if !devices.iter().any(|d| &d.id == id) {
+                let known: Vec<&str> = devices.iter().map(|d| d.id.as_str()).collect();
+                return Err(bad_input("global_model", None, format!("`{id}` is not a declared device (declared: {})", known.join(", "))));
+            }
+            if global_model[..i].contains(id) {
+                return Err(bad_input("global_model", None, format!("`{id}` is listed twice")));
+            }
         }
         let mut networks: Vec<NetworkDecl> = Vec::new();
         for (i, node) in top.maps("networks")?.into_iter().enumerate() {
@@ -563,7 +614,7 @@ impl DeviceMap {
             networks.push(n);
         }
         top.finish()?;
-        Ok(DeviceMap { version, networks, devices })
+        Ok(DeviceMap { version, global_model, networks, devices })
     }
 
     /// What `--nodes n` stands for: `n` identical devices `node0` … `node{n-1}` (class `cpu`, every other item
@@ -588,6 +639,7 @@ impl DeviceMap {
                 sensors: None,
                 runtimes: None,
                 storage_bytes_per_s: None,
+                parts: None,
                 location: None,
             })
             .collect();
@@ -600,13 +652,14 @@ impl DeviceMap {
             energy_j_per_bit: None,
             devices: ids,
         };
-        Ok(DeviceMap { version: FORMAT_VERSION, networks: alloc::vec![network], devices })
+        Ok(DeviceMap { version: FORMAT_VERSION, global_model: Vec::new(), networks: alloc::vec![network], devices })
     }
 
     /// The map as `device.yaml` text, in the order it holds, blanks left out. [`DeviceMap::parse`] reads it back
     /// to the same map.
     pub fn to_yaml(&self) -> String {
         let mut s = format!("version: {}\n", self.version);
+        s.push_str(&global_model_yaml(&self.global_model));
         if self.networks.is_empty() {
             s.push_str("networks: []\n");
         } else {
@@ -655,6 +708,9 @@ impl DeviceMap {
             }
             if let Some(v) = d.storage_bytes_per_s {
                 s.push_str(&format!("    storage_bytes_per_s: {}\n", decimal(v)));
+            }
+            if let Some(v) = d.parts {
+                s.push_str(&format!("    parts: {v}\n"));
             }
             if let Some(v) = d.location {
                 s.push_str(&format!("    location: {}\n", v.name()));

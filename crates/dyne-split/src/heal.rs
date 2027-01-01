@@ -539,7 +539,7 @@ fn saves_for(plan: &crate::plan::PartitionPlan, bytes: &[u64], resource: &Resour
             continue;
         };
         let mut near: Vec<(Rational, usize)> = (0..graph.devices.len())
-            .filter(|&x| x != d && graph.devices[x].alive && graph.direct(d, x).is_some())
+            .filter(|&x| x != d && graph.devices[x].alive && graph.devices[x].parts && graph.direct(d, x).is_some())
             .filter_map(|x| graph.transfer_s(d, x, bytes[p]).map(|t| (t, x)))
             .collect();
         // the devices are in the order of their ids, so the index breaks ties by id
@@ -593,7 +593,7 @@ pub struct Suspend<'a> {
 /// waits for a device. The result lists every part whose device is not alive (or not listed) and every waiting one,
 /// in increasing order, with the device it goes to, or `None` if it has to wait.
 ///
-/// A device takes a part if it is alive, has no part and not the global component, computes in the part's number
+/// A device takes a part if it is alive, the device map does not say `parts: false`, it has no part and not the global component, computes in the part's number
 /// format, has the memory (within `memory_share`) and reaches the devices of all the part's neighbours that have
 /// one. A waiting part whose own device (that of `plan`) can take it again gets that one, unless another part has no other
 /// and this one has. Then, among such devices, the one with the shortest exchanges is taken, then the first by id. As many
@@ -626,7 +626,7 @@ pub fn moves_of_parts(plan: &crate::plan::PartitionPlan, placed: &[Option<String
                 .filter(|&d| {
                     let x = &graph.devices[d];
                     let limit = x.memory_bytes as u128 * memory_share.0 as u128 / memory_share.1.max(1) as u128;
-                    x.alive && global != Some(d) && !at.contains(&Some(d)) && x.numeric.name() == part.target.1 && part.memory_bytes as u128 <= limit
+                    x.alive && x.parts && global != Some(d) && !at.contains(&Some(d)) && x.numeric.name() == part.target.1 && part.memory_bytes as u128 <= limit
                 })
                 .filter_map(|d| {
                     let near = plan.interfaces.iter().filter_map(|i| if i.a == p { Some((i, i.b)) } else { (i.b == p).then_some((i, i.a)) });
@@ -675,8 +675,9 @@ pub fn moves_of_parts(plan: &crate::plan::PartitionPlan, placed: &[Option<String
 
 /// Which of the groups of devices that cannot reach each other a plan is made for (see [`partition_observed`]).
 fn running_group(graph: &crate::device_graph::DeviceGraph, groups: &[Vec<usize>]) -> usize {
-    let on_site = |g: &Vec<usize>| g.iter().any(|&d| graph.devices[d].location != crate::device_map::Location::Cloud);
-    let total = |g: &Vec<usize>| g.iter().fold(Rational::ZERO, |a, &d| a.checked_add(graph.devices[d].flops).unwrap_or(a));
+    // (a device that takes no part does not make its group the one that goes on)
+    let on_site = |g: &Vec<usize>| g.iter().any(|&d| graph.devices[d].parts && graph.devices[d].location != crate::device_map::Location::Cloud);
+    let total = |g: &Vec<usize>| g.iter().filter(|&&d| graph.devices[d].parts).fold(Rational::ZERO, |a, &d| a.checked_add(graph.devices[d].flops).unwrap_or(a));
     // the groups are ordered by their first device, so the first of equal totals holds the smallest id
     let mut best = 0;
     for i in 1..groups.len() {
@@ -869,7 +870,7 @@ pub fn partition_observed(
 /// units the component held (if the graph names them) are listed as suspended with the reason `global`, its
 /// traffic is no longer counted, and a `W_DEGRADED` decision says why. `kind` and `structure_native` stay as
 /// they are: they are about the structure, and the loss is a temporary state.
-fn lose_global(plan: &mut crate::plan::PartitionPlan, device: &str, why: &SplitError) {
+pub(crate) fn lose_global(plan: &mut crate::plan::PartitionPlan, device: &str, why: &SplitError) {
     let Some(global) = plan.global.take() else { return };
     for u in global.units.iter().flat_map(|&(a, b)| a..=b) {
         plan.suspended.push((u, "global".to_string(), alloc::format!("unit {u} belongs to the global component, whose device {device} is lost and which no other device can hold")));
