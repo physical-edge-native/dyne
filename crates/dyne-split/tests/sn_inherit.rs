@@ -684,3 +684,25 @@ fn it_computes_in_the_models_own_format_on_every_device() {
     common::computes_in_its_own_format(&dir, &base, 4, "f32");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The real-time mode (issue #590): late and lost messages are replaced by the last ones of the same round, and a use in which
+/// everything came is the synchronous one again.
+#[test]
+fn late_messages_are_replaced_by_the_last_ones() {
+    use dyne_split::sn::{mailbox::all_late, realtime::{moving, series, Given, Model, Rows}};
+    let path = scratch("late").join("m.onnx");
+    std::fs::write(&path, on_the_mesh(3, true)).unwrap();
+    let program = Program::from_onnx(&path).unwrap();
+    for sending in [rows::Sending::default(), rows::Sending { neighbors: 2, ..Default::default() }] {
+        let c = convert(program.clone(), &[], &DeviceMapInput::from_nodes(4).unwrap(), &Settings { representatives: 18, sending, ..Settings::default() }).unwrap();
+        let model = Rows { program: c.program, division: c.division };
+        let of = |step: u64| Ok(moving(&[258 * 4], 3, step));
+        common::late_messages("mesh", &model, &Given::Series(&of));
+        // (only losses)
+        let mut same = Vec::new();
+        let r = series(&model, &Given::Series(&of), 60, all_late(model.workers(), 0), 0.01, 2, &mut |_, a, b| same.push(common::bits_of(a) == common::bits_of(b))).unwrap();
+        assert!([true, false].iter().all(|w| r.in_time.iter().skip(1).filter(|t| *t == w).count() > 3), "{:?}", r.in_time);
+        assert_eq!(same, r.in_time);
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
