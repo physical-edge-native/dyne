@@ -53,10 +53,8 @@ pub struct BoardModels {
     pub global_links: Vec<(u32, usize)>,
     /// The number the global model has in the parts' files: the one after the last part's.
     pub global_part: usize,
-    global: Option<GlobalModel>,
-    /// The inputs without a place, which the global model reads
-    free: Vec<f64>,
-    format: Format,
+    /// The global model as it starts
+    pub(crate) global: Option<GlobalNode>,
 }
 
 fn no(why: String) -> SplitError {
@@ -65,15 +63,20 @@ fn no(why: String) -> SplitError {
 
 /// The lists of one part's configuration, as they are given to the solver.
 #[derive(Default)]
-struct Lists(Vec<(u32, Val)>);
+pub(crate) struct Lists(pub Vec<(u32, Val)>);
 
 impl Lists {
-    fn whole(&mut self, list: u32, items: impl IntoIterator<Item = usize>) {
+    /// As the pairs of a part's configuration.
+    pub fn pairs(&self) -> Vec<(u32, f64)> {
+        pairs(&self.0, Floats::Exact).into_iter().map(|(k, v)| (k, v.parse().expect("a whole number"))).collect()
+    }
+
+    pub fn whole(&mut self, list: u32, items: impl IntoIterator<Item = usize>) {
         self.0.push((CFG_LIST, Val::Int(u64::from(list))));
         self.0.extend(items.into_iter().map(|x| (CFG_ITEM, Val::Int(x as u64))));
     }
 
-    fn numbers(&mut self, list: u32, items: impl IntoIterator<Item = f64>) {
+    pub fn numbers(&mut self, list: u32, items: impl IntoIterator<Item = f64>) {
         self.0.push((CFG_LIST, Val::Int(u64::from(list))));
         self.0.extend(items.into_iter().map(|x| (CFG_ITEM, Val::Float(x))));
     }
@@ -140,14 +143,14 @@ impl BoardModels {
             let config = config(model, p, &links, global_part, &borders, calls, &u[..n * ci])?;
             modules.push(smallest(&config)?);
         }
-        Ok(BoardModels { modules, calls, global_links, global_part, global: loaded.global.clone(), free: u[n * ci..].to_vec(), format: first.format })
+        let parts = global_links.len();
+        let global = loaded.global.clone().map(|model| GlobalNode::Model(ModelNode { model, format: first.format, links: global_links.iter().map(|l| l.0).collect(), free: u[n * ci..].to_vec(), calls, step: 0, summaries: vec![Vec::new(); parts], corrections: vec![0.0; parts], free_outputs: Vec::new() }));
+        Ok(BoardModels { modules, calls, global_links, global_part, global })
     }
 
     /// The global model as a device of the run; `None` without one.
     pub fn global_node(&self) -> Option<GlobalNode> {
-        let model = self.global.clone()?;
-        let parts = self.global_links.len();
-        Some(GlobalNode { model, format: self.format, links: self.global_links.iter().map(|l| l.0).collect(), free: self.free.clone(), calls: self.calls, step: 0, summaries: vec![Vec::new(); parts], corrections: vec![0.0; parts], free_outputs: Vec::new() })
+        self.global.clone()
     }
 
     /// Part `p`'s file run here, as a device of the run.
@@ -183,7 +186,7 @@ impl BoardModels {
         }
         let instructions = parts.iter().map(|p| p.instructions).collect();
         let values = parts.iter_mut().map(PartNode::values).collect::<SplitResult<_>>()?;
-        Ok(BoardsOutput { values, free_outputs: global.map_or_else(Vec::new, |g| g.free_outputs), instructions, bytes_sent: bytes })
+        Ok(BoardsOutput { values, free_outputs: global.map_or_else(Vec::new, |g| g.values().to_vec()), instructions, bytes_sent: bytes })
     }
 
     fn other_end(&self, from: usize, link: u32) -> SplitResult<usize> {
@@ -304,7 +307,7 @@ fn config(model: &Model, p: usize, links: &[(u32, usize)], global_part: usize, b
     shape[SHAPE_VALUES_IN] = ci;
     shape[SHAPE_VALUES_OUT] = co;
     shape[SHAPE_ROUNDS] = model.rounds as usize;
-    shape[SHAPE_FORM] = usize::from(!linear);
+    shape[SHAPE_FORM] = if linear { FORM_LINEAR } else { FORM_NETWORK } as usize;
     shape[SHAPE_GLOBAL_FACE] = face.unwrap_or(NO_GLOBAL as usize);
     shape[SHAPE_PHI_LAYERS] = phi;
     shape[SHAPE_PSI_LAYERS] = psi;
@@ -327,12 +330,11 @@ fn config(model: &Model, p: usize, links: &[(u32, usize)], global_part: usize, b
     if face.is_some() {
         lists.numbers(LIST_PROJECTION, model.summary.projection.iter().copied());
     }
-    let cfg = pairs(&lists.0, Floats::Exact).into_iter().map(|(k, v)| (k, v.parse().expect("a whole number"))).collect();
-    Ok(BoardConfig { idx: p, json: String::new(), expected_crc32: 0, own, links: links.to_vec(), cfg })
+    Ok(BoardConfig { idx: p, json: String::new(), expected_crc32: 0, own, links: links.to_vec(), cfg: lists.pairs() })
 }
 
 /// The file of a part with the smallest build of the solver that takes it.
-fn smallest(config: &BoardConfig) -> SplitResult<PartModule> {
+pub(crate) fn smallest(config: &BoardConfig) -> SplitResult<PartModule> {
     for solver in small_model_solvers()? {
         match one_board(solver, config) {
             Ok(_) => return Ok(module_with(solver, config)),
@@ -343,9 +345,47 @@ fn smallest(config: &BoardConfig) -> SplitResult<PartModule> {
     Err(no(format!("part {} needs more than the 1 MiB of the largest build", config.idx)))
 }
 
-/// The global model as a device of the boards' run.
+/// The global model or component as a device of the boards' run.
 #[derive(Clone, Debug)]
-pub struct GlobalNode {
+pub enum GlobalNode {
+    /// Of a converted model.
+    Model(ModelNode),
+    /// Of a linear system solved by iteration ([`crate::poisson_boards`]).
+    Coarse(crate::poisson_boards::CoarseNode),
+}
+
+impl GlobalNode {
+    /// The outputs without a place, which a converted model's global model gives.
+    pub fn values(&self) -> &[f64] {
+        match self {
+            GlobalNode::Model(n) => &n.free_outputs,
+            GlobalNode::Coarse(_) => &[],
+        }
+    }
+
+    fn node(&mut self) -> &mut dyn Node {
+        match self {
+            GlobalNode::Model(n) => n,
+            GlobalNode::Coarse(n) => n,
+        }
+    }
+}
+
+impl Node for GlobalNode {
+    fn outbox(&mut self) -> SplitResult<Vec<(u32, Vec<u8>)>> {
+        self.node().outbox()
+    }
+    fn inbox(&mut self, link: u32, message: &[u8]) -> SplitResult<()> {
+        self.node().inbox(link, message)
+    }
+    fn step(&mut self) -> SplitResult<()> {
+        self.node().step()
+    }
+}
+
+/// The global model of a converted model as a device of the boards' run.
+#[derive(Clone, Debug)]
+pub struct ModelNode {
     model: GlobalModel,
     format: Format,
     links: Vec<u32>,
@@ -358,7 +398,7 @@ pub struct GlobalNode {
     pub free_outputs: Vec<f64>,
 }
 
-impl Node for GlobalNode {
+impl Node for ModelNode {
     fn outbox(&mut self) -> SplitResult<Vec<(u32, Vec<u8>)>> {
         let now = self.step % self.calls == 1;
         self.links.iter().zip(&self.corrections).map(|(&l, c)| Ok((l, framed(l, self.step, if now { core::slice::from_ref(c) } else { &[] })?))).collect()

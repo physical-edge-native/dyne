@@ -137,9 +137,9 @@ fn message(generation: u32, steps: u64, part: usize, section: &[u8], peers: &[(u
 /// The name of the global model's device in the addresses.
 pub const GLOBAL: &str = "global";
 
-/// A converted model ready to run on boards and a larger device.
+/// A converted model, or a Poisson problem, ready to run on boards and a larger device.
 #[derive(Clone, Debug)]
-pub struct SmallModelBoards {
+pub struct SharedRun {
     pub models: BoardModels,
     /// Per part its message and its expected checksum; `file` is where the command writes the part's file, and is not in the
     /// plan's directory.
@@ -155,32 +155,60 @@ pub struct SmallModelBoards {
 /// The files, messages and expected results for the converted model in `dir`. The input is that of `dyne run` with the same
 /// `settings` (`input_seed` or `inputs`), and `steps` the uses of the model. The results are those of the converted model on
 /// one device, and the files were run here against them.
-pub fn small_model_boards(dir: &Path, addresses: &BTreeMap<String, String>, settings: &RunSettings, generation: u32) -> Result<SmallModelBoards, SplitError> {
+pub fn small_model_boards(dir: &Path, addresses: &BTreeMap<String, String>, settings: &RunSettings, generation: u32) -> Result<SharedRun, SplitError> {
     crate::commands::verify(dir)?;
     let loaded = Loaded::from_dir(dir)?;
     let (x, uses, _) = crate::sn::run::input(dir, &loaded, settings)?;
     let (places, free_outputs) = one_device(&loaded, &x, uses)?;
     let models = BoardModels::new(&loaded, &x)?;
+    let at = addresses_of(&loaded.plan, addresses)?;
+    let co = loaded.parts[0].values_out;
+    let want = |p: usize| loaded.parts[p].places_of(p).iter().flat_map(|&i| places[i * co..(i + 1) * co].iter().copied()).collect();
+    shared_run(&loaded.plan, models, at, uses, generation, free_outputs, &want)
+}
+
+/// The files, messages and expected results for the Poisson problem in `dir` ([`crate::poisson_boards`], issue #575): its parts
+/// on the boards, its global component on a larger device. One use is one iteration, and the boards are told as many as the
+/// solve on one device needs; the results are those of that solve (the same iteration with the same parts).
+pub fn poisson_run(dir: &Path, addresses: &BTreeMap<String, String>, generation: u32) -> Result<SharedRun, SplitError> {
+    crate::commands::verify(dir)?;
+    let path = dir.join("plan.json");
+    let plan = PartitionPlan::from_json(&std::fs::read_to_string(&path).map_err(|e| SplitError::io(&path, &e))?)?;
+    let file = crate::problem_file::read_file(&dir.join("problem.toml")).map_err(SplitError::from)?;
+    let demand = crate::matching::Demand::from_graph(&crate::dcg::read_file(&dir.join("graph.dcg")).map_err(SplitError::from)?);
+    let solve = crate::poisson_boards::PoissonBoards::new(&file, &demand, &plan)?;
+    let at = addresses_of(&plan, addresses)?;
+    let want = |p: usize| solve.own[p].iter().map(|&v| solve.values[v]).collect();
+    shared_run(&plan, solve.models.clone(), at, solve.iterations, generation, Vec::new(), &want)
+}
+
+/// The address of every part, then of the global model.
+fn addresses_of(plan: &PartitionPlan, addresses: &BTreeMap<String, String>) -> Result<Vec<String>, SplitError> {
     let missing = |name: &str| SplitError::bad_input("addresses", format!("{name} has none"));
-    let parts = &loaded.plan.parts;
+    let parts = &plan.parts;
     let mut at: Vec<String> = parts.iter().map(|p| addresses.get(&p.device).cloned().ok_or_else(|| missing(&p.device))).collect::<Result<_, _>>()?;
-    if let Some(g) = &loaded.plan.global {
+    if let Some(g) = &plan.global {
         // a device with a part as well needs an address of its own for the global model
         let own = addresses.get(&g.device).filter(|_| parts.iter().all(|p| p.device != g.device));
         at.push(addresses.get(GLOBAL).or(own).cloned().ok_or_else(|| missing("the global model (a line `global ip:port`)"))?);
     }
+    Ok(at)
+}
+
+/// Runs `models` here and compares every part's values with `want`; then the boards' messages.
+fn shared_run(plan: &PartitionPlan, models: BoardModels, at: Vec<String>, uses: u64, generation: u32, free_outputs: Vec<f64>, want: &dyn Fn(usize) -> Vec<f64>) -> Result<SharedRun, SplitError> {
+    let parts = &plan.parts;
     let run = models.run(uses)?;
-    let co = loaded.parts[0].values_out;
     let mut boards = Vec::with_capacity(parts.len());
     for (p, m) in models.modules.iter().enumerate() {
-        let want: Vec<f64> = loaded.parts[p].places_of(p).iter().flat_map(|&i| places[i * co..(i + 1) * co].iter().copied()).collect();
+        let want = want(p);
         if !want.iter().zip(&run.values[p]).all(|(a, b)| a.to_bits() == b.to_bits()) || want.len() != run.values[p].len() {
-            return Err(SplitError::plan_invalid("REQ-SN-1", format!("parts[{p}]"), "its file does not give the values of the converted model on one device"));
+            return Err(SplitError::plan_invalid("REQ-SN-1", format!("parts[{p}]"), "its file does not give the values of the run on one device"));
         }
         let peers: Vec<(usize, String)> = read_part_module(&m.bytes)?.links.iter().map(|&(_, q)| (q, at[q].clone())).collect();
         boards.push(PartBoard { part: p, device: parts[p].device.clone(), on_board: parts[p].target.0 == "mcu", file: m.path.clone(), message: message(generation, uses, p, section_of(&m.bytes)?, &peers), expected_crc32: crc32(&want) });
     }
-    Ok(SmallModelBoards { models, boards, uses, free_outputs, addresses: at })
+    Ok(SharedRun { models, boards, uses, free_outputs, addresses: at })
 }
 
 /// What a device that [`join`]ed a run did.
@@ -193,7 +221,7 @@ pub struct Joined {
 
 /// Takes part in the boards' run as `who`: `None` the global model, `Some(p)` the small model of part `p`. Listens on the
 /// port of its address and returns when the run is done.
-pub fn join(run: &SmallModelBoards, who: Option<usize>, waits: &Waits) -> Result<Joined, SplitError> {
+pub fn join(run: &SharedRun, who: Option<usize>, waits: &Waits) -> Result<Joined, SplitError> {
     let me = who.unwrap_or(run.models.global_part);
     let links: Vec<(u32, usize)> = match who {
         Some(p) if p < run.boards.len() => read_part_module(&run.models.modules[p].bytes)?.links,
@@ -217,7 +245,7 @@ pub fn join(run: &SmallModelBoards, who: Option<usize>, waits: &Waits) -> Result
         None => {
             let mut node = run.models.global_node().ok_or_else(|| SplitError::bad_input("--join", "this model has no global model"))?;
             let traffic = go(&mut node)?;
-            Ok(Joined { values: node.free_outputs, traffic })
+            Ok(Joined { values: node.values().to_vec(), traffic })
         }
     }
 }

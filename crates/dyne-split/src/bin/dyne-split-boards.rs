@@ -15,6 +15,9 @@
 //! `global ip:port` for the global model. With `--join` this computer takes part in the boards' run, as the global model or as the
 //! small model of a device that is not a board. Start it before or after the boards: everyone waits for everyone.
 //!
+//! **A Poisson problem**: the same as for a converted model, with its global component in the place of the global model. The
+//! input is the problem's.
+//!
 //! The values behind the CRC-32 are those of the run on one device.
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
@@ -24,8 +27,9 @@ use std::path::PathBuf;
 use dyne_split::board::crc32;
 use dyne_split::commands::RunSettings;
 use dyne_split::error::SplitError;
-use dyne_split::part_boards::{join, part_boards, read_addresses, small_model_boards, PartBoard, GLOBAL};
+use dyne_split::part_boards::{join, part_boards, poisson_run, read_addresses, small_model_boards, PartBoard, GLOBAL};
 use dyne_split::peer::Waits;
+use dyne_split::problem_file::read_file;
 
 const USAGE: &str = "usage: dyne-split-boards out/ --addresses boards.txt [--steps N] [--gen G] [--input-seed S | --inputs FOLDER] (-o messages/ | --join global|DEVICE)";
 
@@ -51,13 +55,23 @@ fn run(args: &[String]) -> Result<String, SplitError> {
     let (Some(dir), Some(addresses)) = (dir, addresses) else { return Err(bad("arguments", USAGE)) };
     let text = std::fs::read_to_string(&addresses).map_err(|e| SplitError::io(&addresses, &e))?;
     let addresses = read_addresses(&text)?;
-    let models = if dyne_split::sn::run::is_converted(&dir) { Some(small_model_boards(&dir, &addresses, &settings, generation)?) } else { None };
+    let problem = dir.join("problem.toml");
+    let models = if dyne_split::sn::run::is_converted(&dir) {
+        Some(small_model_boards(&dir, &addresses, &settings, generation)?)
+    } else if problem.exists() && read_file(&problem).map_err(SplitError::from)?.kind == "poisson" {
+        if settings.steps.is_some() {
+            return Err(bad("--steps", "a Poisson problem is solved once, by as many iterations as it needs"));
+        }
+        Some(poisson_run(&dir, &addresses, generation)?)
+    } else {
+        None
+    };
     if let Some(who) = who {
-        let models = models.ok_or_else(|| bad("--join", "only a converted model has devices that are not boards"))?;
+        let models = models.ok_or_else(|| bad("--join", "only a converted model and a Poisson problem have devices that are not boards"))?;
         let part = if who == GLOBAL { None } else { Some(models.boards.iter().find(|b| b.device == who).map(|b| b.part).ok_or_else(|| bad("--join", "no part is on this device"))?) };
         let joined = join(&models, part, &Waits::default())?;
         let t = joined.traffic;
-        let mut said = format!("took part as {who} in {} uses of the model: {} messages, {} bytes, {} sent again\n", models.uses, t.sent, t.sent_bytes, t.resent);
+        let mut said = format!("took part as {who} in {} uses of the model (or iterations of the solve): {} messages, {} bytes, {} sent again\n", models.uses, t.sent, t.sent_bytes, t.resent);
         match part {
             Some(p) => said += &format!("part {p}: 0x{:08X}, expected 0x{:08X}\n", crc32(&joined.values), models.boards[p].expected_crc32),
             None if !joined.values.is_empty() => said += &format!("outputs without a place: {:?}\n", joined.values),
