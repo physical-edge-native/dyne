@@ -17,3 +17,9 @@ int dyne_input_put(uint32_t first, uint32_t places, uint32_t per_place, const do
 
 /* The places of this board's part and the input values of each while a run with live input is going; false otherwise */
 bool dyne_input_wanted(uint32_t *places, uint32_t *per_place);
+
+/* Where the board of any part of this run listens for the exchange: the IPv4 address as in struct in_addr (network byte
+ * order) and the port as a number. The port after it takes input (dyne_input_put of that board); leave both to the
+ * firmware and use others for messages of your own. Call it while dyne_input_wanted says true. false = no such part, or
+ * the start message did not say */
+bool dyne_input_board(uint32_t part, uint32_t *ip, uint16_t *port);

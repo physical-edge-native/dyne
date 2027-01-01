@@ -17,6 +17,9 @@
 - **No new kind of message.** The datagram is the boards' envelope with one `IFACE_BAND` message. It has a port of its own, the
   one after the boards', so that it can neither delay nor be taken for an exchange between boards.
 
+- **A board knows where every part's board is** (`dyne_input_board`), not only its neighbours: a sensor sees places of boards with
+  which the model has nothing to exchange. What such code sends, and on which port, is its own affair.
+
 ## Record and replay
 
 Nobody knows before a run which values a use will take. So no checksum can be given in advance, and a board instead publishes for

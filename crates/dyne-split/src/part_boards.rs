@@ -125,14 +125,14 @@ pub fn part_boards(dir: &Path, addresses: &BTreeMap<String, String>, steps: Opti
 }
 
 /// The message for the board with part `part`, whose file has the configuration `section`; `peers`: the parts at the
-/// other ends of its links and their addresses; `live`: the boards take new input at every use.
-fn message(generation: u32, steps: u64, part: usize, section: &[u8], peers: &[(usize, String)], live: Option<&Feed>) -> String {
+/// other ends of its links and their addresses; `live`: the boards take new input at every use, and the address of every part.
+fn message(generation: u32, steps: u64, part: usize, section: &[u8], peers: &[(usize, String)], live: Option<(&Feed, &[String])>) -> String {
     let peers: Vec<String> = peers.iter().map(|(q, at)| format!("{{\"part\":{q},\"peer\":\"{at}\"}}")).collect();
     format!(
         "{{\"gen\":{generation},\"cluster\":{{\"steps\":{steps},\"step_period_ms\":0}},\"node\":{{\"idx\":{part}}},\"part\":{{\"crc32\":{},\"peers\":[{}]}}{},\"mode\":{{\"field_every\":0,\"rt_every\":100}}}}",
         dyne_wire::envelope::crc32(section),
         peers.join(","),
-        live.map_or(String::new(), |l| format!(",\"input\":{{\"live\":true,\"period_ms\":{},\"log\":true}}", l.period_ms))
+        live.map_or(String::new(), |(l, all)| format!(",\"input\":{{\"live\":true,\"period_ms\":{},\"log\":true,\"boards\":[{}]}}", l.period_ms, all.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(",")))
     )
 }
 
@@ -188,6 +188,9 @@ fn small_models(dir: &Path, addresses: &BTreeMap<String, String>, settings: &Run
         if uses != 1 || l.uses == 0 || l.uses > u64::from(u32::MAX) {
             return Err(SplitError::bad_input("steps", "a run with new input has a number of uses from 1 to 4294967295, and no steps"));
         }
+        if loaded.plan.parts.len() > 64 {
+            return Err(SplitError::mode_unsupported("exact", "a run with new input has at most 64 boards"));
+        }
         if let Some(p) = loaded.plan.parts.iter().position(|p| p.target.0 != "mcu") {
             return Err(SplitError::mode_unsupported("exact", format!("part {p} is on {}, and only microcontrollers take new input at every use", loaded.plan.parts[p].device)));
         }
@@ -241,7 +244,7 @@ fn shared_run(plan: &PartitionPlan, models: BoardModels, at: Vec<String>, uses: 
             return Err(SplitError::plan_invalid("REQ-SN-1", format!("parts[{p}]"), "its file does not give the values of the run on one device"));
         }
         let peers: Vec<(usize, String)> = read_part_module(&m.bytes)?.links.iter().map(|&(_, q)| (q, at[q].clone())).collect();
-        boards.push(PartBoard { part: p, device: parts[p].device.clone(), on_board: parts[p].target.0 == "mcu", file: m.path.clone(), message: message(generation, uses, p, section_of(&m.bytes)?, &peers, live.as_ref()), expected_crc32: crc32(&want) });
+        boards.push(PartBoard { part: p, device: parts[p].device.clone(), on_board: parts[p].target.0 == "mcu", file: m.path.clone(), message: message(generation, uses, p, section_of(&m.bytes)?, &peers, live.as_ref().map(|l| (l, &at[..parts.len()]))), expected_crc32: crc32(&want) });
     }
     Ok(SharedRun { models, boards, uses, free_outputs, addresses: at, live })
 }

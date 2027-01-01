@@ -96,6 +96,8 @@ fn boards_take_what_comes_while_they_run_and_their_records_have_the_bits_of_one_
     assert!(began.elapsed() >= Duration::from_millis(29 * 20), "a use no sooner than its period allows");
     let texts: Vec<String> = boards.into_iter().map(|c| String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap()).collect();
     for (p, t) in texts.iter().enumerate() {
+        // every board knows where all of them are
+        assert!(ports.iter().enumerate().all(|(q, at)| t.contains(&format!("board of part {q}: 127.0.0.1:{at}\n"))), "part {p}:\n{t}");
         assert!(t.contains("\"state\":\"done\"") && t.contains("\"refused\":") && !t.contains("\"refused\":0,"), "part {p}:\n{t}");
     }
     let lines: String = texts.iter().flat_map(|t| t.lines()).filter(|l| l.starts_with("node/") && l.contains("/use ")).map(|l| format!("dyne/{l}\n")).collect();

@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "dyne_input.h"
 #include "dyne_node.h"
 #include "dyne_part_core.h"
 #include "dyne_sense.h"
@@ -84,6 +85,13 @@ int host_board(const uint8_t *part, uint32_t part_len, const char *message, int 
     s_rand = 2463534242u + 7919u * (uint32_t)s_id;
     dyne_v2_on_cfg(message, (int)strlen(message));
     if (!g_cfg.valid) return 3;
+    uint32_t ip;
+    uint16_t at;
+    for (uint32_t p = 0; dyne_input_board(p, &ip, &at); p++) {
+        const uint8_t *b = (const uint8_t *)&ip;
+        printf("board of part %u: %d.%d.%d.%d:%u\n", (unsigned)p, b[0], b[1], b[2], b[3], at);
+    }
+    fflush(stdout);
     while (runs-- > 0) dyne_v2_run_bsp();
     return 0;
 }

@@ -88,13 +88,14 @@
  * run that does not return 0 ends it with an error.
  *
  * 2027-01-01 (issue #608): new input at every use of a small model, beside "part":
- *     "input":{"live":true, "period_ms":p, "log":true}
+ *     "input":{"live":true, "period_ms":p, "log":true, "boards":["ip:port", ...]}
  * At the start of every use (S counts uses) the solver gets the newest values that this board's sensor code
  * (dyne_input.h) or another device gave, and for places without any the values of the part's file. Another device sends
  * them to the port after the boards' (V2_INPUT_PORT) in the same envelope: one IFACE_BAND message, src = first place,
  * count = places, per_point = values per place, t_us = time of sampling on the common clock (0 = not known: when it
  * came). A use starts at the earliest p ms after the one before. With "log" every use is published at
- * dyne/node/<idx>/use (dyne_input_record) for `dyne-split-boards --replay`.
+ * dyne/node/<idx>/use (dyne_input_record) for `dyne-split-boards --replay`. "boards" (optional) has the address of every
+ * part's board in order, for sensor code that sends to boards this one has no link with (dyne_input_board).
  */
 #include <stdio.h>
 #include <stdarg.h>
@@ -138,6 +139,7 @@ static const char *TAG = "dyne-v2";
 #ifndef V2_INPUT_PORT /* 2027-01-01 (issue #608): a socket of its own, so that input never delays the exchange */
 #define V2_INPUT_PORT  (CONFIG_DYNE_UDP_PORT + 1)
 #endif
+#define V2_MAX_BOARDS 64
 #define V2_USE_MAX_OUTBOX 32768 /* no record of a use is added to more than this waiting for the broker */
 #define V2_STALL_DEFAULT_MS 10000 /* 2026-11-15: 1つのステップの待ちがこれを超えたら status に出す (mode.stall_ms) */
 
@@ -293,6 +295,8 @@ typedef struct {
     dyne_part_t part;
     bool live, live_log;      /* 2027-01-01: new input at every use, and its record (issue #608) */
     int live_period_ms;
+    uint32_t n_boards;
+    struct sockaddr_in boards[V2_MAX_BOARDS]; /* by part */
 } v2cfg_t;
 static v2cfg_t *s_cp;
 #define s_c (*s_cp)
@@ -477,6 +481,14 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
             s_c.live_log = s_c.live && cJSON_IsTrue(cJSON_GetObjectItem(in, "log"));
             s_c.live_period_ms = num_i(in, "period_ms", 0);
             if (s_c.live_period_ms < 0) { snprintf(err, errlen, "input.period_ms >= 0"); break; }
+            const cJSON *bs = cJSON_GetObjectItem(in, "boards"), *b;
+            bool good = true;
+            cJSON_ArrayForEach(b, bs) {
+                good = s_c.n_boards < V2_MAX_BOARDS && parse_peer(b, &s_c.boards[s_c.n_boards]);
+                if (!good) break;
+                s_c.n_boards++;
+            }
+            if (!good) { snprintf(err, errlen, "input.boards: up to %d addresses ip:port", V2_MAX_BOARDS); break; }
         }
         if (s_c.live && (!pt || !f_input || !f_input_len)) {
             snprintf(err, errlen, "live input needs a part whose solver takes it");
@@ -1192,6 +1204,14 @@ bool dyne_input_wanted(uint32_t *places, uint32_t *per_place)
     if (on) { *places = s_in.places; *per_place = s_in.per_place; }
     portEXIT_CRITICAL(&s_in_mux);
     return on;
+}
+
+bool dyne_input_board(uint32_t part, uint32_t *ip, uint16_t *port)
+{
+    if (!s_cp || part >= s_c.n_boards) return false;
+    *ip = s_c.boards[part].sin_addr.s_addr;
+    *port = ntohs(s_c.boards[part].sin_port);
+    return true;
 }
 
 static void live_end(void)
