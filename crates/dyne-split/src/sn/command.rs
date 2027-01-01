@@ -735,9 +735,6 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         return by_limbs(path, &limbs, options, flags, devices, settings, out).map(Some);
     }
     if mode.as_deref() != Some("train") && (mode.is_some() || option("--roles-file").is_some() || may_pass_messages(path)?) {
-        if option("--roles-file").is_none() && !may_pass_messages(path)? {
-            exact_inference(settings)?;
-        }
         let settings = &for_mode(settings, false, flags)?;
         if let Some(roles) = option("--roles-file") {
             if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !INHERIT_ROLES.contains(k)) {
@@ -923,7 +920,8 @@ fn staged_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, mor
 
 /// The settings of the split when they are not the defaults, for `dyne verify`.
 pub(crate) fn write_settings(staged: &StagedDir, matcher: &crate::matching::Settings) -> SplitResult<()> {
-    let settings = crate::commands::PartitionSettings { matcher: matcher.clone(), ..Default::default() };
+    let mode = if matcher.mode == crate::matching::Mode::Realtime { "realtime" } else { "exact" };
+    let settings = crate::commands::PartitionSettings { matcher: matcher.clone(), mode: mode.to_string(), ..Default::default() };
     match crate::verify_rules::settings_file(&settings) {
         Some((name, text)) => staged.write(&name, text.as_bytes()),
         None => Ok(()),

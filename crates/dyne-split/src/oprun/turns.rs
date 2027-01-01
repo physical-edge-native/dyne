@@ -681,6 +681,20 @@ pub struct Hooks<'h> {
     pub away: Option<Away<'h>>,
     /// For tests: an element that a device neither computed nor was sent is NaN there and not 0, so that reading it shows.
     pub mark_missing: bool,
+    /// What a device goes on with in place of a message it takes from the network: as many numbers as the message has. `None`:
+    /// the message itself. (The run still waits for the message; whoever lets messages be late decides here what was there.)
+    pub received: Option<&'h (dyn Fn(Received) -> Vec<f64> + Sync)>,
+}
+
+/// A message that has come to a device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Received {
+    /// The value it is of. In one inference a device sends another at most one message of a value.
+    pub value: usize,
+    pub from: usize,
+    pub to: usize,
+    /// Its numbers in the order of the sender's stretches ([`Trace::sent`]).
+    pub numbers: Vec<f64>,
 }
 
 /// Where a device's messages to another one go.
@@ -713,6 +727,7 @@ struct Worker<'g, 'a> {
     done: Vec<Vec<usize>>,
     spent: Vec<Spent>,
     engine: Option<&'a mut Box<dyn Engine>>,
+    received: Option<&'a (dyn Fn(Received) -> Vec<f64> + Sync)>,
 }
 
 const GONE: &str = "another device stopped";
@@ -736,10 +751,18 @@ impl<'g> Worker<'g, '_> {
                 From::Computer(f) => gather(f, size(stretches)).map(|x| Message { numbers: Held::Wide(Cow::Owned(x)) }),
                 From::Nowhere => None,
             };
-            let message = message.ok_or_else(|| bad("a run in turns", GONE))?;
+            let mut message = message.ok_or_else(|| bad("a run in turns", GONE))?;
             spent.waiting += started.elapsed().as_secs_f64();
             if self.st.val[v].len() == 0 {
                 self.st.val[v] = Held::filled(self.st.f, &self.g.values[v], self.st.unsent);
+            }
+            if let Some(received) = self.received {
+                let count = message.numbers.len();
+                let numbers = received(Received { value: v, from: *from, to: self.d, numbers: (0..count).map(|e| message.numbers.get(e)).collect() });
+                if numbers.len() != count {
+                    return Err(bad("a run in turns", format!("{} numbers in place of a message of {count}", numbers.len())));
+                }
+                message.numbers = Held::Wide(Cow::Owned(numbers));
             }
             self.st.val[v].give(stretches, &message.numbers);
         }
@@ -987,6 +1010,7 @@ pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usiz
     let is_here: Vec<bool> = (0..nd).map(|d| hooks.is_here(d)).collect();
     let is_here = &is_here;
     let mark = hooks.mark_missing;
+    let received = hooks.received;
     let engines = hooks.engines.iter_mut().map(Option::as_mut).chain(std::iter::repeat_with(|| None)).take(nd);
     // a channel for every ordered pair of devices, or a connection to a device elsewhere
     let (send, mut receive) = match &mut hooks.away {
@@ -1015,7 +1039,7 @@ pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usiz
         st.piece = turns.piece;
         st.unsent = if mark { f64::NAN } else { 0.0 };
         g.inputs.iter().for_each(|&v| st.val[v] = Held::NONE);
-        let mut w = Worker { g, d, trace, turns, range, st, sets: mine, to, from, done: done.clone(), spent: Vec::new(), engine };
+        let mut w = Worker { g, d, trace, turns, range, st, sets: mine, to, from, done: done.clone(), spent: Vec::new(), engine, received };
         w.run()?;
         Ok((w.sets, w.spent))
     };
