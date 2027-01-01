@@ -264,7 +264,7 @@ fn the_command_makes_checks_and_runs_it() {
         ("flow", problem("advection_upwind", "[flow]\nvelocity = [1.2, -0.6]")),
         ("poisson", problem("poisson", "[boundary]\nkind = \"fixed\"").replace("steps = 600", "steps = 1")),
         ("fourth", problem("fourth_order", "[coefficients]\nkappa = 0.000001")),
-        ("turning", problem("advection_upwind", "[flow]\nvelocity_schedule = [[0, [1, 0]], [10, [-1, 0]]]")),
+        ("turning", problem("advection_upwind", "[flow]\nvelocity_schedule = [[0, 1], [10, -1]]").replace("[16, 12]", "[24]")),
     ] {
         std::fs::write(dir.join(format!("{name}.toml")), text).unwrap();
     }
