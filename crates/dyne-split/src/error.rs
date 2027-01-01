@@ -739,7 +739,7 @@ mod output {
     }
 
     /// What Dyne writes into an output directory besides the copy of the input: made by a split or by a later command.
-    const GENERATED: [&str; 21] = [
+    const GENERATED: [&str; 23] = [
         "plan.json",
         "resource.yaml",
         "device.yaml",
