@@ -126,3 +126,20 @@ dyne partition heat.toml --devices map.yaml --ai-mode structure-native --convert
 
 Splitting a problem as before stays as it is: `exact_partition`, no global model, the same bytes. `--ai-mode structure-native` alone still turns a heat problem into
 small linear models. `global_model` in the device map names the device, and `parts: false` keeps it free of a part.
+
+## The same form for a program of your own
+
+Balancing is one use of a simple form: **every part sends a few numbers, and every part gets a few back**. In the plan it is a `Gathering`: how many numbers up (so many, and so many more per neighbour), how many
+down, their bytes, and every how many steps.
+
+A program that is not Dyne's can use the form too. Its first user is a room in which every microcontroller predicts its own places with constant velocity: each board sends three numbers of what
+it sees of a moving body, and the one global model adds them up and returns the body's position to all boards. Dyne does not compute either; it divides the places, places the
+global model, counts the traffic and checks the plan. The coupling graph (`.dcg`) gets one line:
+
+```text
+"reduction":[{"up":3,"down":2,"bytes":4,"every":1}]
+```
+
+"Reduction" is the usual word for combining numbers of all parts into a few. `plan.json` then has a global model of the kind `reduction`, and the plan is `structure_native` if its
+parts also exchange with direct neighbours only. A graph given directly keeps all its couplings: where two parts that touch have no direct link, the plan is `distributed`, and the remedy is another device map
+or division. `dyne run` of such a plan in the real-time mode shows the messages and their times, without arithmetic.

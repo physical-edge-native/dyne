@@ -334,7 +334,8 @@ pub struct PlanNetwork {
 /// The global component (REQ-GL-1): where it runs, how large the summary is, and how often it exchanges.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanGlobal {
-    /// `coarse_space` for a classical solver.
+    /// `coarse_space` for a classical solver, `global_model` for a converted model, [`crate::balance::KIND`] for one that
+    /// balances what solvers exchange, [`REDUCTION`] for one that a graph names besides its units.
     pub kind: String,
     pub device: String,
     /// The fields it serves (field numbers).
@@ -928,9 +929,20 @@ pub enum GatheringKind {
         /// Whether late values can make the run grow without bound: balancing does not prevent that.
         can_grow: bool,
     },
+    /// What the graph says of it ([`crate::coupling::Reduction`]): the numbers are known, and what is computed from them is
+    /// up to the program that runs the plan.
+    Reduction,
 }
 
+/// `plan.global.kind` of [`GatheringKind::Reduction`].
+pub const REDUCTION: &str = "reduction";
+
 impl Gathering {
+    /// The global model that a graph names besides its units.
+    pub fn reduction(r: crate::coupling::Reduction) -> Gathering {
+        Gathering { every: r.every, up: r.up, up_per_neighbour: 0, down: r.down, number_bytes: r.bytes, kind: GatheringKind::Reduction }
+    }
+
     /// The global model that balances `quantity`.
     pub fn flux_balance(every: u64, quantity: &str, can_grow: bool) -> Gathering {
         let (up_per_neighbour, up) = (1, crate::balance::WATCHED);
@@ -946,16 +958,22 @@ impl Gathering {
     fn kind_name(&self) -> &'static str {
         match self.kind {
             GatheringKind::FluxBalance { .. } => crate::balance::KIND,
+            GatheringKind::Reduction => REDUCTION,
         }
     }
 
     fn evidence(&self, device: &str) -> Vec<(String, String)> {
-        let GatheringKind::FluxBalance { quantity, .. } = &self.kind;
+        let quantity = match &self.kind {
+            GatheringKind::FluxBalance { quantity, .. } => quantity,
+            GatheringKind::Reduction => "not known here",
+        };
         [("kind", self.kind_name()), ("device", device), ("period_steps", &self.every.to_string()), ("quantity", quantity)].map(|(k, v)| (k.to_string(), v.to_string())).to_vec()
     }
 
     fn text(&self, device: &str, realtime: bool) -> String {
-        let GatheringKind::FluxBalance { quantity, can_grow } = &self.kind;
+        let GatheringKind::FluxBalance { quantity, can_grow } = &self.kind else {
+            return format!("A global model on {device} gathers from all parts: every {} steps each part sends it {} numbers and gets {} back, {} bytes each. What it computes from them is up to the program that runs this plan.", self.every, self.up, self.down, self.number_bytes);
+        };
         let mut text = format!("A global model on {device} balances what neighbouring parts exchange ({}): every {} steps each part sends the sums of what flowed over its borders as it reckoned them, and gets back half of what does not agree with its neighbours' sums.", quantity, self.every);
         text += if realtime {
             " It repairs totals that late and lost messages change, not the values' distribution, and it does not make the real-time mode stable."
@@ -1456,7 +1474,7 @@ pub fn build_plan_with_means(
         decisions.push(Decision {
             interface: None,
             rule: "REQ-SP-4".to_string(),
-            source: vec!["user".to_string(), "equation".to_string()],
+            source: vec!["user".to_string(), if b.kind == GatheringKind::Reduction { "model" } else { "equation" }.to_string()],
             evidence: b.evidence(&g.device),
             alternatives: Vec::new(),
             text: b.text(&g.device, realtime),
@@ -2994,6 +3012,9 @@ fn partition_or_describe(
         options.analysis.notes.push(format!("left out, because no module fits: {}", too_small.join("; ")));
     }
     options.field_ids = Some(graph.fields().iter().map(|f| f.id as u64).collect());
+    if let Some(r) = graph.reduction() {
+        options.gathering = Some(Gathering::reduction(r));
+    }
     if provenance.stability != Stability::default() {
         options.stability = provenance.stability.clone();
     }

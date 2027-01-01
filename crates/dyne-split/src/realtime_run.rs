@@ -1335,6 +1335,13 @@ struct GlobalExchange {
 impl GlobalExchange {
     fn new(plan: &crate::plan::PartitionPlan, demand: &crate::matching::Demand, table: &ExchangeTable) -> Result<Option<GlobalExchange>, SplitError> {
         let Some(g) = &plan.global else { return Ok(None) };
+        let empty = || plan.parts.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect::<Vec<_>>();
+        if g.kind == crate::plan::REDUCTION {
+            // no unit of the graph: the plan has the numbers
+            let (summary_bytes, correction_bytes) = (g.bytes_per_number() * g.summary_per_part, g.bytes_per_number() * g.correction_per_part);
+            let traffic = (0..plan.parts.len()).map(|part| SummaryTraffic { part, summary_bytes, correction_bytes, summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 }).collect();
+            return Ok(Some(GlobalExchange { period: g.period_steps.max(1), is_global: vec![false; demand.units.len()], traffic, up: empty(), down: empty() }));
+        }
         if g.units.is_empty() {
             return Err(SplitError::mode_unsupported("realtime", "a coupling graph given directly runs with a provisional update, which has no solver's coarse correction for the plan's global component"));
         }
@@ -1358,7 +1365,6 @@ impl GlobalExchange {
         let traffic = (0..plan.parts.len())
             .map(|part| SummaryTraffic { part, summary_bytes: sum(&up, part), correction_bytes: sum(&down, part), summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 })
             .collect();
-        let empty = || plan.parts.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
         Ok(Some(GlobalExchange { period: g.period_steps.max(1), is_global, traffic, up: empty(), down: empty() }))
     }
 
@@ -1489,6 +1495,9 @@ fn run_graph(
             }
         }
         let round = global.as_ref().map_or(0.0, GlobalExchange::complete_round);
+        if global_units.is_empty() {
+            output = round;
+        }
         for (u, (x, &i)) in values.iter_mut().zip(&interval).enumerate() {
             if (step + 1) % i.max(1) == 0 {
                 if is_global[u] {
