@@ -2,8 +2,10 @@
 
 use dyne_split::engine::{Engine, Loaded, Share, Stretch};
 use dyne_split::error::{SplitError, SplitResult};
+use dyne_split::num::Format;
 use dyne_split::onnx_run::Tensor;
 use dyne_split::opgraph::OpGraph;
+use dyne_split::rational::Rational;
 
 use crate::parts::write_stretch;
 use crate::{Agreement, Backend, PieceId};
@@ -20,12 +22,6 @@ impl<B: Backend> PieceEngine<B> {
         PieceEngine { backend, loaded: Vec::new() }
     }
 
-    /// How its results agree with Dyne's own arithmetic, for a model like `g`; a runner records it in the plan
-    /// ([`Agreement::record`]).
-    pub fn agreement(&self, g: &OpGraph) -> Agreement {
-        self.backend.agreement(g.format)
-    }
-
     pub fn backend(&self) -> &B {
         &self.backend
     }
@@ -38,6 +34,13 @@ impl<B: Backend + Send> Engine for PieceEngine<B> {
 
     fn plan_name(&self) -> Option<String> {
         self.backend.plan_name()
+    }
+
+    fn tolerance(&self, format: Format) -> Option<Rational> {
+        match self.backend.agreement(format) {
+            Agreement::BitExact => None,
+            Agreement::Within(t) => Some(t),
+        }
     }
 
     fn load(&mut self, g: &OpGraph, stretch: &Stretch) -> SplitResult<Loaded> {

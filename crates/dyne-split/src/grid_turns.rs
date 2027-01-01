@@ -20,6 +20,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 
+use std::boxed::Box;
 use std::format;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -30,6 +31,8 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::builtin_run::{coefficient, unsupported, Arithmetic};
+use crate::computers::{gather, Computers};
+use crate::engine::{Grid, GridEngine, Slab};
 use crate::error::{SplitError, SplitResult};
 use crate::lattice::{Lattice, MOST};
 use crate::oprun::turns::Spent;
@@ -94,6 +97,18 @@ impl<'a> GridProblem<'a> {
         let axis = inst.grid.len() - 1;
         let dims = [g(0), g(1), g(2)];
         Ok(GridProblem { inst, arithmetic, rule, dims, axis, layers: dims[axis], layer: dims[..axis].iter().product() })
+    }
+
+    /// The problem as an engine needs it; `None` for the lattice Boltzmann method, which engines have no form of.
+    #[cold]
+    pub fn for_engine(&self) -> Option<Grid> {
+        let Rule::Flux { k, leapfrog } = self.rule else { return None };
+        let format = match self.arithmetic {
+            Arithmetic::F32 => crate::num::Format::F32,
+            Arithmetic::F64 => crate::num::Format::F64,
+        };
+        let beside = |a: usize| if a < self.axis { self.dims[a] } else { 1 };
+        Some(Grid { format, axes: self.axis + 1, dims: (beside(0), beside(1)), layers: self.layers, boundary: self.inst.boundary, k, leapfrog })
     }
 
     /// Values kept per point: 1 for heat, 2 (now and a step before) for wave and vibration, the populations for lbm.
@@ -332,16 +347,27 @@ impl<'a> GridProblem<'a> {
 
     /// The steps `step..step + count` of the slab `slab`, whose layers and border are in `x`. Its layers as a file holds them.
     #[cold]
-    fn advance(&self, mut x: Loaded, slab: (usize, usize), whole: bool, step: u64, count: u64) -> Vec<f64> {
+    fn advance(&self, mut x: Loaded, slab: (usize, usize), whole: bool, step: u64, count: u64, engine: Option<&mut Box<dyn GridEngine>>) -> SplitResult<Vec<f64>> {
         let inside = (slab.0 as isize - x.first) as usize;
         let inside = (inside, inside + slab.1 - slab.0);
+        if let Some(engine) = engine {
+            let layer_of = |l: usize| (x.first + l as isize).rem_euclid(self.layers as isize) as usize;
+            let solid: Vec<bool> = if self.inst.solid.is_none() { Vec::new() } else { (0..x.count).flat_map(|l| (0..self.layer).map(move |p| (l, p))).map(|(l, p)| self.is_solid(layer_of(l), p)).collect() };
+            let (now, before) = engine.advance(&Slab { first: x.first, count: x.count, whole, keep: inside, now: &x.now, before: &x.before, solid: &solid, step, steps: count })?;
+            let kept = (inside.1 - inside.0) * self.layer;
+            if now.len() != kept || before.len() != if x.before.is_empty() { 0 } else { kept } {
+                return Err(SplitError::bad_input("an engine", "it gave another number of values than it was asked for"));
+            }
+            let kept = Loaded { first: 0, count: inside.1 - inside.0, now, before, room: Vec::new() };
+            return Ok(self.pack(&kept, 0, kept.count));
+        }
         for s in 0..count {
             // (at an edge of the grid nothing is missing, so the range does not shrink there)
             let left = (count - 1 - s) as usize;
             let range = if whole { inside } else { (inside.0.saturating_sub(left), (inside.1 + left).min(x.count)) };
             self.step(&mut x, range, whole, step + s == 0);
         }
-        self.pack(&x, inside.0, inside.1)
+        Ok(self.pack(&x, inside.0, inside.1))
     }
 }
 
@@ -429,15 +455,21 @@ impl Slabs {
         self.slabs.iter().map(Vec::len).max().unwrap_or(0)
     }
 
-    /// Bytes device `from` sends to device `to` for a round of `count` steps: the layers of `to`'s borders that are `from`'s.
+    /// Bytes device `from` sends to device `to` for a round of `count` steps.
     #[cold]
     pub fn sent(&self, p: &GridProblem<'_>, from: usize, to: usize, count: u64) -> u64 {
-        let (Some(a), Some(b)) = (self.slabs[from].first().zip(self.slabs[from].last()), self.slabs[to].first().zip(self.slabs[to].last())) else { return 0 };
+        self.border(p, from, to, count).len() as u64 * p.layer_bytes()
+    }
+
+    /// The layers of device `to`'s borders in a round of `count` steps that are device `from`'s, in order.
+    #[cold]
+    pub fn border(&self, p: &GridProblem<'_>, from: usize, to: usize, count: u64) -> Vec<usize> {
+        let (Some(a), Some(b)) = (self.slabs[from].first().zip(self.slabs[from].last()), self.slabs[to].first().zip(self.slabs[to].last())) else { return Vec::new() };
         let (mine, other) = ((a.0 .0, a.1 .1), (b.0 .0, b.1 .1));
         let (first, n) = p.loaded(other, count as usize, self.whole());
         let border = (first..first + n as isize).filter(|l| *l < other.0 as isize || *l >= other.1 as isize).map(|l| l.rem_euclid(p.layers as isize) as usize);
         let needed: std::collections::BTreeSet<usize> = border.filter(|l| (mine.0..mine.1).contains(l)).collect();
-        needed.len() as u64 * p.layer_bytes()
+        needed.into_iter().collect()
     }
 }
 
@@ -464,12 +496,30 @@ pub struct GridRun {
 /// made the save.
 #[cold]
 pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, dir: &Path, most: usize, saves: Option<(&mut Saves, Option<Found>)>) -> SplitResult<GridRun> {
+    run_with(pf, arithmetic, slabs, steps, dir, most, saves, &mut [], None)
+}
+
+/// [`run`] with `engines`: per device what computes its slabs in place of Dyne's own arithmetic; empty for none.
+///
+/// With `computers` only the devices that are here are computed. Each computer has the state's files for itself; after a round
+/// it sends the layers that the others' borders need in the next one, and writes those it gets into the file that the next
+/// round reads. At the end process 0 asks for the slabs of the others; what this gives elsewhere than there is only the times.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+pub fn run_with(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, dir: &Path, most: usize, saves: Option<(&mut Saves, Option<Found>)>, engines: &mut [Option<Box<dyn GridEngine>>], mut computers: Option<&mut Computers>) -> SplitResult<GridRun> {
     let p = GridProblem::new(pf, arithmetic)?;
     let nd = slabs.slabs.len();
     let follow = slabs.slabs.iter().flatten().try_fold(0, |at, s| (s.0 == at && s.1 > at).then_some(s.1));
     if follow != Some(p.layers) || slabs.block == 0 || slabs.slabs.iter().any(Vec::is_empty) {
         return Err(SplitError::bad_input("slabs", format!("{:?} are not the grid's {} layers in order", slabs.slabs, p.layers)));
     }
+    if !engines.is_empty() && engines.len() != nd {
+        return Err(SplitError::bad_input("engines", format!("{} for {nd} devices", engines.len())));
+    }
+    if computers.is_some() && saves.is_some() {
+        return Err(SplitError::mode_unsupported("--save", "a run on several computers is not saved yet"));
+    }
+    let here: Vec<usize> = computers.as_ref().map_or_else(|| (0..nd).collect(), |c| c.here().to_vec());
     let whole = slabs.whole();
     let (mut saves, found) = saves.map_or((None, None), |(s, f)| (Some(s), f));
     let mut done = found.as_ref().map_or(0, |f| f.done);
@@ -481,7 +531,7 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
         let path = state_file(dir, parity);
         File::create(&path).map_err(|e| SplitError::io(&path, &e))
     };
-    if whole {
+    if whole && !here.is_empty() {
         let mut last = match &found {
             Some(f) => f.numbers("state")?,
             None => p.start(pf, 0, p.layers),
@@ -493,7 +543,7 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
         while done < steps {
             count = count.min(steps - done);
             let started = Instant::now();
-            last = p.advance(p.unpack(0, p.layers, last), (0, p.layers), true, done, count);
+            last = p.advance(p.unpack(0, p.layers, last), (0, p.layers), true, done, count, engines.first_mut().and_then(Option::as_mut))?;
             let took = started.elapsed();
             spent[0][0].computing += took.as_secs_f64();
             done += count;
@@ -503,6 +553,11 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
                 }
                 count = s.until_due(done, count, took);
             }
+        }
+        if let Some(c) = computers.filter(|c| !c.leads()) {
+            write_layers(&p, &mut create(0)?, &state_file(dir, 0), 0, &last)?;
+            give_slabs(&p, c, &state_file(dir, 0))?;
+            return Ok(Result_::new(&p, 0).done(spent, vec![0], 0));
         }
         let mut result = Result_::new(&p, most);
         result.take(&last, 0);
@@ -518,23 +573,34 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
             std::fs::copy(&from, &to).map_err(|e| SplitError::io(&to, &e))?;
         }
         None => {
-            for l in 0..p.layers {
+            // (elsewhere only the layers that are read there)
+            let near = |d: &usize| {
+                let (from, end) = (slabs.slabs[*d][0].0, slabs.slabs[*d].last().map_or(0, |s| s.1));
+                let (first, n) = p.loaded((from, end), slabs.block.min(steps) as usize, false);
+                (first..first + n as isize).map(|l| l.rem_euclid(p.layers as isize) as usize).collect::<Vec<_>>()
+            };
+            let needed: std::collections::BTreeSet<usize> = here.iter().flat_map(near).collect();
+            for &l in &needed {
                 write_layers(&p, &mut file, &state_file(dir, 0), l, &p.start(pf, l, l + 1))?;
+            }
+            #[cfg(test)]
+            if MARK_MISSING.get() > 0 {
+                mark_missing(&p, &state_file(dir, 0), |l| needed.contains(&l))?;
             }
         }
     }
     drop((file, create(1)?));
     let mut bytes = vec![0u64; nd * nd];
     let mut round = 0u64;
-    while done < steps {
+    while done < steps && !whole {
         let count = slabs.block.min(steps - done);
         let (from, to) = (state_file(dir, round % 2), state_file(dir, 1 - round % 2));
         let results: Vec<SplitResult<Vec<Spent>>> = std::thread::scope(|scope| {
             let (p, from, to) = (&p, &from, &to);
-            let threads: Vec<_> = slabs.slabs.iter().map(|mine| scope.spawn(move || round_of(p, mine, slabs.ahead, (from, to), done, count))).collect();
+            let threads: Vec<_> = slabs.slabs.iter().zip(engines.iter_mut().map(Option::as_mut).chain(std::iter::repeat_with(|| None))).enumerate().filter(|(d, _)| here.contains(d)).map(|(_, (mine, engine))| scope.spawn(move || round_of(p, mine, slabs.ahead, (from, to), done, count, engine))).collect();
             threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
-        for (d, r) in results.into_iter().enumerate() {
+        for (&d, r) in here.iter().zip(results) {
             for (t, s) in r?.into_iter().enumerate() {
                 let all = &mut spent[t][d];
                 all.loading += s.loading;
@@ -550,12 +616,24 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
         }
         done += count;
         round += 1;
+        if let Some(c) = computers.as_deref_mut().filter(|_| done < steps) {
+            let started = Instant::now();
+            exchange(&p, slabs, c, &state_file(dir, round % 2), slabs.block.min(steps - done))?;
+            here.iter().for_each(|&d| spent[slabs.slabs[d].len() - 1][d].waiting += started.elapsed().as_secs_f64());
+        }
         if let Some(s) = saves.as_mut().filter(|s| s.due(done)) {
             let state = state_file(dir, round % 2);
             s.save(done, |file| file("state", &mut |part| part.copy(&state)))?;
         }
     }
     let path = state_file(dir, round % 2);
+    if let Some(c) = computers {
+        if !c.leads() {
+            give_slabs(&p, c, &path)?;
+            return Ok(Result_::new(&p, 0).done(spent, bytes, round));
+        }
+        take_slabs(&p, slabs, c, &path)?;
+    }
     let mut file = File::open(&path).map_err(|e| SplitError::io(&path, &e))?;
     let mut result = Result_::new(&p, most);
     for l in 0..p.layers {
@@ -564,9 +642,104 @@ pub fn run(pf: &ProblemFile, arithmetic: Arithmetic, slabs: &Slabs, steps: u64, 
     Ok(result.done(spent, bytes, round))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// For the tests of what a computer may read (issue #636): with 1 or 2, every layer that the devices of this thread's run neither
+    /// computed nor were sent is NaN; with 2 the last layer of every message is not taken in either.
+    pub(crate) static MARK_MISSING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Every layer in the file that is not in `have` is NaN ([`MARK_MISSING`]).
+#[cfg(test)]
+fn mark_missing(p: &GridProblem<'_>, path: &Path, have: impl Fn(usize) -> bool) -> SplitResult<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).map_err(|e| SplitError::io(path, &e))?;
+    (0..p.layers).filter(|&l| !have(l)).try_for_each(|l| write_layers(p, &mut file, path, l, &vec![f64::NAN; p.layer * p.kept()]))
+}
+
+/// Between two rounds: the layers in the file `path` that the borders of devices on other computers need for the next `count`
+/// steps go there, and theirs come. Every computer knows from the slabs which these are.
+#[cold]
+fn exchange(p: &GridProblem<'_>, slabs: &Slabs, c: &mut Computers, path: &Path, count: u64) -> SplitResult<()> {
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(|e| SplitError::io(path, &e))?;
+    let there: Vec<usize> = (0..slabs.slabs.len()).filter(|d| !c.here().contains(d)).collect();
+    let away = c.away();
+    for &a in &away.here {
+        for &b in &there {
+            let mut x = Vec::new();
+            for l in slabs.border(p, a, b, count) {
+                x.extend(read_layers(p, &mut file, path, (l as isize, 1))?);
+            }
+            if !x.is_empty() {
+                (away.send)(a, b, &x)?;
+            }
+        }
+    }
+    let per = p.layer * p.kept();
+    #[cfg(test)]
+    if MARK_MISSING.get() > 0 {
+        mark_missing(p, path, |l| away.here.iter().any(|&d| slabs.slabs[d].iter().any(|s| (s.0..s.1).contains(&l))))?;
+    }
+    for &b in &there {
+        for &a in &away.here {
+            let layers = slabs.border(p, b, a, count);
+            if layers.is_empty() {
+                continue;
+            }
+            let x = away.receive.get(&(b, a)).and_then(|r| gather(r, layers.len() * per)).filter(|x| x.len() == layers.len() * per);
+            let x = x.ok_or_else(|| SplitError::bad_input("computers", "the layers of a border did not come"))?;
+            #[cfg(test)]
+            let layers = if MARK_MISSING.get() == 2 { layers[..layers.len() - 1].to_vec() } else { layers };
+            for (l, x) in layers.into_iter().zip(x.chunks(per)) {
+                write_layers(p, &mut file, path, l, x)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Process 0 asks every other one for its slabs, a few layers at a time, so that no more than these are in memory.
+#[cold]
+fn take_slabs(p: &GridProblem<'_>, slabs: &Slabs, c: &Computers, path: &Path) -> SplitResult<()> {
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).map_err(|e| SplitError::io(path, &e))?;
+    let (per, at_once) = (p.layer * p.kept(), ((1usize << 25) as u64 / p.layer_bytes().max(1)).max(1) as usize);
+    for (process, _) in c.others() {
+        for d in c.devices_of(process) {
+            let (mut from, end) = (slabs.slabs[d][0].0, slabs.slabs[d].last().map_or(0, |s| s.1));
+            while from < end {
+                let n = at_once.min(end - from);
+                c.tell(process, &format!("layers {from} {n}"), &[]);
+                let x = c.take_values(process, "state")?;
+                if x.len() != n * per {
+                    return Err(SplitError::bad_input("computers", "another number of layers came than was asked for"));
+                }
+                write_layers(p, &mut file, path, from, &x)?;
+                from += n;
+            }
+        }
+        c.tell(process, "enough", &[]);
+    }
+    Ok(())
+}
+
+#[cold]
+fn give_slabs(p: &GridProblem<'_>, c: &Computers, path: &Path) -> SplitResult<()> {
+    let mut file = File::open(path).map_err(|e| SplitError::io(path, &e))?;
+    loop {
+        let (text, _) = c.hear(0)?;
+        match text.split(' ').collect::<Vec<_>>()[..] {
+            ["enough"] => return Ok(()),
+            ["layers", from, n] => {
+                let (from, n) = from.parse::<usize>().ok().zip(n.parse::<usize>().ok()).filter(|(a, n)| a.checked_add(*n).is_some_and(|e| e <= p.layers)).ok_or_else(|| SplitError::bad_input("computers", "layers that are not the grid's"))?;
+                c.tell_values(0, "state", &read_layers(p, &mut file, path, (from as isize, n))?);
+            }
+            _ => return Err(SplitError::bad_input("computers", format!("{text:?} came instead of layers"))),
+        }
+    }
+}
+
 /// The slabs of one device in one round of `count` steps from step `step` on.
 #[cold]
-fn round_of(p: &GridProblem<'_>, mine: &[(usize, usize)], ahead: bool, (from, to): (&Path, &Path), step: u64, count: u64) -> SplitResult<Vec<Spent>> {
+fn round_of(p: &GridProblem<'_>, mine: &[(usize, usize)], ahead: bool, (from, to): (&Path, &Path), step: u64, count: u64, mut engine: Option<&mut Box<dyn GridEngine>>) -> SplitResult<Vec<Spent>> {
     let load = |slab: (usize, usize)| -> SplitResult<(Loaded, u64, f64)> {
         let started = Instant::now();
         let mut file = File::open(from).map_err(|e| SplitError::io(from, &e))?;
@@ -590,7 +763,7 @@ fn round_of(p: &GridProblem<'_>, mine: &[(usize, usize)], ahead: bool, (from, to
         let (result, seconds, arrived) = std::thread::scope(|scope| -> SplitResult<_> {
             let loader = next.map(|slab| scope.spawn(move || load(slab)));
             let started = Instant::now();
-            let result = p.advance(x, slab, false, step, count);
+            let result = p.advance(x, slab, false, step, count, engine.as_deref_mut())?;
             let seconds = started.elapsed().as_secs_f64();
             let started = Instant::now();
             let arrived = loader.map(|l| l.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).transpose()?;

@@ -154,6 +154,30 @@ pub struct PlanPart {
     /// For a part that is a module of its own (a microcontroller's): what `memory_bytes` is made of. Written only
     /// then.
     pub module: Option<PartModuleMemory>,
+    /// For a small model or a part of a Poisson problem on a microcontroller: its file for the board, which stands beside
+    /// the part's description ([`crate::board_files`]). Written only then.
+    pub board_file: Option<BoardFile>,
+}
+
+/// A part's file for a microcontroller, and the memory it needs there in bytes, besides `memory_bytes`, which are the units'
+/// values alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardFile {
+    /// Relative to the plan's directory.
+    pub path: String,
+    pub sha256: String,
+    /// What the solver in the file declares: its stack, the weights, lists and values.
+    pub declared: u64,
+    /// The solver's code, rounded up to 4096 bytes. The part's configuration in the file stays in flash and is not counted.
+    pub code: u64,
+    /// The firmware's buffers for the part's links.
+    pub links: u64,
+}
+
+impl BoardFile {
+    pub fn total(&self) -> u64 {
+        self.declared + self.code + self.links
+    }
 }
 
 /// What a part's module asks of its device, in bytes; the sum is the part's `memory_bytes`, without saved states. The first four fill the
@@ -1324,6 +1348,7 @@ pub fn build_plan_with_means(
                     PartModuleMemory { state, buffers, stack: MODULE_STACK, static_data: linear.saturating_sub(state + buffers + MODULE_STACK), code }
                 })
             },
+            board_file: None,
         })
         .collect();
     let mut artifacts = Vec::with_capacity(parts.len());
@@ -2108,6 +2133,10 @@ impl PartitionPlan {
                 if let Some(x) = &p.module {
                     let figures = [("state", x.state), ("buffers", x.buffers), ("stack", x.stack), ("static_data", x.static_data), ("code", x.code)];
                     keys.push(("memory", J::Obj(figures.map(|(k, v)| (k, J::Num(v as u128))).to_vec())));
+                }
+                if let Some(f) = &p.board_file {
+                    let figures = [("declared", f.declared), ("code", f.code), ("links", f.links), ("total", f.total())];
+                    keys.push(("board_file", J::Obj(vec![("path", J::s(f.path.clone())), ("sha256", J::s(f.sha256.clone())), ("memory", J::Obj(figures.map(|(k, v)| (k, J::Num(v as u128))).to_vec()))])));
                 }
                 if p.substeps > 1 {
                     keys.push(("substeps", J::Num(p.substeps as u128)));
@@ -3453,6 +3482,19 @@ impl PartitionPlan {
                     Some(x) => {
                         let n = |key: &'static str| num(x, "parts[].memory", key);
                         Some(PartModuleMemory { state: n("state")?, buffers: n("buffers")?, stack: n("stack")?, static_data: n("static_data")?, code: n("code")? })
+                    }
+                },
+                board_file: match p.get("board_file") {
+                    None => None,
+                    Some(x) => {
+                        let place = "parts[].board_file";
+                        let memory = get(x, place, "memory")?;
+                        let n = |key: &'static str| num(memory, "parts[].board_file.memory", key);
+                        let f = BoardFile { path: text_of(x, place, "path")?, sha256: text_of(x, place, "sha256")?, declared: n("declared")?, code: n("code")?, links: n("links")? };
+                        if [f.declared, f.code, f.links].iter().try_fold(0u64, |t, &v| t.checked_add(v)) != Some(n("total")?) {
+                            return Err(bad("parts[].board_file.memory.total", "not the sum of the others"));
+                        }
+                        Some(f)
                     }
                 },
             });

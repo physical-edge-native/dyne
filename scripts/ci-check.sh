@@ -417,7 +417,7 @@
 #      global component there (issue #575). Then boards that get new input over UDP while they run (issue #608): their
 #      records of every use, computed again on one device, have the same bits. Linux and macOS
 # 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
-#      boards over MQTT that run the firmware's C code of step 100: its seven cases pass, and a wrong checksum, a board
+#      boards over MQTT that run the firmware's C code of step 100: its nine cases pass, and a wrong checksum, a board
 #      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
 #      parts' files without the C code
 # 102. the commands with an ONNX model on the documentation's page "Modes" (issue #578): scripts/docs_modes_check.py makes
@@ -437,6 +437,9 @@
 #      101 steps (WJ-H0b). One line (L31 | F3 | L31, r = 0.55, 2000 steps) is recomputed and must equal
 #      theory/guarantee/warm_jacobian_line.txt, and the pinned result must stay: the frozen-history radius is not below 1 at r = 0.50 for every chain
 #      (WJ-H1 refuted) and its crossing does not predict the limits (WJ-H2 refuted).
+# 150. the parts of a plan on several computers (issue #625), here as processes on 127.0.0.1: scripts/two_computers.py
+#      --practice, and another process's device with ONNX Runtime and with the kernel of the physics solvers. Broken
+#      connections, lost computers and what is refused are in step 1 (crates/dyne-split/tests/computers.rs)
 set -euo pipefail
 
 EXE=""
@@ -603,6 +606,7 @@ if [ -z "$cc_bin" ]; then
   echo "energy           SKIP (no C compiler)"
   echo "part             SKIP (no C compiler)"
   echo "input            SKIP (no C compiler)"
+  echo "buf              SKIP (no C compiler)"
 else
   tdir="$(mktemp -d)"
   host_test node_id node-esp32/host_test/node_id_test.c node-esp32/main/dyne_node_id_core.c
@@ -621,6 +625,13 @@ else
   host_test part node-esp32/host_test/part_test.c node-esp32/main/dyne_part_core.c
   # issue #608: new input at every use of a small model: the newest per place, its age, the message and the record
   host_test input node-esp32/host_test/input_test.c node-esp32/main/dyne_input_core.c node-esp32/main/dyne_wire2.c
+  # issue #594: text and checksums in pieces stay inside their buffers; with the address sanitizer where there is one
+  asan="-g -fsanitize=address,undefined -fno-sanitize-recover=all"
+  printf 'int main(void) { return 0; }\n' > "$tdir/asan.c"
+  # shellcheck disable=SC2086 # several arguments
+  { $cc_bin $asan "$tdir/asan.c" -o "$tdir/asan${EXE}" && "$tdir/asan${EXE}"; } > /dev/null 2>&1 || asan=""
+  # shellcheck disable=SC2086 # several arguments, or none
+  host_test buf node-esp32/host_test/buf_test.c $asan
   rm -rf "$tdir"
 fi
 
@@ -2097,7 +2108,7 @@ echo "== [100] the parts of a plan through the firmware's own C code, one proces
 if [ -n "$EXE" ]; then
   echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
 elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
-  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device)"
+  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device; six boards by the clock, messages lost and late, one board off: every recorded step computed again)"
 else
   cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
 fi
@@ -2129,7 +2140,7 @@ fi
 echo "== [103] the parts of a model computed by ONNX Runtime, the route to a GPU, without a GPU (issue #569) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy, onnxruntime" > /dev/null 2>&1; then
   if GP_GOT=$("$PY" crates/dyne-gpu/tests/test_ort_worker.py 2>&1) \
-     && GP_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime --test ort --test agreement --test engine 2>&1) \
+     && GP_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime --test ort --test agreement --test engine --test turns 2>&1) \
      && GP_GOT=$(DYNE_PYTHON="$PY" cargo run -q -p dyne-gpu --features onnxruntime --bin dyne-gpu-check -- --provider cpu --small --repeat 1 2>&1); then
     echo "gpu-route        PASS (within the tolerance of Dyne's own arithmetic; a GPU that is asked for and missing is an error)"
   else
@@ -2144,7 +2155,7 @@ fi
 echo "== [104] the kernel of the physics solvers for a GPU, without a GPU (issue #585) =="
 if [ -n "$PY" ] && "$PY" -c "import numpy" > /dev/null 2>&1; then
   if KN_GOT=$("$PY" crates/dyne-gpu/tests/test_kernel_worker.py 2>&1) \
-     && KN_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features cuda --test kernels 2>&1) \
+     && KN_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features cuda --test kernels --test grid 2>&1) \
      && KN_GOT=$(DYNE_PYTHON="$PY" cargo run -q -p dyne-gpu --features cuda --bin dyne-gpu-check-physics -- --target c --small 2>&1); then
     echo "gpu-kernel       PASS (compiled by a C compiler: the bits of the solver on one CPU; a missing GPU is an error)"
   else
@@ -2199,6 +2210,38 @@ else
   echo "warm-jac        SKIP (numpy not installed)"
 fi
 rm -rf "$WJ_TMP"
+
+echo "== [120] constant-velocity prediction of one board's area: six boards against one, the module's bits and instructions (issue #666) =="
+if (cd crates/motion-actor && cargo build --release --quiet --target wasm32-unknown-unknown && cargo test --release -- --nocapture) > target/ci-motion.log 2>&1 \
+     && grep -q '^module: .* memory 65536 bytes' target/ci-motion.log; then
+  echo "motion          PASS ($(grep '^limit 700' target/ci-motion.log | cut -d';' -f1))"
+else
+  tail -n 40 target/ci-motion.log; echo "motion          FAIL (issue #666)"; fail=1
+fi
+
+echo "== [150] the parts of a plan on several computers, here as processes (issue #625) =="
+# (broken connections, lost computers and refusals are in crates/dyne-split/tests/computers.rs, which cargo test ran)
+cargo build -q --release -p dyne-split --bin dyne
+if [ -n "$PY" ]; then
+  if SC_GOT=$("$PY" scripts/two_computers.py --practice --small 2>&1); then
+    echo "computers       PASS (heat and a dense ONNX model on two processes: the bits of one device)"
+  else
+    printf '%s\n' "$SC_GOT"; echo "computers       FAIL (issue #625)"; fail=1
+  fi
+else
+  echo "computers       SKIP (no Python)"
+fi
+if [ -n "$PY" ] && "$PY" -c "import numpy, onnxruntime" > /dev/null 2>&1; then
+  if SC_GOT=$(DYNE_PYTHON="$PY" cargo test -q -p dyne-gpu --features onnxruntime,cuda --test computers 2>&1); then
+    echo "computers-eng   PASS (another computer's device computes with ONNX Runtime, and with the kernel: within the tolerance)"
+  else
+    printf '%s\n' "$SC_GOT"; echo "computers-eng   FAIL (issue #625)"; fail=1
+  fi
+elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
+  echo "computers-eng   FAIL (needs: pip install numpy onnxruntime)"; fail=1
+else
+  echo "computers-eng   SKIP (numpy or onnxruntime not installed)"
+fi
 
 if [ "$fail" -ne 0 ]; then echo "CI CHECK FAILED"; exit 1; fi
 echo "ALL CHECKS PASSED"

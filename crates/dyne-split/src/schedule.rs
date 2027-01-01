@@ -27,9 +27,10 @@
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::boxed::Box;
 use std::format;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
 use std::time::Instant;
 use std::vec;
@@ -41,7 +42,10 @@ use crate::error::{ErrorCode, SplitError, SplitResult};
 use crate::json::Value;
 use crate::matching::Supply;
 use crate::opgraph::{Kind, Op, OpGraph};
-use crate::oprun::turns::{loaded_by, near_together, number_bytes, size, trace, Stretch, Trace, Turn, Turns};
+use crate::computers::{Computers, Job, Place};
+use crate::engine::{Engine, Engines};
+use crate::rational::Rational;
+use crate::oprun::turns::{Hooks, Spent, loaded_by, near_together, number_bytes, size, trace, Stretch, Trace, Turn, Turns};
 use crate::oprun::Devices;
 use crate::plan::J;
 use crate::run_list::RunList;
@@ -945,6 +949,8 @@ struct Checked {
     schedule: Schedule,
     g: OpGraph,
     traced: Option<Trace>,
+    /// The class of each device.
+    classes: Vec<DeviceClass>,
 }
 
 /// Reads the schedule of `dir` and works out again what it says: `E_PLAN_INVALID` if the model is another one, the turns
@@ -994,7 +1000,9 @@ fn checked(dir: &Path) -> SplitResult<Checked> {
         }
     }
     drop(profile);
-    Ok(Checked { schedule, g, traced })
+    let resource = devices.resource()?;
+    let classes = schedule.devices.iter().map(|id| resource.devices.iter().find(|x| x.id == *id).map_or(DeviceClass::Cpu, |x| x.class)).collect();
+    Ok(Checked { schedule, g, traced, classes })
 }
 
 /// The text of a directory's schedule if it is one of a physics problem ([`crate::grid_schedule`]).
@@ -1016,18 +1024,234 @@ pub fn verify(dir: &Path) -> SplitResult<String> {
     Ok(format!("{}: the schedule is valid: {} parts, {}\n", dir.display(), c.schedule.parts(), c.schedule.form()))
 }
 
-/// `dyne run` of a directory with a schedule. `said` gets the estimate before anything is computed.
+/// An engine for every device of the class `gpu` that is here; an error if the plan has none.
 #[cold]
-pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> SplitResult<RunReport> {
+pub(crate) fn on_gpus<E>(devices: &[String], classes: &[DeviceClass], here: &dyn Fn(usize) -> bool, make: &mut dyn FnMut() -> SplitResult<E>) -> SplitResult<Vec<Option<E>>> {
+    if !classes.contains(&DeviceClass::Gpu) {
+        return Err(SplitError::bad_input("--engine", format!("it is for the devices of the class gpu, and none of {} is one", devices.join(", "))));
+    }
+    classes.iter().enumerate().map(|(d, class)| if *class == DeviceClass::Gpu && here(d) { make().map(Some) } else { Ok(None) }).collect()
+}
+
+impl Estimate {
+    /// This estimate, `scale` times, beside the measured time: with the network if some devices are on other computers.
+    #[cold]
+    pub(crate) fn beside(&self, places: Option<&BTreeMap<String, Place>>, devices: usize, scale: f64, wall: f64) -> String {
+        beside(places, devices, scale * self.total, scale * self.network, wall)
+    }
+}
+
+/// An estimated time, `network` of it for the network, beside the measured time ([`Estimate::beside`]).
+#[cold]
+pub(crate) fn beside(places: Option<&BTreeMap<String, Place>>, devices: usize, total: f64, network: f64, wall: f64) -> String {
+    let apart = places.is_some_and(|p| p.values().any(|at| *at != Place::Here));
+    let (seconds, which) = match (apart, devices) {
+        (true, _) => (total, " with the network of the device map"),
+        (_, 1) => (total - network, ""),
+        _ => (total - network, " without the network, which a run inside one computer does not have,"),
+    };
+    format!("the estimate{which} was {:.2} times the measured time\n", seconds / wall)
+}
+
+/// What computes a device's parts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Made {
+    /// `None`: Dyne's own arithmetic.
+    pub name: Option<String>,
+    pub tolerance: Option<Rational>,
+}
+
+impl Made {
+    /// As a node tells it.
+    pub(crate) fn text(&self) -> String {
+        format!("{}\n{}", self.tolerance.map_or("0".to_string(), |t| t.text()), self.name.as_deref().unwrap_or(""))
+    }
+
+    fn parse(text: &str) -> Option<Made> {
+        let (tolerance, name) = text.split_once('\n')?;
+        Some(Made { name: (!name.is_empty()).then(|| name.to_string()), tolerance: Some(Rational::parse(tolerance)?).filter(|t| !t.is_zero()) })
+    }
+}
+
+/// What computes here, with what the other computers said of theirs; nothing if all is Dyne's own arithmetic.
+#[cold]
+pub(crate) fn merged(mut here: Vec<Made>, answers: &BTreeMap<usize, String>, nd: usize) -> SplitResult<Vec<Made>> {
+    here.resize(nd, Made::default());
+    for (&d, text) in answers {
+        here[d] = Made::parse(text).ok_or_else(|| SplitError::bad_input("computers", format!("{text:?} is not what a device computes with")))?;
+    }
+    Ok(if here.iter().all(|m| *m == Made::default()) { Vec::new() } else { here })
+}
+
+pub(crate) fn loosest(with: &[Made]) -> Option<Rational> {
+    with.iter().filter_map(|m| m.tolerance).max_by(|a, b| a.to_f64().total_cmp(&b.to_f64()))
+}
+
+#[cold]
+pub(crate) fn read_places(path: &Path) -> SplitResult<BTreeMap<String, Place>> {
+    crate::computers::read_computers(&std::fs::read_to_string(path).map_err(|e| SplitError::io(path, &e))?)
+}
+
+pub(crate) fn is_here(places: &BTreeMap<String, Place>, device: &str) -> bool {
+    places.get(device) == Some(&Place::Here)
+}
+
+/// Ends a run on several computers that went well, and says what went between them.
+#[cold]
+pub(crate) fn end_text(c: Computers, devices: &[String]) -> SplitResult<String> {
+    let mut sent = c.values_sent();
+    let (mut again, mut text) = (c.again(), String::new());
+    for (p, name) in c.others() {
+        let x = c.take_values(p, "counts").map_err(|e| c.fail(e))?;
+        let [values, broken] = x[..] else { return Err(c.fail(SplitError::bad_input("computers", "counts that make no sense"))) };
+        sent += values as u64;
+        again += broken as u64;
+        text += &format!("on another computer: {name}\n");
+    }
+    text += &format!("on this computer: {}\n", if c.here().is_empty() { "nothing but this report".to_string() } else { c.here().iter().map(|&d| devices[d].clone()).collect::<Vec<_>>().join(", ") });
+    text += &format!("sent between the computers: {sent} values, 8 bytes each and 72 more for every {} of them; {again} connections were made again\n", crate::computers::PIECE);
+    c.finish_all();
+    Ok(text)
+}
+
+/// All turns of a group of inputs, of which the devices elsewhere compute theirs: they get their elements of the inputs and
+/// give those of the outputs, and their times.
+#[cold]
+fn go_with<'g>(c: &mut Computers, g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, group: &[Vec<crate::onnx_run::Tensor>], live: crate::oprun::turns::Live<'g>, by: &mut [Option<Box<dyn Engine>>]) -> SplitResult<(crate::oprun::turns::Live<'g>, Vec<Vec<Spent>>)> {
+    let elsewhere: Vec<(usize, usize)> = c.others().iter().flat_map(|(p, _)| c.devices_of(*p).into_iter().map(move |d| (*p, d))).collect();
+    for &(p, d) in &elsewhere {
+        c.tell_values(p, "inputs", &live.of_device(g, trace, d, &g.inputs));
+    }
+    let count = turns.turns.len();
+    let (mut live, mut spent) = crate::oprun::turns::go(g, trace, turns, (0, count), group, live, &mut Hooks { engines: by, away: Some(c.away()), ..Hooks::default() })?;
+    let outputs = crate::oprun::turns::output_values(g);
+    for &(p, d) in &elsewhere {
+        live.put(g, trace, d, &outputs, group.len(), &c.take_values(p, "outputs")?)?;
+        let times = c.take_values(p, "times")?;
+        if times.len() != 5 * count {
+            return Err(SplitError::bad_input("computers", "times that make no sense"));
+        }
+        for (turn, x) in spent.iter_mut().zip(times.chunks(5)) {
+            turn[d] = spent_of(x);
+        }
+    }
+    Ok((live, spent))
+}
+
+pub(crate) fn spent_of(x: &[f64]) -> Spent {
+    Spent { loading: x[0], exchanging: x[1], computing: x[2], waiting: x[3], loaded_bytes: x[4] as u64 }
+}
+
+pub(crate) fn times_of(s: &Spent) -> [f64; 5] {
+    [s.loading, s.exchanging, s.computing, s.waiting, s.loaded_bytes as f64]
+}
+
+/// That the other computers are ready, `started` ago; the run's time begins now.
+#[cold]
+pub(crate) fn ready_text(started: &mut Instant) -> String {
+    let took = started.elapsed().as_secs_f64();
+    *started = Instant::now();
+    format!("the other computers have the plan's files and are ready, after {}\n", seconds(took))
+}
+
+/// What a job says under a name.
+pub(crate) fn job_of<'a>(job: &'a Job, name: &str) -> Option<&'a str> {
+    job.iter().find(|(k, _)| k == name).map(|(_, v)| &v[..])
+}
+
+/// A node's part of a run: the plan in `dir` is checked as `dyne run` checks it, and the devices that are here are computed.
+/// Gives a line for the user.
+#[cold]
+pub fn take_part(dir: &Path, c: &mut Computers, job: &Job, make: &mut dyn Engines) -> SplitResult<String> {
+    if let Some(v) = of_grid(dir)? {
+        return crate::grid_schedule::take_part(dir, &v, c, job, make);
+    }
+    let Checked { schedule, g, traced, classes } = checked(dir)?;
+    let mut by: Vec<Option<Box<dyn Engine>>> = Vec::new();
+    if let Some(wanted) = job_of(job, "engine") {
+        by = on_gpus(&schedule.devices, &classes, &|d| c.here().contains(&d), &mut || make.network(wanted, g.format))?;
+    }
+    let made = |d: usize| by.get(d).and_then(Option::as_ref).map_or_else(Made::default, |e| Made { name: Some(e.name()), tolerance: e.tolerance(g.format) });
+    c.ready(&c.here().iter().map(|&d| made(d).text()).collect::<Vec<_>>())?;
+    let inferences: usize = job_of(job, "inferences").and_then(|n| n.parse().ok()).ok_or_else(|| SplitError::bad_input("computers", "a job without a number of inferences"))?;
+    let (trace, outputs, here) = (traced.as_ref(), crate::oprun::turns::output_values(&g), c.here().to_vec());
+    let blank = crate::oprun::turns::blank(&g)?;
+    let mut left = inferences;
+    while left > 0 {
+        let n = left.min(schedule.together as usize);
+        left -= n;
+        let mut live = crate::oprun::turns::Live::none(trace);
+        for &d in &here {
+            live.put(&g, trace, d, &g.inputs, n, &c.take_values(0, "inputs")?)?;
+        }
+        let (live, spent) = crate::oprun::turns::go(&g, trace, &schedule.turns, (0, schedule.turns.turns.len()), &vec![blank.clone(); n], live, &mut Hooks { engines: &mut by, away: Some(c.away()), ..Hooks::default() })?;
+        for &d in &here {
+            c.tell_values(0, "outputs", &live.of_device(&g, trace, d, &outputs));
+            c.tell_values(0, "times", &spent.iter().flat_map(|t| times_of(&t[d])).collect::<Vec<f64>>());
+        }
+    }
+    c.tell_values(0, "counts", &[c.values_sent() as f64, c.again() as f64]);
+    Ok(format!("{inferences} inferences, {}", here.iter().map(|&d| schedule.devices[d].clone()).collect::<Vec<_>>().join(", ")))
+}
+
+/// What computed a run, for the saves: a run goes on with the same engines only.
+#[cold]
+pub(crate) fn names(engines: impl ExactSizeIterator<Item = Option<String>>) -> String {
+    if engines.len() == 0 {
+        return "none".to_string();
+    }
+    engines.map(|e| e.unwrap_or_else(|| "none".to_string())).collect::<Vec<_>>().join(" ")
+}
+
+/// What computed each device's parts (nothing for a run without engines), and how the results agree with one device.
+#[cold]
+pub(crate) fn engines_text(devices: &[String], engines: impl Iterator<Item = Option<String>>, tolerance: Option<Rational>) -> String {
+    let mut text: String = devices.iter().zip(engines).map(|(device, e)| format!("{device} computed with {}\n", e.unwrap_or_else(|| "Dyne's own arithmetic".to_string()))).collect();
+    if let Some(t) = tolerance {
+        text += &format!("the results agree with one device within {} of (1 + |value|), not bit for bit\n", t.text());
+    }
+    text
+}
+
+/// Whether `got` is what one device computed: its bits, or within the tolerance of the engines.
+pub(crate) fn near(got: f64, one: f64, tolerance: Option<Rational>) -> bool {
+    got.to_bits() == one.to_bits() || tolerance.is_some_and(|t| (got - one).abs() <= t.to_f64() * (1.0 + one.abs()))
+}
+
+#[cold]
+pub(crate) fn compared_text(same: bool, tolerance: Option<Rational>, how: &str) -> String {
+    match tolerance {
+        None => format!("equal to one device bit for bit{how}: {}\n", if same { "yes" } else { "NO" }),
+        Some(t) => format!("compared with one device{how}: {} the tolerance of {}\n", if same { "within" } else { "OUTSIDE" }, t.text()),
+    }
+}
+
+/// `dyne run` of a directory with a schedule. `said` gets the estimate before anything is computed. `engines`: what the
+/// user wrote after `--engine`, and what makes an engine of it; the devices of the class `gpu` get one each.
+#[cold]
+pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str), engines: Option<(&str, &mut dyn Engines)>, on: Option<&Path>) -> SplitResult<RunReport> {
     // (buffers from 256 KiB on are mapped one by one, and a freed one is unmapped)
     crate::commands::give_freed_memory_back(256 << 10);
     if let Some(v) = of_grid(dir)? {
-        return crate::grid_schedule::run(dir, &v, settings, said);
+        return crate::grid_schedule::run(dir, &v, settings, said, engines, on);
     }
     if settings.steps.is_some_and(|s| s != 1) {
         return Err(SplitError::bad_input("--steps", "a model runs one inference: 1 step"));
     }
-    let Checked { schedule, g, traced } = checked(dir)?;
+    let Checked { schedule, g, traced, classes } = checked(dir)?;
+    let places = on.map(read_places).transpose()?;
+    if places.is_some() && settings.save.is_some() {
+        return Err(SplitError::mode_unsupported("--save", "a run on several computers is not saved yet"));
+    }
+    let mut wanted_engine = None;
+    let mut by: Vec<Option<Box<dyn Engine>>> = Vec::new();
+    if let Some((wanted, make)) = engines {
+        wanted_engine = Some(wanted.to_string());
+        by = on_gpus(&schedule.devices, &classes, &|d| places.as_ref().is_none_or(|p| is_here(p, &schedule.devices[d])), &mut || make.network(wanted, g.format))?;
+    }
+    // (values of an engine are not those of another: a saved run goes on with the same ones)
+    let computed_by = names(by.iter().map(|e| e.as_ref().and_then(|e| e.plan_name())));
+    let mut with: Vec<Made> = by.iter().map(|e| e.as_ref().map_or_else(Made::default, |e| Made { name: Some(e.name()), tolerance: e.tolerance(g.format) })).collect();
     said(&schedule.estimate_text());
     let (sets, held) = match &settings.inputs {
         Some(folder) => (crate::model_inputs::given_inputs(&g, folder)?, String::new()),
@@ -1054,10 +1278,10 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
         let mut files = vec![model.clone()];
         files.extend(OpGraph::external_files_of(&model)?.into_iter().map(|f| model.with_file_name(f)));
         let weights = files.iter().map(|f| crate::saves::checksum_of(f).map(|c| format!("{c:016x}"))).collect::<SplitResult<Vec<_>>>()?.join(" ");
-        Ok(vec![("schedule", crate::sha256::sha256_hex(&std::fs::read(dir.join(FILE)).map_err(text)?)), ("model", weights), ("inputs", format!("{} sets, {:016x}", inputs.len(), numbers.finish()))])
+        Ok(vec![("schedule", crate::sha256::sha256_hex(&std::fs::read(dir.join(FILE)).map_err(text)?)), ("model", weights), ("inputs", format!("{} sets, {:016x}", inputs.len(), numbers.finish())), ("engines", computed_by.clone())])
     };
     let mut saves = settings.save.as_ref().map(|wish| Saves::open(wish, identity()?)).transpose()?;
-    let started = Instant::now();
+    let mut started = Instant::now();
     let count = schedule.turns.turns.len();
     // what is done is counted in turns, those of every group of inputs that shares the loading after the one before
     let groups: Vec<_> = inputs.chunks(schedule.together as usize).collect();
@@ -1065,6 +1289,20 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
     let mut done = before;
     let mut values: Vec<f64> = Vec::new();
     let mut live = None;
+    let mut computers = None;
+    if let Some(places) = &places {
+        let mut job: Job = vec![("inferences".to_string(), inputs.len().to_string())];
+        job.extend(wanted_engine.map(|w| ("engine".to_string(), w)));
+        let model = crate::commands::onnx_of(dir)?.expect("the model was read");
+        let mut files: Vec<PathBuf> = [FILE, "device.yaml", "resource.yaml", "model.shapes", crate::commands::PARAMETERS_FILE].iter().map(PathBuf::from).filter(|f| dir.join(f).exists()).collect();
+        files.push(Path::new(crate::commands::ONNX_DIR).join(model.file_name().unwrap_or_default()));
+        files.extend(OpGraph::external_files_of(&model)?.into_iter().map(|f| Path::new(crate::commands::ONNX_DIR).join(f)));
+        let (c, answers) = crate::computers::lead(dir, &files, &schedule.devices, places, &job)?;
+        with = merged(with, &answers, nd)?;
+        computers = Some(c);
+        said(&ready_text(&mut started));
+    }
+    let tolerance = loosest(&with);
     if let Some(found) = saves.as_mut().and_then(|s| s.1.take()) {
         values = found.numbers("outputs")?;
         if done as usize % count > 0 {
@@ -1081,7 +1319,13 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
         while t < count {
             let range = (t, (t + next).min(count));
             let from = Instant::now();
-            let (after, times) = crate::oprun::turns::go(&g, traced.as_ref(), &schedule.turns, range, group, now)?;
+            let (after, times) = match &mut computers {
+                None => crate::oprun::turns::go(&g, traced.as_ref(), &schedule.turns, range, group, now, &mut Hooks { engines: &mut by, ..Hooks::default() })?,
+                Some(c) => {
+                    let done = go_with(c, &g, traced.as_ref(), &schedule.turns, group, now, &mut by);
+                    done.map_err(|e| c.fail(e))?
+                }
+            };
             let took = from.elapsed();
             now = after;
             for (all, now) in spent[range.0..range.1].iter_mut().flatten().zip(times.iter().flatten()) {
@@ -1110,6 +1354,7 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
         }
     }
     let bytes = crate::oprun::turns::bytes_of(&g, traced.as_ref(), inputs.len());
+    let travelled = computers.map(|c| end_text(c, &schedule.devices)).transpose()?;
     // the outputs as tensors again, in the order they were computed
     let outputs = outputs_of(&g, &values, inputs.len())?;
     let wall = started.elapsed().as_secs_f64();
@@ -1125,6 +1370,8 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
             text += &format!("inputs {name}: sha256 of the outputs {}\n", crate::commands::digest(&of_set));
         }
     }
+    text += &engines_text(&schedule.devices, with.iter().map(|m| m.name.clone()), tolerance);
+    text += &travelled.unwrap_or_default();
     let values_sha256 = crate::commands::digest(&values);
     text += &format!("{} parts ran, {}; sha256 of the final values {values_sha256}\n", schedule.parts(), schedule.form());
     let mut measured = Vec::new();
@@ -1147,18 +1394,17 @@ pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> Sp
     if before == 0 {
         // (the estimate is for the inferences it was made for; messages between threads of one process take no time of a network)
         let scale = sets.len() as f64 / schedule.inferences as f64;
-        let expected = scale * (schedule.estimate.total - schedule.estimate.network);
-        text += &format!("the estimate{} was {:.2} times the measured time\n", if nd > 1 { " without the network, which a run inside one computer does not have," } else { "" }, expected / wall);
+        text += &schedule.estimate.beside(places.as_ref(), nd, scale, wall);
     }
     let mut equal = None;
     if settings.verify_single {
         let mut same = true;
         for (x, y) in inputs.iter().zip(&outputs) {
             let one = crate::oprun::infer(&g, x)?;
-            same &= one.len() == y.len() && one.iter().zip(y).all(|(a, b)| a.dims == b.dims && a.data.iter().zip(&b.data).all(|(p, q)| p.to_bits() == q.to_bits()));
+            same &= one.len() == y.len() && one.iter().zip(y).all(|(a, b)| a.dims == b.dims && a.data.iter().zip(&b.data).all(|(p, q)| near(*q, *p, tolerance)));
         }
         equal = Some(same);
-        text += &format!("equal to one device bit for bit: {}\n", if same { "yes" } else { "NO" });
+        text += &compared_text(same, tolerance, "");
     }
     Ok(RunReport { values, values_sha256, steps: 1, inferences: Some(sets.len() as u64), measured, equal_to_single: equal, text, ..RunReport::default() })
 }

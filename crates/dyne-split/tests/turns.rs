@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use dyne_split::onnx_run::Tensor;
 use dyne_split::opgraph::OpGraph;
-use dyne_split::oprun::turns::{run_apart, run, size, trace, Turn, Turns};
+use dyne_split::oprun::turns::{run_apart, run, run_with, size, trace, Hooks, Turn, Turns};
 use dyne_split::oprun::{infer, infer_split, Devices};
 use dyne_split::schedule::{spread, Along};
 
@@ -191,4 +191,43 @@ fn a_device_that_reads_some_columns_of_kernels() {
     let by_position: Vec<usize> = (0..g.points()).map(|p| (p % positions).min(1)).collect();
     assert!(same_bits(&infer(&g, &x).unwrap(), &run_apart(&g, &by_position, &x).unwrap().0));
     std::fs::remove_file(&path).unwrap();
+}
+
+/// Every device has a state of its own, with the elements it computes and those it was sent (issue #636). Here all other elements
+/// are NaN: the bits are still those of one device, so none of them is read. And when one element of a message is left out,
+/// that shows, for every message of every model: the comparison with one device can fail.
+#[test]
+fn a_device_reads_nothing_that_it_was_not_sent() {
+    let (mut left_out, mut harmless) = (0, 0);
+    for (name, g, x, _) in models() {
+        let one = infer(&g, &x).unwrap();
+        for (a, assignment) in assignments(g.points()).iter().enumerate() {
+            let t = trace(&g, Devices::from(assignment)).unwrap();
+            let run = |t: &_, mark_missing| run_with(&g, Some(t), &turns(&g, 1 + a % 3, a % 2 == 0), std::slice::from_ref(&x), &mut Hooks { mark_missing, ..Hooks::default() });
+            assert!(same_bits(&one, &run(&t, true).unwrap().outputs[0]), "{name}, assignment {a}");
+            // (one assignment of each model in full: a run per message)
+            if a != 1 {
+                continue;
+            }
+            for v in 0..t.sent.len() {
+                for m in 0..t.sent[v].len() {
+                    let mut less = t.clone();
+                    let (_, _, elements) = &mut less.sent[v][m];
+                    let last = elements.last_mut().unwrap();
+                    last.1 -= 1;
+                    if last.0 == last.1 {
+                        elements.pop();
+                    }
+                    let same = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&less, true))).is_ok_and(|r| r.is_ok_and(|r| same_bits(&one, &r.outputs[0])));
+                    left_out += 1;
+                    if same {
+                        harmless += 1;
+                        println!("{name}: value {v}, message {m} without its last element changes nothing");
+                    }
+                }
+            }
+        }
+    }
+    println!("{left_out} messages, {harmless} without effect");
+    assert!(left_out > 20 && harmless == 0, "{harmless} of {left_out}");
 }

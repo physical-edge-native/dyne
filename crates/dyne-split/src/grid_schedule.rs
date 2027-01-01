@@ -10,8 +10,9 @@
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 
+use std::boxed::Box;
 use std::format;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
 use std::time::Instant;
 use std::vec;
@@ -19,7 +20,9 @@ use std::vec::Vec;
 
 use crate::builtin_run::Arithmetic;
 use crate::commands::{RunReport, RunSettings};
-use crate::device_map::{DeviceMapInput, Numeric};
+use crate::device_map::{DeviceClass, DeviceMapInput, Numeric};
+use crate::computers::{Computers, Job};
+use crate::engine::{Engines, GridEngine};
 use crate::error::{SplitError, SplitResult};
 use crate::grid_turns::{GridProblem, Slabs};
 use crate::json::Value;
@@ -27,6 +30,8 @@ use crate::matching::Supply;
 use crate::plan::J;
 use crate::problem_file::ProblemFile;
 use crate::saves::{Identity, Saves};
+use crate::oprun::turns::Spent;
+use crate::schedule::{end_text, is_here, job_of, loosest, merged, read_places, ready_text, spent_of, times_of, Made};
 use crate::schedule::{machines, message_seconds, resumed, seconds, Estimate, Machine, Wish, FILE};
 
 /// How a problem is computed in turns, and what that is expected to take.
@@ -481,31 +486,114 @@ const KEPT_VALUES: usize = 1 << 22;
 /// Up to how many values over all steps the plain run on one device is used to compare with: it keeps every step.
 const REFERENCE_VALUES: u64 = 1 << 27;
 
+/// An engine for every device of the class `gpu` that is here.
+#[cold]
+fn engines_of(dir: &Path, s: &GridSchedule, pf: &ProblemFile, here: &dyn Fn(usize) -> bool, wanted: &str, make: &mut dyn Engines) -> SplitResult<Vec<Option<Box<dyn GridEngine>>>> {
+    let grid = GridProblem::new(pf, s.arithmetic)?.for_engine().ok_or_else(|| SplitError::mode_unsupported("--engine", "there is no kernel for the lattice Boltzmann method"))?;
+    let map = dir.join("device.yaml");
+    let resource = DeviceMapInput::from_yaml(&std::fs::read_to_string(&map).map_err(|e| SplitError::io(&map, &e))?)?.resource()?.clone();
+    let classes: Vec<_> = s.devices.iter().map(|id| resource.devices.iter().find(|x| x.id == *id).map_or(DeviceClass::Cpu, |x| x.class)).collect();
+    crate::schedule::on_gpus(&s.devices, &classes, here, &mut || make.grid(wanted, &grid))
+}
+
+fn made(e: Option<&Box<dyn GridEngine>>, format: crate::num::Format) -> Made {
+    e.map_or_else(Made::default, |e| Made { name: Some(e.name()), tolerance: e.tolerance(format) })
+}
+
+/// The times of the devices elsewhere, `[turn][device]`.
+#[cold]
+fn take_times(c: &Computers, spent: &mut [Vec<Spent>]) -> SplitResult<()> {
+    for (p, _) in c.others() {
+        for d in c.devices_of(p) {
+            let x = c.take_values(p, "times")?;
+            if x.len() != 5 * spent.len() {
+                return Err(SplitError::bad_input("computers", "times that make no sense"));
+            }
+            spent.iter_mut().zip(x.chunks(5)).for_each(|(turn, x)| turn[d] = spent_of(x));
+        }
+    }
+    Ok(())
+}
+
+/// A node's part of a run, whose plan is in `dir`. Gives a line for the user.
+#[cold]
+pub(crate) fn take_part(dir: &Path, v: &Value, c: &mut Computers, job: &Job, make: &mut dyn Engines) -> SplitResult<String> {
+    let (s, pf) = checked(dir, v)?;
+    let steps: u64 = job_of(job, "steps").and_then(|n| n.parse().ok()).ok_or_else(|| SplitError::bad_input("computers", "a job without a number of steps"))?;
+    let mut by = Vec::new();
+    if let Some(wanted) = job_of(job, "engine") {
+        by = engines_of(dir, &s, &pf, &|d| c.here().contains(&d), wanted, make)?;
+    }
+    let format = if s.arithmetic == Arithmetic::F32 { crate::num::Format::F32 } else { crate::num::Format::F64 };
+    let here = c.here().to_vec();
+    c.ready(&here.iter().map(|&d| made(by.get(d).and_then(Option::as_ref), format).text()).collect::<Vec<_>>())?;
+    let r = crate::grid_turns::run_with(&pf, s.arithmetic, &s.slabs, steps, dir, 0, None, &mut by, Some(&mut *c))?;
+    for &d in &here {
+        c.tell_values(0, "times", &r.spent.iter().flat_map(|t| times_of(&t[d])).collect::<Vec<f64>>());
+    }
+    c.tell_values(0, "counts", &[c.values_sent() as f64, c.again() as f64]);
+    Ok(format!("{steps} steps, {}", here.iter().map(|&d| s.devices[d].clone()).collect::<Vec<_>>().join(", ")))
+}
+
 /// `dyne run` of a directory with such a schedule. `said` gets the estimate before anything is computed.
 #[cold]
-pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&str)) -> SplitResult<RunReport> {
+pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&str), engines: Option<(&str, &mut dyn Engines)>, on: Option<&Path>) -> SplitResult<RunReport> {
     if settings.inputs.is_some() || settings.outputs.is_some() || !settings.input_ranges.is_empty() {
         return Err(SplitError::mode_unsupported("exact", "--inputs, --outputs and --input-range are for an ONNX model; this output directory holds a problem"));
     }
     let (s, pf) = checked(dir, v)?;
     let steps = settings.steps.unwrap_or(pf.steps);
+    let places = on.map(read_places).transpose()?;
+    if places.is_some() && settings.save.is_some() {
+        return Err(SplitError::mode_unsupported("--save", "a run on several computers is not saved yet"));
+    }
+    let mut wanted_engine = None;
+    let mut by: Vec<Option<Box<dyn GridEngine>>> = Vec::new();
+    if let Some((wanted, make)) = engines {
+        by = engines_of(dir, &s, &pf, &|d| places.as_ref().is_none_or(|p| is_here(p, &s.devices[d])), wanted, make)?;
+        wanted_engine = Some(wanted.to_string());
+    }
+    let format = if s.arithmetic == Arithmetic::F32 { crate::num::Format::F32 } else { crate::num::Format::F64 };
+    let mut with: Vec<Made> = by.iter().map(|e| made(e.as_ref(), format)).collect();
+    let computed_by = crate::schedule::names(by.iter().map(|e| e.as_ref().and_then(|e| e.plan_name())));
     said(&s.estimate_text(steps));
+    let mut computers = None;
+    let mut asked = Instant::now();
+    if let Some(places) = &places {
+        let mut job: Job = vec![("steps".to_string(), steps.to_string())];
+        job.extend(wanted_engine.map(|w| ("engine".to_string(), w)));
+        let mut files: Vec<PathBuf> = [crate::schedule::FILE, "device.yaml", "resource.yaml", "problem.toml"].iter().map(PathBuf::from).filter(|f| dir.join(f).exists()).collect();
+        files.extend(pf.initial_file.iter().map(|f| PathBuf::from(&f.file)));
+        files.extend(pf.voxel.iter().map(|v| PathBuf::from(&v.file)));
+        let (c, answers) = crate::computers::lead(dir, &files, &s.devices, places, &job)?;
+        with = merged(with, &answers, s.devices.len())?;
+        computers = Some(c);
+        said(&ready_text(&mut asked));
+    }
+    let tolerance = loosest(&with);
     // a folder of its own, so that two runs of one directory do not meet
     let state = StateFolder(dir.join(format!("state-{}", std::process::id())));
     std::fs::create_dir(&state.0).map_err(|e| SplitError::io(&state.0, &e))?;
     // (the state does not depend on the slabs: a save can be gone on from in another way)
     let identity = || -> SplitResult<Identity> {
         let text = std::fs::read(dir.join("problem.toml")).map_err(|e| SplitError::io(dir, &e))?;
-        Ok(vec![("problem", crate::sha256::sha256_hex(&text)), ("number format", s.arithmetic.name().to_string())])
+        Ok(vec![("problem", crate::sha256::sha256_hex(&text)), ("number format", s.arithmetic.name().to_string()), ("engines", computed_by.clone())])
     };
     let mut saves = settings.save.as_ref().map(|wish| Saves::open(wish, identity()?)).transpose()?;
     let before = saves.as_ref().and_then(|s| s.1.as_ref()).map_or(0, |f| f.done);
     let started = Instant::now();
-    let r = crate::grid_turns::run(&pf, s.arithmetic, &s.slabs, steps, &state.0, KEPT_VALUES, saves.as_mut().map(|(s, found)| (&mut *s, found.take())))?;
+    let r = crate::grid_turns::run_with(&pf, s.arithmetic, &s.slabs, steps, &state.0, KEPT_VALUES, saves.as_mut().map(|(s, found)| (&mut *s, found.take())), &mut by, computers.as_mut());
+    let mut r = r.map_err(|e| computers.as_ref().map_or(e.clone(), |c| c.fail(e)))?;
     let wall = started.elapsed().as_secs_f64();
     drop(state);
     let nd = s.devices.len();
+    if let Some(c) = &computers {
+        take_times(c, &mut r.spent).map_err(|e| c.fail(e))?;
+    }
+    let travelled = computers.map(|c| end_text(c, &s.devices)).transpose()?;
     let mut text = format!("problem: {}, {steps} steps\n{} parts ran, {}; sha256 of the final values {}\n", pf.kind, s.parts(), s.form(), r.values_sha256);
+    text += &crate::schedule::engines_text(&s.devices, with.iter().map(|m| m.name.clone()), tolerance);
+    text += &travelled.unwrap_or_default();
     let mut measured = Vec::new();
     for (i, (a, b)) in (0..nd).flat_map(|a| (a + 1..nd).map(move |b| (a, b))).enumerate() {
         for (from, to) in [(a, b), (b, a)] {
@@ -523,24 +611,33 @@ pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&
         text += &s.text();
     }
     let (ends, between) = s.expected(steps - before);
-    let expected = ends + between - s.estimate.network * (steps - before) as f64 / s.steps.max(1) as f64;
-    text += &format!("the estimate{} was {:.2} times the measured time\n", if nd > 1 { " without the network, which a run inside one computer does not have," } else { "" }, expected / wall);
+    let network = s.estimate.network * (steps - before) as f64 / s.steps.max(1) as f64;
+    text += &crate::schedule::beside(places.as_ref(), nd, ends + between, network, wall);
     text += &format!("largest absolute value: {:?}{}\n", r.largest, if r.finite { "" } else { ": the run did not stay finite" });
     let mut equal = None;
     if settings.verify_single && steps > 0 {
         let initial = pf.start().map_err(SplitError::from)?;
         let p = GridProblem::new(&pf, s.arithmetic)?;
         let plain = (initial.len() as u64).saturating_mul(steps).saturating_mul(p.kept() as u64) <= REFERENCE_VALUES;
+        // (the hash, and the values, which are compared if an engine computed some of them)
         let reference = if plain {
-            let states = crate::builtin_run::run_builtin_single_in(s.arithmetic, &pf.kind, &pf.instance, &initial, steps)?;
-            crate::commands::digest(states.last().expect("a step"))
+            let last = crate::builtin_run::run_builtin_single_in(s.arithmetic, &pf.kind, &pf.instance, &initial, steps)?.pop().expect("a step");
+            (crate::commands::digest(&last), Some(last))
         } else {
             let whole = Slabs { slabs: vec![vec![(0, p.layers)]], block: 1, ahead: false };
-            crate::grid_turns::run(&pf, s.arithmetic, &whole, steps, dir, 0, None)?.values_sha256
+            let one = crate::grid_turns::run(&pf, s.arithmetic, &whole, steps, dir, if tolerance.is_some() { KEPT_VALUES } else { 0 }, None)?;
+            (one.values_sha256, one.values)
         };
-        let same = r.finite && reference == r.values_sha256;
+        let same = r.finite
+            && (reference.0 == r.values_sha256
+                || tolerance.is_some() && {
+                    let (Some(got), Some(one)) = (&r.values, &reference.1) else {
+                        return Err(SplitError::mode_unsupported("--verify-single", format!("the results of an engine are compared value by value, and only up to {KEPT_VALUES} values are kept")));
+                    };
+                    got.len() == one.len() && got.iter().zip(one).all(|(a, b)| crate::schedule::near(*a, *b, tolerance))
+                });
         equal = Some(same);
-        text += &format!("equal to one device bit for bit{}: {}\n", if plain { "" } else { " (the same solver with the whole grid in memory)" }, if same { "yes" } else { "NO" });
+        text += &crate::schedule::compared_text(same, tolerance, if plain { "" } else { " (the same solver with the whole grid in memory)" });
     }
     Ok(RunReport { values: r.values.unwrap_or_default(), values_sha256: r.values_sha256, steps, measured, equal_to_single: equal, single_device_format: Some(s.arithmetic.name().to_string()), text, ..RunReport::default() })
 }

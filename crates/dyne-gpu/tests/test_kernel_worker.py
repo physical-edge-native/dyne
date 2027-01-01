@@ -29,15 +29,14 @@ def stand_in(devices, calls):
             self.c = worker.CCompiler(code)
 
         def get_function(self, name):
-            assert name == 'flux_step'
-
             def launch(grid, block, args):
                 # cupy passes a numpy scalar as it is, and a Python int as 64 bits, which the kernel does not take
-                assert all(type(x) is np.int32 for x in args[:4]) and all(isinstance(x, np.ndarray) for x in args[4:])
+                scalars = {'flux_step': 4, 'grid_step': 12}[name]
+                assert all(type(x) in (np.int32, np.float32, np.float64) for x in args[:scalars]) and all(isinstance(x, np.ndarray) for x in args[scalars:])
                 n = int(args[0])
                 assert n <= grid[0] * block[0] < n + block[0]
                 calls.append((grid, block))
-                self.c.step(np, *(int(x) for x in args[:4]), *args[4:])
+                self.c.start(np, {'flux_step': self.c.kernel, 'grid_step': self.c.grid}[name], *(int(x) if type(x) is np.int32 else x for x in args))
             return launch
 
     runtime = types.SimpleNamespace(getDeviceCount=lambda: devices, getDeviceProperties=lambda d: {'name': b'Stand-in'}, runtimeGetVersion=lambda: 130000)
@@ -66,6 +65,23 @@ class Gpu(unittest.TestCase):
             x = x + (-np.concatenate([[0], flux]) + np.concatenate([flux, [0]]))
         np.testing.assert_array_equal(np.concatenate([out[0], out[2]]), x)
         self.assertEqual(calls[1:3], [((1,), (256,)), ((1,), (256,))])
+
+    def test_a_slab_of_a_grid_is_started_on_a_gpu(self):
+        calls = []
+        sys.modules['cupy'] = stand_in(1, calls)
+        p = worker.Problem(np, 'cuda', 'double', 2, 1, SOURCE)
+        # a wave on a line of 20 with fixed ends: three steps of 5..10 with three layers around them, from step 0 on
+        p.grid = (1, 1, 1, 20, 1, np.float64(0.25))
+        x = np.arange(20.0) ** 2 % 7
+        _, (now, before) = p.slab(2, 11, 0, (3, 8), 0, 3, x[2:13], x[2:13], np.zeros(0, 'u1'))
+        whole, old = x, x
+        for s in range(3):
+            k, wide = (0.125 if s == 0 else 0.25), np.concatenate([[0], whole, [0]])
+            acc = -(k * (whole - wide[:-2])) + k * (wide[2:] - whole)
+            whole, old = (whole + acc if s == 0 else 2 * whole - old + acc), whole
+        np.testing.assert_array_equal(now, whole[5:10])
+        np.testing.assert_array_equal(before, old[5:10])
+        self.assertEqual(len(calls), 1 + 3)
 
     def test_no_gpu_is_an_error(self):
         sys.modules['cupy'] = stand_in(0, [])
