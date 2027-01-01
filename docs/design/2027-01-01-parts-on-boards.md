@@ -27,5 +27,5 @@ firmware now reads that section. Nothing of the file's form, of the message form
 The firmware's own `node_v2.c` runs on the PC, one process per board with UDP between them, and every board reports the
 checksum of the run on one device: heat, waves, vibration, transport, and the airflow in three dimensions.
 
-Not checked: the build with ESP-IDF, the mapping of the flash, memory on a board beside Wi-Fi, and the time of a step.
-Those need a real board.
+CI builds the firmware with ESP-IDF. Not checked: that the mapping of the flash works, memory on a board beside Wi-Fi, and
+the time of a step. Those need a real board (#581).

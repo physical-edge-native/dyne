@@ -36,6 +36,7 @@ use std::prelude::v1::*;
 use std::{format, vec};
 
 pub mod attention;
+pub mod boards;
 pub mod check;
 pub mod command;
 pub mod data;

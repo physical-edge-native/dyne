@@ -318,18 +318,23 @@ fn modules_sized(actor: Solver<'_>, p: &Problem, split: &Split, values: &dyn Fn(
     }
     list.iter()
         .map(|c| {
-            let text = section_text(c);
-            let mut content = Vec::new();
-            leb(SECTION.len(), &mut content);
-            content.extend_from_slice(SECTION.as_bytes());
-            content.extend_from_slice(text.as_bytes());
-            let mut bytes = actor.for_part(size(c.idx))?.to_vec();
-            bytes.push(0);
-            leb(content.len(), &mut bytes);
-            bytes.extend_from_slice(&content);
-            Ok(PartModule { part: c.idx, path: format!("parts/part-{:04}.wasm", c.idx), sha256: sha256_hex(&bytes), bytes })
+            Ok(module_with(actor.for_part(size(c.idx))?, c))
         })
         .collect()
+}
+
+/// The module of one part: `solver` with the configuration `c` in the section [`SECTION`].
+pub(crate) fn module_with(solver: &[u8], c: &BoardConfig) -> PartModule {
+    let text = section_text(c);
+    let mut content = Vec::new();
+    leb(SECTION.len(), &mut content);
+    content.extend_from_slice(SECTION.as_bytes());
+    content.extend_from_slice(text.as_bytes());
+    let mut bytes = solver.to_vec();
+    bytes.push(0);
+    leb(content.len(), &mut bytes);
+    bytes.extend_from_slice(&content);
+    PartModule { part: c.idx, path: format!("parts/part-{:04}.wasm", c.idx), sha256: sha256_hex(&bytes), bytes }
 }
 
 /// `cfg`: the pairs for `dyne_cfg`, in order, every value a whole number; `links`: per face, the link's number and
@@ -703,6 +708,17 @@ pub fn lbm_solver_for(cells: usize, received: usize) -> Result<&'static [u8], Sp
     built()?;
     let i = LBM_SIZES.iter().position(|&(c, r)| cells <= c && received <= r);
     i.map(|i| BUILDS[i]).ok_or_else(|| no(format!("a part of {cells} cells that receives {received} is larger than the lattice Boltzmann solver holds")))
+}
+
+/// The builds of the solver for the small models of a converted model (`crates/sn-actor`), smallest first: 1, 4 and 16
+/// pages of memory ([`crate::sn::boards`]).
+pub fn small_model_solvers() -> Result<[&'static [u8]; 3], SplitError> {
+    built()?;
+    Ok([
+        include_bytes!(concat!(env!("OUT_DIR"), "/sn_actor_small.wasm")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/sn_actor_medium.wasm")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/sn_actor.wasm")),
+    ])
 }
 
 /// The solver the modules are made from: `given` (`dyne partition --actor`), or the one built into this library

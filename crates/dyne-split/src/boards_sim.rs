@@ -280,7 +280,8 @@ pub enum BoardsError {
     Unreachable { from: usize, to: usize },
 }
 
-struct Board {
+/// (also one of the devices of [`crate::sn::boards`])
+pub(crate) struct Board {
     store: wasmi::Store<()>,
     mem: wasmi::Memory,
     inst: wasmi::Instance,
@@ -288,13 +289,13 @@ struct Board {
 }
 
 impl Board {
-    fn call<P: wasmi::WasmParams, R: wasmi::WasmResults>(&mut self, name: &str, p: P) -> Result<R, BoardsError> {
+    pub(crate) fn call<P: wasmi::WasmParams, R: wasmi::WasmResults>(&mut self, name: &str, p: P) -> Result<R, BoardsError> {
         let f = self.inst.get_typed_func::<P, R>(&self.store, name).map_err(|e| BoardsError::Module(format!("{name}: {e}")))?;
         f.call(&mut self.store, p).map_err(|e| BoardsError::Module(format!("{name}: {e}")))
     }
 
     /// The outbox as framed messages (`[u32 length][message]`) with their link id and step.
-    fn outbox(&mut self) -> Result<Vec<(u32, u64, Vec<u8>)>, BoardsError> {
+    pub(crate) fn outbox(&mut self) -> Result<Vec<(u32, u64, Vec<u8>)>, BoardsError> {
         let cap: u32 = self.call("dyne_msg_cap", ())?;
         let n: u32 = self.call("dyne_outbox_read", (self.buf, cap))?;
         let mut v = vec![0u8; n as usize];
@@ -323,11 +324,11 @@ impl Board {
             .map_err(|e| BoardsError::Module(format!("{e}")))
     }
 
-    fn fuel(&self) -> u64 {
+    pub(crate) fn fuel(&self) -> u64 {
         self.store.get_fuel().unwrap_or(0)
     }
 
-    fn inbox(&mut self, framed: &[u8]) -> Result<i32, BoardsError> {
+    pub(crate) fn inbox(&mut self, framed: &[u8]) -> Result<i32, BoardsError> {
         let buf = self.buf;
         self.mem.write(&mut self.store, buf as usize, framed).map_err(|e| BoardsError::Module(format!("memory: {e}")))?;
         self.call("dyne_inbox_write", (buf, framed.len() as u32))
@@ -394,6 +395,15 @@ fn make_board(engine: &wasmi::Engine, module: &wasmi::Module, c: &BoardConfig, b
     }
     board.buf = board.call("dyne_msg_buf", ())?;
     Ok(board)
+}
+
+/// One board by itself, its instructions counted ([`Board::fuel`]).
+pub(crate) fn one_board(wasm: &[u8], config: &BoardConfig) -> Result<Board, BoardsError> {
+    let mut c = wasmi::Config::default();
+    c.consume_fuel(true);
+    let engine = wasmi::Engine::new(&c);
+    let module = wasmi::Module::new(&engine, wasm).map_err(|e| BoardsError::Module(format!("{e}")))?;
+    make_board(&engine, &module, config, config.idx, true)
 }
 
 /// Runs every board of `configs` for `steps` steps as an instance of `wasm` (split-actor), their messages going
