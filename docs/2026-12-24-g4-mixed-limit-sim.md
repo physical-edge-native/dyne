@@ -190,7 +190,7 @@ Two candidates follow, neither done:
 
 CI step 75 runs `mixed_limit_sim.py bracket` on L31 | F3 | L31 for 2000 steps. It must be bounded at r = 0.55 and unstable at r = 0.58: the bracket the simulator shows, not the predicted one. A change to the learned actor that moves this bracket fails CI.
 
-CI step 90 (#559) checks the warm linearisation's harness (WJ-H0a; WJ-H0b after 101 steps). It recomputes one line,
+CI step 101 (#559) checks the warm linearisation's harness (WJ-H0a; WJ-H0b after 101 steps). It recomputes one line,
 L31 | F3 | L31 at r = 0.55 after 2000 steps, which must equal `theory/guarantee/warm_jacobian_line.txt`. It also
 requires the pinned result: WJ-H1 and WJ-H2 refuted.
 
