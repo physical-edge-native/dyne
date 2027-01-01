@@ -474,7 +474,7 @@ fn a_networks_strength_falls_with_the_losses_and_returns_after_a_hundred_arrival
     let network = run.plan().interfaces[0].networks[0].clone();
     assert!(run.plan().interfaces.iter().all(|i| i.networks == [network.clone()]));
     let per_step = run.table().flows.len() as u64;
-    let mut computed = |run: &mut HealRun<MockClock, BuiltinStepper>| loop {
+    let computed = |run: &mut HealRun<MockClock, BuiltinStepper>| loop {
         let p = run.step().unwrap();
         clock.advance_ms(10);
         if let Progress::Computed(_) = p {
