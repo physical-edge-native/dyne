@@ -283,6 +283,72 @@ fn a_model_that_reads_less_far_than_its_target_travels_is_refused() {
     let t = Target { kind: "wave".to_string(), c: Rational::new(3, 2).unwrap(), dt: Rational::ONE, spacing: Rational::ONE };
     assert_eq!(t.required_reach().unwrap(), 2);
     assert!(sn::convert(&original, &places, &devices, &Settings { target: Some(target(1)), ..settings() }).is_ok());
+    // (#637) a halo of 2 is a permission, not a reach: this model's operators still read one place on each side
+    let wide = |t: Option<Target>| sn::convert(&original, &places, &devices, &Settings { halo: 2, target: t, ..settings() });
+    let c = wide(None).unwrap();
+    let steps = places.graph(&Neighbors::Coupling).unwrap();
+    assert!(c.direct && c.model.neighbors[3].len() > 2);
+    assert_eq!(sn::check::reach(&c.model, &steps), 1);
+    let e = wide(Some(target(2))).unwrap_err();
+    assert_eq!((e.code.as_str(), e.to_json()), ("E_RECEPTIVE_FIELD", dyne_split::error::SplitError::receptive_field(1, 2).to_json()));
+    // two rounds of the same operators do reach 2, and so does a model whose operators read two places away
+    let mut twice = c.model.clone();
+    twice.rounds = 2;
+    assert_eq!(sn::check::reach(&twice, &steps), 2);
+    let (n, line) = (16, Places::sequence(16).unwrap());
+    let rows = (0..n).map(|i| (usize::saturating_sub(i, 2)..(i + 3).min(n)).map(|j| (j, if i == j { 0.6 } else { 0.1 })).collect()).collect();
+    let far = Original::Linear(LinearModel { format: Format::F64, inputs: n, rows, constant: vec![0.0; n] });
+    let c = sn::convert(&far, &line, &DeviceMapInput::from_nodes(2).unwrap(), &Settings { halo: 2, target: Some(target(2)), ..settings() }).unwrap();
+    assert!(c.direct && sn::check::reach(&c.model, &line.graph(&Neighbors::Coupling).unwrap()) == 2);
+    // a network reads every neighbour it has
+    let trained = sn::convert(&original, &places, &devices, &Settings { halo: 2, target: Some(target(2)), direct_conversion: false, hidden: 2, max_steps: 1, metric_threshold: None, ..settings() }).unwrap();
+    assert!(!trained.direct && sn::check::reach(&trained.model, &steps) == 2);
+}
+
+/// (#637) The measure belongs to the neighbours it was made with.
+#[test]
+fn a_changed_neighbourhood_says_that_the_measure_is_an_old_one_until_it_is_measured_again() {
+    let original = Original::Linear(heat_step(8, 1, 0.2, Format::F64));
+    let places = Places::sequence(8).unwrap();
+    let devices = DeviceMapInput::from_yaml(ROW).unwrap();
+    let mut c = sn::convert(&original, &places, &devices, &Settings { recurrent: true, allow_unverified: true, ..settings() }).unwrap();
+    let whole = c.equivalence.value;
+    let mark = |c: &sn::Converted| c.plan.guarantees.task_metric.as_ref().unwrap().measured_at_revision;
+    assert!(whole > 0.999999 && mark(&c).is_none() && !c.plan_json().contains("measured_at_revision"));
+    let mut resource = devices.resource().unwrap();
+    let first = resource.revision;
+    let cut = |r: &mut dyne_split::resource::Resource, s: Rational| ["wire-01", "wire-12", "wire-23"].iter().for_each(|w| assert!(r.set_observed_strength(w, s).unwrap()));
+    cut(&mut resource, Rational::ZERO);
+    assert!(c.redecide(&resource).unwrap());
+    assert!(c.plan.interfaces.is_empty() && c.degraded.len() == 3);
+    // the old value is kept as what it is: of the first revision
+    assert_eq!((c.equivalence.value, mark(&c)), (whole, Some(first)));
+    assert!(c.plan_json().contains(&format!("\"measured_at_revision\":{first}")));
+    // a directory says it too, and keeps saying it
+    let dir = std::env::temp_dir().join(format!("dyne-old-measure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    c.write(&dir).unwrap();
+    std::fs::write(dir.join("graph.dcg"), dyne_split::dcg::to_text(&c.coupling)).unwrap();
+    let live = sn::live::Live::from_dir(&dir).unwrap();
+    assert_eq!(mark(live.converted()), Some(first));
+    std::fs::remove_dir_all(&dir).unwrap();
+    // the same neighbours again: the value holds again
+    let mut back = c.clone();
+    let mut whole_again = resource.clone();
+    cut(&mut whole_again, Rational::ONE);
+    assert!(back.redecide(&whole_again).unwrap());
+    assert_eq!((back.equivalence.value, mark(&back)), (whole, None));
+    // measured with the present neighbours: what the cut costs, which is the value of a fresh measurement
+    let value = c.measure_again(&original).unwrap();
+    assert!(value < 0.95, "{value}");
+    assert_eq!((c.equivalence.value, mark(&c)), (value, None));
+    assert_eq!(c.plan.guarantees.task_metric.as_ref().unwrap().value, format!("{value:?}"));
+    // and now the whole neighbourhood is the one that was not measured
+    assert!(c.redecide(&whole_again).unwrap());
+    assert!(mark(&c).is_some_and(|r| r > first));
+    // another model, or other data, is no measure of this conversion
+    let other = Original::Linear(heat_step(9, 1, 0.2, Format::F64));
+    assert_eq!(c.measure_again(&other).unwrap_err().code.as_str(), "E_BAD_INPUT");
 }
 
 #[test]

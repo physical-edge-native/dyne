@@ -52,7 +52,7 @@ pub struct LinearWeights {
 }
 
 impl LinearWeights {
-    fn term(&self, rel: [f64; 3]) -> Option<&Term> {
+    pub(crate) fn term(&self, rel: [f64; 3]) -> Option<&Term> {
         let same = |t: &&Term| t.rel.iter().zip(&rel).all(|(a, b)| a.to_bits() == b.to_bits() || (*a == 0.0 && *b == 0.0));
         self.terms.iter().find(same)
     }

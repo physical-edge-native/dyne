@@ -607,6 +607,10 @@ pub struct TaskMetric {
     /// For a model with several outputs, whose units differ: the measure of each, by its name. `value` is then the measure
     /// of all with every output divided by its standard deviation over the data. Written only when there are any.
     pub groups: Vec<(String, String)>,
+    /// `Some(r)`: **the value does not hold for this plan.** It was measured with the neighbours of revision `r` of
+    /// `resource.yaml`; the neighbours, or the parts that the global model reaches, have changed since, and nothing was
+    /// measured with the present ones. Written only then.
+    pub measured_at_revision: Option<u64>,
 }
 
 /// The reasons of one decision (REQ-SP-8).
@@ -2221,6 +2225,7 @@ impl PartitionPlan {
                             ("steps", J::Num(u128::from(m.steps))),
                         ];
                         members.extend(m.batch.map(|b| ("batch", J::Num(u128::from(b)))));
+                        members.extend(m.measured_at_revision.map(|r| ("measured_at_revision", J::Num(u128::from(r)))));
                         if !m.groups.is_empty() {
                             members.push(("groups", J::Arr(m.groups.iter().map(|(output, value)| J::Obj(vec![("output", J::s(output.clone())), ("value", J::s(value.clone()))])).collect())));
                         }
@@ -3623,6 +3628,10 @@ impl PartitionPlan {
                     groups: match eq.get("groups") {
                         None => Vec::new(),
                         Some(_) => list(eq, "guarantees.equivalence", "groups")?.iter().map(|g| Ok((text_of(g, "guarantees.equivalence.groups[]", "output")?, text_of(g, "guarantees.equivalence.groups[]", "value")?))).collect::<Result<_, SplitError>>()?,
+                    },
+                    measured_at_revision: match eq.get("measured_at_revision") {
+                        None => None,
+                        Some(_) => Some(num(eq, "guarantees.equivalence", "measured_at_revision")?),
                     },
                 }),
             },
