@@ -809,18 +809,25 @@ pub struct TrafficRow {
     /// sees ([`crate::coupling::Delivery`]). `None`, and not written, when the input says nothing of such data: no
     /// traffic of this kind is known then.
     pub sensor_input: Option<Ratio>,
-    /// What one device doing the same work alone would need: every sensor's raw data sent to the fastest device
-    /// over the path of the smallest transfer time, and the data of `sensor_input` likewise.
+    /// The traffic when everything is collected on one device, calculated and never sent: every sensor's raw data goes to the
+    /// fastest device over the path of the smallest transfer time, and the data of `sensor_input` by the same rule, as that
+    /// device owns every place. To be compared with [`TrafficRow::divided`].
     pub centralized_baseline: Ratio,
 }
 
 impl TrafficRow {
     pub(crate) const ZERO: TrafficRow = TrafficRow { raw_sensor: Ratio::ZERO, interface: Ratio::ZERO, summary: Ratio::ZERO, sensor_input: None, centralized_baseline: Ratio::ZERO };
 
-    /// What the parts of the plan send, in bits per second: the load of a network. `None` if it leaves exact 128-bit
-    /// fractions. (Raw sensor data never leave a device of a plan.)
+    /// The traffic when divided: `raw_sensor` (0: never sent to another device), `interface`, `summary`, and `sensor_input`
+    /// where it is known. The other amount, for the comparison, is [`TrafficRow::centralized_baseline`]. `None` if the sum
+    /// leaves exact 128-bit fractions.
+    pub fn divided(&self) -> Option<Ratio> {
+        self.raw_sensor.checked_add(self.interface)?.checked_add(self.summary)?.checked_add(self.sensor_input.unwrap_or(Ratio::ZERO))
+    }
+
+    /// [`TrafficRow::divided`] in bits per second: the load of a network.
     pub(crate) fn load(&self) -> Option<Ratio> {
-        self.interface.checked_add(self.summary)?.checked_add(self.sensor_input.unwrap_or(Ratio::ZERO))?.checked_mul(Ratio::from_int(8))
+        self.divided()?.checked_mul(Ratio::from_int(8))
     }
 
     /// [`TrafficRow::load`] as the plan states it, rounded up.

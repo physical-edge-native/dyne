@@ -1130,7 +1130,7 @@ pub fn summary(dir: &Path, c: &Inherited) -> String {
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per inference: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);
     }
-    text += &c.plan.traffic.sensor_input_line();
+    text += &c.plan.traffic.two_amounts();
     for p in &c.plan.parts {
         let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
         text += &format!("part {} on {}: {units} places\n", p.id, p.device);
