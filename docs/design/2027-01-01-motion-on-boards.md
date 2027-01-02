@@ -28,13 +28,13 @@ shifts. In full, this takes about 1.4 s per step. The interpreter on a board nee
   has. The first form was another: a board collected what lands in its own area, and neighbours exchanged shifts too. oersted
   found that a thing could vanish for a step at a border, when one board used the new shift and the other still the old one.
   In its simulation this cost contacts with the robot: +3.6 points (1.6 to 6.0) against the full computation in the open room at 700
-  rows, more than the 3 it allowed, while one board for the whole room had none of it. The new form does better and still misses that condition, see below;
+  rows, more than the 3 it allowed, while one board for the whole room had none of it. The new form meets the condition at 700 rows, see below;
 - six cells travel in each number of a message, so the wire format stays as it is;
 - a board that is off predicts nothing, and its neighbours go on. Whoever puts the maps together must treat its area as unknown.
 
 **Cost of a step at the limit**, counted with the messages of five neighbours and a picture that has something in every patch:
 148,000 instructions with 700 rows, **46 ms at 310 ns, 67 ms at 450 ns**; 67,000 with 300 rows, 21 to 30 ms. Each row is
-about 200 instructions. The radio and the sensor come on top. The measurement of 2027-01-12 decides the limit. Most steps are far below the limit: in the
+about 200 instructions. The radio and the sensor come on top. The measurement of 2027-01-12 decides whether 700 rows fit. Most steps are far below the limit: in the
 simulated film room the median is 30 rows. Memory: 64 KiB, and about 30 KiB of code.
 
 ## What the limit costs
@@ -57,7 +57,7 @@ oersted counted a shift that was too old in 0.3 % of the board steps at 700 rows
 That shifts up to 0.33 s old cost no visible contacts with the robot was tested in
 oersted (experiment 4, G8), not here.
 
-### Contacts with the robot: the condition is not met
+### Contacts with the robot
 
 oersted counted contacts in its simulation, 1000 episodes and 265 pushes per room, new seeds, commit 2f407bb1, neighbours' cells
 always one step old. Extra contacts against the full computation, in points; the condition, written before, allows at most 3
@@ -68,9 +68,10 @@ at the upper end:
 | 700 | +1.5 (0.4 to 3.019) | +1.1 (-0.4 to 3.019) | missed by a hair in both |
 | 300 | upper end 2.6 | upper end 4.2 | missed in the furniture room |
 
-So the boards' prediction is not shown to be as good as the full computation. By oersted's rule the prediction in the film is planned on
-the PC for now. Where the remaining contacts come from is not known; late cells and things lying across a border are
-candidates. A larger count at 700 rows follows.
+After that, a last and larger test with the same condition, 700 rows, 1011 pushes per room: +0.79 (-0.10 to 1.68) in the open room and
++1.29 (0.50 to 2.18) in the furniture room. **The condition is met at 700 rows**, also if no neighbour's cells ever come in time, so the
+wait for them may be short. The boards' prediction is still a little worse than the full computation: in the furniture room the whole
+range lies above 0. 300 rows did not meet the condition, so a board that is too slow for 700 rows needs another solution.
 
 ## Steps by the clock
 

@@ -3,7 +3,7 @@
 | Path | Contents |
 |---|---|
 | `crates/dyne-split` | the splitting library and the `dyne` command: the coupling graph of a problem, the device map, the split and its plan, the runtime on a PC, self-healing, conversion into Structure-Native Models |
-| `crates/split-actor`, `crates/lbm-actor` | the solvers that go into the modules for microcontrollers |
+| `crates/split-actor`, `crates/face-actor`, `crates/lbm-actor` | the solvers that go into the modules for microcontrollers |
 | `python/dyne`, `python/dyne_export` | the `dyne` command from Python; exporting public models to ONNX and checking them |
 | `crates/dyne-wire` | message format shared by every host (`no_std`): a 24-byte header (version, kind, quantity, sender, step, timestamp) and a payload per kind (border value and gradient, a band of values, position, hearsay) |
 | `crates/dyne-core` | deterministic random numbers, discrete-event clock, virtual network (loss, delay, partitions), WebAssembly loader |
