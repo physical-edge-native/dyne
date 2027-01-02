@@ -6,8 +6,8 @@ English | [日本語](README.ja.md)
 
 Dyne is a Rust library that provides the following:
 
-- It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a GPU, together with a map of the devices you have, and splits it into models or subdomain solvers (one solver per subdomain, as in the domain decomposition method, DDM) that run in parallel, or one after another from a queue *(planned)*, on **cheaper GPUs**.
-- It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a GPU, together with a map of the devices you have, and splits it into models or subdomain solvers that run in parallel, or one after another from a queue *(planned)*, on **CPUs**.
+- It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a GPU, together with a map of the devices you have, and splits it into models or subdomain solvers (one solver per subdomain, as in the domain decomposition method, DDM) that run in parallel, or one after another from a queue, on **cheaper GPUs**.
+- It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a GPU, together with a map of the devices you have, and splits it into models or subdomain solvers that run in parallel, or one after another from a queue, on **CPUs**.
 - It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a CPU, together with a map of the devices you have, and splits it into models or subdomain solvers that run in parallel, or one after another from a queue *(planned)*, on **microcontrollers**.
 - It provides the runtime for GPUs *(in progress)*, CPUs and microcontrollers *(in progress)* that runs these models and subdomain solvers.
 
@@ -92,8 +92,8 @@ Research prototype (v0.x): interfaces change without notice. Splitting for a map
 
 - **GPU runtime: in progress.** A model or a simulation can be split for GPUs; the parts cannot be computed on a GPU yet.
 - **Microcontroller runtime: in progress.** Earlier solvers of this repository ran on ESP32 boards, split over up to 16 of them with the same bits as on a PC. The parts that the `dyne` command writes have not run on a board yet, and neither has a small model of a Structure-Native Model.
-- **Several computers: not tested yet.** All runs of a split by the `dyne` command so far were on one PC, in threads or one part after another in one process. For models from ONNX files, the parts were not yet computed separately: one computation ran, and what each device would hold and send was counted (in progress, [#636](https://github.com/physical-edge-native/dyne/issues/636)).
-- **More parts than devices (running parts from a queue), alone or combined with running in parallel: planned.** Today there is one part per device.
+- **Several computers: tried on one computer only.** `dyne run --on` runs the parts on several computers, for inference and some physics simulations. It was tested with several processes on one PC, not yet on two real computers. How far the parts are kept apart in the other runs is on the [Status and limits](https://physical-edge-native.github.io/dyne/status/#what-a-run-on-one-pc-shows) tab.
+- **More parts than devices (running parts from a queue), alone or combined with running in parallel: not yet for training or on microcontrollers.** With `--parts` it works on CPUs for inference with ONNX models and for heat, waves, vibration and airflow.
 - **Numerical stability is guaranteed only within limits.** For physics simulations with a known condition on the time step, in the synchronous mode, `dyne` checks the condition before the run and refuses a step that breaks it. In the realtime mode, in which no device waits for late values, stability is not guaranteed in general. The plan of every split states what holds for it.
 
 Details: the [Status and limits](https://physical-edge-native.github.io/dyne/status/) tab. We do not claim that running split over many devices is better than a central computer or a GPU.
