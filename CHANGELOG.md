@@ -33,6 +33,7 @@ by one; they are in the history of the issues named.
 - Operators without an implementation of Dyne's own can be run by ONNX Runtime 1.29.0, within a stated tolerance (`--fallback`) (#561).
 - Errors and warnings have a code and are one line of JSON, for example `E_INFEASIBLE_MEMORY` and `W_IMBALANCE` (#561).
 - `dyne run` of a model whose operators are all Dyne's own computes every part with its own values and those it was sent. In training, `--verify-single` takes every step again in this way. Tests plant faults and require that the commands report them (#636).
+- Tests whose expected values are worked out in the test itself, for the physics solvers, the gradients, the stability limits and the choice of a split; the ONNX project's tests of single operators over two devices; and every error code (#612, #613, #614, #615, #616, #648, #659, #677, #681).
 - `global_model` in `device.yaml` names the device of the global model, and `parts: false` a device that gets no part (#584).
 - Data from sensors: a split can be told which devices see which places, places go to those devices, and the plan counts what they send as `sensor_input` (#597).
 - A Python package with the same commands, and export scripts for public models: ResNet-18, DistilBERT, Depth Anything 3, GraphCast, SmolVLA and π0 (`python/dyne_export`) (#561).
