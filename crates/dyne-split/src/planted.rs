@@ -17,8 +17,12 @@ use crate::matching::Matching;
 pub(crate) enum Fault {
     /// One number less is sent in every message between parts.
     NumberNotSent,
+    /// The first number that the parts of an inference compute by themselves is off, and what they send is as it should be.
+    NumberOfTheParts,
     /// The loss that the parts find by themselves in a training step is off by a thousandth.
-    PartsByThemselves,
+    LossOfTheParts,
+    /// The first gradient that they find is off by a thousandth.
+    GradientOfTheParts,
     /// The loss of the step that the training goes on with is off by a thousandth.
     SplitStep,
     /// The search gives a split whose first part fits on no device.
@@ -44,6 +48,13 @@ fn with<T>(fault: Fault, run: impl FnOnce() -> T) -> T {
 
 pub(crate) fn off(fault: Fault, loss: f64) -> f64 {
     if PLANTED.get() == Some(fault) { loss * 1.001 } else { loss }
+}
+
+pub(crate) fn changed(mut sets: Vec<Vec<crate::onnx_run::Tensor>>) -> Vec<Vec<crate::onnx_run::Tensor>> {
+    if PLANTED.get() == Some(Fault::NumberOfTheParts) {
+        sets.iter_mut().for_each(|outputs| outputs[0].data[0] += 1.0);
+    }
+    sets
 }
 
 /// Who sends what: per value or layer, from which device to which, and the stretches of numbers.
@@ -181,6 +192,14 @@ mod tests {
                     assert!(e.message.contains("was not sent"), "{}", e.message);
                 }
             }
+            if skip {
+                // the amounts come from a table that says who sends what, so they do not show who computed: the values do
+                let e = with(Fault::NumberOfTheParts, || dyne(&["run", s(&out), "--verify-single"])).unwrap_err();
+                assert!(e.message.contains("bit for bit: NO"), "{}", e.to_json());
+                let hash = |said: &str| said.split("sha256 of the final values ").nth(1).unwrap()[..64].to_string();
+                let plain = || dyne(&["run", s(&out)]).unwrap();
+                assert!(hash(&plain()) == hash(&said) && with(Fault::NumberOfTheParts, || hash(&plain())) != hash(&said));
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -274,9 +293,11 @@ mod tests {
             assert!(said.contains("by every part by itself"), "{said}");
             assert!(!verdict(&said).is_empty() && verdict(&said).iter().all(|v| v == "yes"), "{said}");
             // (the command ends with the report as its error, and nothing is written)
-            let e = with(Fault::PartsByThemselves, train).unwrap_err();
-            let said = e.message.replace("; ", "\n");
-            assert!(e.message.contains("does not keep its guarantee") && verdict(&said).iter().any(|v| v.starts_with("NO")), "{}", e.to_json());
+            for fault in [Fault::LossOfTheParts, Fault::GradientOfTheParts] {
+                let e = with(fault, train).unwrap_err();
+                let said = e.message.replace("; ", "\n");
+                assert!(e.message.contains("does not keep its guarantee") && verdict(&said).iter().any(|v| v.starts_with("NO")), "{}", e.to_json());
+            }
             let e = with(Fault::NumberNotSent, train).unwrap_err();
             assert!(e.message.contains("the parts by themselves sent other amounts"), "{}", e.to_json());
         }
