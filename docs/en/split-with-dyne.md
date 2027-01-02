@@ -278,7 +278,8 @@ one computer, and not yet on two real ones.
 
 What a device works out from its own sensor has to reach the device that owns the place the sensor sees. Dyne cannot know
 what a sensor sees, so for a converted model (`--ai-mode structure-native`) you declare it in the file for `--places-file`:
-one line for each place and device, with the bytes sent per use of the model. Here the sensor of `board-a` sees place 7, and the board sends 12 bytes about it:
+one line for each place and device, with the bytes sent per use of the model. Here the sensor of `board-a` sees place 7,
+and the board sends 12 bytes about it:
 
 ```text
 place 7 1.5 0.5 0
@@ -289,8 +290,28 @@ The search takes this into account when it decides which device gets a place. Wh
 `plan.json` as `sensor_input`. Two amounts are there to compare. **The traffic when divided** is `raw_sensor` + `interface` +
 `summary` + `sensor_input`; `raw_sensor` is 0, because raw sensor data is never sent to another device. **The traffic when
 collected on one device** (`centralized_baseline`) is calculated, not measured, and counts the values of `sensor_input` by the
-same rule. Either of the two can be the smaller one. If you do not declare what the sensors see, both leave
-these values out.
+same rule. Where the raw readings of a device are declared, it counts these, and not also what is worked out from them: one
+device that has the readings can work out the rest itself. Either of the two amounts can be the smaller one. If you do not
+declare what the sensors see, both leave these values out.
+
+## Choose the device of the global model
+
+Where a split has a global model, Dyne chooses its device. To choose it yourself, name it in the device map with
+`global_model`. `parts: false` marks a device that gets no part of the model; here `server` has the global model and nothing
+else:
+
+```yaml
+global_model: server
+networks:
+  - {id: lan, kind: wired, bandwidth_bps: 1000000000, devices: [desk, lab, server]}
+devices:
+  - {id: desk, class: cpu}
+  - {id: lab, class: cpu}
+  - {id: server, class: cpu, parts: false}
+```
+
+A device with `parts: false` that is not named in `global_model` gets nothing to compute, for example a PC that only shows
+the state.
 
 ## Other inputs
 
