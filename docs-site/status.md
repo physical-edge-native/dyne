@@ -48,10 +48,10 @@ Not every run keeps the parts apart in the same way, so the comparison with one 
 
 | What runs | How the parts are kept apart |
 |---|---|
-| Inference with ONNX models of several kinds of operator, and every run in turns (`--parts`) of an ONNX model; inference with a small dense network (`.dynm`); conversions by training; conversions that keep the weights of a network that passes messages | one thread for each part. It has only its own values, and gets the others as messages |
+| Inference with ONNX models, also in turns (`--parts`); inference with a small dense network (`.dynm`); conversions by training; conversions that keep the weights of a network that passes messages, and of Transformers in the synchronous mode | one thread for each part. It has only its own values, and gets the others as messages |
 | Heat, waves, vibration, airflow and Poisson; training of a small dense network (`.dynm`); models divided by roles, and in the realtime mode those divided by the parts of a body | one process computes the parts one after another. Values of another part are read only after they were handed over; if one is missing, the run stops |
 | Training of ONNX models | the steps are computed in one run. With `--verify-single` every step is computed again by one thread for each part, as in the first row, and compared. The parameters are updated in one place, and sending the updated ones is only counted |
-| **Dense networks from ONNX files split without `--parts`; Transformers converted with their weights, in the synchronous mode; models with operators that ONNX Runtime computes** | **not kept apart yet.** One computation runs, and Dyne counts what each device would hold and send. That the bits equal one device's follows from the fixed order of computation; it has not been measured with separated parts ([#636](https://github.com/physical-edge-native/dyne/issues/636)) |
+| **Models with operators that ONNX Runtime computes** | **not kept apart yet.** One computation runs, and Dyne counts what each device would hold and send. That the bits equal one device's follows from the fixed order of computation; it has not been measured with separated parts ([#636](https://github.com/physical-edge-native/dyne/issues/636)) |
 | **A lost device; a lost message in the synchronous mode** | **only recorded.** The lost device's values are not really taken away, and lost messages are counted. That recovery works when they are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)) |
 
 ## Which modes go together
