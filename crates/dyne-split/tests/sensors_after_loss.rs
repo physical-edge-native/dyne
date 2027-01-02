@@ -128,7 +128,7 @@ fn a_lost_device_with_a_sensor_sends_nothing() {
 /// what the sensors say about it.
 #[test]
 fn what_is_said_about_a_lost_global_place_waits() {
-    let split = Split::new("global-place", &graph(&[(0, "s", 7), (6, "b", 3)], true, false), &map("global_model: server\n"));
+    let split = Split::new("global-place", &graph(&[(0, "s", 7), (6, "a", 3)], true, false), &map("global_model: server\n"));
     let summary = 2 * 8 * 10 * 8;
     assert_eq!(split.figures(None), (Some(int(100)), int(1000 + 100), CHAIN + summary + 100 * 8));
     let lost = split.plan("fallback/without-server.json");
