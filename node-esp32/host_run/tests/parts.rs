@@ -5,8 +5,9 @@
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 #![cfg(unix)]
 
+mod ports;
+
 use std::collections::BTreeMap;
-use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -26,8 +27,7 @@ fn dyne(args: &[&str]) -> String {
 
 /// `n` ports nobody listens on now.
 fn ports(n: usize) -> Vec<u16> {
-    let held: Vec<UdpSocket> = (0..n).map(|_| UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
-    held.iter().map(|s| s.local_addr().unwrap().port()).collect()
+    ports::blocks(n, 1)
 }
 
 /// A split problem: its directory, a port per part, and the boards' messages.

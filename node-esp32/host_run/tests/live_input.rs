@@ -5,6 +5,8 @@
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 #![cfg(unix)]
 
+mod ports;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::UdpSocket;
 use std::path::PathBuf;
@@ -35,18 +37,9 @@ fn prepare(name: &str, boards: usize, feed: Feed) -> (PathBuf, SharedRun, Vec<u1
     let converted = sn::convert(&original, &Places::grid([4, 2, 1], 1.0).unwrap(), &map, &settings).unwrap();
     sn::command::write_files(&dir.join("out"), &map, &converted, &[]).unwrap();
     // three ports next to each other per board: the exchange, the input, and one for an application's own messages
-    let mut held = Vec::new();
-    while held.len() < boards + 1 {
-        let one = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let after = |k| one.local_addr().unwrap().port().checked_add(k).and_then(|p| UdpSocket::bind(("127.0.0.1", p)).ok());
-        if let (Some(a), Some(b)) = (after(1), after(2)) {
-            held.push((one, a, b));
-        }
-    }
-    let ports: Vec<u16> = held.iter().map(|s| s.0.local_addr().unwrap().port()).collect();
+    let ports = ports::blocks(boards + 1, 3);
     let addresses: BTreeMap<String, String> = ids.iter().map(String::as_str).chain(["global"]).zip(&ports).map(|(id, p)| (id.to_string(), format!("127.0.0.1:{p}"))).collect();
     let run = live_boards(&dir.join("out"), &addresses, &RunSettings::default(), 5, feed).unwrap_or_else(|e| panic!("{}", e.to_json()));
-    drop(held);
     let of_parts = run.boards.iter().map(|b| ports[ids.iter().position(|id| *id == b.device).unwrap()]).collect();
     (dir, run, of_parts)
 }
@@ -152,8 +145,12 @@ fn an_applications_task_gives_the_input_and_the_records_have_the_bits_of_one_dev
             Command::new(env!("CARGO_BIN_EXE_board")).args([&path, &json]).arg(ports[b.part].to_string()).env("DYNE_HOST_FRAMES", dir.join("frames.csv")).env("DYNE_HOST_CTL", gain).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
         })
         .collect();
-    join(&run, None, &Waits { give_up: Duration::from_secs(30), drain: Duration::from_millis(1500), ..Waits::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let joined = join(&run, None, &Waits { give_up: Duration::from_secs(10), drain: Duration::from_millis(1500), ..Waits::default() });
     let texts: Vec<String> = boards.into_iter().map(|c| String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap()).collect();
+    let states = || texts.iter().flat_map(|t| t.lines()).filter(|l| l.starts_with("status ") || l.contains("/example ")).collect::<Vec<_>>().join("\n");
+    if let Err(e) = joined {
+        panic!("{}\n{}", e.to_json(), states());
+    }
     let lines: String = texts.iter().flat_map(|t| t.lines()).filter(|l| l.starts_with("node/") && l.contains("/use ")).map(|l| format!("dyne/{l}\n")).collect();
     let r = replay_records(&dir.join("out"), &RunSettings::default(), &lines).unwrap_or_else(|e| panic!("{}", e.to_json()));
     assert_eq!((r.uses, r.incomplete), (60, 0));
@@ -167,9 +164,9 @@ fn an_applications_task_gives_the_input_and_the_records_have_the_bits_of_one_dev
             let step = (r.input[3] - r.input[0]) / (p + 1) as f64;
             assert!((step - 1.0).abs() < 1e-5, "the second place: {step}");
         }
-        assert!(seen.len() > 10, "part {p} used {} different frames", seen.len());
+        assert!(seen.len() > 10, "part {p} used {} different frames\n{}", seen.len(), states());
         let report = t.lines().rfind(|l| l.contains("/example ")).unwrap_or_else(|| panic!("no report:\n{t}"));
-        assert!(report.contains(&format!("\"gain\":{}.000", p + 1)) && !report.contains("\"heard\":0,") && !report.contains("\"given\":0,"), "{report}");
+        assert!(report.contains(&format!("\"gain\":{}.000", p + 1)) && !report.contains("\"heard\":0,") && !report.contains("\"given\":0,"), "{report}\n{}", states());
         assert!(!t.contains("did not take its command"));
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -184,13 +181,7 @@ fn an_applications_task_gives_the_motion_solver_its_cells() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("frames.csv"), format!("F,0,0,64,31,{}{}0\n", "500,".repeat(64), "5,".repeat(64))).unwrap();
-    let port = loop {
-        let one = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let p = one.local_addr().unwrap().port();
-        if p < 65533 && (1..3).all(|k| UdpSocket::bind(("127.0.0.1", p + k)).is_ok()) {
-            break p;
-        }
-    };
+    let port = ports::blocks(1, 3)[0];
     let names = ["m0".to_string()];
     let addresses = BTreeMap::from([("m0".to_string(), format!("127.0.0.1:{port}"))]);
     let t0_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64 + 1_000_000;

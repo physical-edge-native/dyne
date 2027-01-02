@@ -6,6 +6,8 @@
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 #![cfg(unix)]
 
+mod ports;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::net::UdpSocket;
@@ -104,8 +106,7 @@ fn pass_on(ways: &[(UdpSocket, u16)], lost: u32, late: Duration, done: &AtomicBo
 /// `n` boards with a port each, and the messages they start with: every board sends to a socket that passes its datagrams on.
 fn prepare(n: usize, steps: u64, limit: u32) -> (Made, Vec<String>, Vec<u16>, Vec<(UdpSocket, u16)>, u64) {
     let free = || UdpSocket::bind("127.0.0.1:0").unwrap();
-    let held: Vec<UdpSocket> = (0..n).map(|_| free()).collect();
-    let ports: Vec<u16> = held.iter().map(|s| s.local_addr().unwrap().port()).collect();
+    let ports = ports::blocks(n, 1);
     let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
     let addresses: BTreeMap<String, String> = names.iter().zip(&ports).map(|(d, p)| (d.clone(), format!("127.0.0.1:{p}"))).collect();
     // (the first step a while from now: the processes have to start)
