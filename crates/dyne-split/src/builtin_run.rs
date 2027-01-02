@@ -314,6 +314,43 @@ impl FaceK {
     }
 }
 
+/// What is across a face of a unit in the run on one device, with the face's coefficient.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Across {
+    /// Nothing comes through: no neighbour, or a closed face.
+    Nothing,
+    /// A fixed edge of value 0.
+    Edge(f64),
+    Unit(usize, f64),
+}
+
+/// The faces of every unit as [`run_builtin_single_in`] computes them: the lower and the upper one of each axis in turn.
+pub(crate) fn faces_of(arithmetic: Arithmetic, kind: &str, instance: &ProblemInstance) -> Result<Vec<Vec<Across>>, SplitError> {
+    let made = crate::entries::builtin(kind, instance)?;
+    let n = made.graph.len();
+    let g = |a: usize| instance.grid.get(a).copied().unwrap_or(1) as usize;
+    let mut point_of = vec![0usize; n];
+    for (p, u) in made.unit_of[0].iter().enumerate() {
+        if let Some(u) = u {
+            point_of[*u as usize] = p;
+        }
+    }
+    let grid = Grid { inst: instance, dims: [g(0), g(1), g(2)], unit_of: &made.unit_of[0], point_of };
+    let k = arithmetic.coefficients(face_coefficients(kind, instance, &grid, n)?);
+    let fixed = instance.boundary == Boundary::Fixed;
+    let face = |v: usize, a: usize, up: bool| {
+        let mut off = [0i32; 3];
+        off[a] = if up { 1 } else { -1 };
+        match grid.nb(v, off) {
+            Nb::Unit(w) if k.closed(if up { v } else { w }, a) => Across::Nothing,
+            Nb::Unit(w) => Across::Unit(w, k.up[if up { v } else { w }][a]),
+            Nb::None if fixed => Across::Edge(k.own[v]),
+            _ => Across::Nothing,
+        }
+    };
+    Ok((0..n).map(|v| (0..instance.grid.len()).flat_map(|a| [face(v, a, false), face(v, a, true)]).collect()).collect())
+}
+
 pub(crate) fn face_coefficients(kind: &str, inst: &ProblemInstance, grid: &Grid<'_>, n: usize) -> Result<FaceK, SplitError> {
     let per_place = match kind {
         "heat" => inst.coefficients.get("alpha").and_then(|c| c.values.as_ref()),

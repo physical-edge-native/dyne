@@ -115,11 +115,11 @@ fn the_command_brings_its_own_solver_also_for_the_fallback_plans() {
     assert_ne!(shas[0], shas[2]);
     // a problem the solver has no arithmetic for: planned as before, without artifacts, and the plan says why
     let flow = dir.join("flow.toml");
-    std::fs::write(&flow, "[problem]\nkind = \"lbm2d\"\ngrid = [30, 30]\nspacing = 1\ndt = 1\nsteps = 20\n[coefficients]\ntau = 0.8\n").unwrap();
+    std::fs::write(&flow, "[problem]\nkind = \"lbm_with_scalar\"\ngrid = [30, 30]\nspacing = 1\ndt = 1\nsteps = 20\n[coefficients]\ntau = 0.8\nu_ref = 0.05\n").unwrap();
     let out = dir.join("flow");
     let text = ok(&["partition", s(&flow), "--devices", s(&devices), "-o", s(&out)]);
     let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
-    assert!(text.contains("no artifact for part(s) ") && plan.contains("no artifact for part(s) ") && plan.contains("the lattice Boltzmann solver is the three-dimensional one"), "{text}{plan}");
+    assert!(text.contains("no artifact for part(s) ") && plan.contains("no artifact for part(s) ") && plan.contains("is not one of heat, "), "{text}{plan}");
     assert_eq!(plan.matches("\"artifact\":null").count(), 2, "{plan}");
     ok(&["verify", s(&out)]);
     // f32 beside f64, in the realtime mode: the two sides of a cut would not compute the same flux, so no modules

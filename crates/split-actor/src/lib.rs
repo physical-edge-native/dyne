@@ -201,6 +201,9 @@ pub struct State {
     /// [`MODEL_UPWIND`] and [`MODEL_DIFFUSION`], per axis
     courant: [f64; 3],
     flow_negative: [bool; 3],
+    /// The velocities of a flow that changes: from which step, and the two above ([`CFG_FLOW_FROM`])
+    flows: [(u64, [f64; 3], [bool; 3]); FLOWS_MAX],
+    n_flows: usize,
     /// [`MODEL_PAIR`]: the source's coefficient and interval, and the drive
     source_r: f64,
     source_every: u64,
@@ -256,6 +259,8 @@ static mut S: State = State {
     peer: [Format { int: 0, frac: 0 }; LINKS_MAX],
     courant: [0.0; 3],
     flow_negative: [false; 3],
+    flows: [(0, [0.0; 3], [false; 3]); FLOWS_MAX],
+    n_flows: 0,
     source_r: 0.0,
     source_every: 0,
     drive: 0.0,
@@ -324,6 +329,12 @@ impl State {
             CFG_SOURCE_R => self.source_r = value,
             CFG_SOURCE_EVERY => self.source_every = value as u64,
             CFG_DRIVE => self.drive = value,
+            CFG_FLOW_FROM => {
+                if let Some(f) = self.flows.get_mut(self.n_flows) {
+                    *f = (value as u64, self.courant, self.flow_negative);
+                }
+                self.n_flows += 1;
+            }
             k if (CFG_COURANT..CFG_COURANT + 3).contains(&k) => self.courant[(k - CFG_COURANT) as usize] = value,
             k if (CFG_FLOW_NEGATIVE..CFG_FLOW_NEGATIVE + 3).contains(&k) => self.flow_negative[(k - CFG_FLOW_NEGATIVE) as usize] = v != 0,
             k if (CFG_PEER_INT_BITS..CFG_PEER_INT_BITS + LINKS_MAX as u32).contains(&k) => self.peer[(k - CFG_PEER_INT_BITS) as usize].int = v,
@@ -378,6 +389,7 @@ impl State {
             CFG_CLEAR => {
                 self.n_own = 0;
                 self.n_init = 0;
+                self.n_flows = 0;
                 self.send.clear();
                 self.recv.clear();
             }
@@ -405,8 +417,12 @@ impl State {
             },
             _ => return -2,
         };
-        if self.n_own > OWN_MAX || self.send.refused || self.recv.refused {
+        if self.n_own > OWN_MAX || self.n_flows > FLOWS_MAX || self.send.refused || self.recv.refused {
             return -1;
+        }
+        let flows = &self.flows[..self.n_flows];
+        if flows.first().is_some_and(|f| f.0 != 0) || flows.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return INIT_BAD_PLAN;
         }
         let own = &self.own[..self.n_own];
         if !increasing(own) || own.iter().any(|&v| v as usize >= n) {
@@ -905,6 +921,9 @@ impl State {
             return STEP_OUT_OF_RANGE;
         }
         if Self::on_a_grid(self.model) {
+            if let Some(f) = self.flows[..self.n_flows].iter().rfind(|f| f.0 <= self.step) {
+                (self.courant, self.flow_negative) = (f.1, f.2);
+            }
             for k in 0..self.n_own {
                 self.next[k] = match self.model {
                     MODEL_FLUX => self.flux_update(k),
