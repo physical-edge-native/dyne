@@ -5,15 +5,15 @@ type: software
 abstract: >-
   Dyne is a Rust library with a command-line tool. It takes a neural network
   (training or inference) or a physics simulation, together with a map of the
-  available devices, and splits it into parts that exchange values. The
-  parts are meant for cheaper GPUs, CPUs and microcontrollers, and run in
-  parallel or, on CPUs, one after another. By default the split is exact:
-  the result has the same bits as Dyne's run on one device. A model can also be
+  available devices, and splits it into parts that exchange values. The parts
+  are meant for cheaper GPUs, CPUs and microcontrollers, and run in parallel
+  or, on CPUs, one after another. By default the split is exact: the result
+  has the same bits as Dyne's run on one device. A neural network can also be
   converted into small models that talk to their neighbours and one global
-  model, which sends less and is an approximation. The runtime computes on CPUs;
-  the runtimes for GPUs and microcontrollers are in progress, and the runs were
-  checked with several devices simulated on one computer. Dyne is part of the
-  Physical-Edge Native Architecture project.
+  model; the converted model is an approximation. The runtime computes on
+  CPUs; the runtimes for GPUs and microcontrollers are in progress, and the
+  runs were checked with several devices simulated on one computer. Dyne is
+  part of the Physical-Edge Native Architecture project.
 authors:
   - family-names: "Koyabu"
     given-names: "Natsuhi"

@@ -49,14 +49,14 @@ Not every run keeps the parts apart in the same way, so the comparison with one 
 | What runs | How the parts are kept apart |
 |---|---|
 | Inference with ONNX models, also in turns (`--parts`); inference with a small dense network (`.dynm`); conversions by training; conversions that keep the weights of a network that passes messages, and of Transformers in the synchronous mode | one thread for each part. It has only its own values, and gets the others as messages |
-| Heat, waves, vibration, airflow and Poisson; training of a small dense network (`.dynm`); models divided by roles, and in the realtime mode those divided by the parts of a body | one process computes the parts one after another. Values of another part are read only after they were handed over; if one is missing, the run stops |
-| Training of ONNX models | the steps are computed in one run. With `--verify-single` every step is computed again by one thread for each part, as in the first row, and compared. Where the parameters are on disk, or the memory does not suffice for that, one computation is taken instead, and the run says so. `--verify-single` cannot be combined with `--save` or `--resume`. The parameters are updated in one place, and sending the updated ones is only counted |
-| **Models with operators that ONNX Runtime computes** | **not kept apart yet.** One computation runs, and Dyne counts what each device would hold and send. That the bits equal one device's follows from the fixed order of computation; it has not been measured with separated parts ([#636](https://github.com/physical-edge-native/dyne/issues/636)) |
+| Heat, waves, vibration, airflow and Poisson; training of a small dense network (`.dynm`); models divided by roles, and in the realtime mode those divided by the parts of a body | one process computes the parts one after another. Values of another part are read only after they were handed over; if one is missing, the run stops. For heat, waves, vibration and airflow the values of all parts are in one array, and only this bookkeeping separates the parts |
+| Training of ONNX models | the steps are computed in one run. With `--verify-single` every step is computed again by one thread for each part, as in the first row, and compared. Where the parameters are on disk, or the parts would together need more than 12 GiB, one computation is taken instead, and the run says so. `--verify-single` cannot be combined with `--save` or `--resume`. The parameters are updated in one place, and sending the updated ones is only counted |
+| **Models with operators that ONNX Runtime computes** | **not kept apart yet.** One computation runs, and Dyne counts what each device would hold and send. The result agrees with one device within the stated tolerance; that has not been measured with separated parts ([#636](https://github.com/physical-edge-native/dyne/issues/636)) |
 | **A lost device; a lost message in the synchronous mode** | **only recorded.** The lost device's values are not really taken away, and lost messages are counted. That recovery works when they are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)) |
 
 ### Public models checked with separate parts
 
-Until 1 January 2027 a divided run of an ONNX model was one computation that only counted what each device would send. These public models were computed again with separate values for each device, split exactly into four parts ([record](https://github.com/physical-edge-native/dyne/blob/main/docs/2027-01-02-public-models-with-separate-parts.md)):
+Until 2 January 2027 every divided run of an ONNX model was one computation that only counted what each device would send. Since then `dyne run` computes a model whose operators are all Dyne's own with separate values for each part; the table above says what is still one computation. These public models were computed again in this way, split exactly into four parts ([record](https://github.com/physical-edge-native/dyne/blob/main/docs/2027-01-02-public-models-with-separate-parts.md)):
 
 | Model | Inference | One training step |
 |---|---|---|
@@ -66,13 +66,13 @@ Until 1 January 2027 a divided run of an ONNX model was one computation that onl
 | SmolVLA | the bits of one device | not run |
 | **GraphCast, π0** | **not checked in this way yet** | **not checked in this way yet** |
 
-The inputs were random numbers: this checks the split, not what the models are good for.
+The inputs were random numbers: this checks the split, not what the models are good for. Which part sends which number comes from one table made for all parts together, and the bytes that such a run prints are computed from that table, not counted when a message is sent.
 
 ## How far the tests go
 
-**Some acceptance tests are weak: they would pass although the implementation is broken.** The acceptance tests follow Dyne's specification and are not public. On 2027-01-01 an AI assistant that had not worked on the library checked them, mostly by breaking copies of the library on purpose. About half of them would still pass with some such break. That does not mean that the library is wrong in these places; it means that these tests do not show that it is right.
+**Some acceptance tests are weak: they would pass although the implementation is broken.** The acceptance tests follow Dyne's specification and are not public. On 2027-01-01 an AI assistant that had not worked on the library checked them, by breaking copies of the library on purpose; the tests that take long were read and not run. About half of them would still pass with some such break. That does not mean that the library is wrong in these places; it means that these tests do not show that it is right.
 
-Tests in the repository now plant such faults and require that Dyne reports them: a number that is not sent between two parts of an ONNX model or of a converted Transformer, a training step whose parts do not agree with it or that leaves its bound, and a part that fits on no device. Some of them cover small problems only. The other weak tests are still to be repaired.
+Tests in the repository now plant such faults and require that Dyne reports them: a number that is not sent between two parts of an ONNX model or of a converted Transformer, a training step whose parts do not agree with it or that leaves its bound, and a part that fits on no device. Some of them cover small problems only. For a model with several kinds of operator, the test of the number that is not sent sees the fault in the counted bytes; it would not notice if `dyne run` went back to one computation for the values. The other weak tests are still to be repaired.
 
 ## Which modes go together
 
@@ -106,6 +106,7 @@ The results with a room's digital twin are in [biot](https://github.com/physical
 ## Other limits
 
 - **A speed limit set by the network.** With exchange between neighbours only, information crosses one region per exchange. Following a field in real time requires region size ÷ exchange delay to exceed the speed at which the physics propagates. With the radio delays measured so far this excludes fast phenomena such as sound.
+- **The split is found by a search.** It is not always the one with the shortest estimated step time.
 - **Losses cost time.** In the synchronous mode devices wait for missing messages, so loss becomes delay and not error.
 - **Honest devices only.** The guarantees assume faults (loss, delay, devices that fail), not attacks. Authentication is future work.
 - **No claim of superiority** over centralised or GPU-based systems, and no attempt to replace packages for computational fluid dynamics.
