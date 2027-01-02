@@ -68,6 +68,16 @@ def main():
     text = open(os.path.join(out, "2", "results.md"), encoding="utf-8").read()
     need("Rehearsal on a PC" in text and (not firmware or "one use of the model took" in text and "one step of the prediction took" in text
                                                      and "neighbours' messages, " in text), "the text for the issue")
+    # new input at every use (issue #618): what the boards record has the bits of this PC; without the firmware's code there is none
+    code, text = day("--live")
+    results = json.load(open(os.path.join(out, str(n), "results.json"), encoding="utf-8"))["results"]
+    if firmware:
+        need(code == 0 and "2 of 2 cases PASS" in text, "the two cases with new input pass")
+        said = open(os.path.join(out, str(n), "results.md"), encoding="utf-8").read()
+        need(said.count("uses have the bits of one device") == 2 and "yes, every recorded use" in said, "the text with new input")
+        need(all(b["input"]["msgs"] > 0 and b["recorded"] > 100 for r in results for b in r["boards"]), "input came and was recorded")
+    else:
+        need(code == 1 and all("new input at every use needs a board" in r["error"] for r in results), "new input needs the firmware's code")
     # ports another program holds: the run takes others and says so
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         tcp.bind(("127.0.0.1", 0))
@@ -91,7 +101,7 @@ def main():
     code, text = day("--only", "heat")
     need(code == 2 and "boards [12] are not online" in text, "a board that is off")
     broker.stop()
-    print("9 cases on 3 fake boards that run " + ("the firmware's C code" if firmware else "the parts' files without it") + "; a wrong checksum, a refusal and a board that is off are found, and ports in use replaced")
+    print("9 cases on 3 fake boards that run " + ("the firmware's C code" if firmware else "the parts' files without it") + "; a wrong checksum, a refusal and a board that is off are found, and ports in use replaced" + ("; new input at every use, 2 cases" if firmware else ""))
 
 
 if __name__ == "__main__":

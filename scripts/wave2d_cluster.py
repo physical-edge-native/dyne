@@ -111,7 +111,7 @@ class Observer:
         self.cl.on_message = self._on_msg
         self.cl.on_connect = lambda c, u, f, rc, p=None: c.subscribe(
             [("dyne/node/+/status", 1), ("dyne/cfg/+/ack", 1), ("dyne/node/+/field2d", 0), ("dyne/node/+/rt", 0),
-             ("dyne/node/+/perf", 1)])
+             ("dyne/node/+/perf", 1), ("dyne/node/+/use", 1)])
         self.cl.connect(broker, port, 60)
         self.cl.loop_start()
 
