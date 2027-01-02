@@ -419,8 +419,9 @@
 #      diagonal bands, sent as configurations (dyne-split-plan, issue #687), two runs in a row. Linux and macOS
 # 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
 #      boards over MQTT that run the firmware's C code of step 100: its nine cases pass, and a wrong checksum, a board
-#      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
-#      parts' files without the C code
+#      that refuses and one that is off are told apart. With --live (issue #618) the boards get new input at every use, and
+#      what they record has the same bits when this PC computes it again. On Windows, where the day takes place, the fake
+#      boards run the parts' files without the C code, and the cases with new input must say that they need it
 # 102. the commands with an ONNX model on the documentation's page "Modes" (issue #578): scripts/docs_modes_check.py makes
 #      the two small models of examples/structure-native, runs the commands in both languages and compares what they
 #      print. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).

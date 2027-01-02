@@ -4,6 +4,7 @@
   python scripts/hwday_parts.py --broker 192.168.50.2 --nodes 11,12,13
   python scripts/hwday_parts.py --broker 192.168.50.2 --nodes 11,12,13 --only heat,model      (some cases again)
   python scripts/hwday_parts.py --broker 192.168.50.2 --nodes 11,12,13 --check                (only looks; runs nothing)
+  python scripts/hwday_parts.py --broker 192.168.50.2 --nodes 11,12,13 --live                 (issue #618, see below)
   python scripts/hwday_parts.py --practice                                       (without boards, all on this PC; no times)
 
 For every case it splits a small problem over the boards (`dyne partition`), writes their messages and expected checksums
@@ -18,6 +19,11 @@ component. One case failing does not stop the next.
   model    small models of a converted model    poisson  a Poisson problem
   motion   prediction by constant velocity, 25 patches per board, at most 700 rows of cells compared per step (issue #656)
   motionfull  the same with every shift in full: about 1.4 s per step
+
+With `--live` two other cases run instead (issue #618): a model of the demo's size that gets new made-up values from this PC ten
+times per second. What the boards used and computed is recorded and computed again on this PC, and must have the same bits.
+
+  live      150 uses, one every 200 ms          livefast  300 uses, one after the other: the shortest time of a use
 
 It writes hwday_out/<time>_parts/results.md, the text to paste into the issue, and results.json. The times are means the
 boards report: `compute` is dyne_step alone, `exchange` the rest of a call (send, wait, receive). For `model` and `demo` the time of
@@ -62,6 +68,19 @@ CASES = {
     "motion": dict(motion="50,700", calls=1),
     "motionfull": dict(motion="10,full", calls=1),
 }
+# new input at every use (issue #618): (uses, ms between them)
+LIVE = {
+    "live": dict(untrained="9x7,3,8", live=(150, 200), calls=2),
+    "livefast": dict(untrained="9x7,3,8", live=(300, 0), calls=2),
+}
+FEED_MS = 100
+
+
+def uses_options(case):
+    """What `dyne-split-boards` is told about the number of uses, the same for the files and for the global model."""
+    if "live" in case:
+        return ["--live", str(case["live"][0]), "--period-ms", str(case["live"][1])]
+    return ["--steps", str(case["uses"])] if "uses" in case else []
 
 
 class Stop(Exception):
@@ -130,7 +149,7 @@ def prepare(a, obs, name, case, run):
               os.path.join(run, "device.yaml"), "-o", out] + case.get("options", []), log, "dyne partition")
     if "motion" not in case:
         call([program(a, "dyne-split-boards"), out, "--addresses", os.path.join(run, "boards.txt"), "-o", messages]
-             + (["--steps", str(case["uses"])] if "uses" in case else []),
+             + uses_options(case),
              log, "dyne-split-boards")
     boards = []
     for e in json.load(open(os.path.join(messages, "expected.json"), encoding="utf-8")):
@@ -172,16 +191,22 @@ def run_case(a, obs, name, case, run):
         if not ack.get("ok"):
             raise Stop(f"board {b['node']} refused its configuration: {ack.get('err')}")
     joined = None
-    if name in ("model", "demo", "poisson"):
+    if name in ("model", "demo", "poisson") or "live" in case:
         cmd = [program(a, "dyne-split-boards"), os.path.join(run, "out"), "--addresses",
                os.path.join(run, "boards.txt"), "--join", "global"]
-        cmd += ["--steps", str(case["uses"])] if "uses" in case else []
+        cmd += uses_options(case)
         joined = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         # the boards start when this PC is ready, or the times would contain their wait for it
         line = joined.stdout.readline()
         if not line.startswith("ready"):
             raise Stop(f"this PC could not take part: {line}{joined.communicate()[0]}".strip())
+    feeder = None
     try:
+        if "live" in case:
+            # (it sends until the run is over; the boards take what comes)
+            feeder = subprocess.Popen([program(a, "dyne-split-boards"), os.path.join(run, "out"), "--addresses",
+                                       os.path.join(run, "boards.txt"), "--live", "1000000", "--period-ms", str(FEED_MS),
+                                       "--feed", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t1 = time.time()
         for b in boards:
             obs.publish(f"dyne/ctl/{b['node']}", {"cmd": "start"})
@@ -209,9 +234,12 @@ def run_case(a, obs, name, case, run):
             obs.publish(f"dyne/ctl/{b['node']}", {"cmd": "stop"})
         raise
     finally:
-        if joined and joined.poll() is None:
-            joined.kill()
+        for p in (joined, feeder):
+            if p and p.poll() is None:
+                p.kill()
+                p.wait()
     time.sleep(1.0)  # the last reports of the times
+    live = replay(a, obs, case, run, boards, last, t1) if "live" in case else None
     events = obs.since(t1)[0]
     rows = []
     for b in boards:
@@ -222,12 +250,16 @@ def run_case(a, obs, name, case, run):
         mean = (lambda k: round(sum(d[k]["mean"] * d["window"] for d in rt) / calls, 3)) if calls else (lambda k: None)
         step, compute = mean("step_ms"), mean("compute_ms")
         rows.append(dict(part=b["part"], board=b["node"], expected=b["want"], reported=got["crc32"],
-                         equal=got["crc32"] == b["want"], calls_timed=calls, compute_ms=compute,
+                         equal=live is not None or got["crc32"] == b["want"], calls_timed=calls, compute_ms=compute,
                          exchange_ms=None if step is None else round(step - compute, 3), call_ms=step,
                          sent=got.get("sent"), resent=got.get("resend"), dropped=got.get("test_dropped"),
                          came_within=got.get("came_within")))
+    if live:
+        rows = [dict(r, **got) for r, got in zip(rows, live["boards"])]
     timed = [r for r in rows if r["call_ms"] is not None]
     result = dict(case=name, ok=all(r["equal"] for r in rows), seconds=round(seconds, 1), boards=rows, joined=said)
+    if live:
+        result["replay"], result["uses"] = live["said"], case["live"][0]
     if "calls" in case and timed:
         result["calls_per_use"] = case["calls"]
         result["use_ms"] = round(case["calls"] * max(r["call_ms"] for r in timed), 1)
@@ -237,6 +269,29 @@ def run_case(a, obs, name, case, run):
         if counted:
             result["ns_per_instruction"] = round(max(counted))
     return result
+
+
+def replay(a, obs, case, run, boards, last, t1):
+    """What the boards recorded at every use, computed again on this PC; a use with other bits, or no record, is a Stop."""
+    uses = case["live"][0]
+    topics = {f"dyne/node/{b['part']}/use" for b in boards}
+    expected = len(boards) * uses - sum(last[b["node"]].get("input", {}).get("log_skip", 0) for b in boards)
+
+    def all_here(ev):
+        found = [(t, d) for _, t, d in ev if t in topics]
+        return found if len(found) >= expected else None
+    wait_for(obs, t1, 10, all_here)
+    records = [(t, d) for _, t, d in obs.since(t1)[0] if t in topics]
+    path = os.path.join(run, "records.txt")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.writelines(f"{t} {json.dumps(d)}\n" for t, d in records)
+    p = subprocess.run([program(a, "dyne-split-boards"), os.path.join(run, "out"), "--replay", path],
+                       capture_output=True, text=True, encoding="utf-8")
+    if p.returncode != 0:
+        raise Stop(f"the recorded uses ({len(records)} records): {(p.stdout + p.stderr).strip()}")
+    got = [dict(input=last[b["node"]].get("input", {}), recorded=sum(t == f"dyne/node/{b['part']}/use" for t, _ in records))
+           for b in boards]
+    return dict(said=p.stdout.strip(), boards=got)
 
 
 def markdown(a, results, commit):
@@ -249,17 +304,25 @@ def markdown(a, results, commit):
             lines.append(f"| {r['case']} | - | - | **NOT RUN** | | | |")
         for b in r.get("boards", []):
             lines.append(f"| {r['case']} | {b['part']} | {b['board']} | "
-                         + ("yes" if b["equal"] else f"**NO**: {b['reported']}, expected {b['expected']}")
+                         + ("yes, every recorded use" if "replay" in r else "yes" if b["equal"] else f"**NO**: {b['reported']}, expected {b['expected']}")
                          + " | " + " | ".join("-" if b[k] is None else str(b[k]) for k in ("compute_ms", "exchange_ms", "resent")) + " |")
     lines.append("")
     for r in results:
         if r.get("error"):
             lines.append(f"- **{r['case']}**: {r['error']}")
         elif r.get("use_ms") is not None:
-            what = {"model": "use of the model", "demo": "use of the model", "poisson": "iteration"}.get(r["case"], "step of the prediction")
+            what = {"model": "use of the model", "demo": "use of the model", "live": "use of the model",
+                    "livefast": "use of the model", "poisson": "iteration"}.get(r["case"], "step of the prediction")
             lines.append(f"- **{r['case']}**: one {what} took {r['use_ms']} ms on the slowest board "
                          f"({r['calls_per_use']} calls), {r['use_compute_ms']} ms of it computation"
                          + (f", {r['ns_per_instruction']} ns per WebAssembly instruction." if "ns_per_instruction" in r else "."))
+        if "replay" in r:
+            lines.append(f"  - of {r['uses']} uses: {r['replay']}.")
+            lines += [f"  - board {b['board']}: {b['input'].get('msgs')} messages with new values, oldest value used "
+                      f"{b['input'].get('oldest_ms')} ms old, {b['recorded']} uses recorded, {b['input'].get('log_skip')} records not sent"
+                      for b in r["boards"]]
+            if r["case"] == "live":
+                lines.append("  - the time of a use is without the wait for its turn every 200 ms, but with the wait for a board whose turn comes later.")
     came = [(r["case"], b["came_within"]) for r in results for b in r.get("boards", []) if r["case"] == "motion" and b.get("came_within")]
     if came:
         total = {k: sum(c[k] for _, c in came) for k in ("10", "20", "30", "50", "all")}
@@ -296,7 +359,8 @@ def main():
     ap.add_argument("--practice", action="store_true", help="three pretended boards on this PC, and nothing else needed")
     ap.add_argument("--broker", help="address of the MQTT broker (this PC, as the boards see it)")
     ap.add_argument("--nodes", help="node ids of the boards, for example 11,12,13 (2 to 4)")
-    ap.add_argument("--only", help="some of " + ",".join(CASES))
+    ap.add_argument("--only", help="some of " + ",".join([*CASES, *LIVE]))
+    ap.add_argument("--live", action="store_true", help="new made-up input at every use (issue #618): " + ",".join(LIVE))
     ap.add_argument("--check", action="store_true", help="look whether everything is ready, and run nothing")
     ap.add_argument("--timeout", type=float, default=300.0, help="longest wait for one run (s)")
     ap.add_argument("--ota-timeout", type=float, default=120.0, help="longest wait for sending one file (s)")
@@ -309,7 +373,11 @@ def main():
     ap.add_argument("--out", help="directory of the results (default hwday_out/<time>_parts)")
     ap.add_argument("--rehearsal", action="store_true", help=argparse.SUPPRESS)  # scripts/tests/check_hwday_parts.py
     a = ap.parse_args()
+    every = {**CASES, **LIVE}
+    names = a.only.split(",") if a.only else list(LIVE if a.live else CASES)
     broker = None
+    if a.practice and any(n in LIVE for n in names):
+        ap.error("--live has no practice: the pretended boards do not run the firmware's code")
     if a.practice:
         from hwday_fake_boards import Board
         broker = dyne_mqtt_lite.Broker("127.0.0.1", 0)
@@ -322,9 +390,8 @@ def main():
     elif not a.broker or not a.nodes:
         ap.error("--broker and --nodes are needed (or --practice)")
     a.nodes = [int(n) for n in a.nodes.split(",")]
-    names = a.only.split(",") if a.only else list(CASES)
-    if not 2 <= len(a.nodes) <= 4 or len(set(a.nodes)) != len(a.nodes) or any(n not in CASES for n in names):
-        ap.error("--nodes takes 2 to 4 different ids, and --only names from " + ",".join(CASES))
+    if not 2 <= len(a.nodes) <= 4 or len(set(a.nodes)) != len(a.nodes) or any(n not in every for n in names):
+        ap.error("--nodes takes 2 to 4 different ids, and --only names from " + ",".join(every))
     a.pc_ip = a.pc_ip or guess_host(a.broker)
     obs = Observer(dyne_mqtt_lite.pick("auto"), a.broker, a.mqtt_port)
     server = None
@@ -354,7 +421,7 @@ def main():
         for k, name in enumerate(names):
             print(f"[{k + 1}/{len(names)}] {name}", flush=True)
             try:
-                r = run_case(a, obs, name, CASES[name], os.path.join(out, name))
+                r = run_case(a, obs, name, every[name], os.path.join(out, name))
             except Stop as e:
                 r = dict(case=name, ok=False, error=str(e))
             print(f"  {'PASS' if r['ok'] else 'FAIL'}" + (f": {r['error']}" if r.get("error") else f" ({r['seconds']} s)"), flush=True)
@@ -367,7 +434,7 @@ def main():
         good = sum(r["ok"] for r in results)
         where = os.path.join(out, "results.md")
         print(f"{good} of {len(results)} cases PASS. " + (f"This was practice; the results are in {where}" if a.practice
-                                                       else f"Paste this file into issue #581: {where}"))
+                                                       else f"Paste this file into issue #{618 if names[0] in LIVE else 581}: {where}"))
         return 0 if good == len(results) else 1
     except Stop as e:
         print(f"NOT READY: {e}")

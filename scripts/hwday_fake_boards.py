@@ -9,6 +9,7 @@ Written by an AI assistant (Claude Code), 2027-01-01.
 """
 import json
 import os
+import socket
 import subprocess
 import urllib.request
 
@@ -19,6 +20,21 @@ class Board(FakeNode):
     """`command(file, message, port)` gives the process of a run; `work` is a folder for its files."""
     command = work = None
     wrong = refuses = False
+
+    def connect(self):
+        # a board takes new input at the port after its own (issue #608): two ports next to each other, held until a run
+        while True:
+            self.input = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.input.bind(("127.0.0.1", self.udp_port + 1))
+                break
+            except (OSError, OverflowError):
+                self.input.close()
+                other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                other.bind(("127.0.0.1", 0))
+                self.udp.close()
+                self.udp, self.udp_port = other, other.getsockname()[1]
+        super().connect()
 
     def ota_actor(self, d):
         self.file = os.path.join(self.work, f"{self.nid}.wasm")
@@ -34,6 +50,7 @@ class Board(FakeNode):
 
     def run_bsp(self):
         self.udp.close()
+        self.input.close()
         path = os.path.join(self.work, f"{self.nid}.json")
         with open(path, "wb") as f:
             f.write(self.message)
@@ -41,6 +58,8 @@ class Board(FakeNode):
                              stderr=subprocess.PIPE, text=True, encoding="utf-8")
         ended = False
         for line in p.stdout:
+            if line.startswith("board of part"):  # with new input: where the program says every board is
+                continue
             if line.startswith("{"):  # --as-board: one line at the end
                 line = "status " + json.dumps(dict(json.loads(line), state="done"))
             topic, text = line.split(" ", 1)
@@ -53,5 +72,7 @@ class Board(FakeNode):
                 self.pub_status({"error": "err"}.get(state, state), **d)
             elif topic.endswith("/rt"):
                 self.pub(topic, d)
+            elif topic.endswith("/use"):
+                self.pub(topic, d, qos=1)
         if not ended:
             self.pub_status("err", err=p.stderr.read().strip()[-200:] or "the run ended without a result")
