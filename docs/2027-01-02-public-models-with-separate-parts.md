@@ -9,10 +9,10 @@ messages. This page lists the public models that were run in that way.
 
 | Model | Parts | Inference | One training step | Dyne |
 |---|---|---|---|---|
-| ResNet-18 | 4 | the bits of one device | the bits of one device | bd61ae5a |
-| DistilBERT SST-2 (16 tokens) | 4 | the bits of one device | the bits of one device | bd61ae5a |
-| Depth Anything 3 Small | 4 | the bits of one device | the bits of one device | bd61ae5a |
-| SmolVLA (one denoising step) | 4 | the bits of one device | not run | bd61ae5a |
+| ResNet-18 | 4 | the bits of one device | the bits of one device | c78ac552 |
+| DistilBERT SST-2 (16 tokens) | 4 | the bits of one device | the bits of one device | c78ac552 |
+| Depth Anything 3 Small | 4 | the bits of one device | the bits of one device | c78ac552 |
+| SmolVLA (one denoising step) | 4 | the bits of one device | not run | c78ac552 |
 | GraphCast, π0 | – | **not run in this way yet** | **not run in this way yet** | – |
 
 The sources, revisions and export scripts of the models are in
@@ -49,19 +49,21 @@ so the training step updated every stored tensor of floating-point numbers. The 
 Another export of the same model can be another file and then gives other values: a second file of Depth Anything 3 Small
 did.
 
-All seven runs on bd61ae5a (rustc 1.100.1, a computer with 15 GB of memory):
+All seven runs on c78ac552, one run each (rustc 1.100.1, a computer with 15 GB of memory). The release v0.3.0 adds only
+texts and one line of a test to this commit: the program is the same. On bd61ae5a, earlier the same day, all seven gave the
+same hashes.
 
 | Run | SHA-256 of the final values (training: of the parameters) | Time | Memory |
 |---|---|---:|---:|
-| ResNet-18, inference | `5c537779afab2ef992daf0dd78e0ca0df4b2f7a806d9c66e22911e03870544e9` | 1.3 s | 374 MiB |
-| ResNet-18, training step | `075f66cb9e81f56861bbe194938b65cf899da601dcf979ad792d353e29619ca2` | 82 s | 1378 MiB |
-| DistilBERT, inference | `04d905110c02946791f669e70545adbefedab968e2609b7e897d616cd45a20d3` | 0.9 s | 64 MiB |
-| DistilBERT, training step | `6a4c2f382a278e35f7d345620784121c71ac9686805f2105e72b63871a2fa816` | 51 s | 2147 MiB |
-| Depth Anything 3 Small, inference | `12a8488218bbb81221c896f68005d857a8d6e9cc9f4a7d33a4c26049c49dd9e7` | 16 s | 273 MiB |
-| Depth Anything 3 Small, training step | `fc88f8367fbc3bb714ed3a51c5c32eb7480389bad0ed4a559198a67140921881` | 398 s | 2347 MiB |
-| SmolVLA, inference | `55ea2ffef6bedc105046a5893ee14831a87ef7d29505c82eaea286eabf2022df` | 388 s | 811 MiB |
+| ResNet-18, inference | `5c537779afab2ef992daf0dd78e0ca0df4b2f7a806d9c66e22911e03870544e9` | 1.3 s | 368 MiB |
+| ResNet-18, training step | `075f66cb9e81f56861bbe194938b65cf899da601dcf979ad792d353e29619ca2` | 78 s | 1376 MiB |
+| DistilBERT, inference | `04d905110c02946791f669e70545adbefedab968e2609b7e897d616cd45a20d3` | 0.8 s | 64 MiB |
+| DistilBERT, training step | `6a4c2f382a278e35f7d345620784121c71ac9686805f2105e72b63871a2fa816` | 48 s | 2144 MiB |
+| Depth Anything 3 Small, inference | `12a8488218bbb81221c896f68005d857a8d6e9cc9f4a7d33a4c26049c49dd9e7` | 15 s | 250 MiB |
+| Depth Anything 3 Small, training step | `fc88f8367fbc3bb714ed3a51c5c32eb7480389bad0ed4a559198a67140921881` | 366 s | 2350 MiB |
+| SmolVLA, inference | `55ea2ffef6bedc105046a5893ee14831a87ef7d29505c82eaea286eabf2022df` | 370 s | 811 MiB |
 
-The times contain the comparison with one device; other work ran beside some of the runs, so they are upper values. The
+The times contain the comparison with one device. The
 memory is the largest of the one process that held all parts. The runs of ResNet-18 and DistilBERT were also made by
 the session that wrote this page, on another computer, and those of ResNet-18 by an independent check; the hashes were the same.
 
