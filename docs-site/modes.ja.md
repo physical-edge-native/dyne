@@ -586,7 +586,7 @@ part 2 on pc2, plan from step 0: 0 steps not computed, 1399 steps on an older va
 self-healing: 0 switches, 1 rewrites of resource.yaml, 1500 steps computed
 ```
 
-この使い方ができるのは、物理シミュレーションと、学習し直して変換したモデルです。変換したモデルでは、`runtime.yaml` に `on_loss: go_on` と書きます。重みを引き継いで変換した AI モデルの自己修復は限られています。メッセージをやり取りするネットワークは、残った機器で部分を分け直して続けられます。Transformer と、役割ごとに分けたモデルは、まだ続けられません。
+この使い方ができるのは、熱伝導・波動・振動・気流・流れによる輸送・ポアソン方程式と、学習し直して変換したモデルです。変換したモデルでは、`runtime.yaml` に `on_loss: go_on` と書きます。重みを引き継いで変換した AI モデルの自己修復は限られています。メッセージをやり取りするネットワークは、残った機器で部分を分け直して続けられます。Transformer と、役割ごとに分けたモデルは、まだ続けられません。
 
 ## マイコン
 

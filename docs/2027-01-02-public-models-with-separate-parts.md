@@ -62,13 +62,14 @@ All seven runs on bd61ae5a (rustc 1.100.1, a computer with 15 GB of memory):
 | SmolVLA, inference | `55ea2ffef6bedc105046a5893ee14831a87ef7d29505c82eaea286eabf2022df` | 388 s | 811 MiB |
 
 The times contain the comparison with one device; other work ran beside some of the runs, so they are upper values. The
-memory is the largest of the one process that held all parts. The runs of ResNet-18 and DistilBERT were also made on a
-second computer with the same hashes.
+memory is the largest of the one process that held all parts. The runs of ResNet-18 and DistilBERT were also made by
+the session that wrote this page, on another computer, and those of ResNet-18 by an independent check; the hashes were the same.
 
 ## Would a wrong run be noticed?
 
 If the parts did not use what they receive, the comparison would say "yes" whatever the messages hold. So the first number
-of every received message was altered (1.5 times itself plus 1), in a copy of the program made for this only. All seven
+of every received message was altered (1.5 times itself plus 1), in a copy of the program made for this only (in the
+functions `exchange` of `oprun/turns.rs` and `oprun/apart.rs`; the copy is not kept). All seven
 runs then ended with an error: the result does not agree with one device. The same copy without the alteration gave the
 bits of one device for the inference of ResNet-18.
 

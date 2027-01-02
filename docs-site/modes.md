@@ -576,7 +576,7 @@ part 2 on pc2, plan from step 0: 0 steps not computed, 1399 steps on an older va
 self-healing: 0 switches, 1 rewrites of resource.yaml, 1500 steps computed
 ```
 
-This is for physics simulations, and for models converted by training with the line `on_loss: go_on` in `runtime.yaml`. The self-healing of AI models that keep their weights is limited: networks that pass messages go on after a loss, their parts divided again over the devices that are left; Transformers and models divided by roles cannot yet.
+This is for heat, waves, vibration, airflow, transport by a flow and the Poisson equation, and for models converted by training with the line `on_loss: go_on` in `runtime.yaml`. The self-healing of AI models that keep their weights is limited: networks that pass messages go on after a loss, their parts divided again over the devices that are left; Transformers and models divided by roles cannot yet.
 
 ## Microcontrollers
 
