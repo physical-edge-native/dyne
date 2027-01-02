@@ -32,7 +32,13 @@ def on_pre_build(config, **kwargs):
 LINK = re.compile(r"\]\((\.\./[^)\s#]+)(#[^)]*)?\)")
 
 
+# a block that is a file of the example, "```yaml device.yaml": the tests write it under that name, and the site shows the
+# name as the block's title (the builder takes no bare word after the language, and would pair the fences wrongly)
+NAMED = re.compile(r"^```(\w+) ([\w.-]+)$", re.MULTILINE)
+
+
 def on_page_markdown(markdown, page, config, files, **kwargs):
+    markdown = NAMED.sub(r'```\1 title="\2"', markdown)
     if not page.file.src_uri.startswith("guide/"):
         return markdown
 

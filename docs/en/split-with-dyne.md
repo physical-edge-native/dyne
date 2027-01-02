@@ -4,11 +4,11 @@ This guide splits a heat problem over three computers, runs the split, checks it
 the three fail during the run. The computers are simulated: everything runs on your PC, in a few seconds. You write two
 small files and no code.
 
-To split a model of your own that is written in Rust, see [split your own model](en/split-your-own-model.md).
+To split a model of your own that is written in Rust, see [split your own model](split-your-own-model.md).
 
 ## 1. Build the command
 
-You need Rust and the WebAssembly target ([installation](en/installation.md), step 1) and a copy of this repository. In
+You need Rust and the WebAssembly target ([installation](installation.md), step 1) and a copy of this repository. In
 the root of the repository:
 
 ```sh
@@ -201,7 +201,8 @@ equal to one device bit for bit: yes
 ```
 
 The two computers that are left went back to the last save, took over the points of `lab`, and finished with the same
-bits as before.
+bits as before. The failure is simulated: `lab` is marked as lost, but its values are not really taken away. That recovery
+works when the values are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)).
 
 ## Split a neural network that does not fit on one device
 
@@ -217,6 +218,10 @@ This is **model parallelism**: one model is split without changing its content a
 guarantees that the result equals the run on one device. Use it when a model is too large for one of your machines. It
 is what `dyne partition` does unless you ask for something else (the option `--ai-mode exact` says it explicitly), and
 it works for training too, with `--task train`.
+
+For a model from an ONNX file this has not been measured with separated parts yet: one computation runs, and Dyne counts what
+each device would hold and send. That the bits are equal follows from the fixed order of computation. Running the parts
+with separate memories is in progress ([#636](https://github.com/physical-edge-native/dyne/issues/636)).
 
 The guarantee has limits, and `plan.json` always states the one that holds (`guarantees`):
 
