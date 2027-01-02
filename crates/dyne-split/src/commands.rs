@@ -3729,6 +3729,12 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let mut sent = Vec::new();
     for done in losses.len() as u64 + 1..=run.steps {
         let (step, next) = train_step_on_plan(&net, &mut part, &inputs, &targets, rate, &hyper, &state, guarantee)?;
+        #[cfg(test)]
+        let step = {
+            let mut step = step;
+            step.step.loss = crate::planted::off(crate::planted::Fault::SplitStep, step.step.loss);
+            step
+        };
         sent = sent_by_interface(&part.plan, step.devices, &step.forward_bytes, &step.backward_bytes);
         losses.push(step.step.loss);
         finite.look(losses.len(), step.step.loss, step.step.gradients.numbers(), step.step.updated.numbers());

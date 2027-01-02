@@ -1250,7 +1250,10 @@ impl Sends {
             }
             sent.into_iter().map(|((from, to), stretches)| (from, to, stretches)).collect()
         };
-        Ok(Sends(net.layers.iter().enumerate().map(of_layer).collect()))
+        let sends: Vec<Vec<_>> = net.layers.iter().enumerate().map(of_layer).collect();
+        #[cfg(test)]
+        let sends = crate::planted::shortened(sends);
+        Ok(Sends(sends))
     }
 }
 
