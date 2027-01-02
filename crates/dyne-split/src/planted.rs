@@ -185,6 +185,52 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// One Attention over the places of a square of 4 by 4, a token each: three numbers in, two out.
+    fn transformer() -> Vec<u8> {
+        let weights = [("e", [3, 4]), ("q", [4, 4]), ("k", [4, 4]), ("v", [4, 4]), ("o", [4, 2])];
+        let constants: Vec<Vec<u8>> = weights.iter().enumerate().map(|(i, (name, dims))| tensor(&format!("w{name}"), dims, &numbers(i as u64 + 1, dims[0] * dims[1]))).collect();
+        let turned = [node("Transpose", &["k0"], "k"), bytes(5, &[bytes(1, b"perm"), number(8, 0), number(8, 2), number(8, 1), number(20, 7)].concat())].concat();
+        let nodes = [
+            node("MatMul", &["x", "we"], "t"), node("MatMul", &["t", "wq"], "q"), node("MatMul", &["t", "wk"], "k0"), node("MatMul", &["t", "wv"], "v"), turned,
+            node("MatMul", &["q", "k"], "score"), node("Softmax", &["score"], "share"), node("MatMul", &["share", "v"], "a"), node("Add", &["t", "a"], "r"), node("MatMul", &["r", "wo"], "y"),
+        ];
+        let rows = |name: &str, width: usize| {
+            let shape: Vec<u8> = [1, 16, width].iter().flat_map(|&d| bytes(1, &number(1, d as u64))).collect();
+            [bytes(1, name.as_bytes()), bytes(2, &bytes(1, &[number(1, 1), bytes(2, &shape)].concat()))].concat()
+        };
+        let graph = [nodes.iter().flat_map(|n| bytes(1, n)).collect(), constants.iter().flat_map(|c| bytes(5, c)).collect(), bytes(11, &rows("x", 3)), bytes(12, &rows("y", 2))].concat();
+        [number(1, 8), bytes(7, &graph), bytes(8, &number(2, 17))].concat()
+    }
+
+    /// `dyne run` of a converted Transformer: the parts and the global model compute by themselves. With means over several
+    /// tokens only the bits of the converted model show it, not the distance from the original.
+    #[test]
+    fn a_converted_transformer_notices_a_number_that_is_not_sent() {
+        let dir = folder("transformer");
+        std::fs::write(dir.join("m.onnx"), transformer()).unwrap();
+        std::fs::write(dir.join("elements.txt"), "input places 0 16 3\noutput places 0 16 2\n").unwrap();
+        let line = |seed: u64| numbers(seed, 48).iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ") + "\n";
+        std::fs::write(dir.join("data.txt"), (0..3).map(line).collect::<String>()).unwrap();
+        let (model, elements, data, out) = (dir.join("m.onnx"), dir.join("elements.txt"), dir.join("data.txt"), dir.join("out"));
+        let words = ["partition", s(&model), "--ai-mode", "structure-native", "--convert-mode", "inherit", "--places", "4x4", "--elements-file", s(&elements), "--devices", "2", "-o", s(&out)];
+        let more = ["--pool", "2", "--data", s(&data)];
+        let (single, grouped) = (words.to_vec(), [&words[..], &more].concat());
+        let run = || dyne(&["run", s(&out), "--verify-single"]);
+        for (partition, noticed) in [(&single, "the converted model differs from the original"), (&grouped, "the partition plan breaks REQ-SP-8")] {
+            dyne(partition).unwrap();
+            let said = run().unwrap();
+            assert!(said.contains("on one device: the same bits: yes"), "{said}");
+            // the run makes the plan again first, and finds it there
+            let e = with(Fault::NumberNotSent, run).unwrap_err();
+            assert!(e.message.contains(noticed), "{}", e.to_json());
+        }
+        // the plan was made with the same fault, so the amounts agree
+        assert!(with(Fault::NumberNotSent, || dyne(&single)).unwrap_err().message.contains("the converted model differs from the original"));
+        let e = with(Fault::NumberNotSent, || dyne(&grouped).and_then(|_| run())).unwrap_err();
+        assert!(e.message.contains("does not agree with one device") && e.message.contains("the same bits: no"), "{}", e.to_json());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The functions of the library behind them, with the same fault.
     #[test]
     fn the_parts_of_an_inference_and_of_a_training_step_are_apart() {
