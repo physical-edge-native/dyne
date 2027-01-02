@@ -507,7 +507,37 @@ pub mod split {
     pub const CFG_SUBSTEPS: u32 = 28;
     /// Cells in one message ([`MODEL_LBM`]): 152 values, within one datagram of `node-esp32`.
     pub const LBM_CELLS_PER_MESSAGE: usize = 8;
-    /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2).
+    /// Diffusion with a coefficient per axis (issue #575), in `f64`: `u' = u + total`, where `total` starts at 0 and per axis
+    /// with a [`CFG_COURANT`] other than 0, here `alpha·dt/h²` of that axis, gains `r·((lower − u) + (upper − u))`, in the
+    /// order x, y, z. At an insulated edge the value outside is the vertex's own, at a fixed one 0. Grid, boundary and
+    /// initial values as for [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`, and not those of
+    /// [`MODEL_FLUX`], whose sums run in another order. (12 and 13 are `small_model::MODEL_SMALL` and its `f32` form.)
+    pub const MODEL_DIFFUSION: u32 = 14;
+    /// [`MODEL_DIFFUSION`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_DIFFUSION_SINGLE: u32 = 15;
+    /// The fourth-order equation (issue #575), in `f64`: `u' = u − K·((−4d·near + 2·diagonal) + far)` with `K` in [`CFG_R`] and
+    /// `d` dimensions; `near` is the sum over the axes of `(lower − u) + (upper − u)`, `diagonal` and `far` sum `x − u` over
+    /// the diagonal neighbours and those two steps away. Outside the grid as for [`MODEL_DIFFUSION`]. Grid, boundary and initial
+    /// values as for [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`.
+    pub const MODEL_FOURTH_ORDER: u32 = 16;
+    /// [`MODEL_FOURTH_ORDER`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_FOURTH_ORDER_SINGLE: u32 = 17;
+    /// A field that drives another one (issue #575), in `f64`. The vertices of the source come first, then those of the
+    /// driven field, a grid each. The source changes in every step `s` with `(s + 1) % every == 0` ([`CFG_SOURCE_EVERY`]), by
+    /// the step of [`MODEL_DIFFUSION`] with [`CFG_SOURCE_R`] on every axis. The driven field takes that step with [`CFG_R`],
+    /// then adds [`CFG_DRIVE`] times the source's value at its place. Grid, boundary and initial values as for
+    /// [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`.
+    pub const MODEL_PAIR: u32 = 18;
+    /// [`MODEL_PAIR`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_PAIR_SINGLE: u32 = 19;
+    /// Configuration key ([`MODEL_PAIR`]): the source's `every · alpha · dt / h²`.
+    pub const CFG_SOURCE_R: u32 = 29;
+    /// Configuration key ([`MODEL_PAIR`]): the source changes every this many steps, at least 1.
+    pub const CFG_SOURCE_EVERY: u32 = 30;
+    /// Configuration key ([`MODEL_PAIR`]): `gamma · dt`.
+    pub const CFG_DRIVE: u32 = 31;
+    /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2); for
+    /// [`MODEL_DIFFUSION`] the axis's `alpha·dt/h²`.
     pub const CFG_COURANT: u32 = 22;
     /// Configuration key `CFG_FLOW_NEGATIVE + axis` ([`MODEL_UPWIND`]): 1 when the flow runs towards lower indices.
     pub const CFG_FLOW_NEGATIVE: u32 = 25;
@@ -552,6 +582,42 @@ pub mod split {
     /// `dyne_init2d` result: the plan is malformed (lists not increasing, too long, a vertex outside the grid, a
     /// received vertex that is also owned, or a link list on a face that is not an interface).
     pub const INIT_BAD_PLAN: i32 = -3;
+}
+
+/// Keys of `dyne_cfg` for `crates/motion-actor`, constant-velocity prediction of one area of a room (issue #656). In a step the
+/// neighbours exchange cells, and every board finds where its own patches go. Values are whole numbers.
+///
+/// Steps by the clock: after `dyne_init2d` the optional `dyne_by_clock()` (0 = yes) makes `dyne_inbox_write` take messages of any
+/// step, and `dyne_step` compute with the newest there are; `dyne_set_step(call)` says which call is next.
+pub mod motion {
+    /// Width of the room in patches of 3 by 3 cells.
+    pub const CFG_ROOM_W: u32 = 40;
+    /// Its height in patches.
+    pub const CFG_ROOM_H: u32 = 41;
+    /// Steps between the two pictures that are compared.
+    pub const CFG_BACK: u32 = 42;
+    /// Length of a step (ms).
+    pub const CFG_STEP_MS: u32 = 43;
+    /// A neighbour's cells that are older than so many steps are not used.
+    pub const CFG_OLDEST: u32 = 44;
+    /// A shift that was found longer ago than so many steps is not used.
+    pub const CFG_OLDEST_SHIFT: u32 = 45;
+    /// Rows of cells compared per step at most; 0: no limit.
+    pub const CFG_LIMIT: u32 = 46;
+    /// 1: every shift of every patch in full, to measure what that costs.
+    pub const CFG_FULL: u32 = 47;
+    /// Not 0: the solver makes its own moving picture, to measure without sensors; the number selects it.
+    pub const CFG_TEST_PICTURE: u32 = 48;
+    /// Four values per area, in patches: first column, first row, width, height. The own area first, then that of every
+    /// link in the order of the faces.
+    pub const CFG_AREA: u32 = 49;
+    /// Times ahead that are predicted (ms).
+    pub const AHEAD_MS: [i32; 4] = [500, 1000, 1500, 2000];
+    /// Numbers `dyne_get` gives per own patch: its nine present cells, 0 to 255, then how many cells to the right and down it will
+    /// have gone at each of [`AHEAD_MS`]. `dyne_input` takes the nine cells of every own patch.
+    pub const PER_PATCH: usize = 9 + 2 * AHEAD_MS.len();
+    /// Bytes in one value of a message: the value is the whole number with these as its lowest bytes, the first byte lowest.
+    pub const BYTES_PER_VALUE: usize = 6;
 }
 
 /// One small model of a converted model on a microcontroller (`crates/sn-actor`, issue #574): the keys of its

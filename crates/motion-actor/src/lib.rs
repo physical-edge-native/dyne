@@ -1,0 +1,515 @@
+//! Constant-velocity prediction of what moves in a room, for one area of it (issues #656 and #666).
+//!
+//! A room is a grid of cells, and a cell's occupancy is one byte: 0 is certainly free, 255 certainly occupied. Three by three cells are a patch. Every patch with something in it gets the shift, up to [`REACH`] cells
+//! along x and y, that maps the picture of some steps ago best on the present one, in the 9 by 9 cells around it. The
+//! prediction moves the patch's cells on with that shift, [`FAR`] cells at most.
+//!
+//! A room may be divided among boards, a [`Board`] each. In a step a board
+//!
+//! 1. takes the present picture of its own area ([`Board::begin`]),
+//! 2. gives every neighbour the cells near it, and takes theirs,
+//! 3. looks for the shifts of its own patches ([`Board::search`]), with a limit on the work,
+//! 4. says where its own patches will be, also beyond its area ([`Board::displacement`]).
+//!
+//! So everything is moved by one board only, and nothing is lost or doubled at a border. If all exchange in step and the limit
+//! is not reached, the boards' predictions put together are bit for bit that of one board that has the whole room. If a
+//! neighbour's cells are late, its newest ones are used for comparing. The limit on the work is counted in rows of cells
+//! compared, not in time, so that a step that was recorded can be computed again. Patches the limit leaves over keep their
+//! last shift and come first in the next step; one whose shift is too old stays where it is, and [`Board::waiting`] counts it.
+//!
+//! Whole numbers only: the same bits on every machine, and no mathematical functions. No heap.
+//!
+//! Written by an AI assistant (Claude Code), 2027-01-01.
+#![cfg_attr(target_arch = "wasm32", no_std)]
+
+pub mod solver;
+
+/// Cells of the largest room.
+pub const MAX_CELLS: usize = 1296;
+const MAX_PATCHES: usize = MAX_CELLS / 9;
+/// Pictures kept: the present one and up to eight steps back.
+pub const PICTURES: usize = 9;
+/// Largest shift along x or y between the two pictures, in cells.
+pub const REACH: i32 = 6;
+/// Nothing is moved on farther than this along x or y, in cells.
+pub const FAR: i32 = 12;
+/// So far into its neighbours a board must see, in cells: a patch is compared with its surroundings of 3 cells, [`REACH`] away.
+const SEEN: usize = REACH as usize + 3;
+/// Neighbours of a board.
+pub const MAX_LINKS: usize = 8;
+/// What a cell nothing is known about counts as when two pictures are compared. It is never given out as a prediction.
+pub const UNKNOWN: u8 = 127;
+/// A patch has something in it if one of its cells is above this (0.3).
+pub const SOMETHING: u8 = 76;
+
+const SIDE: i32 = 2 * REACH + 1;
+const SHIFTS: usize = (SIDE * SIDE) as usize;
+/// As a step: no shift was found yet.
+const NEVER: u32 = u32::MAX;
+const NO_SHIFT: u8 = (SHIFTS / 2) as u8;
+
+/// An area in patches: its first column and row, its width and height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// What a run keeps the same.
+#[derive(Clone, Copy, Debug)]
+pub struct Setting {
+    /// The room, in patches.
+    pub room: (usize, usize),
+    /// Steps between the two pictures compared, 1 to [`PICTURES`] - 1.
+    pub back: usize,
+    /// Length of a step (ms).
+    pub step_ms: i32,
+    /// A neighbour's values that are older than so many steps are not used.
+    pub oldest: u32,
+    /// A shift that was found longer ago than so many steps is not used.
+    pub oldest_shift: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    area: Area,
+    /// The step of the newest cells, or none yet.
+    cells: Option<u32>,
+}
+
+/// One board's part of the work.
+pub struct Board {
+    set: Setting,
+    own: Area,
+    links: [Link; MAX_LINKS],
+    n_links: usize,
+    step: u32,
+    /// Pictures of the room, as far as known here; `PICTURES` of them in turn.
+    picture: [[u8; MAX_CELLS]; PICTURES],
+    /// Shift of every patch, by its number: row * SIDE + column, [`NO_SHIFT`] = it stays.
+    shift: [u8; MAX_PATCHES],
+    /// The step each was found in, [`NEVER`] = not yet.
+    found: [u32; MAX_PATCHES],
+    /// The first step that has an earlier picture to compare with.
+    compare_from: u32,
+    /// The own patch the next search starts with.
+    first: usize,
+    /// The shifts from the nearest to the farthest, and what each costs per cell.
+    order: [u8; SHIFTS],
+    cost: [u32; SHIFTS],
+}
+
+fn root(x: u64) -> u64 {
+    // Newton's steps from above
+    if x < 2 {
+        return x;
+    }
+    let mut r = 1 << (32 - x.leading_zeros() / 2);
+    loop {
+        let next = (r + x / r) / 2;
+        if next >= r {
+            return r;
+        }
+        r = next;
+    }
+}
+
+fn squares(a: &[u8]) -> u32 {
+    a.iter().map(|&a| a as u32 * a as u32).sum()
+}
+
+fn of_shift(k: u8) -> (i32, i32) {
+    (k as i32 % SIDE - REACH, k as i32 / SIDE - REACH)
+}
+
+/// The cells of `a` that are within [`SEEN`] cells of `b`: first column and row, and the ones after the last. A multiple of
+/// three each.
+fn near(a: Area, b: Area) -> (usize, usize, usize, usize) {
+    ((a.x * 3).max((b.x * 3).saturating_sub(SEEN)), (a.y * 3).max((b.y * 3).saturating_sub(SEEN)),
+     ((a.x + a.w) * 3).min((b.x + b.w) * 3 + SEEN), ((a.y + a.h) * 3).min((b.y + b.h) * 3 + SEEN))
+}
+
+/// The place of every row of a rectangle in a picture `width` cells wide.
+fn for_rows(width: usize, (x0, y0, x1, y1): (usize, usize, usize, usize), mut f: impl FnMut(usize)) {
+    if x1 > x0 {
+        (y0..y1.max(y0)).for_each(|y| f(y * width + x0));
+    }
+}
+
+impl Board {
+    pub const EMPTY: Board = Board {
+        set: Setting { room: (0, 0), back: 1, step_ms: 1, oldest: 0, oldest_shift: 0 },
+        own: Area { x: 0, y: 0, w: 0, h: 0 },
+        links: [Link { area: Area { x: 0, y: 0, w: 0, h: 0 }, cells: None }; MAX_LINKS],
+        n_links: 0,
+        step: 0,
+        picture: [[0; MAX_CELLS]; PICTURES],
+        shift: [0; MAX_PATCHES],
+        found: [NEVER; MAX_PATCHES],
+        compare_from: 0,
+        first: 0,
+        order: [0; SHIFTS],
+        cost: [0; SHIFTS],
+    };
+
+    /// Prepares the board that has `own`; false if something does not fit. Its first step is `step`.
+    pub fn start(&mut self, set: Setting, own: Area, neighbours: &[Area], step: u32) -> bool {
+        let inside = |a: &Area| a.w > 0 && a.h > 0 && a.x + a.w <= set.room.0 && a.y + a.h <= set.room.1;
+        if set.room.0 * set.room.1 > MAX_PATCHES || set.back == 0 || set.back >= PICTURES || set.step_ms <= 0
+            || neighbours.len() > MAX_LINKS || !inside(&own) || !neighbours.iter().all(inside)
+        {
+            return false;
+        }
+        (self.set, self.own, self.n_links, self.step, self.first) = (set, own, neighbours.len(), step, 0);
+        for (l, &area) in self.links.iter_mut().zip(neighbours) {
+            *l = Link { area, cells: None };
+        }
+        // (each in its place: a board's stack is small)
+        self.picture.iter_mut().for_each(|p| p.fill(UNKNOWN));
+        self.shift.fill(NO_SHIFT);
+        self.found.fill(NEVER);
+        self.compare_from = step.saturating_add(set.back as u32);
+        for k in 0..SHIFTS {
+            let (x, y) = of_shift(k as u8);
+            // 0.0002 per cell of length, in squares of occupancy of 255 * 255
+            self.cost[k] = (root(13_005 * 13_005 * (x * x + y * y) as u64) / 1000) as u32;
+            self.order[k] = k as u8;
+        }
+        for i in 1..SHIFTS {
+            let mut j = i;
+            while j > 0 && self.cost[self.order[j - 1] as usize] > self.cost[self.order[j] as usize] {
+                self.order.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        true
+    }
+
+    /// Bytes of the own area's picture, and of a prediction.
+    pub fn own_cells(&self) -> usize {
+        self.own.w * self.own.h * 9
+    }
+
+    fn slot(&self, step: u32) -> usize {
+        step as usize % PICTURES
+    }
+
+    /// The run begins at step `step` instead of the one given to [`Board::start`], and there is no earlier picture. Cells of
+    /// neighbours that have come already are kept.
+    pub fn first_step(&mut self, step: u32) {
+        self.compare_from = step.saturating_add(self.set.back as u32);
+    }
+
+    /// Gives the pictures of the whole room from before the first step, so that it is searched like the later ones:
+    /// `cells(k, picture)` writes the one of `k` steps before. Right after [`Board::start`].
+    pub fn recall(&mut self, mut cells: impl FnMut(u32, &mut [u8])) {
+        for k in 1..=self.set.back {
+            cells(k as u32, &mut self.picture[(self.step as usize + PICTURES - k) % PICTURES]);
+        }
+        self.compare_from = self.step;
+    }
+
+    /// Starts step `step` with the present picture of the own area, row by row. Steps that were left out keep the picture
+    /// before them.
+    pub fn begin(&mut self, step: u32, cells: &[u8]) -> bool {
+        if cells.len() != self.own_cells() || step < self.step {
+            return false;
+        }
+        let last = self.slot(self.step);
+        for back in 0..(step - self.step).min(PICTURES as u32) {
+            self.picture[self.slot(step - back)] = self.picture[last];
+        }
+        self.step = step;
+        let (at, w) = (self.slot(step), self.own.w * 3);
+        let own = (self.own.x * 3, self.own.y * 3, self.own.x * 3 + w, (self.own.y + self.own.h) * 3);
+        let width = self.set.room.0 * 3;
+        let picture = &mut self.picture[at];
+        let mut rows = cells.chunks_exact(w);
+        for_rows(width, own, |i| picture[i..i + w].copy_from_slice(rows.next().unwrap_or(&[])));
+        for l in &self.links[..self.n_links] {
+            if l.cells.is_none_or(|s| step.saturating_sub(s) > self.set.oldest) {
+                let r = near(l.area, self.own);
+                for_rows(width, r, |i| picture[i..i + r.2 - r.0].fill(UNKNOWN));
+            }
+        }
+        true
+    }
+
+    /// The cells neighbour `link` needs, into `out`; how many. To be called after [`Board::begin`].
+    pub fn cells_for(&self, link: usize, out: &mut [u8]) -> usize {
+        let r = near(self.own, self.links[link].area);
+        let (picture, w, mut n) = (&self.picture[self.slot(self.step)], r.2 - r.0, 0);
+        for_rows(self.set.room.0 * 3, r, |i| {
+            out[n..n + w].copy_from_slice(&picture[i..i + w]);
+            n += w;
+        });
+        n
+    }
+
+    /// Bytes of neighbour `link`'s cells.
+    pub fn cells_from(&self, link: usize) -> usize {
+        let r = near(self.links[link].area, self.own);
+        r.2.saturating_sub(r.0) * r.3.saturating_sub(r.1)
+    }
+
+    /// The step of values that are taken: newer than `last`, and not from before the limit. A neighbour whose clock is
+    /// ahead counts as being in the same step.
+    fn taken(&self, last: Option<u32>, step: u32) -> bool {
+        last.is_none_or(|l| step > l) && self.step.saturating_sub(step) <= self.set.oldest
+    }
+
+    /// Takes the cells neighbour `link` sent in its step `step`; false if they are not used.
+    pub fn take_cells(&mut self, link: usize, step: u32, cells: &[u8]) -> bool {
+        let r = near(self.links[link].area, self.own);
+        let w = r.2.saturating_sub(r.0);
+        if !self.taken(self.links[link].cells, step) || w == 0 || cells.len() != w * r.3.saturating_sub(r.1) {
+            return false;
+        }
+        self.links[link].cells = Some(step);
+        // into the picture of their step, and until something newer comes into those after it
+        let age = self.step.saturating_sub(step).min(PICTURES as u32 - 1).min(self.step);
+        for s in self.step - age..=self.step {
+            let at = self.slot(s);
+            for (y, row) in cells.chunks_exact(w).enumerate() {
+                let i = (r.1 + y) * self.set.room.0 * 3 + r.0;
+                self.picture[at][i..i + w].copy_from_slice(row);
+            }
+        }
+        true
+    }
+
+    /// Finds the shifts of the own patches with something in them, comparing at most about `limit` rows of cells: a patch
+    /// that is begun gets the best shift found until then. Returns the rows compared and the patches left over. In the
+    /// first steps there is no earlier picture, and everything stays.
+    pub fn search(&mut self, limit: u32) -> (u32, u32) {
+        self.search_as(limit, false)
+    }
+
+    /// [`Board::search`] without a limit and with every shift of every patch in full, as the definition has it: the same
+    /// shifts, to measure what that costs.
+    pub fn search_full(&mut self) -> (u32, u32) {
+        self.search_as(u32::MAX, true)
+    }
+
+    fn search_as(&mut self, limit: u32, full: bool) -> (u32, u32) {
+        let (n, mut rows, mut left) = (self.own.w * self.own.h, 0, 0);
+        if self.step < self.compare_from {
+            return (0, 0);
+        }
+        let start = self.first;
+        for i in 0..n {
+            let q = (start + i) % n;
+            let (px, py) = (self.own.x + q % self.own.w, self.own.y + q / self.own.w);
+            let p = py * self.set.room.0 + px;
+            if !self.something(px, py) {
+                if full {
+                    self.best(px, py, NO_SHIFT, limit, full, &mut rows);
+                }
+                (self.shift[p], self.found[p]) = (NO_SHIFT, self.step);
+            } else if rows >= limit {
+                if left == 0 {
+                    self.first = q;
+                }
+                left += 1;
+            } else {
+                (self.shift[p], self.found[p]) = (self.best(px, py, self.shift[p], limit, full, &mut rows), self.step);
+            }
+        }
+        (rows, left)
+    }
+
+    /// The shift that is used for patch `p`: none if it is too old.
+    fn used(&self, p: usize) -> u8 {
+        if self.found[p] == NEVER || self.step.saturating_sub(self.found[p]) > self.set.oldest_shift {
+            NO_SHIFT
+        } else {
+            self.shift[p]
+        }
+    }
+
+    /// Own patches with something in them that stay where they are because their shift is too old, or not found yet.
+    pub fn waiting(&self) -> u32 {
+        let o = self.own;
+        let late = |p: usize| self.found[p] == NEVER || self.step - self.found[p] > self.set.oldest_shift;
+        (o.y..o.y + o.h).flat_map(|y| (o.x..o.x + o.w).map(move |x| (x, y)))
+            .filter(|&(x, y)| late(y * self.set.room.0 + x) && self.something(x, y))
+            .count() as u32
+    }
+
+    fn something(&self, px: usize, py: usize) -> bool {
+        let (now, width) = (&self.picture[self.slot(self.step)], self.set.room.0 * 3);
+        (0..3).any(|y| {
+            let i = (py * 3 + y) * width + px * 3;
+            now[i..i + 3].iter().any(|&v| v > SOMETHING)
+        })
+    }
+
+    /// The shift with the smallest sum of squares and cost, of equal ones the smallest number. It begins with the last
+    /// one, then from the nearest outwards; a shift is given up as soon as it is worse than the best.
+    fn best(&self, px: usize, py: usize, last: u8, limit: u32, full: bool, rows: &mut u32) -> u8 {
+        let (width, height) = (self.set.room.0 * 3, self.set.room.1 * 3);
+        let now = &self.picture[self.slot(self.step)];
+        let old = &self.picture[(self.step as usize + PICTURES * 2 - self.set.back) % PICTURES];
+        let (x0, x1) = ((px * 3).saturating_sub(3), (px * 3 + 6).min(width));
+        let (y0, y1) = ((py * 3).saturating_sub(3), (py * 3 + 6).min(height));
+        let n = ((x1 - x0) * (y1 - y0)) as u32;
+        let (mut best, mut at) = (u32::MAX, last);
+        for o in 0..=SHIFTS {
+            let k = if o == 0 { last } else { self.order[o - 1] };
+            let mut e = self.cost[k as usize] * n;
+            if o > 0 && !full && (e > best || *rows >= limit) {
+                break;
+            }
+            let (sx, sy) = of_shift(k);
+            // the middle rows first: they differ most
+            for i in 0..9usize {
+                let h = i.div_ceil(2);
+                let y = if i % 2 == 1 { py * 3 + 1 + h } else { (py * 3 + 1).wrapping_sub(h) };
+                if y < y0 || y >= y1 {
+                    continue;
+                }
+                *rows += 1;
+                let a = &now[y * width + x0..y * width + x1];
+                let from = y as i32 - sy;
+                // the columns of `a` whose earlier place is inside the room; outside it nothing was
+                let c0 = (sx - x0 as i32).clamp(0, a.len() as i32) as usize;
+                let c1 = (width as i32 + sx - x0 as i32).clamp(0, a.len() as i32) as usize;
+                if from < 0 || from >= height as i32 {
+                    e += squares(a);
+                } else {
+                    let b = from as usize * width + (x0 as i32 - sx + c0 as i32) as usize;
+                    for (&a, &b) in a[c0..c1].iter().zip(&old[b..b + c1 - c0]) {
+                        let d = a as i32 - b as i32;
+                        e += (d * d) as u32;
+                    }
+                    e += squares(&a[..c0]) + squares(&a[c1..]);
+                }
+                if e > best && !full {
+                    break;
+                }
+            }
+            if e < best || (e == best && k < at) {
+                (best, at) = (e, k);
+            }
+        }
+        at
+    }
+
+    /// Steps since neighbour `link` sent its newest cells, or none within the limit.
+    pub fn age(&self, link: usize) -> Option<u32> {
+        self.links[link].cells.map(|s| self.step.saturating_sub(s)).filter(|&a| a <= self.set.oldest)
+    }
+
+    /// Where the own patch `q` (row by row in the own area) will be `ahead_ms` from now: cells to the right and down.
+    pub fn displacement(&self, q: usize, ahead_ms: i32) -> (i32, i32) {
+        let p = (self.own.y + q / self.own.w) * self.set.room.0 + self.own.x + q % self.own.w;
+        let between = self.set.back as i32 * self.set.step_ms;
+        // to the nearest cell, halves away from zero
+        let far = |s: i32| ((2 * s.abs() * ahead_ms + between) / (2 * between)).min(FAR) * s.signum();
+        let (x, y) = of_shift(self.used(p));
+        (far(x), far(y))
+    }
+
+    /// Cell `c` of the own patch `q`, now.
+    pub fn cell(&self, q: usize, c: usize) -> u8 {
+        let (x, y) = ((self.own.x + q % self.own.w) * 3 + c % 3, (self.own.y + q / self.own.w) * 3 + c / 3);
+        self.picture[self.slot(self.step)][y * self.set.room.0 * 3 + x]
+    }
+
+    /// Puts the own patches where they will be into `room`, a picture of the whole room, row by row: the larger value where two meet.
+    /// The boards' predictions put into one picture are the prediction for the room.
+    pub fn predict(&self, ahead_ms: i32, room: &mut [u8]) {
+        let (w, h) = ((self.set.room.0 * 3) as i32, (self.set.room.1 * 3) as i32);
+        for q in 0..self.own.w * self.own.h {
+            let (dx, dy) = self.displacement(q, ahead_ms);
+            for c in 0..9 {
+                let x = ((self.own.x + q % self.own.w) * 3 + c % 3) as i32 + dx;
+                let y = ((self.own.y + q / self.own.w) * 3 + c / 3) as i32 + dy;
+                if (0..w).contains(&x) && (0..h).contains(&y) {
+                    let to = &mut room[(y * w + x) as usize];
+                    *to = (*to).max(self.cell(q, c));
+                }
+            }
+        }
+    }
+}
+
+/// A picture that moves, for measuring without sensors: a pattern over the whole room that moves one cell per step to the
+/// right, with something in nearly every patch, so that the search has as much to do as it can have. The cells of `own` in
+/// step `step`, row by row.
+pub fn test_picture(number: u32, step: u32, own: Area, out: &mut [u8]) {
+    let w = own.w * 3;
+    for (i, cell) in out[..w * own.h * 3].iter_mut().enumerate() {
+        let (x, y) = ((own.x * 3 + i % w) as u32, (own.y * 3 + i / w) as u32);
+        // (the same cell of the pattern, wherever it is by now)
+        let mut h = (x.wrapping_sub(step)).wrapping_mul(0x9E37_79B1) ^ y.wrapping_add(number).wrapping_mul(0x85EB_CA77);
+        h = (h ^ (h >> 15)).wrapping_mul(0xC2B2_AE3D);
+        *cell = (h >> 24) as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWN: Area = Area { x: 0, y: 0, w: 4, h: 3 };
+    const NEXT: Area = Area { x: 4, y: 0, w: 2, h: 3 };
+    const SET: Setting = Setting { room: (6, 3), back: 2, step_ms: 100, oldest: 3, oldest_shift: 2 };
+
+    fn board(neighbours: &[Area]) -> Box<Board> {
+        let mut b = Box::new(Board::EMPTY);
+        assert!(b.start(SET, OWN, neighbours, 0));
+        b
+    }
+
+    #[test]
+    fn every_patch_has_its_turn() {
+        // all patches have a wrong shift in a picture that stands still, and the work is enough for one of them
+        let mut b = board(&[]);
+        let cells: Vec<u8> = (0..108).map(|i| 100 + i as u8 * 37 % 100).collect();
+        (0..3).for_each(|step| assert!(b.begin(step, &cells)));
+        b.shift = [0; MAX_PATCHES];
+        b.found = [2; MAX_PATCHES];
+        for step in 3..15 {
+            assert!(b.begin(step, &cells));
+            assert_eq!(b.search(11).1, 11, "patches left over in step {step}");
+            // a shift lasts two steps: three patches have a fresh one, the others wait
+            assert_eq!(b.waiting(), if step < 5 { 0 } else { 9 }, "step {step}");
+        }
+        for p in (0..3).flat_map(|y| (0..4).map(move |x| y * 6 + x)) {
+            assert_eq!(b.shift[p], NO_SHIFT, "patch {p}");
+        }
+    }
+
+    #[test]
+    fn of_equal_shifts_the_smallest_number_is_taken() {
+        // one column now, and the same one two cells to the left and to the right before
+        let mut b = board(&[]);
+        let columns = |on: &[usize]| -> Vec<u8> { (0..108).map(|i| if on.contains(&(i % 12)) { 200 } else { 0 }).collect() };
+        for (step, on) in [[2, 6], [2, 6], [4, 4]].iter().enumerate() {
+            assert!(b.begin(step as u32, &columns(on)));
+        }
+        for last in [NO_SHIFT, NO_SHIFT - 2, NO_SHIFT + 2] {
+            b.shift = [last; MAX_PATCHES];
+            b.search(u32::MAX);
+            assert_eq!(b.shift[7], NO_SHIFT - 2, "begun with {last}");
+        }
+    }
+
+    #[test]
+    fn cells_of_a_neighbour_that_is_silent_become_unknown() {
+        let mut b = board(&[NEXT]);
+        let place = 12; // the first cell of the neighbour's area
+        for step in 0..8 {
+            assert!(b.begin(step, &[9; 108]));
+            if step == 2 {
+                assert!(b.take_cells(0, step, &[50; 54]));
+            }
+            let want = if (2..=5).contains(&step) { 50 } else { UNKNOWN };
+            assert_eq!(b.picture[b.slot(step)][place], want, "step {step}");
+        }
+        assert!(!b.take_cells(0, 3, &[50; 54]), "too old by now");
+    }
+}

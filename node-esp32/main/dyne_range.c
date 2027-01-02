@@ -45,6 +45,7 @@
 #include "vl53l5cx_api.h"
 
 #include "dyne_node.h"
+#include "dyne_buf.h"
 #include "dyne_sense.h"
 #include "dyne_timesync.h"
 
@@ -172,14 +173,14 @@ static void publish_state(void)
     xSemaphoreTake(s_mx, portMAX_DELAY);
     range_cfg_t c = s_cfg;
     xSemaphoreGive(s_mx);
-    int n = snprintf(json, sizeof(json),
+    size_t n = dyne_buf_add(json, sizeof(json), 0,
                      "{\"range\":{\"found\":%s,\"ranging\":%s,\"init_ms\":%d,\"res\":%d,\"hz\":%d,\"row\":%d,"
                      "\"flip\":%s,\"pub_every\":%d,\"sid\":%u,\"x\":%.4f,\"y\":%.4f,\"yaw_deg\":%.4f,"
                      "\"arm_m\":%.4f,\"frames\":%u,\"taken\":%u,\"read_err\":%llu,\"err\":\"%s\"},",
                      s_found ? "true" : "false", s_ranging ? "true" : "false", s_init_ms, c.res, c.hz, c.row,
                      c.flip ? "true" : "false", c.pub_every, (unsigned)c.sid, c.x, c.y, c.yaw_deg, c.arm_m,
                      (unsigned)s_seq_raw, (unsigned)s_seq, (unsigned long long)s_read_err, s_err);
-    n += snprintf(json + n, sizeof(json) - n,
+    n = dyne_buf_add(json, sizeof(json), n,
                   "\"pan\":{\"en\":%s,\"run\":%s,\"servo\":%s,\"gpio\":%d,\"n_pos\":%d,\"id_base\":%u,"
                   "\"pos\":%d,\"deg\":%.3f,\"cycles\":%llu,\"accept\":%llu,\"discard\":%llu,\"timeout\":%llu}}",
                   c.pan_en ? "true" : "false", s_pan_run ? "true" : "false", s_servo_ok ? "true" : "false",

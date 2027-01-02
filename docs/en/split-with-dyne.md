@@ -166,7 +166,7 @@ part 0 on desk: 99 units
 part 1 on lab: 83 units
 part 2 on shelf: 10 units
 fallback plans for the loss of a device: 3 of 3, in fallback/; no state is saved (--recovery rollback saves it)
-part 2 on shelf: parts/part-0002.wasm (... bytes), asks for 81920 bytes of memory: 65536 that it declares and 16384 for its code
+part 2 on shelf: parts/part-0002.wasm (... bytes), asks for 86016 bytes of memory: 65536 that it declares and 20480 for its code
 ```
 
 The slower device gets fewer points, and its part is a WebAssembly module with the solver in it. The `flops` here make

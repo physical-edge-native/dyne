@@ -260,6 +260,10 @@ pub fn trace_for(g: &OpGraph, device_of_point: Devices<'_>, step: Option<&[Tenso
             }
         }
     }
+    #[cfg(test)]
+    {
+        out.sent = crate::planted::shortened(std::mem::take(&mut out.sent));
+    }
     Ok(out)
 }
 

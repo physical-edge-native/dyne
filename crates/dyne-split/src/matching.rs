@@ -3924,6 +3924,13 @@ fn search_by_memory(ctx: &Ctx, settings: &Settings) -> Result<Vec<Candidate>, Ma
 /// Matches the model against the device map and returns the chosen split with everything the partition plan
 /// records about it. See the module documentation for the objective and the search.
 pub fn match_split(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
+    let found = match_or_say_why(demand, supply, settings);
+    #[cfg(test)]
+    let found = found.map(crate::planted::misplaced);
+    found
+}
+
+fn match_or_say_why(demand: &Demand, supply: &Supply, settings: &Settings) -> Result<Matching, MatchError> {
     if let Some(device) = &settings.given {
         return describe_assignment(demand, supply, &Settings { given: None, explain: false, ..settings.clone() }, device);
     }
@@ -5205,6 +5212,25 @@ mod tests {
         supply.devices[0].memory_bytes = 1 << 20;
         supply.paths[0][1] = None;
         says(rule(&demand, &supply, &found), "REQ-SP-5");
+    }
+
+    /// The search and the check of a finished split both ask for the way from a device in the cloud to the site, so a wrong
+    /// way is seen by neither: its length is stated here.
+    #[test]
+    fn the_way_to_the_site_is_the_latency_to_the_nearest_device_there() {
+        let device = |id: &str, cloud: bool| SupplyDevice { id: id.to_string(), cloud, ..Supply::uniform(1, 1, 1, 1, 1).devices[0].clone() };
+        let network = |id: &str, latency_ns: u64| SupplyNetwork { id: id.to_string(), latency_ns, ..Supply::uniform(1, 1, 1, 1_000_000, 1).networks[0].clone() };
+        // far - (30 ms) - gate - (2 ms) - near, and far - (50 ms) - near
+        let map = |gate: bool| Supply::from_networks(vec![device("far", true), device("gate", gate), device("near", false)], vec![network("a", 30_000_000), network("b", 2_000_000), network("c", 50_000_000)], &[vec![0, 1], vec![1, 2], vec![0, 2]]);
+        assert_eq!(map(false).way_to_site(0), 30_000_000);
+        // the gate is in the cloud too: the way goes through it
+        let mut supply = map(true);
+        assert_eq!((supply.way_to_site(0), supply.way_to_site(1)), (32_000_000, 2_000_000));
+        // the only device on site is lost: there is no way, and the cloud does not become the site
+        supply.devices[2].alive = false;
+        assert_eq!(supply.way_to_site(0), u128::MAX);
+        supply.devices.iter_mut().for_each(|d| d.cloud = true);
+        assert_eq!(supply.way_to_site(0), 0);
     }
 
     #[test]

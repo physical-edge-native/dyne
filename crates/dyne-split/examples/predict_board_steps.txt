@@ -1,15 +1,15 @@
 41x41 heat on 4 boards, 20 steps; instructions counted by wasmi on split-actor.wasm
 rectangles 2x2:
-  instructions per step, by board: [136212, 129515, 129515, 123149]
-  at 100 ns per instruction (placeholder) and 2 ms latency: 15.29 ms per step
-  if the busiest board measured 30 ms per step: 220.2 ns per instruction
+  instructions per step, by board: [93021, 88484, 88484, 84170]
+  at 100 ns per instruction (placeholder) and 2 ms latency: 11.07 ms per step
+  if the busiest board measured 30 ms per step: 322.5 ns per instruction
   on one shared channel (2 hops, 200 us per hop, 1 MB/s, 50 us per message received: placeholders), 1 % loss, 100 ms resend, 200 steps:
-    median step 17.69 ms, 10 steps over 100 ms, 12 resends
-    step skew: at most 1 between neighbours, 2 overall; value age: median 4.44 ms, largest 205.23 ms
+    median step 14.01 ms, 10 steps over 100 ms, 12 resends
+    step skew: at most 1 between neighbours, 2 overall; value age: median 4.46 ms, largest 205.23 ms
 rectangles 1x4:
-  instructions per step, by board: [134793, 130934, 130934, 121730]
-  at 100 ns per instruction (placeholder) and 2 ms latency: 15.29 ms per step
-  if the busiest board measured 30 ms per step: 222.6 ns per instruction
+  instructions per step, by board: [92682, 88823, 88823, 83831]
+  at 100 ns per instruction (placeholder) and 2 ms latency: 11.07 ms per step
+  if the busiest board measured 30 ms per step: 323.7 ns per instruction
   on one shared channel (2 hops, 200 us per hop, 1 MB/s, 50 us per message received: placeholders), 1 % loss, 100 ms resend, 200 steps:
-    median step 17.40 ms, 10 steps over 100 ms, 12 resends
+    median step 13.19 ms, 10 steps over 100 ms, 12 resends
     step skew: at most 1 between neighbours, 3 overall; value age: median 4.69 ms, largest 207.69 ms
