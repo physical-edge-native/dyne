@@ -422,7 +422,10 @@ fn gradients<'g>(g: &'g OpGraph, trace: &Trace, inputs: &[Tensor], targets: &[Te
     }
     squares.sort_by_key(|x| (x.0, x.1));
     let loss = squares.into_iter().fold(0.0, |sum, x| f.a(sum, x.2));
-    Ok((f.d(loss, count as f64), all, sent))
+    let loss = f.d(loss, count as f64);
+    #[cfg(test)]
+    let loss = crate::planted::off(crate::planted::Fault::PartsByThemselves, loss);
+    Ok((loss, all, sent))
 }
 
 /// The most memory that [`fits`] lets the devices of a divided step take together.
@@ -440,7 +443,7 @@ pub(crate) fn fits(g: &OpGraph, devices: usize) -> bool {
 }
 
 /// [`super::advance`] with every device by itself. The update of a number needs its own gradient and its own state only,
-/// and is made for all devices in one place.
+/// and is made for all devices in one place: no device sends updated parameters here, [`super::SplitStep`] only counts them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn advance_apart(g: &OpGraph, devices: Devices<'_>, inputs: &[Tensor], targets: &[Tensor], rate: f64, hyper: &crate::train::Hyper, kept: &mut Kept, guarantee: TrainGuarantee) -> SplitResult<(Advance, Sent)> {
     let (rule, powers) = crate::train::Rule::new(kept.optimizer, g.format, rate, hyper, kept.powers)?;

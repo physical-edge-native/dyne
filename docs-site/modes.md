@@ -68,6 +68,8 @@ python path/to/dyne/examples/structure-native/make_models.py models
 
 `policy.dynm` has the size of a robot's walking policy. `models/` gets a network over a mesh (`mesh.onnx`) and a network that turns a field into the next one (`field.onnx`). Their weights are random or made up: they show the commands and compute nothing useful. Use your own `model.onnx` in their place.
 
+`--verify-single` compares the split run with one device. In all examples on this page where it is used without a lost device, the parts really exchange the values they need. With your own ONNX model split exactly, they do not yet: see [what a run on one PC shows](status.md#what-a-run-on-one-pc-shows).
+
 ## User 1
 
 ```mermaid
@@ -381,11 +383,11 @@ number format of the one device compared with: f64
 relative L2 difference of the final state from one device: 2.275174049648792e-2 (largest over the steps 2.3843706910999598e-2); within the tolerance 1e-5: NO
 ```
 
-The last line compares the run with one device. With these values every message arrives one step late, and the difference is about 2 %. Dyne warns that the stability of such a run is not verified (`W_STABILITY_UNVERIFIED`). Of the converted AI models, only robot controllers divided by body parts (`--limbs-file`) run in the realtime mode today; for the others it is planned.
+The last line compares the run with one device. With these values every message arrives one step late, and the difference is about 2 %. For heat conduction, late or lost values cannot make the run grow without bound, and the plan says so (`guarantees.stability`). That does not bound the difference from one device. For other problems, Dyne warns that the stability of a realtime run is not verified (`W_STABILITY_UNVERIFIED`); the wave equation is known to grow when values are late. Of the converted AI models, only robot controllers divided by body parts (`--limbs-file`) run in the realtime mode today; for the others it is planned.
 
 ### When a device is lost
 
-`runtime.yaml` stops the device `pc1` at step 100:
+`runtime.yaml` stops the device `pc1` at step 100. The failure is simulated: `pc1` is marked as lost, but its values are not really taken away. So these runs do not show yet that recovery works when the values are really gone ([#626](https://github.com/physical-edge-native/dyne/issues/626)).
 
 ```yaml runtime.yaml
 version: 1

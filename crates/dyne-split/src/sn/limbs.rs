@@ -563,7 +563,7 @@ pub fn convert_file(original: &Original<'_>, limbs_file: &Path, devices: &Device
     let (got, want) = (back(&got), back(&want));
     let (value, each) = crate::sn::data::by_group(&got, &want, &crate::sn::data::groups(&limbs.outputs, &want));
     let groups = if limbs.outputs.len() > 1 { each.into_iter().map(|(name, v)| (name, format!("{v:?}"))).collect() } else { Vec::new() };
-    let metric = TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: pairs.sha256.clone(), seed: settings.training.seed, batch: Some(settings.training.batch as u64), steps: progress.steps, groups };
+    let metric = TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: pairs.sha256.clone(), seed: settings.training.seed, batch: Some(settings.training.batch as u64), steps: progress.steps, groups, measured_at_revision: None };
     let c = finish(&limbs, (&text, &xml), &net, coupling, &original.sha256, metric, devices, settings, &device_of)?;
     let staged = crate::error::StagedDir::begin(out)?;
     staged.write("plan.json", c.plan.to_json().as_bytes())?;

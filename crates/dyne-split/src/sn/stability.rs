@@ -128,6 +128,7 @@ pub fn model_gain(model: &Model) -> Result<Gain, String> {
     for i in 0..n {
         let w = match model.classical.get(&i).or(model.local.of_checked(i)) {
             Some(Weights::Linear(w)) => w,
+            Some(Weights::Air(_)) => return Err("a part computes airflow, whose step is no weighted sum: no gain is worked out for it".to_string()),
             _ => return Err("the small models are networks that sum over their neighbours: the product of spectral norms does not bound a network with branches".to_string()),
         };
         // the coefficients of the place's own values: `own` plus every neighbour's own-term, with the rounding
@@ -203,23 +204,77 @@ pub fn allow(stability: &mut Stability) {
 /// The method of a record about the realtime mode: nothing was shown about late values.
 pub const LATE: &str = "late_values";
 
-/// The record of a model that goes on from its own output in the realtime mode, where values can be late or lost: what is known of the
-/// synchronous mode (`synchronous`) is kept as evidence and shows nothing for this one. Such a plan is only made when that was allowed.
-pub fn late(synchronous: &Stability) -> Stability {
+/// The methods of a record about the realtime mode that is `verified` ([`crate::sn::late`]): no value leaves the range of the first
+/// ones; or every influence together is below 1.
+pub const LATE_BOUNDED: &str = "late_values_bounded";
+pub const LATE_CONTRACTION: &str = "late_values_contraction";
+
+/// Whether a record is about the realtime mode.
+pub(crate) fn is_late(said: &Stability) -> bool {
+    [LATE, LATE_BOUNDED, LATE_CONTRACTION].contains(&said.method.as_str())
+}
+
+/// The record of a model that goes on from its own output in the realtime mode, where values can be late or lost. What is known of the
+/// synchronous mode (`synchronous`) is kept as evidence and shows nothing for this one. `verified` only where [`crate::sn::late`] proves
+/// one of its two statements about `model`, for any first values, every delay and every loss. Otherwise `unverified`, and such a plan is
+/// only made when that was `allowed`.
+pub fn late(synchronous: &Stability, model: &Model, allowed: bool) -> Stability {
     let mut evidence = vec![("synchronous_status".to_string(), synchronous.status.clone()), ("synchronous_method".to_string(), synchronous.method.clone())];
     evidence.extend(synchronous.evidence.iter().filter(|(k, _)| k != ALLOWED).cloned());
-    evidence.push((ALLOWED.to_string(), "--allow-unverified".to_string()));
-    Stability { status: "unverified".to_string(), method: LATE.to_string(), evidence }
+    let (status, method) = match super::late::claim(model) {
+        Ok((claim, more)) => {
+            evidence.extend(more.into_iter().map(|(k, v)| (format!("{PREFIX}{k}"), v)));
+            match claim {
+                super::late::Claim::Bounded => ("verified", LATE_BOUNDED),
+                super::late::Claim::Contraction => ("verified", LATE_CONTRACTION),
+                super::late::Claim::Nothing => ("unverified", LATE),
+            }
+        }
+        Err(why) => {
+            evidence.push((format!("{PREFIX}no bound of the influences"), why));
+            ("unverified", LATE)
+        }
+    };
+    if status == "verified" {
+        // (of a network: that feeding it its own output was not examined; here it was)
+        evidence.retain(|(k, _)| k != "note");
+    }
+    if allowed && status != "verified" {
+        evidence.push((ALLOWED.to_string(), "--allow-unverified".to_string()));
+    }
+    Stability { status: status.to_string(), method: method.to_string(), evidence }
+}
+
+/// What the names of the evidence about the realtime mode begin with.
+const PREFIX: &str = "realtime: ";
+
+/// The record of the synchronous mode that a record holds: itself, or what [`late`] was given.
+pub(crate) fn synchronous(said: &Stability) -> Stability {
+    let of = |key: &str| said.evidence.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    if !is_late(said) {
+        return Stability { evidence: said.evidence.iter().filter(|(k, _)| k != ALLOWED).cloned().collect(), ..said.clone() };
+    }
+    let evidence = said.evidence.iter().filter(|(k, _)| !k.starts_with(PREFIX) && ![ALLOWED, "synchronous_status", "synchronous_method"].contains(&k.as_str())).cloned().collect();
+    Stability { status: of("synchronous_status").unwrap_or_default(), method: of("synchronous_method").unwrap_or_default(), evidence }
+}
+
+/// `E_STABILITY_UNVERIFIED` for a record about the realtime mode that proves nothing, unless that is allowed.
+pub(crate) fn require_late(said: &Stability, allowed: bool) -> SplitResult<()> {
+    if said.status == "verified" || allowed {
+        return Ok(());
+    }
+    let why = said.evidence.iter().filter(|(k, _)| k.starts_with(PREFIX)).map(|(k, v)| format!("{}: {v}", &k[PREFIX.len()..])).collect::<Vec<_>>().join("; ");
+    Err(SplitError::stability_unverified(format!("in the realtime mode a model that reads its own output goes on with values that can be late or lost, and nothing shows that this is stable ({why}); --allow-unverified makes the plan, which says so")))
 }
 
 /// The method of the record for the synchronous mode that a record holds: its own, or that in the evidence of [`late`].
 pub fn synchronous_method(said: &Stability) -> &str {
-    let inner = said.evidence.iter().find(|(k, _)| k == "synchronous_method").filter(|_| said.method == LATE);
+    let inner = said.evidence.iter().find(|(k, _)| k == "synchronous_method").filter(|_| is_late(said));
     inner.map_or(&said.method, |(_, m)| m)
 }
 
 /// The plan's note about a converted model in the realtime mode.
-pub const LATE_NOTE: &str = "realtime mode: a value that is late or lost is replaced by the last one of the same exchange that came; the measure and the tolerance of a conversion are about the synchronous mode, and what late values cost is measured by `dyne run` and bounded by nothing";
+pub const LATE_NOTE: &str = "realtime mode: a value that is late or lost is replaced by the last one of the same exchange that came; the measure and the tolerance of a conversion are about the synchronous mode, and how far late values take a run from the synchronous one is measured by `dyne run` and bounded by nothing";
 
 /// Whether a converted model may be fed its own output again and again: its stability was verified, or running it
 /// unverified was allowed when it was made. `E_STABILITY_UNVERIFIED` otherwise.

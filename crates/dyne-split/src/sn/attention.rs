@@ -17,7 +17,7 @@
 //! **`pool` = 1** loses nothing: every mean is one token. Only the order of the sums differs.
 //!
 //! **How.** [`rewrite`] turns the graph of operators into one that computes this, and says which worker computes each
-//! number; [`crate::oprun::infer_split`] runs it and counts what is sent. The Attention is found by its form: a product
+//! number; [`crate::oprun::turns::run_apart`] runs it with every worker by itself and says what is sent. The Attention is found by its form: a product
 //! of queries and keys, whose rows and whose columns each belong to one token, then `Softmax`, then the product with the
 //! values. What a mean's key and value are computed from is the input of the key's and the value's own weight matrix.
 //! A number that depends on a token's position (the sines of a rotary encoding) is averaged over the group like the token.

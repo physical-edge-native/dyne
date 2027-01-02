@@ -36,6 +36,7 @@ extern crate std;
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub mod balance;
 #[cfg(feature = "std")]
 pub mod board;
 #[cfg(feature = "std")]
@@ -118,6 +119,8 @@ pub mod numbers;
 pub mod partition;
 #[cfg(feature = "std")]
 pub mod plan;
+#[cfg(all(test, feature = "std"))]
+mod planted;
 #[cfg(feature = "std")]
 pub mod traffic;
 pub mod placement;

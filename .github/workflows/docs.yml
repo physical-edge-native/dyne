@@ -3,9 +3,9 @@ name: docs
 on:
   push:
     branches: [main]
-    paths: ["docs-site/**", "docs/en/**", "docs/demo/tutorial/**", "scripts/mkdocs_hooks.py", "mkdocs.yml", ".github/workflows/docs.yml"]
+    paths: ["docs-site/**", "docs/en/**", "docs/demo/tutorial/**", "scripts/mkdocs_hooks.py", "scripts/docs_blocks_check.py", "mkdocs.yml", ".github/workflows/docs.yml"]
   pull_request:
-    paths: ["docs-site/**", "docs/en/**", "docs/demo/tutorial/**", "scripts/mkdocs_hooks.py", "mkdocs.yml", ".github/workflows/docs.yml"]
+    paths: ["docs-site/**", "docs/en/**", "docs/demo/tutorial/**", "scripts/mkdocs_hooks.py", "scripts/docs_blocks_check.py", "mkdocs.yml", ".github/workflows/docs.yml"]
   workflow_dispatch:
 
 permissions:
@@ -27,6 +27,7 @@ jobs:
           python-version: "3.12"
       - run: pip install "mkdocs-material==9.*" "mkdocs-static-i18n==1.*"
       - run: mkdocs build --strict
+      - run: python scripts/docs_blocks_check.py site
         env:
           NO_MKDOCS_2_WARNING: "1"
       - uses: actions/upload-pages-artifact@v3
