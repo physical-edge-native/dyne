@@ -551,7 +551,7 @@ fn two_sets_of_vertices_are_converted_by_the_command_and_run_from_the_directory(
     std::fs::write(&places, format!("{}reads 500 {other} 11\nreads 500 {owner} 90\n", std::fs::read_to_string(&places).unwrap())).unwrap();
     let seen = dir.join("seen");
     let printed = main(&["partition", &s(&path), "--devices", "4", "--ai-mode", "structure-native", "--representatives", "18", "--places-file", &s(&places), "--rate-hz", "1", "-o", &s(&seen)]).unwrap();
-    assert!(printed.contains("places seen: 11 bytes per second"), "{printed}");
+    assert!(printed.contains("; 11 that devices work out from their sensors"), "{printed}");
     main(&["verify", &s(&seen)]).unwrap();
     // a place in no part and a device twice are found
     let good = std::fs::read_to_string(out.join("plan.json")).unwrap();

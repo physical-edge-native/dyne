@@ -124,6 +124,17 @@ fn a_lost_device_with_a_sensor_sends_nothing() {
     assert_eq!(split.figures(Some("s")), (Some(int(50)), int(1000 + 50), CHAIN + 50 * 8));
 }
 
+/// `b` has raw readings and says 3 bytes about place 1 and about the global place too: that is sent when divided, and not
+/// collected beside the readings (issue #597), also when a device is lost.
+#[test]
+fn readings_are_collected_once_after_a_loss_too() {
+    let split = Split::new("once", &graph(&[(0, "s", 7), (1, "b", 3), (6, "b", 3)], true, false), &map("global_model: server\n"));
+    let summary = 2 * 8 * 10 * 8;
+    assert_eq!(split.figures(None), (Some(int(130)), int(1000 + 70), CHAIN + summary + 130 * 8));
+    assert_eq!(split.figures(Some("server")), (Some(int(100)), int(1000 + 70), CHAIN + 100 * 8));
+    assert_eq!(split.figures(Some("s")), (Some(int(60)), int(1000), CHAIN + summary + 60 * 8));
+}
+
 /// The server has the graph's global place, and nothing else may hold it: with the server the place waits, and so does
 /// what the sensors say about it.
 #[test]

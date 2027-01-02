@@ -388,7 +388,7 @@ fn summary(dir: &Path, c: &Converted) -> String {
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per inference: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);
     }
-    text += &c.plan.traffic.sensor_input_line();
+    text += &c.plan.traffic.two_amounts();
     for (p, (halo, means)) in c.plan.parts.iter().zip(&c.rewritten.seen) {
         let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
         text += &format!("part {} on {}: {units} places, refers to {halo} tokens of others and {means} means\n", p.id, p.device);

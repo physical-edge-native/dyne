@@ -4150,6 +4150,7 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
                     text += "warning: when messages are late this equation's values can grow without bound, with this global model and without: it balances sums and does not make the real-time mode stable\n";
                 }
             }
+            text += &part.plan.traffic.two_amounts();
             for p in &part.plan.parts {
                 let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
                 text += &format!("part {} on {}: {units} units\n", p.id, p.device);
