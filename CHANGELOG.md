@@ -54,8 +54,8 @@ by one; they are in the history of the issues named.
 - `--record` and `dyne replay` repeat such a run (#561).
 
 **Microcontrollers**
-- `dyne partition` writes a WebAssembly module for each microcontroller, for most of the physics simulations and for models converted by training, and counts the memory it needs. The firmware `node-esp32` runs these files; checked on a PC with simulated boards and the firmware's own C code, not yet on boards (#561, #573, #574, #575, #628, #640).
-- New solvers: `split-actor` (a part of a split), `lbm-actor` and `flow3d-actor` (airflow), `sn-actor` (a small model), `motion-actor` (predicts moving objects), `vib-actor` (a vibration field that locates taps) (#202, #340, #539, #561, #574, #666).
+- `dyne partition` writes a WebAssembly module for each microcontroller, for the physics simulations (heat, waves and vibration also around solid cells, and heat with a coefficient per place) and for models converted by training, and counts the memory it needs. The firmware `node-esp32` runs these files; checked on a PC with simulated boards and the firmware's own C code, not yet on boards (#561, #573, #574, #575, #628, #640, #675, #680).
+- New solvers: `split-actor` (a part of a split), `face-actor` (solid cells and coefficients per place), `lbm-actor` and `flow3d-actor` (airflow), `sn-actor` (a small model), `motion-actor` (predicts moving objects), `vib-actor` (a vibration field that locates taps) (#202, #340, #539, #561, #574, #666, #675).
 - `node-esp32`: up to nine links per board instead of four, steps by the synchronised clock without waiting, new input at every use, devices that leave and rejoin a 2D run, and a log of a cooperative run kept in memory (#143, #167, #594, #608, #656).
 - `scripts/hwday_parts.py`, `scripts/hwday_split.py`, `scripts/hwday_airflow.py` and `scripts/hwday_energy.py` carry out the planned measurements on boards with one command each (#467, #551, #581).
 - `pps-recorder`: firmware that records the devices' clock pulses with a spare ESP32 (#154).
