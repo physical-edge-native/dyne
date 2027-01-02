@@ -1,1 +1,0 @@
-`node-esp32` can step by the synchronised clock without waiting for neighbours, for solvers that support it (`"clock"` in the start message); a board publishes which messages each step used, and `dyne_split::motion::replay` computes the steps again (#656).
