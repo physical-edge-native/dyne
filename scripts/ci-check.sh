@@ -418,11 +418,13 @@
 #      global model and one small model on a computer that takes part over the same messages; and a Poisson problem with its
 #      global component there (issue #575). Then boards that get new input over UDP while they run (issue #608): their
 #      records of every use, computed again on one device, have the same bits. And heat split into strips, rectangles and
-#      diagonal bands, sent as configurations (dyne-split-plan, issue #687), two runs in a row. Linux and macOS
+#      diagonal bands, sent as configurations (dyne-split-plan, issue #687), two runs in a row. And an application's own
+#      task (node-esp32/app_example, issue #697) that gives the model its input from a sensor's frames. Linux and macOS
 # 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
 #      boards over MQTT that run the firmware's C code of step 100: its nine cases pass, and a wrong checksum, a board
-#      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
-#      parts' files without the C code
+#      that refuses and one that is off are told apart. With --live (issue #618) the boards get new input at every use, and
+#      what they record has the same bits when this PC computes it again. On Windows, where the day takes place, the fake
+#      boards run the parts' files without the C code, and the cases with new input must say that they need it
 # 102. the commands with an ONNX model on the documentation's page "Modes" (issue #578): scripts/docs_modes_check.py makes
 #      the two small models of examples/structure-native, runs the commands in both languages and compares what they
 #      print. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
@@ -2116,10 +2118,12 @@ done
 echo "== [100] the parts of a plan through the firmware's own C code, one process per board (issues #573 to #575) =="
 if [ -n "$EXE" ]; then
   echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
-elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
-  echo "host-run         PASS (heat, wave, vibration, transport, airflow, rooms with walls; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device; six boards by the clock, messages lost and late, one board off: every recorded step computed again)"
+elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1 \
+       && DYNE_APP_DIR=../app_example cargo test --quiet --target-dir target/app --test live_input > ../../target/ci-host-app.log 2>&1 \
+       && grep -q "4 passed" ../../target/ci-host-app.log); then
+  echo "host-run         PASS (heat, wave, vibration, transport, airflow, rooms with walls; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device; six boards by the clock, messages lost and late, one board off: every recorded step computed again; an application's own task)"
 else
-  cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
+  cat target/ci-host-run.log target/ci-host-app.log; echo "host-run         FAIL (issue #573)"; fail=1
 fi
 
 echo "== [101] the hardware day's command for the parts of a plan, rehearsed on fake boards (issue #581) =="

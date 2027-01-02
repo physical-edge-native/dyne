@@ -21,6 +21,7 @@ use crate::part_boards::{message, PartBoard};
 use crate::part_module::{module_with, motion_solver, section_of, PartModule};
 use crate::peer::Node;
 use crate::sn::boards::PartNode;
+use crate::sn::feed::Feed;
 
 /// Width and height of a board's area in patches: the largest of the demonstration's.
 const SIDE: usize = 5;
@@ -60,6 +61,9 @@ pub struct Trial {
     pub limit: Option<u32>,
     /// `None`: the synchronous mode.
     pub clock: Option<Clock>,
+    /// The boards take the cells that are given to them at every step (`dyne_input_put` of the firmware) in place of the moving picture.
+    /// The checksums and instructions are then those of an empty room, which nobody has to report.
+    pub live: bool,
 }
 
 /// The files of a trial, what every board needs and must report, and the WebAssembly instructions of `dyne_step` in one
@@ -88,7 +92,7 @@ pub fn trial(devices: &[String], addresses: &BTreeMap<String, String>, trial: Tr
         let links = beside(&areas, p);
         let mut cfg: Vec<(u32, usize)> = Vec::from([
             (CFG_CLEAR, 0), (CFG_ROOM_W, width), (CFG_ROOM_H, height), (CFG_BACK, 5), (CFG_STEP_MS, 100),
-            (CFG_OLDEST, 10), (CFG_OLDEST_SHIFT, 3), (CFG_LIMIT, trial.limit.unwrap_or(0) as usize), (CFG_FULL, trial.limit.is_none().into()), (CFG_TEST_PICTURE, 1),
+            (CFG_OLDEST, 10), (CFG_OLDEST_SHIFT, 3), (CFG_LIMIT, trial.limit.unwrap_or(0) as usize), (CFG_FULL, trial.limit.is_none().into()), (CFG_TEST_PICTURE, usize::from(!trial.live)),
         ]);
         for q in std::iter::once(p).chain(links.iter().map(|l| l.1)) {
             cfg.extend(areas[q].map(|x| (CFG_AREA, x)));
@@ -104,17 +108,18 @@ pub fn trial(devices: &[String], addresses: &BTreeMap<String, String>, trial: Tr
         modules.push(module_with(motion_solver()?, &config));
     }
     let (values, instructions) = run(&modules, &areas, trial.steps)?;
+    let everybody = (0..n).map(|p| address(p).cloned()).collect::<Result<Vec<String>, SplitError>>()?;
+    let feed = Feed { uses: trial.steps, period_ms: 0 };
     let mut boards = Vec::with_capacity(n);
     for (p, m) in modules.iter().enumerate() {
         let peers = beside(&areas, p).into_iter().map(|(_, q)| Ok((q, address(q)?.clone()))).collect::<Result<Vec<_>, SplitError>>()?;
-        address(p)?;
         boards.push(PartBoard {
             part: p,
             device: devices[p].clone(),
             on_board: true,
             file: m.path.clone(),
             message: {
-                let text = message(generation, trial.steps, p, section_of(&m.bytes)?, &peers, None);
+                let text = message(generation, trial.steps, p, section_of(&m.bytes)?, &peers, trial.live.then_some((&feed, &everybody[..])));
                 trial.clock.map_or(text.clone(), |c| text.replacen(",\"mode\"", &format!(",\"clock\":{{\"period_ms\":{},\"wait_ms\":{},\"t0_us\":{},\"log\":true}},\"mode\"", c.period_ms, c.wait_ms, c.t0_us), 1))
             },
             expected_crc32: crc32(&values[p]),
@@ -259,14 +264,20 @@ mod tests {
     fn a_trial_is_the_same_with_and_without_the_short_search() {
         let devices: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
         let addresses = devices.iter().enumerate().map(|(i, d)| (d.clone(), format!("10.0.0.{}:4210", i + 1))).collect();
-        let of = |limit| trial(&devices, &addresses, Trial { steps: 2, limit, clock: None }, 1).unwrap();
+        let of = |limit| trial(&devices, &addresses, Trial { steps: 2, limit, clock: None, live: false }, 1).unwrap();
         let (full, short, limited) = (of(None), of(Some(1_000_000)), of(Some(700)));
         let results = |m: &Made| m.boards.iter().map(|b| b.expected_crc32).collect::<Vec<_>>();
         assert_eq!(results(&full), results(&short));
         assert_ne!(results(&full), results(&limited), "the limit is reached");
         std::println!("instructions per step: in full {:?}, at most 700 rows {:?}", full.instructions, limited.instructions);
         assert!(limited.instructions.iter().all(|&n| n < 150_000) && full.instructions.iter().all(|&n| n > 4_000_000));
-        assert!(trial(&devices[..1], &addresses, Trial { steps: 2, limit: Some(0), clock: None }, 1).is_err());
-        assert!(trial(&devices, &BTreeMap::new(), Trial { steps: 1, limit: Some(9), clock: None }, 1).is_err(), "no addresses");
+        assert!(trial(&devices[..1], &addresses, Trial { steps: 2, limit: Some(0), clock: None, live: false }, 1).is_err());
+        assert!(trial(&devices, &BTreeMap::new(), Trial { steps: 1, limit: Some(9), clock: None, live: false }, 1).is_err(), "no addresses");
+        // the cells come from the boards' firmware: the files have no picture, and the messages ask for input
+        let live = trial(&devices, &addresses, Trial { steps: 2, limit: Some(9), clock: None, live: true }, 1).unwrap();
+        for (m, b) in live.modules.iter().zip(&live.boards) {
+            assert!(crate::part_module::read_part_module(&m.bytes).unwrap().cfg.contains(&(CFG_TEST_PICTURE, 0.0)));
+            assert!(b.message.contains("\"input\":{\"live\":true,\"period_ms\":0"), "{}", b.message);
+        }
     }
 }

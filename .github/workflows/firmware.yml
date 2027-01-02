@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   node-esp32:
-    name: node-esp32 (${{ matrix.board }})
+    name: node-esp32 (${{ matrix.board }}${{ matrix.app && ', with an application' }})
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +33,9 @@ jobs:
             chip: esp32
           - board: xiao-c5     # Seeed XIAO ESP32C5
             chip: esp32c5
+          - board: devkitc-ve  # the same with an application's own task (issue #697)
+            chip: esp32
+            app: app_example
     runs-on: ubuntu-latest
     container: espressif/idf:v5.5.5
     steps:
@@ -45,6 +48,8 @@ jobs:
           defs="sdkconfig.defaults"
           [ -f "sdkconfig.board.${{ matrix.board }}" ] && defs="$defs;sdkconfig.board.${{ matrix.board }}"
           bdir="build-ci-${{ matrix.board }}"
-          idf.py -B "$bdir" -D SDKCONFIG="$bdir/sdkconfig" -D SDKCONFIG_DEFAULTS="$defs" set-target ${{ matrix.chip }}
-          idf.py -B "$bdir" -D SDKCONFIG="$bdir/sdkconfig" -D SDKCONFIG_DEFAULTS="$defs" build
+          options=(-B "$bdir" -D SDKCONFIG="$bdir/sdkconfig" -D SDKCONFIG_DEFAULTS="$defs")
+          [ -n "${{ matrix.app }}" ] && options+=(-D DYNE_APP_DIR="${{ matrix.app }}")
+          idf.py "${options[@]}" set-target ${{ matrix.chip }}
+          idf.py "${options[@]}" build
           ls -la "$bdir"/*.bin

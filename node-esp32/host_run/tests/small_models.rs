@@ -6,8 +6,9 @@
 //! Written by an AI assistant (Claude Code), 2027-01-01.
 #![cfg(unix)]
 
+mod ports;
+
 use std::collections::BTreeMap;
-use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -43,12 +44,10 @@ fn convert(name: &str, problem: &str, boards: usize, more: &[&str]) -> (PathBuf,
     let (file, map, out) = (path("problem.toml"), path("device.yaml"), path("out"));
     dyne(&[&["partition", &file, "--devices", &map, "--ai-mode", if models { "structure-native" } else { "exact" }, "-o", &out][..], more].concat());
     // an address per device, and one of its own for the global model
-    let held: Vec<UdpSocket> = (0..ids.len() + 1).map(|_| UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
-    let ports: Vec<u16> = held.iter().map(|s| s.local_addr().unwrap().port()).collect();
+    let ports = ports::blocks(ids.len() + 1, 1);
     let addresses: BTreeMap<String, String> = ids.iter().map(String::as_str).chain(["global"]).zip(&ports).map(|(id, p)| (id.to_string(), format!("127.0.0.1:{p}"))).collect();
     let out = dir.join("out");
     let run = if models { small_model_boards(&out, &addresses, &RunSettings::default(), 5) } else { poisson_run(&out, &addresses, 5) }.unwrap_or_else(|e| panic!("{}", e.to_json()));
-    drop(held);
     let of_parts = run.boards.iter().map(|b| ports[ids.iter().position(|id| *id == b.device).unwrap()]).collect();
     (dir, run, of_parts)
 }

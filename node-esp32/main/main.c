@@ -369,6 +369,10 @@ void dyne_on_cfg(const char *payload, int len)
     }
 }
 
+#ifdef DYNE_APP
+#include "dyne_app.h" /* 2027-01-02: an application's own task (issue #697); here, so that the lines above keep their numbers */
+#endif
+
 void dyne_on_ctl(const char *payload, int len)
 {
     cJSON *root = cJSON_ParseWithLength(payload, len);
@@ -413,6 +417,9 @@ void dyne_on_ctl(const char *payload, int len)
             vTaskDelay(pdMS_TO_TICKS(300));
             esp_restart();
         }
+#ifdef DYNE_APP
+        else if (dyne_app_on_ctl(s, root)) { }
+#endif
     }
     cJSON_Delete(root);
 }
@@ -991,6 +998,9 @@ static void *node_task(void *arg)
     dyne_imu_start();   /* 2026-11-13: IMU (LSM6DSOX)。センサが無ければ探すだけ */
     dyne_rssi_start();
     dyne_ops_start_health(); /* 2026-11-11: 稼働時間などの定期報告 */
+#ifdef DYNE_APP
+    dyne_app_start();
+#endif
     log_heap("after-services");
 
     for (;;) {

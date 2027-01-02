@@ -1,5 +1,5 @@
 ﻿# node-esp32 の OTA 対応版のビルド (2026-11-11、基板の切り替えを 2026-11-13 に追加)。基板ごとに別のビルドディレクトリを使う。
-#   使い方: powershell -ExecutionPolicy Bypass -File node-esp32\build.ps1 [-Board espr|devkitc-ve|xiao-c5] [-Flash4MB] [-Flash COM5] [-Menuconfig] [-Reconfigure]
+#   使い方: powershell -ExecutionPolicy Bypass -File node-esp32\build.ps1 [-Board espr|devkitc-ve|xiao-c5] [-Flash4MB] [-Flash COM5] [-App フォルダ] [-Menuconfig] [-Reconfigure]
 #   例:     powershell -ExecutionPolicy Bypass -File node-esp32\build.ps1 -Board devkitc-ve
 #   -Board espr       : ESPr Developer 32 (ESP32-WROOM-32E、4MB、PSRAM なし)。ビルドディレクトリ build-ota-esp32/ (従来と同じ)
 #   -Board devkitc-ve : ESP32-DevKitC-VE (ESP32-WROVER-E、PSRAM 8MB、フラッシュ 8MB)。build-ota-devkitc-ve/
@@ -12,6 +12,8 @@
 #                   CONFIG_DYNE_WIFI_PASS="..."
 #                   CONFIG_DYNE_BROKER_URI="mqtt://192.168.137.1:1883"
 #   -Reconfigure: ビルドディレクトリの sdkconfig を消して、既定の設定から作り直す
+#   -App フォルダ : そのフォルダの C のファイルをファームに入れる (issue #697。main\dyne_app.h)。いくつかあれば , で区切る。
+#                 ビルドディレクトリは別 (末尾に -app)。例: -App node-esp32\app_example
 #   -Flash COM5 : ビルド後に USB で書き込んでモニタを開く (実機作業。最初の1回だけ。以後は OTA)
 # 既定の設定のファイル (sdkconfig.defaults・sdkconfig.board.<基板>・sdkconfig.local など) がビルドディレクトリの
 # sdkconfig より新しければ、sdkconfig を作り直す (ESP-IDF は既にある sdkconfig の値を既定の設定で上書きしないため)。
@@ -21,11 +23,17 @@ param(
     [ValidateSet("esp32c5", "esp32")] [string]$Target = "esp32c5",
     [switch]$Flash4MB,
     [string]$Flash = "",
+    [string]$App = "",
     [switch]$Menuconfig,
     [switch]$Reconfigure
 )
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
+# (before ESP-IDF is set up, which may change the current folder)
+$appDirs = ""
+if ($App -ne "") {
+    $appDirs = ($App -split "," | ForEach-Object { (Resolve-Path $_.Trim()).Path -replace "\\", "/" }) -join ";"
+}
 . C:\Espressif\Initialize-Idf.ps1 -IdfId esp-idf-7a8737a10725bc5cb19d516a1186b39f
 
 if ($Board -eq "") {
@@ -43,6 +51,7 @@ if (Test-Path "$here\sdkconfig.board.$Board") { $defs += "sdkconfig.board.$Board
 if ($Flash4MB) { $defs += "sdkconfig.flash4mb"; $bdir = "$bdir-4mb" }
 if (Test-Path "$here\sdkconfig.local") { $defs += "sdkconfig.local" }
 $defList = $defs -join ";"
+if ($appDirs -ne "") { $bdir = "$bdir-app" }
 
 Push-Location $here
 try {
@@ -57,6 +66,7 @@ try {
         }
     }
     $common = @("-B", $bdir, "-D", "SDKCONFIG=$sdk", "-D", "SDKCONFIG_DEFAULTS=$defList")
+    if ($appDirs -ne "") { $common += @("-D", "DYNE_APP_DIR=$appDirs") }
     if (-not (Test-Path $sdk)) {
         idf.py @common set-target $chip
         if ($LASTEXITCODE -ne 0) { throw "set-target に失敗しました" }
