@@ -35,10 +35,7 @@ pub const TAKEN_OVER: [&str; 8] = [
 
 /// See the [module description](self). For a directory that is not the output of a conversion `E_BAD_INPUT`.
 pub fn expected_plan(dir: &Path, plan: &PartitionPlan) -> SplitResult<PartitionPlan> {
-    let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
-    let settings = if settings_path.exists() { Some(read(dir, crate::verify_rules::SETTINGS_FILE)?) } else { None };
-    let settings = crate::verify_rules::split_settings(plan, settings.as_deref())?
-        .ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", "input.config_sha256", "the settings of the split are not the defaults, and settings.txt is not in the directory"))?;
+    let settings = settings(dir, plan)?;
     let mut made = if inherit::is_inherited(dir) {
         inherit::expected(dir, plan, settings.matcher)?
     } else if crate::sn::run::is_converted(dir) {
@@ -67,6 +64,13 @@ fn read(dir: &Path, name: &str) -> SplitResult<String> {
 }
 
 /// The device map in `device.yaml`, as given or as generated from the number the plan was made for.
+pub(crate) fn settings(dir: &Path, plan: &PartitionPlan) -> SplitResult<crate::commands::PartitionSettings> {
+    let path = dir.join(crate::verify_rules::SETTINGS_FILE);
+    let text = if path.exists() { Some(read(dir, crate::verify_rules::SETTINGS_FILE)?) } else { None };
+    crate::verify_rules::split_settings(plan, text.as_deref())?
+        .ok_or_else(|| SplitError::plan_invalid("REQ-PLAN-1", "input.config_sha256", "the settings of the split are not the defaults, and settings.txt is not in the directory"))
+}
+
 pub(crate) fn devices(dir: &Path, plan: &PartitionPlan) -> SplitResult<DeviceMapInput> {
     let given = DeviceMapInput::from_yaml(&read(dir, "device.yaml")?)?;
     let generated_from_nodes = plan.input.generated_device_yaml.as_ref().map(|_| given.map.devices.len());
@@ -119,11 +123,11 @@ fn converted(dir: &Path, plan: &PartitionPlan, matcher: crate::matching::Setting
         }
         base.guarantees.stability = crate::sn::command::own_step();
     }
-    if said.evidence.iter().any(|(k, _)| k == stability::ALLOWED) {
+    let allowed = said.evidence.iter().any(|(k, _)| k == stability::ALLOWED);
+    if stability::is_late(said) {
+        base.guarantees.stability = stability::late(&base.guarantees.stability, &c.model, allowed);
+    } else if allowed {
         stability::allow(&mut base.guarantees.stability);
-    }
-    if said.method == stability::LATE {
-        base.guarantees.stability = stability::late(&base.guarantees.stability);
     }
     c.plan = base;
     let rate_hz = c.coupling.units().iter().map(|u| u.rate_hz).max().unwrap_or(Rational::ONE);

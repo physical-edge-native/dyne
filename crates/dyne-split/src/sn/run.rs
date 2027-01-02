@@ -36,7 +36,7 @@ use crate::num::Format;
 use crate::plan::{PartitionPlan, J};
 use crate::sha256::sha256_hex;
 use crate::sn::mailbox::{Mailboxes, Which};
-use crate::sn::model::{network, GlobalModel, LinearWeights, Local, Model, NetWeights, Summary, Term, Weights};
+use crate::sn::model::{network, AirWeights, GlobalModel, LinearWeights, Local, Model, NetWeights, Summary, Term, Weights};
 use crate::sn::{Arrangement, Places, ABSENT, MARK};
 
 /// The file with the places' positions and the layout of the original's elements.
@@ -201,6 +201,12 @@ fn read_weights(o: &Obj<'_>, format: Format, ci: usize, co: usize) -> SplitResul
                 .collect();
             Ok(Weights::Linear(LinearWeights { own: o.numbers("own", ci * co)?, terms: terms? }))
         }
+        "airflow" => {
+            let from: Option<Vec<Option<usize>>> = o.list("from")?.iter().map(|v| if v.is_null() { Some(None) } else { v.as_u64().map(|j| Some(j as usize)) }).collect();
+            // (the numbers of the places are held against those there are where the model is put together)
+            let from = from.filter(|f| f.len() == ci && ci == co && [9, 19].contains(&ci)).ok_or_else(|| o.bad("from"))?;
+            Ok(Weights::Air(AirWeights { tau: o.number("tau")?, from }))
+        }
         "network" => {
             let phi = read_network(o, "phi", format, phi_inputs(ci), None)?;
             let message = phi.layers.last().map_or(0, |l| l.n_out);
@@ -327,7 +333,7 @@ impl Loaded {
             let projection = numbers(w.get("summary")?).filter(|p| ci > 0 && p.len() % ci == 0).ok_or_else(|| w.bad("summary"))?;
             parts.push(Model {
                 format,
-                places: Places { pos: pos.clone(), edges: Vec::new(), boundary: boundary.clone() },
+                places: Places { pos: pos.clone(), edges: Vec::new(), boundary: boundary.clone(), reads: Vec::new() },
                 part_of_place: part_of_place.clone(),
                 parts: plan.parts.len(),
                 values_in: ci,

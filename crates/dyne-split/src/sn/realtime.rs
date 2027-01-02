@@ -89,7 +89,11 @@ pub fn distance(a: &Numbers, b: &Numbers) -> f64 {
 /// Uses `model` `steps` times with messages that take `ways`, of which the share `loss` is lost.
 /// `each(step, late, synchronous)` sees the outputs of every step.
 pub fn series<M: Model>(model: &M, given: &Given<'_>, steps: u64, ways: Vec<Vec<Option<Way>>>, loss: f64, seed: u64, each: &mut dyn FnMut(u64, &Numbers, &Numbers)) -> SplitResult<Series> {
-    let mut boxes = Mailboxes::new(ways, loss, seed);
+    series_with(model, given, steps, Mailboxes::new(ways, loss, seed), each)
+}
+
+/// [`series`] with mailboxes of the caller's.
+pub fn series_with<M: Model>(model: &M, given: &Given<'_>, steps: u64, mut boxes: Mailboxes<M::Number>, each: &mut dyn FnMut(u64, &Numbers, &Numbers)) -> SplitResult<Series> {
     let mut out = Series { errors: Vec::new(), in_time: Vec::new(), last: Vec::new(), last_sync: Vec::new(), counts: Counts::default() };
     for step in 0..steps {
         let (x, x_sync) = match given {
@@ -254,6 +258,13 @@ pub fn run_dir(dir: &Path, settings: &RunSettings, trouble: &Trouble) -> SplitRe
             let more = trouble.delay_s.unwrap_or(Rational::ZERO).checked_div(dt).ok_or_else(inexact)?;
             let ways = model.ways(&crate::sn::run::resource_of(dir)?.graph(), dt, more)?;
             report(dir, settings, trouble, &plan, &model, ways, &shapes, &fixed, per_use(&model.sent()?, 4, plan.parts.len()), None)
+        }
+        Some("attention") => {
+            let model = crate::sn::tokens::Ready::from_dir(dir, &plan)?;
+            let shapes = model.shapes();
+            let ways = ways(&plan, &crate::sn::run::resource_of(dir)?, step_of(dir, &plan)?, trouble)?;
+            let per_use = per_use(model.sent(), 4, plan.parts.len());
+            report(dir, settings, trouble, &plan, &model, ways, &shapes, &vec![None; shapes.len()], per_use, None)
         }
         Some(other) => Err(SplitError::mode_unsupported("realtime", std::format!("a conversion of the form {other:?} is run in the synchronous mode (`exact`)"))),
     }

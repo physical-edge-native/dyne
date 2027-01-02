@@ -268,6 +268,7 @@ fn config(model: &Model, p: usize, links: &[(u32, usize)], global_part: usize, b
     let classical = own.iter().filter(|i| model.classical.contains_key(i)).count();
     let mut form = match model.weights_of(own[0]) {
         Weights::Linear(_) => Form::Linear(Vec::new()),
+        Weights::Air(_) => return Err(no(format!("part {p} computes airflow, for which the boards have no small model yet"))),
         Weights::Net(w) => Form::Net(w),
     };
     let (mut places, mut neighbors, mut weights, mut terms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());

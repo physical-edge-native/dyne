@@ -174,6 +174,27 @@ impl GridSolver {
         self
     }
 
+    /// Transport by a flow: every cell with each of its upstream neighbours and the share of the neighbour's value that
+    /// comes from there in a step, `(cell, upstream, share)`, in increasing order. Empty for another equation.
+    #[cfg(feature = "std")]
+    pub(crate) fn upstream(&self) -> Vec<(usize, usize, f64)> {
+        let Some((k, negative)) = self.per_axis().filter(|_| self.step == Step::Upwind) else { return Vec::new() };
+        let mut out = Vec::new();
+        for v in 0..self.points() {
+            for a in (0..self.ndim).filter(|&a| k[a] != 0.0) {
+                let mut off = [0i32; 3];
+                off[a] = if negative[a] { 1 } else { -1 };
+                let up = core::cell::Cell::new(None);
+                self.at(0, self.coords(v), off, 0.0, &|q| {
+                    up.set(Some(q));
+                    0.0
+                });
+                out.extend(up.get().map(|up| (v, up, k[a])));
+            }
+        }
+        out
+    }
+
     /// The coefficients per axis, `C_a` of a flow, `r_a` of diffusion or the fourth-order step's `K` on each, and whether the flow runs towards lower indices;
     /// `None` for the other equations.
     #[cfg(feature = "std")]

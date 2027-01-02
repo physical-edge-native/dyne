@@ -587,6 +587,7 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
             o.modules = crate::part_module::sizes_of_plan(plan);
             o.fixed_point_bound = crate::fixed_run::plan_bound(file, plan)?;
             (o.stability, o.substeps) = crate::plan::instance_stability(&file.template(), &file.instance, true)?;
+            o.neighbour_weights = crate::plan::neighbour_weights(&file.template(), &file.instance);
             let made = crate::template::instantiate(&file.template(), &file.instance).map_err(SplitError::from)?;
             o.shape = made.provenance.iter().map(|p| (p.possible, p.removed_by_geometry, p.removed_by_coefficient)).collect();
             if o.substeps > 1 {
@@ -683,7 +684,7 @@ fn claims(plan: &PartitionPlan, expected: &PartitionPlan) -> Result<(), SplitErr
     differs("REQ-EX-2", "guarantees.equivalence.tolerance".to_string(), &g.equivalence_tolerance, &want.equivalence_tolerance)?;
     differs("REQ-SN-1", "guarantees.equivalence.metric".to_string(), &(&g.task_metric, &g.conversion, &g.sums), &(&None, &None, &None))?;
     differs("REQ-SP-3", "guarantees.conservation".to_string(), &g.conservation, &want.conservation)?;
-    if plan.mode == "realtime" && !plan.interfaces.is_empty() && g.stability.status == "verified" {
+    if plan.mode == "realtime" && !plan.interfaces.is_empty() && g.stability.status == "verified" && want.stability.status != "verified" {
         return Err(SplitError::plan_invalid("REQ-ST-1", "guarantees.stability", format!("a realtime split is not verified: {}", crate::plan::LATE_VALUES)));
     }
     differs("REQ-ST-1", "guarantees.stability".to_string(), &g.stability, &want.stability)?;

@@ -11,6 +11,7 @@
 use std::prelude::v1::*;
 use std::{format, vec};
 
+use crate::coupling::Delivery;
 use crate::error::{SplitError, SplitResult};
 use crate::rational::Rational;
 use crate::sn::Neighbors;
@@ -26,6 +27,9 @@ pub struct Places {
     pub edges: Vec<(usize, usize)>,
     /// Whether the place lies on the boundary of the domain (it has fewer neighbours than a place inside).
     pub boundary: Vec<bool>,
+    /// What devices' sensors say about the places ([`Delivery`], the unit is the place). Empty when nothing was
+    /// declared.
+    pub reads: Vec<Delivery>,
 }
 
 fn bad(place: &str, reason: impl Into<String>) -> SplitError {
@@ -77,7 +81,7 @@ impl Places {
             }
         }
         edges.sort_unstable();
-        Ok(Places { pos, edges, boundary })
+        Ok(Places { pos, edges, boundary, reads: Vec::new() })
     }
 
     /// A model of `n` tokens in a row: place `p` is position `p` of the sequence, coupled to the positions
@@ -111,7 +115,7 @@ impl Places {
             degree[b] += 1;
         }
         let most = degree.iter().copied().max().unwrap_or(0);
-        Ok(Places { pos: vec![[0.0; 3]; n], edges: list, boundary: degree.iter().map(|&d| d < most).collect() })
+        Ok(Places { pos: vec![[0.0; 3]; n], edges: list, boundary: degree.iter().map(|&d| d < most).collect(), reads: Vec::new() })
     }
 
     /// Places given by their positions alone; the rules by nearest places or by radius connect them.
@@ -124,7 +128,7 @@ impl Places {
             return Err(bad(&format!("pos[{k}]"), "a position must be finite"));
         }
         let n = pos.len();
-        Ok(Places { pos, edges: Vec::new(), boundary: vec![false; n] })
+        Ok(Places { pos, edges: Vec::new(), boundary: vec![false; n], reads: Vec::new() })
     }
 
     /// The places of a coupling graph: one place per unit (units numbered from 0 without gaps), at the unit's
@@ -142,6 +146,7 @@ impl Places {
                 places.pos[k] = p;
             }
         }
+        places.reads = graph.deliveries().to_vec();
         Ok(places)
     }
 
@@ -150,14 +155,18 @@ impl Places {
     /// ```text
     /// place <number> <x> <y> <z>     # a place and its position; numbers from 0 without gaps, in order
     /// edge <a> <b>                   # a coupling between two places
+    /// reads <place> <device> <bytes> # what the sensor of that device says about the place, per use of the model
     /// ```
     ///
+    /// A device has the identifier it has in the device map, and the bytes are of what the device has worked out from
+    /// its sensor's reading, not of the reading: that stays on the device. Several devices may see one place.
     /// Empty lines and lines starting with `#` are skipped. A declaration without edges gives places that the
     /// rules by nearest places or by radius connect. A place with fewer edges than the most any place has is
     /// marked as lying on the boundary. `E_BAD_INPUT` names the line that is wrong.
     pub fn from_text(text: &str) -> SplitResult<Places> {
         let mut pos: Vec<[f64; 3]> = Vec::new();
         let mut edges: Vec<(usize, usize)> = Vec::new();
+        let mut reads: Vec<(usize, Delivery)> = Vec::new(); // with the line
         for (k, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -180,14 +189,29 @@ impl Places {
                     (Ok(a), Ok(b)) => edges.push((a, b)),
                     _ => return Err(wrong("an edge names two places by their numbers")),
                 },
-                _ => return Err(wrong("a line is `place <number> <x> <y> <z>` or `edge <a> <b>`")),
+                ["reads", place, device, bytes] => match (place.parse::<u64>(), bytes.parse::<u64>()) {
+                    (Ok(unit), Ok(bytes)) if bytes > 0 => {
+                        if reads.iter().any(|(_, r)| (r.unit, r.device.as_str()) == (unit, *device)) {
+                            return Err(wrong("the same place and device as in a line before: give the sum of the bytes once"));
+                        }
+                        reads.push((k + 1, Delivery { unit, device: device.to_string(), bytes }));
+                    }
+                    _ => return Err(wrong("what a device's sensor says is `reads <place> <device> <bytes>`, with at least one byte")),
+                },
+                _ => return Err(wrong("a line is `place <number> <x> <y> <z>`, `edge <a> <b>` or `reads <place> <device> <bytes>`")),
             }
         }
-        if edges.is_empty() {
-            return Places::from_positions(pos);
+        if let Some((line, r)) = reads.iter().find(|(_, r)| r.unit >= pos.len() as u64) {
+            return Err(bad(&format!("line {line}"), format!("there is no place {}: the file has {}", r.unit, pos.len())));
         }
-        let mut places = Places::from_edges(pos.len(), &edges)?;
-        places.pos = pos;
+        let mut places = if edges.is_empty() {
+            Places::from_positions(pos)?
+        } else {
+            let places = Places::from_edges(pos.len(), &edges)?;
+            Places { pos, ..places }
+        };
+        places.reads = reads.into_iter().map(|(_, r)| r).collect();
+        places.reads.sort_unstable_by(|x, y| (x.unit, &x.device).cmp(&(y.unit, &y.device)));
         Ok(places)
     }
 

@@ -500,6 +500,32 @@ pub struct Held {
     pub last: u32,
 }
 
+/// A global model that is no unit of the graph: every part sends it some numbers and gets some back (a sum over all
+/// parts that everybody needs, for example). What is computed from them is up to the program that runs the plan. It is
+/// on one device, whatever the division, and the parts' numbers go to nobody else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reduction {
+    /// Numbers from every part, and numbers back to every part.
+    pub up: u64,
+    pub down: u64,
+    /// Bytes of one number.
+    pub bytes: u64,
+    /// Steps between two exchanges.
+    pub every: u64,
+}
+
+/// Data a unit reads at every update that a device of the map makes: what the device's own sensor says about the
+/// unit's place, already worked out there (occupied or free, not the sensor's reading). If another device computes
+/// the unit, the data go there over the network; the reading itself stays where the sensor is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    pub unit: UnitId,
+    /// The device whose sensor sees the unit's place, by its identifier in the device map.
+    pub device: String,
+    /// Bytes per update of the unit.
+    pub bytes: u64,
+}
+
 /// The coupling graph. Build it with [`CouplingGraph::new`]; it is then immutable and in canonical order.
 #[derive(Clone, Debug)]
 pub struct CouplingGraph {
@@ -520,6 +546,11 @@ pub struct CouplingGraph {
     sends: Vec<Sends>,
     /// Values that are held only for a time, sorted. Empty unless set with [`CouplingGraph::with_held`].
     held: Vec<Held>,
+    /// What devices' sensors say about the units' places, sorted. Empty unless set with
+    /// [`CouplingGraph::with_deliveries`].
+    deliveries: Vec<Delivery>,
+    /// A global model that is no unit. `None` unless set with [`CouplingGraph::with_reduction`].
+    reduction: Option<Reduction>,
     /// The stored numbers the units read, in the order of the model. Empty unless set with
     /// [`CouplingGraph::with_weights`].
     weights: Vec<StoredNumbers>,
@@ -528,7 +559,7 @@ pub struct CouplingGraph {
 impl PartialEq for CouplingGraph {
     /// Equal content, labels included (the hash ignores labels; see [`crate::dcg`]).
     fn eq(&self, o: &CouplingGraph) -> bool {
-        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared && self.sends == o.sends && self.held == o.held && self.weights == o.weights
+        self.fields == o.fields && self.units == o.units && self.couplings == o.couplings && self.blocks == o.blocks && self.shared == o.shared && self.sends == o.sends && self.held == o.held && self.deliveries == o.deliveries && self.reduction == o.reduction && self.weights == o.weights
     }
 }
 
@@ -583,7 +614,7 @@ impl CouplingGraph {
             in_order[*at] = i as u32;
             *at += 1;
         }
-        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new(), sends: Vec::new(), held: Vec::new(), weights: Vec::new() })
+        Ok(CouplingGraph { fields, units, couplings, out_start, in_order, in_start, blocks: Vec::new(), shared: Vec::new(), sends: Vec::new(), held: Vec::new(), deliveries: Vec::new(), reduction: None, weights: Vec::new() })
     }
 
     /// [`CouplingGraph::new`] with couplings held as blocks besides the single ones: a block stands for every
@@ -648,11 +679,11 @@ impl CouplingGraph {
     /// The same graph with other couplings and other entries of what units send; nothing else is copied.
     #[cfg(feature = "std")]
     pub(crate) fn with_couplings(self, couplings: CouplingList, sends: Vec<Sends>) -> Result<CouplingGraph, GraphError> {
-        let CouplingGraph { fields, units, couplings: before, shared, held, weights, .. } = self;
+        let CouplingGraph { fields, units, couplings: before, shared, held, deliveries, reduction, weights, .. } = self;
         drop(before);
         let g = CouplingGraph::from_list(fields, units, couplings)?;
         // (these name units only, and the units are the same)
-        CouplingGraph { shared, held, weights, ..g }.with_sends(sends)
+        CouplingGraph { shared, held, deliveries, reduction, weights, ..g }.with_sends(sends)
     }
 
     /// Changes the memory of every unit.
@@ -738,6 +769,49 @@ impl CouplingGraph {
         }
         self.held = held;
         Ok(self)
+    }
+
+    /// The graph with a global model that is no unit ([`Reduction`]). Checked: every number above zero (a part may get
+    /// nothing back), and no field that is the global component already: there is one global model.
+    pub fn with_reduction(mut self, reduction: Option<Reduction>) -> Result<CouplingGraph, GraphError> {
+        if let Some(r) = reduction {
+            if r.up == 0 || r.bytes == 0 || r.every == 0 {
+                return Err(GraphError::new("reduction", "\"up\", \"bytes\" and \"every\" are at least 1"));
+            }
+            if !self.global_fields().is_empty() {
+                return Err(GraphError::new("reduction", "the graph has a field of the role \"global\" already, and there is one global model"));
+            }
+        }
+        self.reduction = reduction;
+        Ok(self)
+    }
+
+    /// The global model that is no unit, if the graph has one.
+    pub fn reduction(&self) -> Option<Reduction> {
+        self.reduction
+    }
+
+    /// The graph with what devices' sensors say about its units' places, in any order ([`Delivery`]). Checked:
+    /// existing units, at least one byte, a device's name, and one entry for a unit and a device. Whether a device of
+    /// that name exists is checked against the device map, when the graph is divided.
+    pub fn with_deliveries(mut self, mut deliveries: Vec<Delivery>) -> Result<CouplingGraph, GraphError> {
+        deliveries.sort_unstable_by(|x, y| (x.unit, &x.device).cmp(&(y.unit, &y.device)));
+        for (i, d) in deliveries.iter().enumerate() {
+            let wrong = |reason: &str| Err(GraphError::new(format!("deliveries[{i}]"), reason));
+            if d.unit >= self.units.len() as u64 || d.bytes == 0 || d.device.is_empty() {
+                return wrong("an entry needs an existing unit, a device and at least one byte");
+            }
+            if i > 0 && (deliveries[i - 1].unit, &deliveries[i - 1].device) == (d.unit, &d.device) {
+                return wrong("two entries for one unit and one device: they are one entry");
+            }
+        }
+        self.deliveries = deliveries;
+        Ok(self)
+    }
+
+    /// What devices' sensors say about the units' places, by `(unit, device)`.
+    pub fn deliveries(&self) -> &[Delivery] {
+        &self.deliveries
     }
 
     /// The graph with the stored numbers its units read, in the order of the model ([`StoredNumbers`]). They are part
@@ -936,6 +1010,8 @@ impl CouplingGraph {
         g.shared = self.shared.clone();
         g.sends = self.sends.clone();
         g.held = self.held.clone();
+        g.deliveries = self.deliveries.clone();
+        g.reduction = self.reduction;
         g.weights = self.weights.clone();
         g
     }
