@@ -476,6 +476,18 @@ impl<'g> State<'g> {
         if self.val[out].len() == 0 {
             self.val[out] = Held::filled(self.f, &g.values[out], self.unsent);
         }
+        if let Some(x) = self.side_by_side_of(k, own) {
+            let mut at = 0;
+            for &(from, to) in own {
+                match &x {
+                    Held::Narrow(x) => self.val[out].put(from, &x[at..at + to - from]),
+                    Held::Wide(x) => self.val[out].put(from, &x[at..at + to - from]),
+                    Held::Columns { .. } => unreachable!("computed numbers"),
+                }
+                at += to - from;
+            }
+            return self.close_stored(k);
+        }
         let done = match self.f {
             Format::F32 => self.blocks_in::<f32>(k, own),
             Format::F64 => self.blocks_in::<f64>(k, own),

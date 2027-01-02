@@ -48,34 +48,34 @@ pub struct Shape {
 
 /// A dense layer in the list of all numbers: `n_in * n_out` weights (all of input 0, then of input 1, ...), then `n_out` biases.
 #[derive(Clone, Copy, Debug)]
-struct Layer {
-    at: usize,
-    n_in: usize,
-    n_out: usize,
+pub(super) struct Layer {
+    pub(super) at: usize,
+    pub(super) n_in: usize,
+    pub(super) n_out: usize,
 }
 
 impl Layer {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         (self.n_in + 1) * self.n_out
     }
 }
 
 /// Where every layer is. A part's layers follow one another, then the global model's.
-struct Layers {
+pub(super) struct Layers {
     /// Per part: encoder, summary, per round (message, update), output.
-    parts: Vec<PartLayers>,
+    pub(super) parts: Vec<PartLayers>,
     /// The global model: the layer over the summaries, and the one that gives the corrections of all parts.
-    global: Option<(Layer, Layer)>,
+    pub(super) global: Option<(Layer, Layer)>,
     /// The numbers from here to there belong to part `p`, and after them to the global model.
     ends: Vec<usize>,
-    len: usize,
+    pub(super) len: usize,
 }
 
-struct PartLayers {
-    encoder: Layer,
-    summary: Layer,
-    rounds: Vec<(Layer, Layer)>,
-    output: Layer,
+pub(super) struct PartLayers {
+    pub(super) encoder: Layer,
+    pub(super) summary: Layer,
+    pub(super) rounds: Vec<(Layer, Layer)>,
+    pub(super) output: Layer,
 }
 
 impl Shape {
@@ -83,7 +83,7 @@ impl Shape {
         self.inputs.len()
     }
 
-    fn layers(&self) -> Layers {
+    pub(super) fn layers(&self) -> Layers {
         let mut at = 0;
         let mut next = |n_in: usize, n_out: usize| {
             let l = Layer { at, n_in, n_out };
@@ -228,13 +228,13 @@ fn through(dy: &mut [f32], y: &[f32]) {
 
 /// What one device computes for part `p`, step by step.
 impl Net {
-    fn offsets(list: &[usize], p: usize) -> core::ops::Range<usize> {
+    pub(super) fn offsets(list: &[usize], p: usize) -> core::ops::Range<usize> {
         let from: usize = list[..p].iter().sum();
         from..from + list[p]
     }
 
     /// The part's own inputs brought to scale: `x` are its values as they come.
-    fn scaled(&self, p: usize, x: &[f32]) -> Vec<f32> {
+    pub(super) fn scaled(&self, p: usize, x: &[f32]) -> Vec<f32> {
         x.iter().zip(&self.input[Self::offsets(&self.shape.inputs, p)]).map(|(x, (mean, by))| (x - mean) * by).collect()
     }
 
@@ -481,41 +481,58 @@ pub fn cpu_seconds(began: std::time::Instant, threads: usize) -> f64 {
 pub fn fit(net: &mut Net, progress: &mut Progress, data: &Samples<'_>, how: &Training) -> f64 {
     let (nx, ny) = (net.shape.inputs.iter().sum::<usize>(), net.shape.outputs.iter().sum::<usize>());
     let count = data.x.len() / nx.max(1);
+    steps(net, progress, how, |net, layers, step, threads| {
+        let picked: Vec<(&[f32], &[f32])> = drawn(how.seed, step, how.batch, count).map(|k| (&data.x[k * nx..(k + 1) * nx], &data.y[k * ny..(k + 1) * ny])).collect();
+        let pieces: Vec<&[(&[f32], &[f32])]> = picked.chunks(PIECE).collect();
+        let done = side_by_side(pieces.len(), threads, |k| {
+            let mut grad = vec![0.0f32; layers.len];
+            let loss = fastest(net, layers, pieces[k], &mut grad);
+            (loss, grad)
+        });
+        (done, 1.0 / (how.batch * ny).max(1) as f64)
+    })
+}
+
+/// `one(k)` for every `k` below `count`, on up to `threads` threads; the results in the order of `k`.
+pub(super) fn side_by_side<R: Send>(count: usize, threads: usize, one: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(count))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= count {
+                            return out;
+                        }
+                        out.push((k, one(k)));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().expect("a training thread stopped")).collect()
+    });
+    done.sort_unstable_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// The steps of a training. `pieces(net, layers, step, threads)` gives the loss and the gradient of every piece of a step's samples, and what the sums
+/// are multiplied by.
+pub(super) fn steps(net: &mut Net, progress: &mut Progress, how: &Training, pieces: impl Fn(&Net, &Layers, u64, usize) -> (Vec<(f64, Vec<f32>)>, f64)) -> f64 {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let (began, before, already) = (std::time::Instant::now(), cpu_seconds(std::time::Instant::now(), threads), progress.cpu_seconds);
     let layers = net.shape.layers();
     let mut recent = std::collections::VecDeque::new();
     for _ in 0..how.steps {
         progress.steps += 1;
-        let picked: Vec<(&[f32], &[f32])> = drawn(how.seed, progress.steps, how.batch, count).map(|k| (&data.x[k * nx..(k + 1) * nx], &data.y[k * ny..(k + 1) * ny])).collect();
-        let pieces: Vec<&[(&[f32], &[f32])]> = picked.chunks(PIECE).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let shared = &*net;
-        let mut done: Vec<(usize, f64, Vec<f32>)> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads.min(pieces.len()))
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut out = Vec::new();
-                        loop {
-                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(samples) = pieces.get(k) else { return out };
-                            let mut grad = vec![0.0f32; layers.len];
-                            let loss = fastest(shared, &layers, samples, &mut grad);
-                            out.push((k, loss, grad));
-                        }
-                    })
-                })
-                .collect();
-            workers.into_iter().flat_map(|w| w.join().expect("a training thread stopped")).collect()
-        });
-        done.sort_unstable_by_key(|d| d.0);
+        let (done, per) = pieces(net, &layers, progress.steps, threads);
         let mut loss = 0.0;
         let mut grad = vec![0.0f32; layers.len];
-        for (_, l, g) in &done {
+        for (l, g) in &done {
             loss += l;
             add(&mut grad, g);
         }
-        let per = 1.0 / (how.batch * ny).max(1) as f64;
         recent.push_back(loss * per);
         if recent.len() > 100 {
             recent.pop_front();
@@ -534,7 +551,7 @@ pub fn fit(net: &mut Net, progress: &mut Progress, data: &Samples<'_>, how: &Tra
 
 /// The `batch` samples of a step, of `count`. Every step has a state of the generator of its own that is itself drawn: the generator counts
 /// up by a constant, so states that lie a few counts apart would draw nearly the same samples step after step.
-fn drawn(seed: u64, step: u64, batch: usize, count: usize) -> impl Iterator<Item = usize> {
+pub(super) fn drawn(seed: u64, step: u64, batch: usize, count: usize) -> impl Iterator<Item = usize> {
     let mut rng = Rng(Rng(seed.rotate_left(32) ^ step).next_u64());
     (0..batch).map(move |_| ((rng.unit() * count as f64) as usize).min(count - 1))
 }
