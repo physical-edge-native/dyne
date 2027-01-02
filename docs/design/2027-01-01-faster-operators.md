@@ -120,6 +120,10 @@ same build from before: the layer is as fast (40 ms in both), the product throug
 3x3 convolution a little (7.7 against 7.0 ms), where the code shared with that work was taken. In exchange weights in memory are no
 longer copied, and a part of a split that is computed by itself uses these operators too.
 
+On 2027-01-02, merged with the later work on parts computed apart (#636) and measured once more, without a new run of the build from
+before: the layer 38.5 ms, the product through a `Transpose` 3.4 ms (1.6 times faster than the 5.3 ms of the table), the 3x3 convolution
+7.2 ms. The bits of all 20 models are still the same, on x86-64 and on aarch64 under qemu.
+
 The program `dyne` grew by 2 % (0.28 MB); the peak memory of `dyne partition` on three of these models did not change.
 
 The bits: the results of all 20 models are the same before and after, on x86-64 and on aarch64 (under qemu, not on a real
