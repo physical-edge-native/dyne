@@ -1365,11 +1365,13 @@ pub fn run_with(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<T
     if let (true, Some(t)) = (hooks.mark_missing, trace) {
         live.mark_inputs(g, t);
     }
-    let (live, spent) = go(g, trace, turns, (0, turns.turns.len()), sets, live, hooks)?;
-    let outputs = end(g, trace, sets, live)?;
     #[cfg(test)]
-    let outputs = crate::planted::changed(outputs);
-    Ok(TurnsRun { outputs, bytes: bytes_of(g, trace, sets.len()), spent })
+    let fewer = trace.map(|t| Trace { sent: crate::planted::withheld(t.sent.clone()), ..t.clone() });
+    #[cfg(test)]
+    let (live, spent) = go(g, fewer.as_ref(), turns, (0, turns.turns.len()), sets, live, hooks)?;
+    #[cfg(not(test))]
+    let (live, spent) = go(g, trace, turns, (0, turns.turns.len()), sets, live, hooks)?;
+    Ok(TurnsRun { outputs: end(g, trace, sets, live)?, bytes: bytes_of(g, trace, sets.len()), spent })
 }
 
 /// One inference with every device by itself: a thread that has its own elements, those it was sent and the stored numbers
