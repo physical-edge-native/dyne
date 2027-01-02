@@ -49,7 +49,7 @@ by one; they are in the history of the issues named.
 
 **Late values and lost devices**
 - `--mode realtime`: no device waits for a late value, and a run reports how far it is from one device. For heat conduction and transport by a constant flow, late or lost values cannot make the result grow without bound; for other problems the plan says that the stability is not verified (#561, #590, #642, #669).
-- Plans for the loss of every device, made with the split for up to 100 devices. `dyne run --runtime` goes on after the loss and return of devices: from the start, from saved states (`--recovery rollback`) with values estimated from the neighbours (`--recovery reconstruct`), or without the lost part (`--on-loss go_on`). In such a run a stopped device takes its values with it, and a lost message is sent again (#561, #621, #626, #629, #663).
+- Plans for the loss of every device, made with the split for up to 100 devices. `dyne run --runtime` goes on after the loss and return of devices: from the start, from saved states (`--recovery rollback`), with values estimated from the neighbours (`--recovery reconstruct`), or without the lost part (`--on-loss go_on`). In such a run a stopped device takes its values with it, and a lost message is sent again (#561, #621, #626, #629, #663).
 - `heartbeats: messages` in `runtime.yaml` counts every message as a sign of life, so that a loss is noticed sooner (#643).
 - `--record` and `dyne replay` repeat such a run (#561).
 
