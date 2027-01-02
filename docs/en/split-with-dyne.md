@@ -294,25 +294,6 @@ same rule. Where the raw readings of a device are declared, it counts these, and
 device that has the readings can work out the rest itself. Either of the two amounts can be the smaller one. If you do not
 declare what the sensors see, both leave these values out.
 
-## Choose the device of the global model
-
-Where a split has a global model, Dyne chooses its device. To choose it yourself, name it in the device map with
-`global_model`. `parts: false` marks a device that gets no part of the model; here `server` has the global model and nothing
-else:
-
-```yaml
-global_model: server
-networks:
-  - {id: lan, kind: wired, bandwidth_bps: 1000000000, devices: [desk, lab, server]}
-devices:
-  - {id: desk, class: cpu}
-  - {id: lab, class: cpu}
-  - {id: server, class: cpu, parts: false}
-```
-
-A device with `parts: false` that is not named in `global_model` gets nothing to compute, for example a PC that only shows
-the state.
-
 ## Other inputs
 
 `dyne partition` also takes a small dense network in Dyne's own format (`.dynm`), a robot's joint tree (MJCF, plan
