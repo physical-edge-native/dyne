@@ -193,5 +193,17 @@ fn what_it_cannot_be_combined_with() {
         let (good, _, err) = split(more);
         assert!(!good && err.contains("E_BAD_INPUT") && err.contains("--on-loss"), "{more:?}: {err}");
     }
+    // where it would have no effect it is refused, and a conversion says where the setting goes (#695)
+    for convert in [&["--ai-mode", "structure-native"][..], &["--ai-mode", "structure-native", "--convert-mode", "train"]] {
+        let (good, _, err) = split(&[convert, &["--on-loss", "go_on"]].concat());
+        assert!(!good && err.contains("E_BAD_INPUT") && err.contains("--on-loss") && err.contains("`on_loss: go_on`") && err.contains("--runtime"), "{err}");
+        let (good, _, err) = split(&[convert, &["--fallback-plans", "always"]].concat());
+        assert!(!good && err.contains("E_BAD_INPUT") && err.contains("--fallback-plans"), "{err}");
+    }
+    for how in ["go_on", "nonsense"] {
+        let (good, _, err) = split(&["--parts", "8", "--on-loss", how]);
+        assert!(!good && err.contains("E_MODE_UNSUPPORTED") && err.contains("--on-loss is for a split that gives every device one part"), "{err}");
+    }
+    assert!(!out.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
