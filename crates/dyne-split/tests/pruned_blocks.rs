@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use common::{model, node, numbers, tensor};
 use dyne_split::commands::{self, Input, PartitionSettings, RunSettings};
-use dyne_split::dense_stream::{self, DenseStream, Limits};
+use dyne_split::dense_stream::{self, DenseStream, Limits, Sends};
 use dyne_split::device_map::DeviceMapInput;
 use dyne_split::error::ErrorCode;
 use dyne_split::matching::Settings;
@@ -150,6 +150,14 @@ fn a_pruned_run_does_not_read_what_a_zero_weight_would_multiply() {
         assert_eq!(bits(&split.outputs[0]), bits(&got[0]));
         for (a, b) in (0..3).flat_map(|a| (0..3).map(move |b| (a, b))).filter(|(a, b)| a != b) {
             assert_eq!(split.bytes[a * split.devices + b], m.sent(&part, a, b));
+        }
+        // of every message the first value is left out: a row of the device that gets it reads it
+        let sends = Sends::of(&net, &part, &limits).unwrap();
+        for (l, m) in sends.0.iter().enumerate().flat_map(|(l, of)| (0..of.len()).map(move |m| (l, m))) {
+            let mut fewer = sends.clone();
+            fewer.0[l][m].2[0].0 += 1;
+            let e = dense_stream::infer_with_sends(&net, &part, &fewer, &[x.clone()], &limits).unwrap_err();
+            assert!(e.message.contains(&format!("of layer {l} reads value {} ", sends.0[l][m].2[0].0)), "{}", e.message);
         }
     }
     std::fs::remove_file(&path).unwrap();

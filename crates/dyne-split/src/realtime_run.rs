@@ -47,6 +47,7 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::balance::{Balance, BalanceOptions};
 use crate::builtin_run::{face_coefficients, run_builtin, run_builtin_from, run_builtin_from_in, run_builtin_single_in, unsupported, Arithmetic, BuiltinRun, BuiltinState, Grid, Nb};
 use crate::error::SplitError;
 use crate::exec::ExchangeTable;
@@ -210,7 +211,29 @@ pub fn run_builtin_realtime_in(
     run_builtin(kind, instance, initial, Some(table), steps.min(1))?;
     // every part rounds the initial values to its own format when it starts
     let state = BuiltinState::initial_in(one, kind, instance, initial);
-    Ok(realtime_started(arithmetic, kind, instance, &state, &state.values, Vec::new(), reference, table, steps, options)?.0)
+    Ok(realtime_started(arithmetic, kind, instance, &state, &state.values, Vec::new(), reference, table, steps, options, None)?.0)
+}
+
+/// [`run_builtin_realtime_in`] with a global model that balances what the parts exchange ([`crate::balance`]); also
+/// returns what it did.
+#[allow(clippy::too_many_arguments)]
+pub fn run_builtin_realtime_balanced(
+    arithmetic: &[Arithmetic],
+    kind: &str,
+    instance: &ProblemInstance,
+    initial: &[f64],
+    table: &ExchangeTable,
+    steps: u64,
+    options: &RealtimeOptions<'_>,
+    balance: &BalanceOptions<'_>,
+) -> Result<(RealtimeRun, Balance), SplitError> {
+    let one = reference_format(arithmetic, table)?;
+    let reference = run_builtin_single_in(one, kind, instance, initial, steps)?;
+    run_builtin(kind, instance, initial, Some(table), steps.min(1))?;
+    let state = BuiltinState::initial_in(one, kind, instance, initial);
+    let mut books = Balance::new(table);
+    let run = realtime_started(arithmetic, kind, instance, &state, &state.values, Vec::new(), reference, table, steps, options, Some((balance, &mut books)))?.0;
+    Ok((run, books))
 }
 
 /// [`run_builtin_realtime`] continued: runs the steps `state.step .. state.step + steps` from `state` (a saved
@@ -231,7 +254,7 @@ pub fn run_builtin_realtime_from(
     let f64s = vec![Arithmetic::F64; table.parts];
     let reference = run_builtin_from(kind, instance, state, None, steps)?.0.states;
     run_builtin_from(kind, instance, state, Some(table), steps.min(1))?;
-    let run = realtime_started(&f64s, kind, instance, state, &state.values, Vec::new(), reference, table, steps, options)?.0;
+    let run = realtime_started(&f64s, kind, instance, state, &state.values, Vec::new(), reference, table, steps, options, None)?.0;
     let after = state_after(kind, state, &run, steps);
     Ok((run, after))
 }
@@ -312,7 +335,7 @@ pub fn run_builtin_realtime_step_in(
     }
     let reference = run_builtin_from_in(reference_format(arithmetic, table)?, kind, instance, &state.state, None, steps)?.0.states;
     run_builtin_from(kind, instance, &state.state, Some(table), steps.min(1))?;
-    let (run, channels) = realtime_started(arithmetic, kind, instance, &state.state, &state.base, state.channels.clone(), reference, table, steps, options)?;
+    let (run, channels) = realtime_started(arithmetic, kind, instance, &state.state, &state.base, state.channels.clone(), reference, table, steps, options, None)?;
     let after = state_after(kind, &state.state, &run, steps);
     Ok((run, RealtimeState { state: after, base: state.base.clone(), channels }))
 }
@@ -333,7 +356,7 @@ pub fn run_heat_realtime_fixed(
 ) -> Result<RealtimeRun, SplitError> {
     let reference = run_builtin_single_in(Arithmetic::F64, "heat", instance, initial, steps)?;
     run_builtin("heat", instance, initial, Some(table), steps.min(1))?;
-    let run = run_values_realtime(&|_| model, &|_, x| x, initial.len(), reference, table, steps, options)?;
+    let run = run_values_realtime(&|_| model, &|_, x| x, initial.len(), reference, table, steps, options, None)?;
     model.check_states(&run.states)?;
     Ok(run)
 }
@@ -358,7 +381,43 @@ pub fn run_transport_realtime(arithmetic: &[Arithmetic], file: &crate::problem_f
     let reference = crate::flow_run::run_advection_single_in(one, &file.instance, &file.velocity_schedule, &initial, steps)?;
     // the checks of the table against the problem: one synchronous step
     crate::flow_run::run_advection(&file.instance, &file.velocity_schedule, &initial, table, steps.min(1))?;
-    run_values_realtime(&|p| &of_part[p], &|p, x| arithmetic[p].round(x), initial.len(), reference, table, steps, options)
+    run_values_realtime(&|p| &of_part[p], &|p, x| arithmetic[p].round(x), initial.len(), reference, table, steps, options, None)
+}
+
+/// [`run_transport_realtime`] with a global model that balances what the parts exchange ([`crate::balance`]); also
+/// returns what it did.
+#[cfg(feature = "std")]
+pub fn run_transport_realtime_balanced(arithmetic: &[Arithmetic], file: &crate::problem_file::ProblemFile, table: &ExchangeTable, steps: u64, options: &RealtimeOptions<'_>, balance: &BalanceOptions<'_>) -> Result<(RealtimeRun, Balance), SplitError> {
+    let solver = transport_solver(file)?;
+    let one = reference_format(arithmetic, table)?;
+    let of_part: Vec<crate::solvers::GridSolver> = arithmetic.iter().map(|&a| solver.clone().in_arithmetic(a)).collect();
+    let initial = file.initial_state()?;
+    let reference = crate::flow_run::run_advection_single_in(one, &file.instance, &file.velocity_schedule, &initial, steps)?;
+    crate::flow_run::run_advection(&file.instance, &file.velocity_schedule, &initial, table, steps.min(1))?;
+    let flows: Vec<(usize, usize, f64)> = solver.upstream().into_iter().filter(|&(v, up, _)| table.part[v] != table.part[up]).collect();
+    let mut books = Balance::new(table);
+    let run = run_values_realtime(
+        &|p| &of_part[p],
+        &|p, x| arithmetic[p].round(x),
+        initial.len(),
+        reference,
+        table,
+        steps,
+        options,
+        Some(Balanced { options: balance, balance: &mut books, flows: &flows, arithmetic, add: &|r, state: &mut (f64, f64), c| state.0 = r.add(state.0, r.round(c)) }),
+    )?;
+    Ok((run, books))
+}
+
+/// What [`run_values_started`] needs to balance what the parts exchange: what flows, `(to, from, share)`, `share` times
+/// the value upstream in a step; and how a cell is given an amount.
+#[cfg(feature = "std")]
+struct Balanced<'b, S> {
+    options: &'b BalanceOptions<'b>,
+    balance: &'b mut Balance,
+    flows: &'b [(usize, usize, f64)],
+    arithmetic: &'b [Arithmetic],
+    add: &'b dyn Fn(Arithmetic, &mut S, f64),
 }
 
 /// The step of [`run_transport_realtime`], for a problem it can run.
@@ -387,7 +446,7 @@ pub(crate) fn transport_realtime_step(
         return Err(SplitError::plan_invalid("REQ-EX-2", "state", "the state's messages belong to another exchange table"));
     }
     let start = Started { state: state.state.values.iter().map(|&x| (x, 0.0)).collect(), base: &state.base, channels: state.channels.clone(), step: state.state.step };
-    let (run, channels) = run_values_started(&|_| solver, &|_, x| arithmetic.round(x), start, Vec::new(), table, 1, options)?;
+    let (run, channels) = run_values_started(&|_| solver, &|_, x| arithmetic.round(x), start, Vec::new(), table, 1, options, None)?;
     let values = run.states.into_iter().next_back().expect("one step was asked for");
     Ok(RealtimeState { state: BuiltinState { step: state.state.step + 1, values, previous: Vec::new() }, base: state.base.clone(), channels })
 }
@@ -417,11 +476,12 @@ fn run_values_realtime<'m, M: crate::exec::VertexModel + 'm>(
     table: &ExchangeTable,
     steps: u64,
     options: &RealtimeOptions<'_>,
+    balanced: Option<Balanced<'_, M::State>>,
 ) -> Result<RealtimeRun, SplitError> {
     let part = &table.part;
     let state: Vec<M::State> = (0..n).map(|v| model(part[v]).init(v)).collect();
     let base: Vec<f64> = (0..n).map(|v| model(part[v]).value(v, &state[v])).collect();
-    Ok(run_values_started(model, received, Started { state, base: &base, channels: Vec::new(), step: 0 }, reference, table, steps, options)?.0)
+    Ok(run_values_started(model, received, Started { state, base: &base, channels: Vec::new(), step: 0 }, reference, table, steps, options, balanced)?.0)
 }
 
 /// [`run_values_realtime`] from a given state and its messages; also returns the messages after it.
@@ -435,6 +495,7 @@ fn run_values_started<'m, M: crate::exec::VertexModel + 'm>(
     table: &ExchangeTable,
     steps: u64,
     options: &RealtimeOptions<'_>,
+    mut balanced: Option<Balanced<'_, M::State>>,
 ) -> Result<(RealtimeRun, Vec<Channel>), SplitError> {
     let part = &table.part;
     let Started { mut state, base, mut channels, step: first } = start;
@@ -454,6 +515,17 @@ fn run_values_started<'m, M: crate::exec::VertexModel + 'm>(
     let mut stale_run = vec![0u64; table.flows.len()];
     let mut states = Vec::with_capacity(steps as usize);
     for step in first..first + steps {
+        if let Some(b) = &mut balanced {
+            let back = b.balance.exchange(b.options, step, &|p| crate::balance::watched(cur.iter().zip(part).filter(|x| *x.1 == p).map(|x| *x.0)))?;
+            if back.iter().any(Option::is_some) {
+                for (x, &p) in state.iter_mut().zip(part) {
+                    if let Some(c) = back[p] {
+                        (b.add)(b.arithmetic[p], x, c);
+                    }
+                }
+                cur = values(&state);
+            }
+        }
         for (i, f) in table.flows.iter().enumerate() {
             let (channel, d) = (&mut channels[i], &mut deliveries[i]);
             let payload: Vec<f64> = f.units.iter().map(|&u| cur[u]).collect();
@@ -479,6 +551,13 @@ fn run_values_started<'m, M: crate::exec::VertexModel + 'm>(
                 d.longest_stale_run = d.longest_stale_run.max(stale_run[i]);
             }
         }
+        if let Some(b) = &mut balanced {
+            for &(to, from, share) in b.flows {
+                let (p, q) = (part[to], part[from]);
+                let reckoned = |p: usize, x: f64| b.arithmetic[p].mul(b.arithmetic[p].round(share), x);
+                b.balance.flowed(p, q, reckoned(p, known[p][&from]), reckoned(q, cur[from]));
+            }
+        }
         // the table delivers every value a part reads: the caller has checked it
         let next = (0..n).map(|v| model(part[v]).update(v, step, &state[v], &|u| if part[u] == part[v] { cur[u] } else { known[part[v]][&u] })).collect();
         state = next;
@@ -502,6 +581,30 @@ fn reference_format(arithmetic: &[Arithmetic], table: &ExchangeTable) -> Result<
     })
 }
 
+/// The faces between cells of different parts, `(lower, upper, axis)`, in increasing order.
+fn cut_faces(grid: &Grid<'_>, part: &[usize], k: &crate::builtin_run::FaceK, ndim: usize) -> Vec<(usize, usize, usize)> {
+    let of = |lo: usize, a: usize| {
+        let mut off = [0i32; 3];
+        off[a] = 1;
+        match grid.nb(lo, off) {
+            Nb::Unit(hi) if part[lo] != part[hi] && !k.closed(lo, a) => Some((lo, hi, a)),
+            _ => None,
+        }
+    };
+    (0..part.len()).flat_map(|lo| (0..ndim).filter_map(move |a| of(lo, a))).collect()
+}
+
+/// Adds to every cell what the global model gives its part back before `step`.
+fn give_back(balance: &mut Balance, options: &BalanceOptions<'_>, step: u64, part: &[usize], arithmetic: &[Arithmetic], values: &mut [f64]) -> Result<(), SplitError> {
+    let back = balance.exchange(options, step, &|p| crate::balance::watched(values.iter().zip(part).filter(|x| *x.1 == p).map(|x| *x.0)))?;
+    for (x, &p) in values.iter_mut().zip(part) {
+        if let Some(c) = back[p] {
+            *x = arithmetic[p].add(*x, arithmetic[p].round(c));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn realtime_started(
     arithmetic: &[Arithmetic],
@@ -514,6 +617,7 @@ fn realtime_started(
     table: &ExchangeTable,
     steps: u64,
     options: &RealtimeOptions<'_>,
+    mut balance: Option<(&BalanceOptions<'_>, &mut Balance)>,
 ) -> Result<(RealtimeRun, Vec<Channel>), SplitError> {
     crate::template::whole_steps_only(&crate::entries::builtin_template(kind).expect("checked by the reference run"), instance)?;
     let first = state.step;
@@ -571,7 +675,28 @@ fn realtime_started(
         let collide = |p: usize, pop: &[f64]| lat.collide(arithmetic[p], pop, arithmetic[p].omega(tau));
         let start: Vec<Populations> = (0..n).map(|u| lat.of_cell(base, u)).collect();
         let mut f: Vec<Populations> = (0..n).map(|v| lat.of_cell(initial, v).map(|x| arithmetic[part[v]].round(x))).collect();
+        // the links between cells of different parts: population `i` comes to `v` from `w`
+        let links: Vec<(usize, usize, usize)> = if balance.is_none() {
+            Vec::new()
+        } else {
+            let from = |v: usize, i: usize| match grid.nb(v, lat.from(i)) {
+                Nb::Unit(w) if part[w] != part[v] => Some((v, i, w)),
+                _ => None,
+            };
+            (0..n).flat_map(|v| (1..lat.q).filter_map(move |i| from(v, i))).collect()
+        };
         for step in first..first + steps {
+            if let Some((o, b)) = &mut balance {
+                // the mass: what is given back is at rest
+                let back = b.exchange(o, step, &|p| crate::balance::watched((0..n).filter(|&v| part[v] == p).map(|v| f[v][..lat.q].iter().sum())))?;
+                for (v, x) in f.iter_mut().enumerate() {
+                    if let Some(c) = back[part[v]] {
+                        let r = arithmetic[part[v]];
+                        let more = lat.at_rest(Arithmetic::F64, c);
+                        x.iter_mut().zip(more).take(lat.q).for_each(|(x, c)| *x = r.add(*x, r.round(c)));
+                    }
+                }
+            }
             for (i, fl) in table.flows.iter().enumerate() {
                 let payload: Vec<f64> = fl.units.iter().flat_map(|&u| f[u][..lat.q].iter().copied()).collect();
                 send(i, step, payload, &mut channels, &mut deliveries)?;
@@ -590,6 +715,11 @@ fn realtime_started(
                 }
             }
             let own: Vec<Populations> = f.iter().enumerate().map(|(v, p)| collide(part[v], p)).collect();
+            if let Some((_, b)) = &mut balance {
+                for &(v, i, w) in &links {
+                    b.flowed(part[v], part[w], halo[part[v]][&w][i], own[w][i]);
+                }
+            }
             let mut next = vec![[0.0f64; MOST]; n];
             for v in 0..n {
                 next[v][0] = own[v][0];
@@ -613,13 +743,29 @@ fn realtime_started(
         for fl in &table.flows {
             known[fl.to].extend(fl.units.iter().map(|&u| (u, base[u])));
         }
+        let cuts: Vec<(usize, usize, usize)> = if balance.is_some() { cut_faces(&grid, part, &k, ndim) } else { Vec::new() };
         for step in first..first + steps {
+            if let Some((o, b)) = &mut balance {
+                give_back(b, o, step, part, arithmetic, &mut cur)?;
+            }
             for (i, fl) in table.flows.iter().enumerate() {
                 send(i, step, fl.units.iter().map(|&u| cur[u]).collect(), &mut channels, &mut deliveries)?;
                 channels[i].deliver(step);
                 mark(i, channels[i].latest.as_ref().is_some_and(|(s, _)| *s == step), &mut deliveries);
                 if let Some((_, payload)) = &channels[i].latest {
                     known[fl.to].extend(fl.units.iter().copied().zip(payload.iter().copied()));
+                }
+            }
+            if let Some((_, b)) = &mut balance {
+                for &(lo, hi, a) in &cuts {
+                    // the flow over the face as each side reckons it, with what it has of the other
+                    let reckoned = |p: usize| {
+                        let (r, of) = (arithmetic[p], |w: usize| if part[w] == p { Some(cur[w]) } else { known[p].get(&w).map(|&x| arithmetic[p].round(x)) });
+                        Some(r.flux(r.round(k.up[lo][a]), of(lo)?, of(hi)?))
+                    };
+                    if let (Some(got), Some(gave)) = (reckoned(part[lo]), reckoned(part[hi])) {
+                        b.flowed(part[lo], part[hi], got, gave);
+                    }
                 }
             }
             let mut next = vec![0.0f64; n];
@@ -686,6 +832,9 @@ fn realtime_started(
         let mut prev = own(&state.previous);
         for step in first..first + steps {
             let ks = |r: Arithmetic, x: f64| if step == 0 { r.mul(0.5, r.round(x)) } else { r.round(x) };
+            if let Some((o, b)) = &mut balance {
+                give_back(b, o, step, part, arithmetic, &mut cur)?;
+            }
             // 1. the higher-numbered parts send their border values
             for (i, fl) in table.flows.iter().enumerate() {
                 if cuts.iter().any(|c| c.3 == i) {
@@ -732,6 +881,13 @@ fn realtime_started(
                 let at = position[flux_flow];
                 position[flux_flow] += 1;
                 other_flux.insert((lo, hi), channels[flux_flow].latest.as_ref().map_or(0.0, |(_, payload)| payload[at]));
+            }
+            if let Some((_, b)) = &mut balance {
+                for &(lo, hi, owner, ..) in &cuts {
+                    let (own, other) = (owner_flux[&(lo, hi)], arithmetic[part[lo].max(part[hi])].round(other_flux[&(lo, hi)]));
+                    let (got, gave) = if part[lo] == owner { (own, other) } else { (other, own) };
+                    b.flowed(part[lo], part[hi], got, gave);
+                }
             }
             // 4. the update, as in the synchronous run
             let face = |lo: usize, hi: usize, a: usize, me: usize| -> f64 {
@@ -1088,7 +1244,6 @@ pub struct SummaryTraffic {
 }
 
 /// Which way a message between a part and the global component goes.
-#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SummaryWay {
     /// The part's summary to the global component.
@@ -1180,6 +1335,13 @@ struct GlobalExchange {
 impl GlobalExchange {
     fn new(plan: &crate::plan::PartitionPlan, demand: &crate::matching::Demand, table: &ExchangeTable) -> Result<Option<GlobalExchange>, SplitError> {
         let Some(g) = &plan.global else { return Ok(None) };
+        let empty = || plan.parts.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect::<Vec<_>>();
+        if g.kind == crate::plan::REDUCTION {
+            // no unit of the graph: the plan has the numbers
+            let (summary_bytes, correction_bytes) = (g.bytes_per_number() * g.summary_per_part, g.bytes_per_number() * g.correction_per_part);
+            let traffic = (0..plan.parts.len()).map(|part| SummaryTraffic { part, summary_bytes, correction_bytes, summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 }).collect();
+            return Ok(Some(GlobalExchange { period: g.period_steps.max(1), is_global: vec![false; demand.units.len()], traffic, up: empty(), down: empty() }));
+        }
         if g.units.is_empty() {
             return Err(SplitError::mode_unsupported("realtime", "a coupling graph given directly runs with a provisional update, which has no solver's coarse correction for the plan's global component"));
         }
@@ -1203,7 +1365,6 @@ impl GlobalExchange {
         let traffic = (0..plan.parts.len())
             .map(|part| SummaryTraffic { part, summary_bytes: sum(&up, part), correction_bytes: sum(&down, part), summaries: 0, corrections: 0, late: 0, lost: 0, newest_answer: 0 })
             .collect();
-        let empty = || plan.parts.iter().map(|_| Channel { pending: Vec::new(), latest: None }).collect();
         Ok(Some(GlobalExchange { period: g.period_steps.max(1), is_global, traffic, up: empty(), down: empty() }))
     }
 
@@ -1331,6 +1492,9 @@ fn run_graph(
             }
         }
         let round = global.as_ref().map_or(0.0, GlobalExchange::complete_round);
+        if global_units.is_empty() {
+            output = round;
+        }
         for (u, (x, &i)) in values.iter_mut().zip(&interval).enumerate() {
             if (step + 1) % i.max(1) == 0 {
                 if is_global[u] {

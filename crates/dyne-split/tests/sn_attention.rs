@@ -9,7 +9,8 @@ mod common;
 use common::{int_attr, int_tensor, ints_attr, node, tensor};
 use dyne_split::onnx_run::Tensor;
 use dyne_split::opgraph::OpGraph;
-use dyne_split::oprun::{infer, infer_split, SplitRun};
+use dyne_split::oprun::turns::{self, run_apart, trace, Turn, Turns};
+use dyne_split::oprun::{infer, infer_split, Devices, SplitRun};
 use dyne_split::sn::attention::{rewrite, Reach, Rewritten};
 use dyne_split::sn::places::Places;
 use dyne_split::sn::Neighbors;
@@ -122,8 +123,37 @@ fn x() -> Vec<Tensor> {
     vec![common::input(&[1, N, 3], 9, false)]
 }
 
+/// Every worker by itself, and the counted run beside it: the same bits and the same messages.
 fn run(r: &Rewritten) -> SplitRun {
-    infer_split(&r.graph, &r.worker, &x()).unwrap()
+    let counted = infer_split(&r.graph, &r.worker, &x()).unwrap();
+    let (outputs, devices, bytes) = run_apart(&r.graph, &r.worker, &x()).unwrap();
+    assert!(common::same_bits(&outputs, &counted.outputs) && (devices, &bytes) == (counted.devices, &counted.bytes));
+    counted
+}
+
+/// The parts and the global model have nothing but their own numbers and those they were sent: each message is left out once, and the
+/// result no longer has the bits of one device (issue #636). With groups of several tokens the difference from the original
+/// would not show it: that is an approximation anyway.
+#[test]
+fn a_message_that_is_not_sent_is_noticed() {
+    let g = OpGraph::from_onnx(&transformer(false), &[]).unwrap();
+    for pool in [1, 2] {
+        let r = converted(&g, Reach { halo: 1, pool });
+        let one = infer(&r.graph, &x()).unwrap();
+        let all = Turns { turns: vec![Turn { nodes: (0, r.graph.nodes.len()), streamed: Vec::new() }], ahead: false, piece: 1 << 20, kept: 1 << 20 };
+        let messages: Vec<(usize, usize)> = trace(&r.graph, Devices::from(&r.worker)).unwrap().sent.iter().enumerate().flat_map(|(v, of)| (0..of.len()).map(move |i| (v, i))).collect();
+        let (mut left_out, mut noticed) = (0, 0);
+        for &(v, i) in &messages {
+            let mut t = trace(&r.graph, Devices::from(&r.worker)).unwrap();
+            t.sent[v].remove(i);
+            left_out += 1;
+            // (a value of which nothing is there stops the run)
+            let run = std::panic::catch_unwind(|| turns::run(&r.graph, Some(&t), &all, &[x()]));
+            noticed += usize::from(!matches!(run, Ok(Ok(run)) if common::same_bits(&one, &run.outputs[0])));
+        }
+        println!("groups of {pool}: {noticed} of {left_out} missing messages are noticed");
+        assert!(left_out > 0 && noticed == left_out, "groups of {pool}: {noticed} of {left_out}");
+    }
 }
 
 #[test]
@@ -186,6 +216,43 @@ fn prepared(dir: &std::path::Path) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
 
+/// The realtime mode (issue #590): every device goes on with the newest message of each value, and with everything in time it is
+/// the synchronous run.
+#[test]
+fn a_transformer_goes_on_with_late_messages() {
+    use dyne_split::sn::realtime::{distance, moving, Given, Model, Numbers};
+    let dir = scratch("realtime");
+    let mut args = prepared(&dir);
+    // (with a setting that is not the default, which the check of the directory has to find again)
+    args.extend(["--mode", "realtime", "--rate-hz", "10", "--set", "latency_factor=5"].map(str::to_string));
+    dyne(&args.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+    let out = dir.join("out");
+    let plan = dyne_split::plan::PartitionPlan::from_json(&std::fs::read_to_string(out.join("plan.json")).unwrap()).unwrap();
+    assert!(plan.mode == "realtime" && plan.analysis.notes.iter().any(|n| n.starts_with("realtime mode: ")));
+    dyne(&["verify", out.to_str().unwrap()]).unwrap();
+
+    let model = dyne_split::sn::tokens::Ready::from_dir(&out, &plan).unwrap();
+    assert_eq!((model.workers(), model.shapes()), (5, vec![vec![1, N, 3]]));
+    let input = |step: u64| -> Numbers { moving(&[3 * N], 3, step).into_iter().map(|x| x.into_iter().map(|v| f64::from(v as f32)).collect()).collect() };
+    // without late messages it is the original model
+    let whole: Numbers = infer(&OpGraph::from_onnx_file(&dir.join("m.onnx"), &[]).unwrap(), &[Tensor::new(dyne_split::onnx_run::Dtype::F32, vec![1, N, 3], input(5).concat()).unwrap()]).unwrap().into_iter().map(|t| t.data).collect();
+    let off = distance(&model.run(&input(5), None).unwrap(), &whole);
+    assert!(off < 1e-5, "{off}");
+    let late = common::late_messages("attention", &model, &Given::Series(&|step| Ok(input(step))));
+    assert!(late.mean_and_most().1 < 1.0, "{:?}", late.mean_and_most());
+
+    // the command: 30 ms in a step of 100 ms are in time for the first exchanges of a use only
+    let run = |file: &str| {
+        std::fs::write(dir.join("runtime.yaml"), file).unwrap();
+        dyne(&["run", out.to_str().unwrap(), "--runtime", dir.join("runtime.yaml").to_str().unwrap(), "--steps", "20"]).unwrap()
+    };
+    let text = run("version: 1\nmessage_delay_s: 0.00001\n");
+    assert!(text.contains("0 lost; an older one was used 0 times") && text.contains("mean 0e0, largest 0e0"), "{text}");
+    let text = run("version: 1\nmessage_delay_s: 0.03\n");
+    assert!(text.contains("up to 1 steps old") && !text.contains("mean 0e0"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn the_command_writes_a_plan_that_is_verified_and_run() {
     let dir = scratch("command");
@@ -198,6 +265,8 @@ fn the_command_writes_a_plan_that_is_verified_and_run() {
     dyne(&["verify", out]).unwrap();
     let run = dyne(&["run", out, "--verify-single"]).unwrap();
     assert!(run.contains("within 1e-4: yes"), "{run}");
+    let bits = "with only its own and its received numbers, against the converted model on one device: the same bits: yes";
+    assert!(run.contains(bits), "{run}");
     let plan = |dir: &str| std::fs::read_to_string(std::path::Path::new(dir).join("plan.json")).unwrap();
     let exact = plan(out);
     assert!(exact.contains(r#""conversion":"inherit""#) && exact.contains(r#""kind":"tolerance""#), "{exact}");
@@ -213,7 +282,7 @@ fn the_command_writes_a_plan_that_is_verified_and_run() {
     assert!(text.contains("an approximation: one_minus_relative_l2 = 0."), "{text}");
     dyne(&["verify", out]).unwrap();
     let run = dyne(&["run", out, "--verify-single"]).unwrap();
-    assert!(run.contains("not passed or failed"), "{run}");
+    assert!(run.contains("not passed or failed") && run.contains(bits), "{run}");
     let traffic = |text: &str| -> (u64, u64) {
         let v = dyne_split::json::parse(text).unwrap();
         let of = |name: &str| v.get("traffic").unwrap().get("per_inference").unwrap().get(name).unwrap().as_u64().unwrap();

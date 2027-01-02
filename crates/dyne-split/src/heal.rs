@@ -771,7 +771,7 @@ fn split_leaving_out(devices: &DeviceMapInput, resource: &Resource, s: &Suspend,
         return Err(SplitError::bad_input("devices", "every unit would be suspended"));
     }
     let inner = Suspend { graph: &rest, matcher: s.matcher.clone(), split: s.split };
-    let (mut part, unreachable) = partition_observed(devices, resource, &|d| (s.split)(&rest, d), Some(&inner))?;
+    let (mut part, unreachable) = partition_observed(devices, resource, &|d| (s.split)(&rest, d), Some(&inner)).map_err(|e| crate::suspend::numbered(e, s.graph, &old))?;
     left_out.extend(part.plan.suspended.iter().map(|(u, reason, text)| Suspended { unit: old[*u as usize], reason: reason.clone(), text: text.clone() }));
     left_out.sort_by_key(|x| x.unit);
     crate::suspend::lift_plan(&mut part.plan, &old, &left_out, s.graph);
@@ -832,7 +832,7 @@ pub fn partition_observed(
             if reduced.is_empty() {
                 return Err(SplitError::bad_input("devices", "no alive device can take any unit: every unit would be suspended"));
             }
-            let mut part = (s.split)(&reduced, &devices.with_observed(reachable))?;
+            let mut part = (s.split)(&reduced, &devices.with_observed(reachable)).map_err(|e| crate::suspend::numbered(e, s.graph, &old))?;
             crate::suspend::lift_plan(&mut part.plan, &old, &left_out, s.graph);
             part.demand = std::sync::Arc::new(crate::matching::Demand::from_graph(s.graph));
             part.plan.decisions.push(suspended_decision(&left_out));

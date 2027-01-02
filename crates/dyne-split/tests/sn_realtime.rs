@@ -64,12 +64,14 @@ fn the_commands_make_and_run_a_conversion_for_the_realtime_mode() {
     // a way takes 0.4 steps: the summary, the correction and the values in time
     std::fs::write(&map, "networks:\n  - {id: air, kind: wireless, bandwidth_bps: 10000000, latency_s: 0.0004, devices: [a, b, c]}\ndevices:\n  - {id: a, class: cpu}\n  - {id: b, class: cpu}\n  - {id: c, class: cpu}\n").unwrap();
     let partition = |out: &str, more: &[&str]| dyne(&[&["partition", &problem, "--devices", &map, "--ai-mode", "structure-native", "-o", &path(out)][..], more].concat());
-    let e = partition("no", &["--mode", "realtime"]).unwrap_err();
+    const TRAINED: &[&str] = &["--direct-conversion", "forbid", "--max-steps", "20", "--metric-threshold", "none", "--data-gen", "seed=3,count=16"];
+    let e = partition("no", &[&["--mode", "realtime"][..], TRAINED].concat()).unwrap_err();
     assert!(e.contains("E_STABILITY_UNVERIFIED") && !dir.join("no").exists(), "{e}");
-    for (out, more) in [("coefficients", &[][..]), ("trained", &["--direct-conversion", "forbid", "--max-steps", "20", "--metric-threshold", "none", "--data-gen", "seed=3,count=16"][..])] {
+    // (for heat's own coefficients something is shown, and no permission is needed: tests/sn_late.rs)
+    for (out, more, record) in [("coefficients", &[][..], "\"status\":\"verified\",\"method\":\"late_values_bounded\""), ("trained", TRAINED, "\"status\":\"unverified\",\"method\":\"late_values\"")] {
         partition(out, &[&["--mode", "realtime", "--allow-unverified"][..], more].concat()).unwrap();
         let plan = std::fs::read_to_string(dir.join(out).join("plan.json")).unwrap();
-        assert!(plan.contains("\"mode\":\"realtime\"") && plan.contains("\"kind\":\"structure_native\"") && plan.contains("\"stability\":{\"status\":\"unverified\",\"method\":\"late_values\""), "{plan}");
+        assert!(plan.contains("\"mode\":\"realtime\"") && plan.contains("\"kind\":\"structure_native\"") && plan.contains(&format!("\"stability\":{{{record}")), "{plan}");
         dyne(&["verify", &path(out)]).unwrap();
         // in time: no difference, and the outputs of the synchronous plan
         let said = dyne(&["run", &path(out), "--stats", &stats]).unwrap();

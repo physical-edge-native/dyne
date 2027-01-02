@@ -10,6 +10,7 @@ fn chain(n: usize, upwind: bool, span2: bool) -> Demand {
     let unit = DemandUnit { field: 0, compute: 100_000, memory: 16, rate_hz: ratio(1000, 1), pin: None, group: None, sensor: None, zone: None, pos: None };
     let mut d = Demand {
         shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false,
+        deliveries: vec![],
         units: vec![unit; n],
         edges: Default::default(),
         fields: vec![DemandField { id: 0, name: "field 0".into(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: Some("heat".into()), flux_form: false }],
@@ -111,7 +112,7 @@ fn the_plan_records_its_kind_its_task_and_its_traffic() {
     assert_eq!((p.kind.as_str(), p.task.as_str()), ("exact_partition", "infer"));
     assert_eq!(p.structure_native, StructureNative { device_mapping: true, matching: true, neighbor_only: true, global_model: false });
     // 4 bytes each way, 1000 times a second, over the one network
-    let row = TrafficRow { raw_sensor: ratio(0, 1), interface: ratio(8000, 1), summary: ratio(0, 1), centralized_baseline: ratio(0, 1) };
+    let row = TrafficRow { raw_sensor: ratio(0, 1), interface: ratio(8000, 1), summary: ratio(0, 1), sensor_input: None, centralized_baseline: ratio(0, 1) };
     assert_eq!(p.traffic, Traffic { networks: vec![("lan".to_string(), row.clone())], total: row, per_inference: None });
     let text = p.to_json();
     assert!(text.contains(r#""mode":"exact","kind":"exact_partition","structure_native":{"device_mapping":true,"matching":true,"neighbor_only":true,"global_model":false},"task":"infer","#), "{text}");

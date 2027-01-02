@@ -796,8 +796,7 @@ fn finish(d: Divided, coupling: CouplingGraph, text: &str, devices: &DeviceMapIn
         let device_of_worker: Vec<usize> = part_of_role.iter().map(|&p| small[p]).chain(devices.iter().copied()).collect();
         part.plan.traffic = traffic_of(&d, &part.plan.traffic, &part.supply, &device_of_worker, rate_hz)?;
         for (net, (_, row)) in part.plan.networks.iter_mut().zip(&part.plan.traffic.networks) {
-            let bits = row.interface.checked_add(row.summary).and_then(|x| x.checked_mul(Rational::from_int(8))).unwrap_or(Rational::ZERO);
-            net.load_bps = bits.num().div_ceil(bits.den()).min(u128::from(u64::MAX)) as u64;
+            net.load_bps = row.load_bps().unwrap_or(0);
         }
         part.plan.analysis.notes.push(match devices.len() {
             1 => format!("the global model is on {}, the device with the most room: beside the small model on the nearest device it does not fit", part.supply.devices[devices[0]].id),

@@ -6,7 +6,7 @@
 //!
 //! 1. The places are divided as for the other conversions, every place with the same work: what the model as it is takes for
 //!    one on average.
-//! 2. The model is rewritten for this division, run once, and what it sends goes into the plan: between parts, to the
+//! 2. The model is rewritten for this division, run once with every part by itself, and what it sends goes into the plan: between parts, to the
 //!    global model (the means) and back (their keys and values, and those of the tokens without a place). The amounts do
 //!    not depend on the input.
 //! 3. With `--pool 1` the plan promises the original's result within `1e-4 (1 + |expected|)`; the run of step 2 is compared
@@ -33,11 +33,13 @@ use crate::error::{SplitError, SplitResult};
 use crate::json::Value;
 use crate::onnx_run::{Dtype, Tensor};
 use crate::opgraph::OpGraph;
+use crate::oprun::turns::{self, Hooks, Received, Trace, Turn, Turns};
 use crate::plan::{PartitionPlan, PlanOptions, Provenance, TaskMetric, J};
 use crate::rational::Rational;
 use crate::sha256::sha256_hex;
 use crate::sn::attention::{self, Reach, Rewritten};
 use crate::sn::inherit::{self, Facts, FILE, TOLERANCE};
+use crate::sn::mailbox::{Mailboxes, Which};
 use crate::sn::neighbors;
 use crate::sn::places::{PlaceGraph, Places};
 use crate::sn::rows::Sent;
@@ -131,7 +133,7 @@ impl Ground {
         let couplings = near.adj.iter().enumerate().flat_map(|(i, adj)| adj.iter().map(|&j| (i, j)).collect::<Vec<_>>()).map(|(i, j)| Coupling::new(j as u64, i as u64, Rational::ONE, Timescale::Inf, Kind::Info, work.token.max(1))).collect();
         let mut field = Field::new(0, FieldReach::Finite { hops: 1 });
         field.label = "places".to_string();
-        let coupling = CouplingGraph::new(vec![field], units, couplings)?.with_shared(vec![SharedWeights { bytes: work.stored, units: vec![(0, places.len() as u64 - 1)] }])?;
+        let coupling = CouplingGraph::new(vec![field], units, couplings)?.with_shared(vec![SharedWeights { bytes: work.stored, units: vec![(0, places.len() as u64 - 1)] }])?.with_deliveries(places.reads.clone())?;
         Ok(Ground { files: hashes(model)?, graph, places, near, elements, reach, coupling })
     }
 
@@ -203,11 +205,14 @@ fn finish(ground: Ground, part_of_place: &[usize], device_of_part: &[String], de
     let numbers = numbers.ok_or_else(|| SplitError::bad_input("parts", "a part's device is not in the device map"))?;
     let device_of_unit: Vec<usize> = part_of_place.iter().map(|&q| numbers[q]).collect();
     let reach = ground.reach;
-    let notes = vec![
+    let mut notes = vec![
         "structure conversion that keeps the original's weights: one unit per place, with the average work of a place in the original model".to_string(),
         format!("Attention: in full to the tokens at most {} steps from the part and to those without a place; beyond, to means over {} places along every axis, whose keys and values the global model computes", reach.halo, reach.pool),
         format!("bytes per second, network loads and power are for {} uses of the model per second (--rate-hz; 1/3600 unless it is given)", rate_hz.text()),
     ];
+    if matcher.mode == crate::matching::Mode::Realtime {
+        notes.push(crate::sn::stability::LATE_NOTE.to_string());
+    }
     let mut part = crate::plan::plan_division(&ground.coupling, devices, matcher, &Provenance { notes, ..Provenance::default() }, &options(ground.graph.format), &device_of_unit)?;
     if part.plan.parts.iter().map(|p| &p.device).ne(device_of_part) {
         return Err(SplitError::plan_invalid("REQ-PLAN-1", "parts", "the parts are not in the order of the split"));
@@ -215,14 +220,14 @@ fn finish(ground: Ground, part_of_place: &[usize], device_of_part: &[String], de
     let parts = device_of_part.len();
     let rewritten = ground.rewrite(part_of_place)?;
     let x = ground.drawn(0)?;
-    let run = crate::oprun::infer_split(&rewritten.graph, &rewritten.worker, &x)?;
+    let (outputs, workers, bytes) = turns::run_apart(&rewritten.graph, &rewritten.worker, &x)?;
     if reach.pool == 1 {
-        let worst = differences(&run.outputs, &crate::oprun::infer(&ground.graph, &x)?).iter().map(|d| d.0).fold(0.0, f64::max);
+        let worst = differences(&outputs, &crate::oprun::infer(&ground.graph, &x)?).iter().map(|d| d.0).fold(0.0, f64::max);
         if worst > TOLERANCE {
             return Err(SplitError::mode_unsupported("--convert-mode inherit", format!("with groups of one token the converted model differs from the original by {worst:e} (1 + |expected|), more than {TOLERANCE:e}")));
         }
     }
-    let planned = sent(&run.bytes, run.devices, parts);
+    let planned = sent(&bytes, workers, parts);
     // the numbers of two parts that are not neighbours have no way
     let apart: std::collections::BTreeSet<(usize, usize)> = planned.between.keys().map(|&(a, b)| (a.min(b), a.max(b))).filter(|&(a, b)| !decided.parts.iter().any(|p| (p.a, p.b) == (a, b))).collect();
     if !apart.is_empty() {
@@ -293,6 +298,9 @@ fn places_text(places: &Places, near: &PlaceGraph) -> String {
     for (a, b) in near.edges() {
         s += &format!("edge {a} {b}\n");
     }
+    for r in &places.reads {
+        s += &format!("reads {} {} {}\n", r.unit, r.device, r.bytes);
+    }
     s
 }
 
@@ -331,7 +339,7 @@ fn measure(c: &Converted, data: &Path) -> SplitResult<TaskMetric> {
     let ports: Vec<(String, usize)> = g.outputs.iter().map(|&v| (g.values[v].name.clone(), g.values[v].len())).collect();
     let (value, each) = crate::sn::data::by_group(&got, &want, &crate::sn::data::groups(&ports, &want));
     let groups = if each.len() > 1 { each.into_iter().map(|(name, v)| (name, format!("{v:?}"))).collect() } else { Vec::new() };
-    Ok(TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups })
+    Ok(TaskMetric { metric: "one_minus_relative_l2".to_string(), value: format!("{value:?}"), threshold: None, data_sha256: sha256, seed: 0, batch: None, steps: 0, groups, measured_at_revision: None })
 }
 
 /// Converts the ONNX file `model` and writes the output directory; returns what `dyne partition` prints.
@@ -380,6 +388,7 @@ fn summary(dir: &Path, c: &Converted) -> String {
     if let Some(t) = c.plan.traffic.per_inference {
         text += &format!("bytes per inference: {} between small models, {} summaries, {} corrections\n", t.interface, t.summary, t.correction);
     }
+    text += &c.plan.traffic.sensor_input_line();
     for (p, (halo, means)) in c.plan.parts.iter().zip(&c.rewritten.seen) {
         let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
         text += &format!("part {} on {}: {units} places, refers to {halo} tokens of others and {means} means\n", p.id, p.device);
@@ -424,8 +433,77 @@ pub(crate) fn expected(dir: &Path, plan: &PartitionPlan, matcher: crate::matchin
     Ok(made.plan)
 }
 
-/// `dyne run out/` for this conversion. With `verify_single` every output is compared with the original's; with groups of
-/// one token that is passed or failed ([`TOLERANCE`]).
+/// A converted model that is ready to be used in the realtime mode ([`crate::sn::realtime`]). The workers are threads, each
+/// with the values of its own tokens and those it was sent ([`crate::oprun::turns`]); a message is known by the value it is of.
+pub struct Ready {
+    graph: OpGraph,
+    trace: Trace,
+    turns: Turns,
+    /// Per value: which exchange of a use its messages belong to, from 1: one more than the last one its computation needs.
+    exchange: Vec<u64>,
+    sent: Sent,
+}
+
+impl Ready {
+    pub fn from_dir(dir: &Path, plan: &PartitionPlan) -> SplitResult<Ready> {
+        let c = again(dir, plan, &crate::matching::Settings::default())?;
+        Ready::new(c.rewritten, plan.parts.len())
+    }
+
+    fn new(model: Rewritten, parts: usize) -> SplitResult<Ready> {
+        let graph = model.graph;
+        let trace = turns::trace(&graph, (&model.worker).into())?;
+        let mut exchange = vec![1; graph.values.len()];
+        for node in &graph.nodes {
+            let mut needs = 1;
+            for v in node.op.operands() {
+                turns::roots_of(&graph, v, &mut |r| needs = needs.max(exchange[r] + u64::from(!trace.sent[r].is_empty())));
+            }
+            exchange[node.out] = needs;
+        }
+        let sent = sent(&trace.bytes(&graph), trace.devices, parts);
+        let all = Turns { turns: vec![Turn { nodes: (0, graph.nodes.len()), streamed: Vec::new() }], ahead: false, piece: 1 << 20, kept: 1 << 20 };
+        Ok(Ready { graph, trace, turns: all, exchange, sent })
+    }
+
+    /// What one use sends.
+    pub fn sent(&self) -> &Sent {
+        &self.sent
+    }
+
+    /// The shapes of the inputs.
+    pub fn shapes(&self) -> Vec<Vec<usize>> {
+        self.graph.inputs.iter().map(|&v| self.graph.values[v].dims.clone()).collect()
+    }
+}
+
+impl crate::sn::realtime::Model for Ready {
+    type Number = f64;
+    fn workers(&self) -> usize {
+        self.trace.devices
+    }
+    fn run(&self, x: &crate::sn::realtime::Numbers, late: Option<&Mailboxes<f64>>) -> SplitResult<crate::sn::realtime::Numbers> {
+        let g = &self.graph;
+        let float = if g.format == crate::num::Format::F32 { Dtype::F32 } else { Dtype::F64 };
+        let inputs = g.inputs.iter().zip(x).map(|(&v, x)| Tensor::new(if g.values[v].int { Dtype::I64 } else { float }, g.values[v].dims.clone(), x.clone())).collect::<Result<Vec<_>, _>>()?;
+        let newest = |m: Received| match late {
+            Some(boxes) => boxes.exchange(m.from, m.to, Which { number: m.value as u32, exchange: self.exchange[m.value] }, m.numbers),
+            None => m.numbers,
+        };
+        let mut hooks = Hooks { received: late.is_some().then_some(&newest), ..Default::default() };
+        let run = turns::run_with(g, Some(&self.trace), &self.turns, &[inputs], &mut hooks)?;
+        Ok(run.outputs.into_iter().flatten().map(|t| t.data).collect())
+    }
+}
+
+/// The same numbers, bit for bit, in the same shapes.
+fn equal_bits(a: &[Tensor], b: &[Tensor]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.dims == b.dims && a.data.iter().map(|v| v.to_bits()).eq(b.data.iter().map(|v| v.to_bits())))
+}
+
+/// `dyne run out/` for this conversion: every part by itself, with only its own numbers and those it was sent
+/// ([`turns::run_apart`]). With `verify_single` the outputs must have the bits of the converted model on one device, and are
+/// compared with the original's; with groups of one token that is passed or failed too ([`TOLERANCE`]).
 pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| SplitError::io(&dir.join(name), &e));
     let plan = PartitionPlan::from_json(&read("plan.json")?)?;
@@ -440,22 +518,24 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     };
     let (mut values, mut counted) = (Vec::new(), Sent::default());
     let mut worst: Vec<(f64, f64)> = vec![(0.0, 0.0); g.outputs.len()];
+    let mut same_bits = true;
     for (name, inputs) in &sets {
         if let Some((k, t)) = inputs.iter().enumerate().find(|(k, t)| t.dims != g.values[g.inputs[*k]].dims) {
             return Err(SplitError::bad_input("--inputs", format!("input {k} of {name:?} has the shape {:?}; the model reads {:?}", t.dims, g.values[g.inputs[k]].dims)));
         }
-        let run = crate::oprun::infer_split(&c.rewritten.graph, &c.rewritten.worker, inputs)?;
-        counted = sent(&run.bytes, run.devices, parts);
+        let (outputs, workers, bytes) = turns::run_apart(&c.rewritten.graph, &c.rewritten.worker, inputs)?;
+        counted = sent(&bytes, workers, parts);
         if let Some(folder) = &settings.outputs {
-            for (k, t) in run.outputs.iter().enumerate() {
+            for (k, t) in outputs.iter().enumerate() {
                 crate::error::write_file_atomic(folder.join(name).join(format!("output_{k}.pb")), &t.to_bytes())?;
             }
         }
         if settings.verify_single {
-            let d = differences(&run.outputs, &crate::oprun::infer(g, inputs)?);
+            same_bits &= equal_bits(&outputs, &crate::oprun::infer(&c.rewritten.graph, inputs)?);
+            let d = differences(&outputs, &crate::oprun::infer(g, inputs)?);
             worst.iter_mut().zip(d).for_each(|(w, d)| *w = (w.0.max(d.0), w.1.max(d.1)));
         }
-        values.extend(run.outputs.iter().flat_map(|t| t.data.iter().copied()));
+        values.extend(outputs.iter().flat_map(|t| t.data.iter().copied()));
     }
     let count = sets.len() as u64;
     let mut text = format!("converted model ({}), weights inherited: {parts} small models, {} Attentions, {count} inferences\n", plan.kind, c.rewritten.attentions);
@@ -471,14 +551,17 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     }
     let mut equal = None;
     if settings.verify_single {
+        text += &format!("the parts, each with only its own and its received numbers, against the converted model on one device: the same bits: {}\n", if same_bits { "yes" } else { "no" });
         for (&v, (most, l2)) in g.outputs.iter().zip(&worst) {
             text += &format!("output {:?} against the original model on one device: largest |got - expected| / (1 + |expected|) = {most:e}, relative L2 distance = {l2:e}\n", g.values[v].name);
         }
         if c.ground.reach.pool == 1 {
             let within = worst.iter().all(|w| w.0 <= TOLERANCE);
-            equal = Some(within);
+            equal = Some(within && same_bits);
             text += &format!("within {TOLERANCE:e}: {}\n", if within { "yes" } else { "no" });
         } else {
+            // against the original there is no limit, but the parts must compute what the converted model computes
+            equal = (!same_bits).then_some(false);
             text += "an approximation (--pool above 1): not passed or failed\n";
         }
     }

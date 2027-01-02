@@ -7,15 +7,17 @@
 
 ## Where we are
 
+(The last column is the state after this work; before it only the last row had the mode.)
+
 `dyne partition --ai-mode structure-native` gives small models that exchange values with their neighbours, and one
 global model that gets their summaries and returns corrections. There are five kinds of conversion, with four engines:
 
 | Conversion | Example | Engine | Real-time mode |
 |---|---|---|---|
-| trained small models | a heat solver, any network with places | `sn::run` | no |
-| weights kept, messages along edges | GraphCast | `sn::rows` | no |
-| weights kept, attention | Depth Anything 3 | the graph of operators (`oprun`) | no |
-| weights kept, by roles | a vision-language-action model | `sn::roles` | no |
+| trained small models | a heat solver, any network with places | `sn::run` | yes (#590) |
+| weights kept, messages along edges | GraphCast | `sn::rows` | yes (#590) |
+| weights kept, attention | Depth Anything 3 | the graph of operators (`oprun::turns`) | yes (#590) |
+| weights kept, by roles | a vision-language-action model | `sn::roles` | yes (#590) |
 | parts of a body | a whole-body controller | `sn::limb_run` | yes (#561) |
 
 ## Decision
@@ -38,7 +40,8 @@ number that has arrived by now. With every message in time that is the message i
 - The global model answers in every step from the newest summaries.
 
 **What the plan says.** `mode: realtime`, and no equality with one device. A model that reads its own output needs
-`--allow-unverified`: a shown bound for the synchronous run says nothing about a run with late values. A model used once
+`--allow-unverified`, unless something is shown for late values too (since #669; `docs/research/2027-01-01-late-values-stability.md`): a shown
+bound for the synchronous run says nothing about a run with late values. A model used once
 per input needs no such permission, because no error goes round again; the plan notes that late values change the result.
 
 ## Other ways that were not taken
@@ -54,6 +57,9 @@ The **error** of a step is the relative L2 distance between the outputs of the r
 run of the same converted model on the same inputs: `|y_rt - y_sync| / |y_sync|`. Reported are the mean and the largest
 over the steps after the first. The distance between the converted and the original model is another number, and is given beside
 it where it is known.
+
+**So every error here is a distance to the synchronous run of the same converted model, which has the bits of that model on one
+device. It is not a distance to the true solution of the equation**, nor to the original model.
 
 Varied: all messages 0, 1, 2 or 4 steps late; 0, 1, 10 or 30 % of the messages lost, with three seeds. The inputs change from
 step to step; a constant input would hide everything.
@@ -75,6 +81,7 @@ numbers. R5 is an observation over a finite run, never a proof of stability.
 ## Limits
 
 - Delays and losses are simulated in one process. No radio is involved.
+- Losses of messages are drawn one by one, or begun on purpose for one or two steps in a row. How a real radio loses them was not measured.
 - Devices that are lost while such a model runs are not covered here.
 
 ## Results (2027-01-01)
@@ -87,9 +94,9 @@ value; 1/4 is the solver's stability limit in 2D, where only the neighbours coun
 
 | | Result |
 |---|---|
-| R1 in time = synchronous | **passes** for trained small models, kept weights with messages along edges, and conversion by roles (tests) |
-| R2 same seed, same run | **passes** for the three (tests) |
-| R3 recovers after a loss | **passes** for kept weights and by roles (tests) |
+| R1 in time = synchronous | **passes** for all four kinds: trained small models, kept weights with messages along edges, attention, and conversion by roles (tests) |
+| R2 same seed, same run | **passes** for the four (tests) |
+| R3 recovers after a loss | **passes** for messages along edges, attention and by roles (tests) |
 | R4 late neighbours cost less than a late answer | **holds** in the three cases below, with a margin that shrinks when more places are on a border |
 | R5 does not run away | **holds** in the seven cases run (own coefficients with share 0.05, 0.2 and 0.25; trained with 0.05 and 0.2 on 4 devices, with 0.25 on 4 and 16): the largest factor between the last two tenths was 1.96, the limit 2 |
 
@@ -118,5 +125,26 @@ Going on from its own output, the problem's own coefficients, 4 devices, mean er
   (1 step late: 25 %, and 5.7 % when 10 % were lost as well). The distance to the synchronous run says something only where the
   synchronous run itself is good.
 
-What is missing: models with attention, and trained models of real size. Kept weights and roles were checked with small made-up
-weights, for which an accuracy means nothing.
+### One or two lost messages in a row, every other one in time
+
+This is the case of a model used every 0.1 to 0.2 s, as in the demo of February: a message that needs milliseconds is always in time, so what
+remains is loss. The delay table above does not apply to it. The same heat problem on 4 devices, 16 messages in one use; each loss begun at
+8 different steps of the second half of the run. The table gives the largest error, and the mean over the 8 in brackets.
+
+| Model | Lost | 1 step | 2 steps in a row | 4 steps after the last loss (mean) |
+|---|---|---:|---:|---:|
+| trained, used once per input, share 0.05 | all messages | 0.97 % (0.77 %) | 2.0 % (1.4 %) | 0 |
+| | the one message that matters most | 0.41 % (0.33 %) | 0.84 % (0.61 %) | 0 |
+| trained, used once per input, share 0.25 | all messages | 9.2 % (7.3 %) | 19 % (14 %) | 0 |
+| | the one message that matters most | 3.9 % (3.1 %) | 8.1 % (5.8 %) | 0 |
+| own coefficients, goes on from its own output, share 0.05 | all messages | 0.017 % (0.009 %) | 0.048 % (0.027 %) | 0.008 %, 0.023 % |
+| own coefficients, goes on from its own output, share 0.25 | all messages | 0.004 % (0.002 %) | 0.010 % (0.005 %) | 0.001 %, 0.003 % |
+
+- **Two losses in a row cost about twice one** (1.8 to 2.1 times with the input that moves). For a model used once per input nothing stays: the next use with every
+  message has the synchronous run's bits.
+- **The small numbers of the last two rows are not a merit of the mode.** In the second half of that run the heat has nearly spread out, so an old value is nearly the new one.
+  The trained models get an input that changes in every step. How much a loss costs is decided by how fast the values change.
+- These are not the demo's model, sensors or radio. They say what to expect from the mode, and the demo has to be measured itself.
+
+What is missing: trained models of real size. Attention, messages along edges and roles were checked with small made-up weights, for which
+an accuracy means nothing; only the correctness (R1 to R3) was shown for them.
