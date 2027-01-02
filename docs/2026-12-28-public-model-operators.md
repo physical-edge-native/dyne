@@ -302,6 +302,34 @@ of GraphCast and pi0 have not been made yet: their scripts are changed in the sa
 Anything 3) stays as it is; and in SmolVLA 32 normalisation weights of the action part were all ones, like a 33rd, so the
 exporter kept one tensor for all of them, and trained they stay equal. `export.json` names such parameters.
 
+## The official tests of single operators, divided
+
+Added 2027-01-02 (issue #648). `scripts/onnx_node_split.py` takes the ONNX project's tests of single nodes (onnx 1.24.0, without the rewritten
+"_expanded" ones) through `dyne partition` and `dyne run --verify-single` on two devices, for every operator that `dyne-onnx-ops --supported`
+lists. The result of every case is in `scripts/onnx_node_split.txt`, and the regression compares with it.
+
+| of 554 cases of 65 operators | cases |
+|---|---:|
+| pass as they are | 244 |
+| pass with their settings stored in the model | 110 |
+| stop with an error | 200 |
+| give a wrong value, or other bits than one device | 0 |
+
+All 354 that pass have a part on each of the two devices. In 107 of them the devices exchange values; in the others every element is computed from elements
+on the same device. Every one of the 65 operators passes in at least one case.
+
+**What has to be stored in the model.** Axes, shapes, sizes, indices, and the limits of `Clip` and the scales of `Resize`, have to be constants of the
+model (initializers), not inputs: the division needs to know which element reads which. Exported models mostly have them so. In the official tests they are
+inputs, so `Expand`, `Gather`, `ReduceMean`, `ReduceSum`, `ReduceSumSquare`, `Reshape`, `Resize`, `ScatterND`, `Slice`, `Squeeze` and `Unsqueeze` never
+pass there as they are (mostly `E_DYNAMIC_SHAPE`). `Constant`, `ConstantOfShape` and `Range` make constants: a model of nothing else has
+nothing to divide ("the coupling graph has no unit"), and with an `Add` to an input they pass.
+
+**What stops.** 143 cases for a number type other than the ones Dyne computes in (8-, 16- and 4-bit floating point, unsigned and short whole numbers, text); the others
+for a form that is not read, which the error names, such as `antialias` of a `Resize`, a `Gemm` of more than two dimensions, `ScatterND` with `min`, `max` or `mean`, or
+`auto_pad` of a `ConvTranspose`.
+
+Training was not tried with these tests.
+
 ## Reproducing
 
 ```

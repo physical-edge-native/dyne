@@ -380,6 +380,8 @@
 #      Add, Relu, Tanh and Sigmoid must pass. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
 #      On Linux also scripts/onnx_operator_audit.py: models of one node of every supported operator, for all number types and
 #      many attributes, against ONNX Runtime on random inputs: equal or refused with an error code, never different.
+#      And the same node cases through `dyne partition` and `dyne run --verify-single` on two devices (issue #648):
+#      scripts/onnx_node_split.py compares every case's result with scripts/onnx_node_split.txt.
 #  93. the one command and its Python package (issue #561): python/tests/test_dyne.py drives `dyne` through
 #      python/dyne (partition, resource, analyze, run with the one-device check, verify) and compares the files with
 #      those of the command itself; the errors arrive as DyneError with the command's code. Needs Python only.
@@ -2009,6 +2011,12 @@ if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
     echo "onnx-node-cases  PASS ($(printf '%s\n' "$NC_GOT" | tail -1))"
   else
     printf '%s\n' "$NC_GOT"; echo "onnx-node-cases  FAIL (issue #561)"; fail=1
+  fi
+  cargo build -q --release -p dyne-split --bin dyne
+  if NC_GOT=$("$PY" scripts/onnx_node_split.py --out target/ci-648-node --dyne "target/release/dyne${EXE}" --ops-bin "target/release/dyne-onnx-ops${EXE}" 2>&1); then
+    echo "onnx-node-split  PASS ($(printf '%s\n' "$NC_GOT" | tail -1))"
+  else
+    printf '%s\n' "$NC_GOT"; echo "onnx-node-split  FAIL (issue #648)"; fail=1
   fi
   if [ "$(uname -s)" != "Linux" ]; then
     echo "onnx-audit       SKIP (compared with ONNX Runtime on Linux only)"
