@@ -96,6 +96,8 @@ Not covered by these: real networks (the devices of a mixed run are threads of o
 computed from the device map), GPUs, and microcontrollers. On a microcontroller weights can be read from flash again and
 again, but values that change must stay in RAM, because flash wears out with writing.
 
+Measured the same day: [2027-01-01-parts-in-turns-measured.md](../research/2027-01-01-parts-in-turns-measured.md). P4 is not met.
+
 ## Order of work
 
 1. Queued and mixed inference with the estimate. 2. `dyne measure` and the comparison with measured times. 3. Physics.

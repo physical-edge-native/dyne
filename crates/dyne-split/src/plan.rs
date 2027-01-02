@@ -478,6 +478,13 @@ impl Stability {
         };
         Stability { status: "not_applicable".to_string(), method: method.to_string(), evidence: vec![("note".to_string(), note.to_string())] }
     }
+
+    /// The record of a joint tree (an MJCF file): like a graph given directly it comes without an update formula, so
+    /// Dyne has nothing whose stability it could examine.
+    pub fn of_joint_tree() -> Stability {
+        let note = "a joint tree comes without an update formula; the program that runs the plan answers for its stability";
+        Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: vec![("note".to_string(), note.to_string())] }
+    }
 }
 
 /// The plan's guarantees.
@@ -2017,6 +2024,22 @@ fn decisions(
             },
         });
     }
+    // a condition that is necessary and not enough (lattice Boltzmann), or a split the user let through
+    if options.stability.status == "unverified" && options.stability.method != Stability::default().method {
+        let necessary = options.stability.evidence.iter().any(|(_, v)| v == NECESSARY_ONLY);
+        out.push(Decision {
+            interface: None,
+            rule: "W_STABILITY_UNVERIFIED".to_string(),
+            source: vec!["equation".to_string()],
+            evidence: vec![("method".to_string(), options.stability.method.clone())],
+            alternatives: Vec::new(),
+            text: if necessary {
+                "The stability of the run is not verified: the condition that was checked is met, and it is necessary, not sufficient. The values can still grow without bound.".to_string()
+            } else {
+                "The stability of the run is not verified: no condition is known that would show it. The values can grow without bound.".to_string()
+            },
+        });
+    }
     for &(a, b) in &m.order {
         let id = |f: usize| options.field_ids.as_ref().map_or(f as u64, |ids| ids[f]);
         out.push(Decision {
@@ -2287,6 +2310,9 @@ impl PartitionPlan {
         }
         if let Some(t) = &self.guarantees.training {
             guarantees.push(("training", J::s(t.clone())));
+            if let Some(tolerance) = crate::train::TrainGuarantee::from_name(t).and_then(|t| t.step_tolerance()) {
+                guarantees.push(("training_step_tolerance", J::s(tolerance)));
+            }
         }
         if let Some(f) = &self.guarantees.fixed_point {
             guarantees.push((
@@ -2644,13 +2670,10 @@ impl PartitionPlan {
     /// exchange, exchanges)`, in the order of [`Self::exchange_table`]'s flows. The runtime's measurement must equal
     /// this (REQ-EXC-2). Where one direction of an interface is one exchange, its bytes are the plan's bytes of
     /// that direction; where pairs of fields with different periods make it several exchanges, each one's bytes
-    /// are those of the values it carries (a unit's value has the largest `bytes` of its edges).
+    /// are those of the values it carries (a unit's value has the largest `bytes` of its edges into the reading part).
     pub fn expected_exchange(&self, demand: &Demand, table: &crate::exec::ExchangeTable, steps: u64) -> Vec<(usize, usize, usize, u64, u64)> {
-        let mut value_bytes = vec![0u64; demand.units.len()];
-        for e in &demand.edges {
-            value_bytes[e.src] = value_bytes[e.src].max(e.bytes);
-        }
-        let full = |f: &crate::exec::Flow| -> u64 { f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u])).sum() };
+        let largest = demand.largest_into(&table.part, &|_| true);
+        let full = |f: &crate::exec::Flow| -> u64 { f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or_else(|| largest.get(&(u, f.to)).copied().unwrap_or(0))).sum() };
         table
             .flows
             .iter()
@@ -2818,9 +2841,9 @@ fn partition_or_describe(
             None => search(demand, supply, settings),
             Some(format) => {
                 let mut only = supply.clone();
-                only.devices.iter_mut().for_each(|d| d.alive &= d.numeric == format);
+                only.devices.iter_mut().for_each(|d| d.parts &= d.numeric == format);
                 let mut m = search(demand, &only, settings)?;
-                m.other_format_devices = (0..supply.devices.len()).filter(|&d| supply.devices[d].takes_parts() && !only.devices[d].alive).collect();
+                m.other_format_devices = (0..supply.devices.len()).filter(|&d| supply.devices[d].takes_parts() && !only.devices[d].parts).collect();
                 Ok(m)
             }
         },
@@ -2886,6 +2909,10 @@ fn partition_or_describe(
     };
     let (matching, supply_used) = found.map_err(explained)?;
     let supply = supply_used;
+    // (a division that was given is checked where it is described)
+    if given.is_none() {
+        crate::matching::check_placed(&demand, &supply, settings, &matching)?;
+    }
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: if graph_sha256.is_empty() { crate::dcg::sha256_hex(graph) } else { graph_sha256 },
@@ -3240,6 +3267,9 @@ pub(crate) fn with_late_values(exact: &Stability) -> Stability {
     s
 }
 
+/// The evidence of a stability condition that is met and does not suffice.
+const NECESSARY_ONLY: &str = "met; necessary, not sufficient";
+
 /// Why a realtime split's stability is not verified.
 pub(crate) const LATE_VALUES: &str = "neighbours' values arrive late; the condition was checked for a step with their newest values";
 
@@ -3272,7 +3302,7 @@ pub(crate) fn instance_stability(template: &crate::template::Template, instance:
             if !e.holds {
                 stability.evidence.push((format!("field {}: condition", e.field), "not met".to_string()));
             } else if e.necessary_only {
-                stability.evidence.push((format!("field {}: condition", e.field), "met; necessary, not sufficient".to_string()));
+                stability.evidence.push((format!("field {}: condition", e.field), NECESSARY_ONLY.to_string()));
             }
         }
     } else if check.verified {
@@ -3677,7 +3707,15 @@ impl PartitionPlan {
             recovery: opt_key(gu, "guarantees", "recovery")?,
             training: match gu.get("training") {
                 None => None,
-                Some(_) => Some(text_of(gu, "guarantees", "training")?),
+                Some(_) => {
+                    let name = text_of(gu, "guarantees", "training")?;
+                    // (the bound goes with the guarantee; a plan from before it has none)
+                    let bound = crate::train::TrainGuarantee::from_name(&name).and_then(|t| t.step_tolerance());
+                    if gu.get("training_step_tolerance").is_some() && Some(text_of(gu, "guarantees", "training_step_tolerance")?.as_str()) != bound {
+                        return Err(SplitError::plan_invalid("REQ-TASK-3", "guarantees.training_step_tolerance", format!("it is not the bound of the guarantee `{name}`")));
+                    }
+                    Some(name)
+                }
             },
             fixed_point: match gu.get("fixed_point") {
                 None => None,

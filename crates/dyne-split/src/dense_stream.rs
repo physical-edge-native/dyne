@@ -986,6 +986,8 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
             unit += n;
         }
     }
+    // (the runs are single rows for a narrow model: their list is as long)
+    drop(rows);
     // (sending run, receiving run) -> (number of couplings, smallest and largest strength)
     let mut of_pair: BTreeMap<(usize, usize), (u64, Rational, Rational)> = BTreeMap::new();
     for (l, pairs) in analysed.pairs.iter().enumerate() {
@@ -1008,7 +1010,6 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
         }
     }
     coarse.edges.sort();
-    drop(rows);
     // different runs may read different rows of one run: which, so that a device is sent each once
     for (l, runs) in analysed.senders.iter().enumerate() {
         for (a, groups) in runs.iter().enumerate() {
@@ -1019,6 +1020,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
         }
     }
     let found = crate::matching::match_split(&coarse, &supply, settings)?;
+    crate::matching::check_placed(&coarse, &supply, settings, &found)?;
     let matching = expand(&found, &coarse, &run_first, &run_len, &of_pair, value_bytes, graph.blocks());
     drop((coarse, of_pair));
     let rows = rows_of_graph();

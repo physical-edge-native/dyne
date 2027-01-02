@@ -196,6 +196,16 @@ impl TrainGuarantee {
         }
     }
 
+    /// How far one step may be from the step that one device takes from the same parameters and optimizer state, as the
+    /// relative difference of [`difference`]: `1/1000000` for `deterministic` (the plan's
+    /// `guarantees.training_step_tolerance`). Over several steps the rounding differences grow, and no bound is stated.
+    pub const fn step_tolerance(self) -> Option<&'static str> {
+        match self {
+            TrainGuarantee::BitExact => None,
+            TrainGuarantee::Deterministic => Some("1/1000000"),
+        }
+    }
+
     /// Reads [`TrainGuarantee::name`] back.
     pub fn from_name(s: &str) -> Option<TrainGuarantee> {
         match s {
@@ -242,6 +252,21 @@ impl Difference {
     pub fn or(&self, other: &Difference) -> Difference {
         let larger = |a: f64, b: f64| if a.is_nan() || a > b { a } else { b };
         Difference { loss_relative: larger(self.loss_relative, other.loss_relative), parameters_relative_l2: larger(self.parameters_relative_l2, other.parameters_relative_l2) }
+    }
+}
+
+/// [`TrainGuarantee::step_tolerance`] as a number.
+const STEP_TOLERANCE: f64 = 1e-6;
+
+impl Difference {
+    /// `E_PLAN_INVALID` if this difference of step `step`, taken from the same state as on one device, is beyond what
+    /// `deterministic` allows. Numbers that are not finite are not compared: such a run says that it is no result.
+    pub(crate) fn within_step_tolerance(&self, step: u64) -> Result<(), crate::error::SplitError> {
+        let worst = self.or(&Difference { loss_relative: self.parameters_relative_l2, parameters_relative_l2: self.loss_relative }).loss_relative;
+        if worst <= STEP_TOLERANCE || !worst.is_finite() {
+            return Ok(());
+        }
+        Err(crate::error::SplitError::plan_invalid("REQ-TASK-3", "guarantees.training_step_tolerance", format!("step {step} differs from the step that one device takes from the same parameters by {worst:e}, more than the {STEP_TOLERANCE:e} that the guarantee `deterministic` allows")))
     }
 }
 
@@ -1036,6 +1061,17 @@ mod tests {
 
     fn loss(net: &Network, x: &[Vec<f64>], t: &[Vec<f64>]) -> f64 {
         sgd_step(net, x, t, 0.0).unwrap().loss
+    }
+
+    #[test]
+    fn a_step_beyond_its_bound_is_an_error() {
+        let of = |loss_relative, parameters_relative_l2| Difference { loss_relative, parameters_relative_l2 }.within_step_tolerance(3);
+        assert!(of(0.0, 1e-6).is_ok() && of(1e-6, 0.0).is_ok());
+        for e in [of(1.1e-6, 0.0).unwrap_err(), of(0.0, 2.9e-3).unwrap_err()] {
+            assert!(e.code.as_str() == "E_PLAN_INVALID" && e.message.contains("step 3"), "{}", e.message);
+        }
+        // a run that blew up is no result, and is said to be none elsewhere
+        assert!(of(f64::NAN, 0.0).is_ok());
     }
 
     #[test]

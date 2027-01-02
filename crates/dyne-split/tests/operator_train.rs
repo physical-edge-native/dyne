@@ -70,6 +70,10 @@ fn both_guarantees(optimizer: &str) {
             // sums of sums: near one device (measured: Adam's parameters 1.6e-8, all else 0), and the report says so
             let off = three.largest_difference.unwrap();
             assert!(off.loss_relative < 1e-5 && off.parameters_relative_l2 < 1e-5, "{}", three.text);
+            // the bound of the plan is on one step from the same parameters
+            assert!(plan.to_json().contains("\"training_step_tolerance\":\"1/1000000\""));
+            let step = three.largest_step_difference.unwrap();
+            assert!(step.loss_relative <= 1e-6 && step.parameters_relative_l2 <= 1e-6, "{}", three.text);
             assert!(three.text.contains("sends one sum") && three.text.contains("a second split run gave the same bits: yes"), "{}", three.text);
         } else {
             assert_eq!(one.parameters_sha256, three.parameters_sha256);
@@ -243,10 +247,11 @@ fn parameters_on_disk_change_nothing_but_where_they_are() {
         assert_eq!((&memory.losses, &memory.parameters_sha256), (&disk.losses, &disk.parameters_sha256), "{what}");
         assert_eq!((memory.difference, memory.largest_difference), (disk.difference, disk.largest_difference), "{what}");
         assert_eq!(memory.partitioned.plan, disk.partitioned.plan, "{what}");
-        // the one difference in the text
-        let lines = |t: &str| t.lines().filter(|l| !l.starts_with("the parameters were kept on disk")).map(str::to_string).collect::<Vec<_>>();
+        // the differences in the text: where the parameters were, and that parts are not run by themselves with them on disk
+        let own = ["the parameters were kept on disk", "one computation stood for all parts", "every step was taken again by every part by itself"];
+        let lines = |t: &str| t.lines().filter(|l| !own.iter().any(|o| l.starts_with(o))).map(str::to_string).collect::<Vec<_>>();
         assert_eq!(lines(&memory.text), lines(&disk.text), "{what}");
-        assert!(lines(&disk.text).len() + 1 == disk.text.lines().count() && !memory.text.contains("on disk"), "{}", disk.text);
+        assert!(lines(&disk.text).len() + 2 == disk.text.lines().count() && !memory.text.contains("on disk"), "{}", disk.text);
         // as many files at one time as room was looked for at the start
         let deterministic = guarantee == "deterministic";
         let room = match steps { 1 => 1, 2 if deterministic => 3, 2 => 2, _ if deterministic => 4, _ => 3 };

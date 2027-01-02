@@ -45,7 +45,7 @@ use crate::opgraph::{Kind, Op, OpGraph};
 use crate::computers::{Computers, Job, Place};
 use crate::engine::{Engine, Engines};
 use crate::rational::Rational;
-use crate::oprun::turns::{Hooks, Spent, columns_of, loaded_by, near_together, number_bytes, size, trace, Stretch, Trace, Turn, Turns};
+use crate::oprun::turns::{Hooks, Spent, loaded_by, near_together, number_bytes, size, trace, Stretch, Trace, Turn, Turns};
 use crate::oprun::Devices;
 use crate::plan::J;
 use crate::run_list::RunList;
@@ -168,8 +168,14 @@ pub fn work(g: &OpGraph, k: usize, own: &[Stretch]) -> f64 {
             let terms: f64 = (0..win.out_len()).map(|sp| { let mut t = 0usize; win.taps(sp, |_, _| t += 1); t as f64 }).sum::<f64>() / win.out_len().max(1) as f64;
             let channels = g.values[*w].dims[1] as f64;
             let share = n / g.values[out].len().max(1) as f64;
+            // (the input around an output position is laid out once for all channels there: a device that has some of the
+            // channels at every position lays all of it out)
+            let positions = win.out_len().max(1);
+            let first = own.first().map_or(0, |s| s.0 / positions);
+            let some: usize = own.iter().take_while(|s| s.0 / positions == first).map(|s| s.1.min((first + 1) * positions) - s.0).sum();
+            let around = (some as f64 / positions as f64).max(share);
             let patches = g.values[*x].dims[0] as f64 * g.values[*x].dims[1] as f64 * win.out_len() as f64 * win.kernel_len() as f64;
-            2.0 * CONVOLUTION * terms * channels * n + COPIED * (share * (patches + g.values[*w].len() as f64) + n)
+            2.0 * CONVOLUTION * terms * channels * n + COPIED * (around * patches + share * g.values[*w].len() as f64 + n)
         }
         // the row's numbers are kept from one element to the next
         Op::Softmax { .. } => n * (ELEMENT + 45.0 * OPERATION),
@@ -220,7 +226,7 @@ impl<'g> Profile<'g> {
                         .map(|d| {
                             let read = trace.map_or_else(|| vec![(0, value.len())], |t| t.read[v][d].clone());
                             // (columns of a matrix: all of it is read, and they are kept)
-                            let (kept, from_file) = match columns_of(&read, value.len()) {
+                            let (kept, from_file) = match trace.and_then(|t| t.columns(g, v, d)) {
                                 Some(c) => (value.len() / c.period * c.width, value.len()),
                                 None => {
                                     let n = size(&near_together(&read, 16384));
@@ -351,9 +357,9 @@ impl<'g> Profile<'g> {
             // too large by itself: its stored numbers are read in pieces
             let streamed_peak: Vec<u64> = (0..self.nd).map(|d| self.values(k, d, sets) + self.loads[k].len() as u64 * self.turns.1 as u64).collect();
             if !pieces || self.loads[k].is_empty() || !fits(&BTreeSet::new(), &streamed_peak) {
-                let (need, have) = (0..self.nd).map(|d| (self.always + self.values(k, d, sets) + if pieces { 0 } else { self.stored(&alone, d).0 }, memory[d])).max_by_key(|x| x.0.saturating_sub(x.1)).expect("a device");
+                let (need, have) = (0..self.nd).map(|d| (self.always + if pieces { streamed_peak[d] } else { self.values(k, d, sets) + self.stored(&alone, d).0 }, memory[d])).max_by_key(|x| x.0.saturating_sub(x.1)).expect("a device");
                 let mut e = SplitError::infeasible_memory(need.max(have + 1), have);
-                e.message = format!("operator {k} ({}) needs {need} bytes for the values it reads and computes, and a part may use {have}", self.g.nodes[k].onnx_op);
+                e.message = format!("operator {k} ({}) needs {need} bytes for the values it reads and computes{}, and a part may use {have}", self.g.nodes[k].onnx_op, if pieces { " and the pieces of its weights" } else { " and its weights" });
                 return Err(e);
             }
             let joined: Vec<u64> = (0..self.nd).map(|d| peak[d].max(streamed_peak[d])).collect();
@@ -1031,14 +1037,20 @@ impl Estimate {
     /// This estimate, `scale` times, beside the measured time: with the network if some devices are on other computers.
     #[cold]
     pub(crate) fn beside(&self, places: Option<&BTreeMap<String, Place>>, devices: usize, scale: f64, wall: f64) -> String {
-        let apart = places.is_some_and(|p| p.values().any(|at| *at != Place::Here));
-        let (seconds, which) = match (apart, devices) {
-            (true, _) => (self.total, " with the network of the device map"),
-            (_, 1) => (self.total - self.network, ""),
-            _ => (self.total - self.network, " without the network, which a run inside one computer does not have,"),
-        };
-        format!("the estimate{which} was {:.2} times the measured time\n", scale * seconds / wall)
+        beside(places, devices, scale * self.total, scale * self.network, wall)
     }
+}
+
+/// An estimated time, `network` of it for the network, beside the measured time ([`Estimate::beside`]).
+#[cold]
+pub(crate) fn beside(places: Option<&BTreeMap<String, Place>>, devices: usize, total: f64, network: f64, wall: f64) -> String {
+    let apart = places.is_some_and(|p| p.values().any(|at| *at != Place::Here));
+    let (seconds, which) = match (apart, devices) {
+        (true, _) => (total, " with the network of the device map"),
+        (_, 1) => (total - network, ""),
+        _ => (total - network, " without the network, which a run inside one computer does not have,"),
+    };
+    format!("the estimate{which} was {:.2} times the measured time\n", seconds / wall)
 }
 
 /// What computes a device's parts.
@@ -1218,6 +1230,8 @@ pub(crate) fn compared_text(same: bool, tolerance: Option<Rational>, how: &str) 
 /// user wrote after `--engine`, and what makes an engine of it; the devices of the class `gpu` get one each.
 #[cold]
 pub fn run(dir: &Path, settings: &RunSettings, said: &mut dyn FnMut(&str), engines: Option<(&str, &mut dyn Engines)>, on: Option<&Path>) -> SplitResult<RunReport> {
+    // (buffers from 256 KiB on are mapped one by one, and a freed one is unmapped)
+    crate::commands::give_freed_memory_back(256 << 10);
     if let Some(v) = of_grid(dir)? {
         return crate::grid_schedule::run(dir, &v, settings, said, engines, on);
     }
