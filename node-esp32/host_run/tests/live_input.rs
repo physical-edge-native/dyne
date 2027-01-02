@@ -157,7 +157,7 @@ fn an_applications_task_gives_the_input_and_the_records_have_the_bits_of_one_dev
     let records: Vec<Record> = lines.lines().map(|l| Record::from_line(l).unwrap()).collect();
     for (p, t) in texts.iter().enumerate() {
         // what the application computes from a frame: gain * (metres + place)
-        let allowed: Vec<f64> = (0..20).map(|k| f64::from(((p + 1) as f64 * (f64::from(k * 100) / 1000.0)) as f32)).collect();
+        let allowed: Vec<f64> = (0..20).map(|k| (p + 1) as f64 * (f64::from(k * 100) / 1000.0)).collect();
         let mut seen = BTreeSet::new();
         for r in records.iter().filter(|r| r.part == p && r.from_file == 0) {
             seen.insert(allowed.iter().position(|a| *a == r.input[0]).unwrap_or_else(|| panic!("part {p}: {}", r.input[0])));
