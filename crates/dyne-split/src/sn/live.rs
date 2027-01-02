@@ -199,6 +199,76 @@ impl Live {
         Ok(out)
     }
 
+    /// The model goes on as it is, except that the parts `stopped` compute nothing and, without `global`, no part gets a correction. Nobody takes
+    /// over: the plan, the neighbours and the other parts' work stay. The readers of a stopped part use its last values.
+    pub fn stand(&mut self, stopped: Vec<bool>, global: bool) {
+        let (plan, model) = (&self.converted.plan, &self.converted.model);
+        // (nothing is sent to a part that computes nothing)
+        let read: Vec<_> = model.neighbors.iter().zip(&model.part_of_place).map(|(list, &p)| if stopped[p] { Default::default() } else { list.clone() }).collect();
+        self.loaded.parts.iter_mut().for_each(|part| part.neighbors.clone_from(&read));
+        self.loaded.reached = (0..stopped.len()).map(|p| global && !stopped[p] && plan.global.as_ref().is_some_and(|g| !g.links[p].is_empty())).collect();
+        self.loaded.stopped = stopped;
+    }
+
+    /// Puts the values of `from` in the places of `part`, in a model that reads its own outputs.
+    pub(crate) fn put(&mut self, part: usize, from: &[f64]) {
+        let (a, model) = (&self.loaded.arrangement, &self.converted.model);
+        for state in [&mut self.state, &mut self.last].into_iter().flatten() {
+            for i in model.places_of(part) {
+                for &e in a.inputs[i * a.values_in..(i + 1) * a.values_in].iter().filter(|&&e| e < from.len()) {
+                    state[e] = from[e];
+                }
+            }
+        }
+    }
+
+    /// Of `part`, whose device is gone with its values, those of `from` stay that other parts read. The rest is not a number.
+    pub(crate) fn keep_read(&mut self, part: usize, from: &[f64]) {
+        let (a, model) = (&self.loaded.arrangement, &self.converted.model);
+        let mut kept = vec![f64::NAN; from.len()];
+        for p in model.places_of(part) {
+            if (0..model.len()).any(|i| model.part_of_place[i] != part && model.neighbors[i].contains(&p)) {
+                a.inputs[p * a.values_in..(p + 1) * a.values_in].iter().filter(|&&e| e < from.len()).for_each(|&e| kept[e] = from[e]);
+            }
+        }
+        self.put(part, &kept);
+    }
+
+    /// The values of `part` in `state` are gone.
+    pub(crate) fn blank(&self, part: usize, state: &mut [f64]) {
+        let (a, model) = (&self.loaded.arrangement, &self.converted.model);
+        for p in model.places_of(part) {
+            for &e in &a.inputs[p * a.values_in..(p + 1) * a.values_in] {
+                if let Some(x) = state.get_mut(e) {
+                    *x = f64::NAN;
+                }
+            }
+        }
+    }
+
+    /// The values of `part`, whose device is back without them: made up from those of its places that its neighbours hold, or, where they hold none, `first`.
+    pub(crate) fn make_up(&mut self, part: usize, first: &[f64]) {
+        let (a, model) = (&self.loaded.arrangement, &self.converted.model);
+        let Some(mut values) = self.state.clone() else { return };
+        let places: Vec<usize> = model.places_of(part).into_iter().collect();
+        let read = |p: usize| (0..model.len()).any(|i| model.part_of_place[i] != part && model.neighbors[i].contains(&p));
+        let known: Vec<bool> = places.iter().map(|&p| read(p)).collect();
+        if !known.contains(&true) {
+            return self.put(part, first);
+        }
+        let nb: Vec<Vec<usize>> = places.iter().map(|&p| model.neighbors[p].iter().filter_map(|q| places.iter().position(|x| x == q)).collect()).collect();
+        let fixed = vec![Vec::new(); places.len()];
+        for k in 0..a.values_in {
+            let at: Vec<usize> = places.iter().map(|&p| a.inputs[p * a.values_in + k]).collect();
+            if at.iter().all(|&e| e < values.len()) {
+                let mut x: Vec<f64> = at.iter().map(|&e| values[e]).collect();
+                crate::heal::fill(&mut x, &known, &nb, &fixed);
+                at.iter().zip(x).for_each(|(&e, v)| values[e] = model.format.round(v));
+            }
+        }
+        self.put(part, &values);
+    }
+
     /// Goes over to `resource`, with the parts of `moves` on other devices, or stopped (`None`). A device that is
     /// no longer listed counts as lost. A stopped part goes on by itself when the device it was on is back. `Ok(None)`, and nothing changes, when its
     /// revision is the one the model runs for (neighbours are not decided again within a revision).

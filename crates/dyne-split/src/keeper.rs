@@ -319,6 +319,11 @@ impl<C: Clock> ResourceKeeper<C> {
         self.observe_strength(network, lower)
     }
 
+    /// Whether the next deliveries can change something: messages were missed, or a network is not as strong as it was declared.
+    pub(crate) fn counts_deliveries(&self) -> bool {
+        !self.missed.is_empty() || self.resource.networks.iter().any(|n| n.observed_strength.is_some_and(|o| o != n.strength))
+    }
+
     /// The strength of `network` was observed (0 to 1).
     pub fn observe_strength(&mut self, network: &str, strength: Rational) -> Result<Option<Rewrite>, SplitError> {
         if self.resource.set_observed_strength(network, strength)? {

@@ -69,6 +69,11 @@ use crate::products::{add_products, Real};
 use crate::run_list::RunList;
 use crate::train::TrainGuarantee;
 
+/// For devices that compute by themselves: whether message number `.2` (counted from 0 for every pair) from device `.0` to device `.1` arrives in the
+/// end. The devices ask it at the same time, so it has to go by these numbers, and not by the order of the calls. A receiver has nothing of a message
+/// that did not arrive, and the run stops with an error.
+pub type Deliver<'a> = &'a (dyn Fn(usize, usize, u64) -> SplitResult<bool> + Sync);
+
 pub mod apart;
 pub mod turns;
 

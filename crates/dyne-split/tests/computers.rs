@@ -358,6 +358,10 @@ fn c4_what_is_refused() {
     assert!(run(&dir, "out", &["--on", &good, "--verify-single"]).unwrap().contains("bit for bit: yes"));
     // what several computers do not do yet
     assert!(run(&dir, "out", &["--on", &good, "--save", &dir.path("saves")]).unwrap_err().message.contains("not saved yet"));
+    // simulated losses belong to devices inside one computer
+    std::fs::write(dir.path("runtime.yaml"), "step_s: 0.1\ndrop_rate: 0.1\nseed: 3\n").unwrap();
+    let e = run(&dir, "out", &["--on", &good, "--runtime", &dir.path("runtime.yaml")]).unwrap_err();
+    assert!(e.message.contains("leave out --runtime or --on"), "{}", e.message);
     // a file that is not the plan's
     let model = std::fs::read_dir(dir.path("out/model")).unwrap().next().unwrap().unwrap().path();
     let mut bytes = std::fs::read(&model).unwrap();
