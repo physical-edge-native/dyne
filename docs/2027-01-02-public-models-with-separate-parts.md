@@ -54,3 +54,7 @@ The first four runs were made for this page. The last three were made by another
 - No network, no second computer and no GPU was involved.
 - The training itself goes on with one computation; the step with separate parts is taken beside it and compared. The
   parameters are updated in one place.
+- Which part sends which number comes from one table that is made for all parts together. The bytes of these runs are
+  computed from that table, not counted when a message is sent. A wrong table would show through a wrong result only.
+- It holds for the command `dyne`. The library functions `oprun::infer_split` and `oprun::sgd_step_split` are still one
+  computation with a label for each device, as their documentation says.
