@@ -1,12 +1,12 @@
 # Status and limits
 
-**Research prototype (v0.x).** The library itself is almost complete; interfaces still change without notice. As of 2027-01-01.
+**Research prototype (v0.x).** The library itself is almost complete; interfaces still change without notice. The `dyne` command was checked only with several devices simulated on one computer, not yet with several real ones. As of 2027-01-02.
 
 ## What does not work yet, or only in part
 
 | What | State |
 |---|---|
-| Runtime for GPUs | **In progress.** Dyne splits AI models and physics simulations for GPUs, but its runtime computes on CPUs. A run for a map of GPUs computes on the CPU of your PC |
+| Runtime for GPUs | **In progress.** Dyne splits AI models and physics simulations for GPUs, but its runtime computes on CPUs. A run for a map of GPUs computes on the CPU of your PC. Code that computes the parts on a GPU (`crates/dyne-gpu`) is in the repository; it has not been run on a GPU yet |
 | Runtime for microcontrollers | **In progress** for what the `dyne` command makes: it writes WebAssembly modules for heat, waves, vibration, 3D airflow and transport at a constant speed, and for the Poisson equation, whose global component runs on a computer. They were checked on one PC, divided and with messages, on simulated microcontrollers and with the C code of the firmware. None has run on a real board yet. The earlier runtime of this repository has run on boards ([below](#results-on-boards-with-the-earlier-runtime)) |
 | Several computers | **Tried on one computer only.** `dyne run --on` runs a split made with `--parts` on several computers ([guide](guide/split-with-dyne.md#run-the-parts-on-several-computers)). It was tested with several processes on one PC, not yet on two real computers. All other runs are on one PC ([how far the parts are kept apart](#what-a-run-on-one-pc-shows)) |
 | Small models of a Structure-Native Model on microcontrollers | **In progress; not on a real board yet.** A model converted by training gets a file for every small model, whose memory is counted; the global model runs on a computer. Checked on one PC, divided and with messages, on simulated microcontrollers and with the C code of the firmware. Not for conversions that keep their weights |
@@ -53,6 +53,26 @@ Not every run keeps the parts apart in the same way, so the comparison with one 
 | Training of ONNX models | the steps are computed in one run. With `--verify-single` every step is computed again by one thread for each part, as in the first row, and compared. The parameters are updated in one place, and sending the updated ones is only counted |
 | **Models with operators that ONNX Runtime computes** | **not kept apart yet.** One computation runs, and Dyne counts what each device would hold and send. That the bits equal one device's follows from the fixed order of computation; it has not been measured with separated parts ([#636](https://github.com/physical-edge-native/dyne/issues/636)) |
 | **A lost device; a lost message in the synchronous mode** | **only recorded.** The lost device's values are not really taken away, and lost messages are counted. That recovery works when they are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)) |
+
+### Public models checked with separate parts
+
+Until 1 January 2027 a divided run of an ONNX model was one computation that only counted what each device would send. These public models were computed again with separate values for each device, split exactly into four parts ([record](https://github.com/physical-edge-native/dyne/blob/main/docs/2027-01-02-public-models-with-separate-parts.md)):
+
+| Model | Inference | One training step |
+|---|---|---|
+| ResNet-18 | the bits of one device | the bits of one device |
+| DistilBERT | the bits of one device | the bits of one device |
+| Depth Anything 3 Small | the bits of one device | the bits of one device |
+| SmolVLA | the bits of one device | not run |
+| **GraphCast, π0** | **not checked in this way yet** | **not checked in this way yet** |
+
+The inputs were random numbers: this checks the split, not what the models are good for.
+
+## How far the tests go
+
+**Some acceptance tests are weak: they would pass although the implementation is broken.** The acceptance tests follow Dyne's specification and are not public. On 2027-01-01 an AI assistant that had not worked on the library checked them, mostly by breaking copies of the library on purpose. About half of them would still pass with some such break. That does not mean that the library is wrong in these places; it means that these tests do not show that it is right.
+
+Tests in the repository now plant such faults and require that Dyne reports them: a number that is not sent between two parts of an ONNX model or of a converted Transformer, a training step whose parts do not agree with it or that leaves its bound, and a part that fits on no device. Some of them cover small problems only. The other weak tests are still to be repaired.
 
 ## Which modes go together
 
