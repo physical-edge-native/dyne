@@ -295,7 +295,7 @@ MTGで見せることを最優先とし、既存の残課題は「後で取り�
 
 ### 追記(2027-01-01): GPU での計算(#569)
 
-- **GPU への対応は実装中**。方式の比較と推奨(ニューラルネットワークは ONNX Runtime、物理シミュレーションは自前の CUDA の
+- **GPU への対応は main に入った**(#673)。方式の比較と推奨(ニューラルネットワークは ONNX Runtime、物理シミュレーションは自前の CUDA の
   カーネル)は docs/design/2027-01-01-gpu-backend.md。ユーザーが推奨どおりと仮に決めた(2027-01-01)。
 - できたもの: crates/dyne-gpu(分割したモデルの部分を ONNX のファイルに書き出し、ONNX Runtime で計算する。Cargo の機能
   `onnxruntime` は既定で切)。書き出したファイルは、Dyne の CPU の計算で、分けないモデルとビット一致する。ONNX Runtime の結果は
@@ -304,7 +304,8 @@ MTGで見せることを最優先とし、既存の残課題は「後で取り�
   C のコンパイラで動かすと、1台の CPU の解とビット一致する。GPU では許容誤差の中の一致だけを約束する。確かめるコマンドは
   `python scripts/gpu_check.py --physics`。
 - **まだ実際の GPU では動かしていない**。確かめるのは ONNX Runtime の CPU 版までで、GPU は手元の PC で
-  `python scripts/gpu_check.py` を実行して確かめる(hands-on)。`dyne run` からはまだ使えない。
+  `python scripts/gpu_check.py` を実行して確かめる(hands-on。手順は #569 の 2027-01-02 のコメント)。分割した計画は
+  `dyne-gpu run --engine auto|cuda|directml|cpu` で動く(#600。これも実際の GPU ではまだ)。
 
 ### 追記(2027-01-01): 複数の計算機(#625)
 

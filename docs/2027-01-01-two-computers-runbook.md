@@ -18,8 +18,7 @@
 ## 1. PC: 道具を作る(約 10 分。PC のリポジトリのフォルダで)
 
 ```
-git fetch origin
-git switch 625-several-computers
+git switch main
 git pull
 cargo build --release -p dyne-split
 python scripts\two_computers.py --practice --small
