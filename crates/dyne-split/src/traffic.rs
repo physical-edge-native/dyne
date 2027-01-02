@@ -12,7 +12,8 @@
 //! - `sensor_input` (only when the plan has it): the plan's figure, not a measured one. A run on a computer reads the
 //!   model's inputs from files or makes them; it does not send what a board's sensor would say to another board.
 //! - `centralized_baseline`: the plan's figure. It is the traffic of another arrangement (all raw data to the
-//!   fastest device), which this run did not make; it stands in the row for the comparison.
+//!   fastest device, and what the others work out from their sensors where no raw data is declared for them), which this
+//!   run did not make; it stands in the row for the comparison.
 //!
 //! Two amounts are there to compare: the traffic when divided, which is the sum of the first four
 //! ([`TrafficRow::divided`]), and the traffic when collected on one device, `centralized_baseline`.
@@ -129,11 +130,13 @@ impl Traffic {
     /// Adds what devices' sensors say about the units' places ([`crate::coupling::Delivery`]): from the device of the
     /// sensor to the one that computes the unit (`device_of`; `None`: nothing computes it now), on every network of the
     /// path and once in the total, as `sensor_input`; and from the device of the sensor to the fastest device as
-    /// `centralized_baseline`, since one device that does the same work alone gets the same data. A device that is not
-    /// there delivers nothing. Without deliveries nothing changes.
+    /// `centralized_baseline`, by the same rule: one device that does all the work owns every place. **Not** for a device
+    /// whose raw readings the input declares (`has_raw`): these are collected already, and one device that has them can work
+    /// out the rest itself. Counting both would make the collected amount too large, in favour of dividing. A device that is
+    /// not there delivers nothing. Without deliveries nothing changes.
     ///
     /// Errors: `E_BAD_INPUT` for a device that the device map does not have, or that has no way to the unit's device.
-    pub(crate) fn deliver(&mut self, deliveries: &[crate::matching::DemandDelivery], device_of: &dyn Fn(usize) -> Option<usize>, supply: &crate::matching::Supply) -> Result<(), SplitError> {
+    pub(crate) fn deliver(&mut self, deliveries: &[crate::matching::DemandDelivery], device_of: &dyn Fn(usize) -> Option<usize>, has_raw: &dyn Fn(usize) -> bool, supply: &crate::matching::Supply) -> Result<(), SplitError> {
         if deliveries.is_empty() {
             return Ok(());
         }
@@ -161,7 +164,7 @@ impl Traffic {
                     row.sensor_input = Some(row.sensor_input.unwrap_or(Ratio::ZERO).checked_add(per_second).ok_or_else(wide)?);
                 }
             }
-            if let Some(path) = fastest.filter(|&to| to != from).and_then(|to| supply.paths[from][to].as_ref()) {
+            if let Some(path) = fastest.filter(|&to| to != from && !has_raw(from)).and_then(|to| supply.paths[from][to].as_ref()) {
                 for row in path.networks.iter().map(|&n| Some(n)).chain([None]) {
                     let row = match row { Some(n) => &mut self.networks[n].1, None => &mut self.total };
                     row.centralized_baseline = row.centralized_baseline.checked_add(per_second).ok_or_else(wide)?;

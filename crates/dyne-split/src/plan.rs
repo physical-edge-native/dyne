@@ -811,7 +811,8 @@ pub struct TrafficRow {
     pub sensor_input: Option<Ratio>,
     /// The traffic when everything is collected on one device, calculated and never sent: every sensor's raw data goes to the
     /// fastest device over the path of the smallest transfer time, and the data of `sensor_input` by the same rule, as that
-    /// device owns every place. To be compared with [`TrafficRow::divided`].
+    /// device owns every place. Of a device whose raw data is declared only that is counted, and not also what is worked out from
+    /// it: who has the raw data can do that alone. To be compared with [`TrafficRow::divided`].
     pub centralized_baseline: Ratio,
 }
 
@@ -1678,7 +1679,8 @@ pub fn build_plan_with_means(
             }
         }
     }
-    plan.traffic.deliver(&demand.deliveries, &|u| Some(m.device[u]), supply)?;
+    let raw: alloc::collections::BTreeSet<usize> = demand.edges.iter().filter(|e| e.raw).map(|e| m.device[e.src]).collect();
+    plan.traffic.deliver(&demand.deliveries, &|u| Some(m.device[u]), &|d| raw.contains(&d), supply)?;
     if !demand.deliveries.is_empty() {
         for (net, (_, row)) in plan.networks.iter_mut().zip(&plan.traffic.networks) {
             net.load_bps = row.load_bps().unwrap_or(net.load_bps);
@@ -3369,7 +3371,9 @@ fn partition_with_global_units(
     // what sensors say about the global units (the other units' is counted with their parts)
     let mut deliveries = Demand::from_graph(graph).deliveries;
     deliveries.retain(|x| is_global(x.unit as u64));
-    out.plan.traffic.deliver(&deliveries, &|_| Some(d), supply)?;
+    let device_of = |u: u64| out.plan.parts.iter().position(|p| p.units.iter().any(|&(a, b)| (a..=b).contains(&u))).map_or(d, |k| part_device[k]);
+    let raw: Vec<usize> = graph.couplings().iter().filter(|c| c.raw).map(|c| device_of(c.src)).collect();
+    out.plan.traffic.deliver(&deliveries, &|_| Some(d), &|x| raw.contains(&x), supply)?;
     if !deliveries.is_empty() {
         for (net, (_, row)) in out.plan.networks.iter_mut().zip(&out.plan.traffic.networks) {
             net.load_bps = row.load_bps().unwrap_or(net.load_bps);

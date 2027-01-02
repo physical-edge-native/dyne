@@ -323,3 +323,51 @@ fn the_command_says_the_two_amounts() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// [`line`] with two more units on `a`, of which one reads `bytes` of `a`'s sensor at every update: the raw readings.
+fn line_with_readings(bytes: u64) -> CouplingGraph {
+    let l = line(true);
+    let (mut units, mut couplings) = (l.units().to_vec(), l.couplings().to_vec());
+    units.extend([4, 5].map(|i| {
+        let mut u = Unit::new(i, 0, 1, 8, int(10));
+        u.pin = Some("a".into());
+        u
+    }));
+    let mut read = Coupling::new(4, 5, Rational::new(1, 5).unwrap(), Timescale::Inf, Kind::Info, bytes);
+    read.raw = true;
+    couplings.push(read);
+    CouplingGraph::new(l.fields().to_vec(), units, couplings).unwrap().with_deliveries(l.deliveries().to_vec()).unwrap()
+}
+
+/// One device that gets a board's raw readings can work out the rest itself, so of `a` only the readings are collected, and
+/// of `b`, whose readings are not declared, the 10 bytes it worked out (100 per second). This also holds where the readings are fewer
+/// bytes than the 8 worked out from them. What is sent when divided does not depend on it.
+#[test]
+fn a_board_with_declared_readings_is_collected_once() {
+    for (bytes, a_is_fastest, collected) in [(100, false, 1000 + 100), (2, false, 20 + 100), (100, true, 100)] {
+        let p = plan(&line_with_readings(bytes), &two_boards(a_is_fastest), &PlanOptions::default()).unwrap();
+        let t = &p.traffic.total;
+        assert_eq!((t.raw_sensor, t.interface, t.summary, t.sensor_input), (int(0), int(160), int(0), Some(int(70))));
+        assert_eq!((t.centralized_baseline, row(&p.traffic, "air").centralized_baseline), (int(collected), int(collected)), "{bytes} bytes read, `a` is the fastest: {a_is_fastest}");
+    }
+    // only the values worked out are declared: these are collected from both
+    assert_eq!(plan(&line(true), &two_boards(false), &PlanOptions::default()).unwrap().traffic.total.centralized_baseline, int(180));
+}
+
+/// The same for what a board says about a unit of the global model.
+#[test]
+fn readings_count_once_beside_what_is_said_of_a_global_unit() {
+    for (readings, collected) in [(None, 80 + 100 + 1000), (Some(100), 1000 + 100)] {
+        let base = readings.map_or_else(|| line(true), line_with_readings);
+        let mut whole = Field::new(1, Reach::Global);
+        whole.role = FieldRole::Global;
+        let (mut units, mut couplings) = (base.units().to_vec(), base.couplings().to_vec());
+        let last = units.len() as u64;
+        units.push(Unit::new(last, 1, 100, 8, int(10)));
+        couplings.extend((0..4).flat_map(|i| [(i, last), (last, i)]).map(|(a, b)| Coupling::new(a, b, Rational::new(1, 50).unwrap(), Timescale::Inf, Kind::Info, 8)));
+        let said = base.deliveries().iter().cloned().chain([read(last, "a", 100)]).collect();
+        let g = CouplingGraph::new(vec![base.fields()[0].clone(), whole], units, couplings).unwrap().with_deliveries(said).unwrap();
+        let p = plan(&g, &format!("global_model: server\n{}", two_boards(false)), &PlanOptions::default()).unwrap();
+        assert_eq!(p.traffic.total.centralized_baseline, int(collected), "{readings:?}");
+    }
+}
