@@ -57,6 +57,13 @@ values per class and kind of network. **They are round figures, not measurements
 matters: `flops`, `memory_bytes` for a device; `bandwidth_bps`, `latency_s` for a network. `dyne` writes the complete map, with the
 defaults it filled in, to `resource.yaml` in the output.
 
+Two lines say what a device is for. `parts: false` on a device gives it no part, for example a PC that only shows the
+results. `global_model: server`, at the top of the map, names the device of the global component (section 4), or of the
+global model of a [Structure-Native Model](https://physical-edge-native.github.io/dyne/structure-native-model/); with both
+lines the server has that and nothing else. `global_model: [server, desk]` names several in order of preference: the next
+one is for when the first is lost during the run, which has been tried in simulation only. Without `global_model`, `dyne`
+chooses a device.
+
 ## 4. Split it
 
 ```console
