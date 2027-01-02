@@ -333,7 +333,7 @@ a record does not hold all that the parts received, so whether its steps were co
 /// [`USAGE`] for reading: every command on lines of its own, no line wider than 110 characters where the options
 /// allow, and the options of the conversion after them.
 pub fn help_text() -> String {
-    folded(USAGE) + REPLAY_STATUS + EXACT + "\nWith --ai-mode structure-native, dyne partition also takes:\n        " + &folded(crate::sn::command::USAGE)
+    folded(USAGE) + EXACT + REPLAY_STATUS + "\nWith --ai-mode structure-native, dyne partition also takes:\n        " + &folded(crate::sn::command::USAGE)
 }
 
 fn folded(usage: &str) -> String {
