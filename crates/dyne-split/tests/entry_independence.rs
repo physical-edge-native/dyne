@@ -88,9 +88,14 @@ fn modules() -> Vec<(PathBuf, usize)> {
     all
 }
 
+/// A file's text with the line ends of every other system (a checkout on Windows may have its own).
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).replace("\r\n", "\n")
+}
+
 /// The crates this one depends on, without the one that gives square roots and the like.
 fn others() -> Vec<String> {
-    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    let text = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
     let of = text.split("\n[dependencies]\n").nth(1).expect("the dependencies").split("\n[").next().unwrap();
     of.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_alphabetic())).map(|l| l.split([' ', '=', '.']).next().unwrap().replace('-', "_")).filter(|n| n != "libm").collect()
 }
@@ -100,7 +105,7 @@ fn partitioning_and_assignment_do_not_refer_to_entries_or_solvers() {
     let (modules, others) = (modules(), others());
     assert!(modules.len() > 4 && others.iter().any(|o| o == "mlp_core"), "{modules:?} {others:?}");
     for (m, below) in modules {
-        let found = refused(&std::fs::read_to_string(&m).unwrap(), below, &others);
+        let found = refused(&read(&m), below, &others);
         assert!(found.is_empty(), "{}:\n{}", m.display(), found.join("\n"));
     }
 }
