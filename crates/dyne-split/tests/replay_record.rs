@@ -54,6 +54,14 @@ fn every_message_of_a_record_is_needed() {
             };
             assert!(shows || name == "flow", "{name}, without {:?}: {text}", lines[gone]);
             shown += usize::from(shows);
+            // and a message that went to another part is missing just the same
+            let Some((from, rest)) = lines[gone].strip_prefix("message ").and_then(|l| l.split_once(' ')) else { continue };
+            let (to, rest) = rest.split_once(' ').unwrap();
+            let third = (0..3).map(|p| p.to_string()).find(|p| p != from && p != to).unwrap();
+            let text: String = lines.iter().enumerate().map(|(i, l)| if i == gone { format!("message {from} {third} {rest}\n") } else { format!("{l}\n") }).collect();
+            std::fs::write(&record, &text).unwrap();
+            let astray = main(&["replay".to_string(), rec.clone()]);
+            assert_eq!(astray.map_or(true, |t| !t.contains("\"first_difference\":null")), shows, "{name}: {:?} to part {third}", lines[gone]);
         }
         // (once the flow has turned round the plan sends both ways, and a step reads what comes with the flow)
         assert_eq!(shown, if name == "flow" { all / 2 } else { all }, "{name}");

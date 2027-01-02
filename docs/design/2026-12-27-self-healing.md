@@ -348,7 +348,8 @@ values are not a number there. Two records turned out to lack something, and wer
   exchange of the step now. The plan sends both ways then, so half of these messages are not needed by the step.
 - **Places with small steps** send the sum of a face's flux over the small steps, which the values of the units do not say. The record holds these sums (`flux` lines).
 
-The form of the record is version 2. Version 1 is still read; its replay sees all values, as before, and says so. Older versions of dyne do not read version 2.
+The form of the record is version 2. Version 1 is still read; its replay sees all values, as before, and says so. The version is the first line and nothing more: a record
+whose first line says 1 is replayed like that whatever it holds, and the note is the only sign. Older versions of dyne do not read version 2.
 
 **The realtime mode and converted controllers** replay on paths of their own, which were examined with the same test and had no such gap:
 

@@ -1450,6 +1450,17 @@ fn lost_sums_of_the_global_component_are_sent_again() {
     let messages = 4.0 * (calm.0.parse::<f64>().unwrap() - 1.0);
     let share = lossy.2 as f64 / messages;
     assert!(share > 0.25 && share < 0.65, "{} of {messages}", lossy.2);
+    // where most are lost, a message is lost again and again: 0.8 / 0.2 = 4 times more sends than messages, and not one more at most
+    let share = run("drop_rate: 0.8\nseed: 4\n").2 as f64 / messages;
+    assert!(share > 3.0 && share < 5.0, "{share}");
+    // every third send is lost, so at most one of a part's in a step: the step waits 1 ms there and 1 ms back for the lost sums of the two parts, which
+    // are under way at the same time, as long again for the corrections, and for the messages between parts
+    assert_eq!(run("drop_pattern: every_nth\nn: 3\n").1, calm.1);
+    let t = read(&stats);
+    let all = |key: &str| t.split(&format!("\"{key}\":")).skip(1).map(|x| x.split([',', '}']).next().unwrap().parse::<f64>().unwrap()).collect::<Vec<_>>();
+    let (between, sums, wait) = (all("resent")[0], all("sums_resent")[0], all("resend_wait_s")[0]);
+    assert!(all("resent").iter().all(|&n| n == between) && sums > 100.0, "{t}");
+    assert!((wait - 0.002 * (between + sums / 2.0)).abs() < 1e-9, "{wait} s for {between} and {sums}");
     std::fs::write(&file, "drop_pattern: every_nth\nn: 1\n").unwrap();
     assert!(fails(&["run", s(&out), "--runtime", s(&file)], "E_MODE_UNSUPPORTED").contains("did not arrive"));
     std::fs::remove_dir_all(&dir).unwrap();

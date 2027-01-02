@@ -102,6 +102,90 @@ fn inference_and_training_over_losses_keep_their_bits() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// After a flow turned round the messages that get lost are those of the step as it is computed, not those of the old direction (issue #663): the plan
+/// then sends both ways, so twice as many.
+#[test]
+fn after_a_flow_turned_the_losses_go_by_what_is_sent() {
+    let dir = std::env::temp_dir().join(format!("dyne-lost-messages-{}-turn", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |a: &[&str]| main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>()).unwrap();
+    let (out, file, stats) = (dir.join("out"), dir.join("runtime.yaml"), dir.join("stats.json"));
+    std::fs::write(&file, "drop_pattern: every_nth\nn: 2\n").unwrap();
+    for (schedule, messages) in [("", 12), ("velocity_schedule = [[6, -10]]\n", 6 + 2 * 6)] {
+        std::fs::write(dir.join("flow.toml"), format!("[problem]\nkind = \"advection_upwind\"\ngrid = [24]\nspacing = 0.05\ndt = 0.001\nsteps = 12\n[flow]\nvelocity = [10]\n{schedule}[boundary]\nkind = \"periodic\"\n")).unwrap();
+        run(&["partition", s(&dir.join("flow.toml")), "--devices", "3", "--recovery", "none", "-o", s(&out)]);
+        assert!(run(&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats), "--verify-single"]).contains("equal to one device bit for bit: yes"));
+        let j = std::fs::read_to_string(&stats).unwrap();
+        let resent: Vec<u64> = j.split("\"resent\":").skip(1).map(|x| x.split(',').next().unwrap().parse().unwrap()).collect();
+        // (every second send is lost: one between every two that arrive)
+        assert_eq!(resent, vec![messages - 1; 3], "{schedule}: {j}");
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `dyne run` really computes with the devices' own messages: with every second send of a device to another lost, what is sent again and how long the
+/// steps wait are those of the messages that the model's devices send by themselves, pair by pair. (The plan's exchanges are not as many.)
+#[test]
+fn a_run_loses_the_messages_that_the_devices_send() {
+    let (dir, path) = model("counts");
+    let run = |a: &[&str]| main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>()).unwrap();
+    let (file, stats) = (dir.join("runtime.yaml"), dir.join("stats.json"));
+    std::fs::write(&file, "step_s: 0.1\ndrop_pattern: every_nth\nn: 2\n").unwrap();
+    let g = OpGraph::from_onnx_file(&path, &[]).unwrap();
+    for task in ["infer", "train"] {
+        let out = dir.join(task);
+        run(&["partition", s(&path), "--devices", "3", "--task", task, "--recovery", if task == "train" { "rollback" } else { "none" }, "-o", s(&out)]);
+        // the plan's devices, one unit per point: `"units":[[first,last],...]` of each part
+        let plan = std::fs::read_to_string(out.join("plan.json")).unwrap();
+        let mut points = vec![usize::MAX; g.points()];
+        for (d, units) in plan.split("\"units\":[[").skip(1).take(3).enumerate() {
+            for range in units.split("]]").next().unwrap().split("],[") {
+                let (first, last) = range.split_once(',').unwrap();
+                points[first.parse().unwrap()..=last.parse().unwrap()].fill(d);
+            }
+        }
+        assert!(points.iter().all(|&d| d < 3), "{task}");
+        // the messages of one step, per pair
+        let sent: Mutex<std::collections::BTreeMap<(usize, usize), u64>> = Mutex::default();
+        let count = |a: usize, b: usize, _: u64| {
+            *sent.lock().unwrap().entry((a, b)).or_default() += 1;
+            Ok(true)
+        };
+        let (x, t) = (input(&[2, 2, 3, 3], 5, false), input(&[2, 2], 6, false));
+        if task == "train" {
+            sgd_step_apart_delivering(&g, &points, std::slice::from_ref(&x), std::slice::from_ref(&t), 0.05, TrainGuarantee::BitExact, Some(&count)).unwrap();
+        } else {
+            run_apart_delivering(&g, &points, std::slice::from_ref(&x), Some(&count)).unwrap();
+        }
+        let sent = sent.into_inner().unwrap();
+        // what has to be lost in 6 steps, and the longest of each step: there and back in 2 ms
+        let (mut lost, mut wait) = (0, 0);
+        let mut sends = sent.clone();
+        sends.values_mut().for_each(|k| *k = 0);
+        for _ in 0..6 {
+            let mut longest = 0;
+            for (pair, k) in sends.iter_mut() {
+                let (mut arrived, mut here) = (0, 0);
+                while arrived < sent[pair] {
+                    *k += 1;
+                    if *k % 2 == 0 { here += 1 } else { arrived += 1 }
+                }
+                lost += here;
+                longest = longest.max(here);
+            }
+            wait += longest;
+        }
+        run(&["run", s(&out), "--runtime", s(&file), "--steps", "6", "--stats", s(&stats), "--verify-single"]);
+        let j = std::fs::read_to_string(&stats).unwrap();
+        let all = |key: &str| j.split(&format!("\"{key}\":")).skip(1).map(|x| x.split([',', '}']).next().unwrap().parse::<f64>().unwrap()).sum::<f64>();
+        assert_eq!(all("resent"), f64::from(lost), "{task}: {sent:?} {j}");
+        assert!(wait > 6 && (all("resend_wait_s") - 0.002 * f64::from(wait)).abs() < 1e-9, "{task}: {} s, not {wait} times 2 ms", all("resend_wait_s"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A message that is sent again takes time: the way there and back for every one that was lost, and the messages of a step are under way together.
 #[test]
 fn sending_again_takes_time() {
@@ -125,6 +209,10 @@ fn sending_again_takes_time() {
     // every third message of the one interface is lost: two are sent in a step, so the lost one of a step is sent again once, after 2 x 4 ms
     let (wait, resent, _) = go("step_s: 0.01\ndrop_pattern: every_nth\nn: 3\n");
     assert!(resent > 20.0 && (wait - 0.008 * resent).abs() < 1e-9, "{wait} s, {resent} sent again");
+    // every second one: after the first step both messages of a step are lost once, at the same time, so the step waits for one of them
+    let (wait, resent, _) = go("step_s: 0.01\ndrop_pattern: every_nth\nn: 2\n");
+    assert_eq!(resent, 59.0);
+    assert!((wait - 0.008 * 30.0).abs() < 1e-9, "{wait} s");
     // the clock goes on by as much, in whole rounds: a device that stops at a time stops at an earlier step. The heartbeats go on meanwhile, so
     // no other is taken as lost
     let at = |losses: &str| {
@@ -134,5 +222,11 @@ fn sending_again_takes_time() {
     };
     let (calm, lossy) = (at(""), at("drop_pattern: every_nth\nn: 3\n"));
     assert!(lossy < calm && lossy * 2 > calm / 2, "step {lossy} with losses, {calm} without");
+    // one message in a step, with the flow, and most are lost several times in a row: the step waits for every time
+    std::fs::write(dir.join("flow.toml"), "[problem]\nkind = \"advection_upwind\"\ngrid = [16]\nspacing = 0.2\ndt = 0.01\nsteps = 30\n[flow]\nvelocity = [1]\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    std::fs::remove_dir_all(&out).unwrap();
+    run(&["partition", s(&dir.join("flow.toml")), "--devices", s(&dir.join("map.yaml")), "--recovery", "none", "-o", s(&out)]).unwrap();
+    let (wait, resent, _) = go("step_s: 0.01\ndrop_rate: 0.8\nseed: 5\n");
+    assert!(resent > 60.0 && (wait - 0.008 * resent).abs() < 1e-9, "{wait} s, {resent} sent again");
     std::fs::remove_dir_all(&dir).unwrap();
 }
