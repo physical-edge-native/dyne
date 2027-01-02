@@ -274,6 +274,26 @@ not fit, and the measured time tells.
 `python scripts/two_computers.py --practice` tries all of it on one computer. It has been tested with several processes on
 one computer, and not yet on two real ones.
 
+## If your devices have sensors
+
+What a device works out from its own sensor has to reach the device that owns the place the sensor sees. Dyne cannot know
+what a sensor sees, so for a converted model (`--ai-mode structure-native`) you declare it in the file for `--places-file`:
+one line for each place and device, with the bytes sent per use of the model. Here the sensor of `board-a` sees place 7,
+and the board sends 12 bytes about it:
+
+```text
+place 7 1.5 0.5 0
+reads 7 board-a 12
+```
+
+The search takes this into account when it decides which device gets a place. What still has to go to another device is in
+`plan.json` as `sensor_input`. Two amounts are there to compare. **The traffic when divided** is `raw_sensor` + `interface` +
+`summary` + `sensor_input`; `raw_sensor` is 0, because raw sensor data is never sent to another device. **The traffic when
+collected on one device** (`centralized_baseline`) is calculated, not measured, and counts the values of `sensor_input` by the
+same rule. Where the raw readings of a device are declared, it counts these, and not also what is worked out from them: one
+device that has the readings can work out the rest itself. Either of the two amounts can be the smaller one. If you do not
+declare what the sensors see, both leave these values out.
+
 ## Other inputs
 
 `dyne partition` also takes a small dense network in Dyne's own format (`.dynm`), a robot's joint tree (MJCF, plan
