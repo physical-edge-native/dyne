@@ -8,7 +8,7 @@
 |---|---|
 | Runtime for GPUs | **In progress.** Dyne splits AI models and physics simulations for GPUs, but its runtime computes on CPUs. A run for a map of GPUs computes on the CPU of your PC |
 | Runtime for microcontrollers | **In progress** for what the `dyne` command makes: it writes WebAssembly modules for heat, waves, vibration, 3D airflow and transport at a constant speed, checked on simulated microcontrollers only. The earlier runtime of this repository has run on boards ([below](#results-on-boards-with-the-earlier-runtime)) |
-| Several computers | **Not checked yet.** A split runs on one PC, in threads or one part after another in one process. Nothing sends the parts to other computers yet |
+| Several computers | **Not checked yet.** A split runs on one PC ([how far its parts are kept apart](#what-a-run-on-one-pc-shows)). Nothing sends the parts to other computers yet |
 | Small models of a Structure-Native Model on microcontrollers | **Never run yet.** A converted model cannot be written out for microcontrollers |
 | Several parts on one device, computed one after another | **Planned.** Every device has one part. A model that does not fit stops with `E_INFEASIBLE_MEMORY` |
 | Running in parallel and one after another, combined | **Planned** |
