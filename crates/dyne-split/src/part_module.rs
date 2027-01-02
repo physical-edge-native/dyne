@@ -33,7 +33,8 @@
 //!
 //! The lattice Boltzmann method in three dimensions has a solver of its own, `crates/lbm-actor`, in three builds of
 //! one, two and four pages ([`LBM_SIZES`]). Its parts send values, a border cell's nineteen populations, in messages of
-//! eight cells, so one step of the method is several calls of `dyne_step`.
+//! eight cells, so one step of the method is several calls of `dyne_step`. In two dimensions ([`LBM_PLANE_SIZES`]) a cell has nine
+//! populations, and a message eighteen cells.
 //!
 //! Limits, the solver's: 2048 units per part, 9 neighbouring parts ([`crate::board::MAX_PART_LINKS`]), 170 values
 //! per link and 680 over all of them; uniform coefficients, no
@@ -316,16 +317,17 @@ fn face_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
 }
 
 fn lbm_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
-    use dyne_wire::abi::split::{CFG_MODEL, CFG_SUBSTEPS, LBM_CELLS_PER_MESSAGE, MODEL_LBM, MODEL_LBM_SINGLE};
+    use dyne_wire::abi::split::{CFG_MODEL, CFG_SUBSTEPS, LBM_CELLS_PER_MESSAGE, LBM_PLANE_CELLS_PER_MESSAGE, MODEL_LBM, MODEL_LBM_PLANE, MODEL_LBM_PLANE_SINGLE, MODEL_LBM_SINGLE};
     let inst = &file.instance;
     if let Some(why) = fluid_not_computed(file) {
         return Err(no(why.to_string()));
     }
     crate::template::check_stability(&file.template(), inst, false)?;
     crate::template::whole_steps_only(&file.template(), inst)?;
-    let actor = if let Solver::Own = actor { Solver::OwnFluid } else { actor };
+    let plane = inst.grid.len() == 2;
+    let actor = if let Solver::Own = actor { Solver::OwnFluid(plane) } else { actor };
     let problem = file.graph().map_err(SplitError::from)?.graph.to_problem();
-    let (most_cells, most_received) = *LBM_SIZES.last().expect("there are sizes");
+    let (most_cells, most_received) = *lbm_sizes(plane).last().expect("there are sizes");
     // the cells each part receives from each other one: they decide the build and how often a step sends
     let mut received: BTreeMap<(usize, usize), BTreeSet<usize>> = BTreeMap::new();
     let nd = split.device.iter().copied().max().map_or(0, |m| m + 1);
@@ -347,11 +349,16 @@ fn lbm_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, sp
     if let Some(part) = (0..nd).find(|&d| cells[d] > most_cells || ghosts[d] > most_received) {
         return Err(no(format!("part {part} has {} cells, sends {} and receives {}, and the solver holds {most_cells}, {} and {most_received}", cells[part], sent[part], received.iter().filter(|((to, _), _)| *to == part).map(|(_, l)| l.len()).sum::<usize>(), 2 * most_received)));
     }
-    let substeps = received.values().map(|c| c.len().div_ceil(LBM_CELLS_PER_MESSAGE)).max().unwrap_or(1);
+    let substeps = received.values().map(|c| c.len().div_ceil(if plane { LBM_PLANE_CELLS_PER_MESSAGE } else { LBM_CELLS_PER_MESSAGE })).max().unwrap_or(1);
     // the density `dyne run` starts from
     let density = file.initial_state()?.iter().map(|x| 1.0 + 0.01 * x).collect();
     let grid = crate::fixed_run::grid_only(inst, density, arithmetic.omega(inst.coefficients["tau"].reference.to_f64()));
-    let model = if arithmetic == Arithmetic::F64 { MODEL_LBM } else { MODEL_LBM_SINGLE };
+    let model = match (plane, arithmetic) {
+        (false, Arithmetic::F64) => MODEL_LBM,
+        (false, Arithmetic::F32) => MODEL_LBM_SINGLE,
+        (true, Arithmetic::F64) => MODEL_LBM_PLANE,
+        (true, Arithmetic::F32) => MODEL_LBM_PLANE_SINGLE,
+    };
     let made = modules_sized(actor, &problem, split, &|own| {
         let mut values = grid.actor_values(own);
         values[0] = (CFG_MODEL, Val::Int(model as u64));
@@ -370,8 +377,8 @@ fn lbm_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, sp
 /// Why the solver for the lattice Boltzmann method does not compute `file`; `None` when it does.
 fn fluid_not_computed(file: &ProblemFile) -> Option<&'static str> {
     let inst = &file.instance;
-    if inst.grid.len() != 3 {
-        return Some("the lattice Boltzmann solver is the three-dimensional one");
+    if !(2..=3).contains(&inst.grid.len()) {
+        return Some("the lattice Boltzmann solver takes grids of two and three dimensions");
     }
     if inst.boundary == crate::template::Boundary::Fixed {
         return Some("a fixed boundary for the lattice Boltzmann method");
@@ -729,6 +736,7 @@ pub(crate) fn counted_code(solver: u64) -> u64 {
 pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crate::matching::ModuleSizes>, SplitError> {
     let inst = &file.instance;
     let steady_flow = file.kind == "advection_upwind" && file.velocity_schedule.entries.is_empty();
+    let plane = inst.grid.len() == 2;
     let fluid = file.kind == "lbm" && fluid_not_computed(file).is_none();
     let faces = needs_faces(file);
     let whole_steps = crate::template::whole_steps_only(&file.template(), inst).is_ok();
@@ -741,9 +749,9 @@ pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crat
         Ok((units as u64, m.linear, counted_code(m.code)))
     };
     let builds = match actor {
-        Some(given) => std::vec![build(if fluid { LBM_SIZES[LBM_SIZES.len() - 1].0 } else if faces { FACE_SIZES[FACE_SIZES.len() - 1] } else { MAX_OWN }, given)?],
+        Some(given) => std::vec![build(if fluid { lbm_sizes(plane)[2].0 } else if faces { FACE_SIZES[FACE_SIZES.len() - 1] } else { MAX_OWN }, given)?],
         None if built().is_err() => return Ok(None),
-        None if fluid => LBM_SIZES.iter().map(|&(cells, _)| build(cells, lbm_solver_for(cells, 0)?)).collect::<Result<_, _>>()?,
+        None if fluid => lbm_sizes(plane).iter().map(|&(cells, _)| build(cells, lbm_build(plane, cells, 0)?)).collect::<Result<_, _>>()?,
         None if faces => FACE_SIZES.iter().map(|&units| build(units, face_solver_for(units)?)).collect::<Result<_, _>>()?,
         None => std::vec![build(SMALL_OWN, solver_for(SMALL_OWN)?)?, build(MAX_OWN, solver_for(MAX_OWN)?)?],
     };
@@ -772,7 +780,7 @@ pub(crate) fn sizes_of_plan(plan: &PartitionPlan) -> Option<crate::matching::Mod
 pub(crate) fn given_solver(dir: &std::path::Path, plan: &PartitionPlan) -> Result<Option<Vec<u8>>, SplitError> {
     for part in &plan.parts {
         let (Some(name), Some(m)) = (part.artifact.as_ref().filter(|a| a.ends_with(".wasm")), &part.module) else { continue };
-        let own = [solver_for(SMALL_OWN), solver_for(MAX_OWN)].into_iter().chain(LBM_SIZES.iter().map(|&(cells, _)| lbm_solver_for(cells, 0))).chain(FACE_SIZES.map(face_solver_for));
+        let own = [solver_for(SMALL_OWN), solver_for(MAX_OWN)].into_iter().chain([false, true].into_iter().flat_map(|plane| lbm_sizes(plane).iter().map(move |&(cells, _)| lbm_build(plane, cells, 0)))).chain(FACE_SIZES.map(face_solver_for));
         if own.flatten().filter_map(|b| module_memory(b).ok()).any(|own| (own.linear, counted_code(own.code)) == (m.total() - m.code, m.code)) {
             continue;
         }
@@ -808,17 +816,40 @@ pub fn solver_for(units: usize) -> Result<&'static [u8], SplitError> {
 /// most it receives.
 pub const LBM_SIZES: [(usize, usize); 3] = [(96, 96), (256, 192), (640, 256)];
 
+/// [`LBM_SIZES`] of the builds for two dimensions.
+pub const LBM_PLANE_SIZES: [(usize, usize); 3] = [(192, 128), (512, 256), (1280, 384)];
+
+fn lbm_sizes(plane: bool) -> &'static [(usize, usize); 3] {
+    if plane { &LBM_PLANE_SIZES } else { &LBM_SIZES }
+}
+
 /// The build of this library's lattice Boltzmann solver for a part of `cells` cells that receives `received`: the
 /// smallest that holds it.
 pub fn lbm_solver_for(cells: usize, received: usize) -> Result<&'static [u8], SplitError> {
-    static BUILDS: [&[u8]; 3] = [
-        include_bytes!(concat!(env!("OUT_DIR"), "/lbm_actor_small.wasm")),
-        include_bytes!(concat!(env!("OUT_DIR"), "/lbm_actor_medium.wasm")),
-        include_bytes!(concat!(env!("OUT_DIR"), "/lbm_actor.wasm")),
+    lbm_build(false, cells, received)
+}
+
+/// [`lbm_solver_for`] for two dimensions.
+pub fn lbm_plane_solver_for(cells: usize, received: usize) -> Result<&'static [u8], SplitError> {
+    lbm_build(true, cells, received)
+}
+
+fn lbm_build(plane: bool, cells: usize, received: usize) -> Result<&'static [u8], SplitError> {
+    static BUILDS: [[&[u8]; 3]; 2] = [
+        [
+            include_bytes!(concat!(env!("OUT_DIR"), "/lbm_actor_small.wasm")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/lbm_actor_medium.wasm")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/lbm_actor.wasm")),
+        ],
+        [
+            include_bytes!(concat!(env!("OUT_DIR"), "/lbm_plane_small.wasm")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/lbm_plane_medium.wasm")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/lbm_plane.wasm")),
+        ],
     ];
     built()?;
-    let i = LBM_SIZES.iter().position(|&(c, r)| cells <= c && received <= r);
-    i.map(|i| BUILDS[i]).ok_or_else(|| no(format!("a part of {cells} cells that receives {received} is larger than the lattice Boltzmann solver holds")))
+    let i = lbm_sizes(plane).iter().position(|&(c, r)| cells <= c && received <= r);
+    i.map(|i| BUILDS[usize::from(plane)][i]).ok_or_else(|| no(format!("a part of {cells} cells that receives {received} is larger than the lattice Boltzmann solver holds")))
 }
 
 /// The builds of the solver for the small models of a converted model (`crates/sn-actor`), smallest first: 1, 4 and 16
@@ -877,8 +908,8 @@ fn built() -> Result<&'static [u8], SplitError> {
 enum Solver<'a> {
     Given(&'a [u8]),
     Own,
-    /// This library's lattice Boltzmann solver
-    OwnFluid,
+    /// This library's lattice Boltzmann solver; `true`: for two dimensions
+    OwnFluid(bool),
     /// This library's solver with a list of faces
     OwnFaces,
 }
@@ -889,7 +920,7 @@ impl<'a> Solver<'a> {
         match self {
             Solver::Given(actor) => Ok(actor),
             Solver::Own => solver_for(units),
-            Solver::OwnFluid => lbm_solver_for(units, received),
+            Solver::OwnFluid(plane) => lbm_build(plane, units, received),
             Solver::OwnFaces => face_solver_for(units),
         }
     }

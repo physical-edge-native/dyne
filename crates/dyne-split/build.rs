@@ -55,7 +55,7 @@ fn lay_out(crates: &Path, stage: &Path, name: &str) -> Result<(), String> {
         copy_sources(&crates.join(package).join("src"), &stage.join(package).join("src")).map_err(io)?;
         let mut text = format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n");
         if *package == name {
-            text += if name != "split-actor" { "\n[features]\nsmall = []\nmedium = []\n" } else { "\n[features]\nsmall = []\n" };
+            text += if fluid { "\n[features]\nsmall = []\nmedium = []\nplane = []\nplane-small = [\"plane\", \"small\"]\nplane-medium = [\"plane\", \"medium\"]\n" } else if name != "split-actor" { "\n[features]\nsmall = []\nmedium = []\n" } else { "\n[features]\nsmall = []\n" };
             text += "\n[lib]\ncrate-type = [\"cdylib\"]\n";
         }
         let mut entry = format!("[[package]]\nname = \"{package}\"\nversion = \"0.0.0\"\n");
@@ -194,6 +194,9 @@ fn main() -> std::process::ExitCode {
         ("lbm_actor.wasm", "lbm-actor", None),
         ("lbm_actor_medium.wasm", "lbm-actor", Some("medium")),
         ("lbm_actor_small.wasm", "lbm-actor", Some("small")),
+        ("lbm_plane.wasm", "lbm-actor", Some("plane")),
+        ("lbm_plane_medium.wasm", "lbm-actor", Some("plane-medium")),
+        ("lbm_plane_small.wasm", "lbm-actor", Some("plane-small")),
         ("sn_actor.wasm", "sn-actor", None),
         ("sn_actor_medium.wasm", "sn-actor", Some("medium")),
         ("sn_actor_small.wasm", "sn-actor", Some("small")),

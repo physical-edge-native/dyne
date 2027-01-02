@@ -1,5 +1,5 @@
 //! lbm-actor: one device's cells of a split lattice Boltzmann problem (`dyne-split`'s built-in `lbm` in three
-//! dimensions: nineteen populations per cell), as a WebAssembly solver on the interface of `split-actor`
+//! dimensions: nineteen populations per cell; with the feature `plane` in two: nine, issue #680), as a WebAssembly solver on the interface of `split-actor`
 //! (`dyne_wire::abi::field2d`), so the same hosts run it (issue #561).
 //!
 //! # Configuration (`dyne_cfg(key, value)`, before `dyne_init2d`)
@@ -27,31 +27,80 @@
 use dyne_wire as wire;
 use dyne_wire::abi::field2d::*;
 use dyne_wire::abi::split::*;
-use flow3d_core::{opp, single, Cell, C, Q};
+use flow3d_core::opp;
+use scheme::{C, PIECE, Q, WIDE, SINGLE};
 
+/// The most cells one device runs, and the most it receives over all its links, of this build.
+const SIZE: (usize, usize) = match (cfg!(feature = "plane"), cfg!(feature = "small"), cfg!(feature = "medium")) {
+    (false, true, _) => (96, 96),
+    (false, _, true) => (256, 192),
+    (false, ..) => (640, 256),
+    (true, true, _) => (192, 128),
+    (true, _, true) => (512, 256),
+    (true, ..) => (1280, 384),
+};
 /// Most cells one device runs.
-#[cfg(not(any(feature = "small", feature = "medium")))]
-pub const CELLS_MAX: usize = 640;
+pub const CELLS_MAX: usize = SIZE.0;
 /// Most cells one device receives, over all its links.
-#[cfg(not(any(feature = "small", feature = "medium")))]
-pub const GHOSTS_MAX: usize = 256;
-/// Most cells one device runs.
-#[cfg(all(feature = "medium", not(feature = "small")))]
-pub const CELLS_MAX: usize = 256;
-/// Most cells one device receives, over all its links.
-#[cfg(all(feature = "medium", not(feature = "small")))]
-pub const GHOSTS_MAX: usize = 192;
-/// Most cells one device runs.
-#[cfg(feature = "small")]
-pub const CELLS_MAX: usize = 96;
-/// Most cells one device receives, over all its links.
-#[cfg(feature = "small")]
-pub const GHOSTS_MAX: usize = 96;
+pub const GHOSTS_MAX: usize = SIZE.1;
 
 /// Most cells in the list of one link (as many as `split-actor`'s).
 const LINK_MAX: usize = 170;
-/// Cells in one message: 152 values, within the 170 of one datagram of `node-esp32`.
-const PIECE: usize = LBM_CELLS_PER_MESSAGE;
+/// Nineteen directions on a 3D grid. [`PIECE`]: cells in one message, within the 170 values of one datagram of `node-esp32`.
+#[cfg(not(feature = "plane"))]
+mod scheme {
+    pub use dyne_wire::abi::split::{LBM_CELLS_PER_MESSAGE as PIECE, MODEL_LBM as WIDE, MODEL_LBM_SINGLE as SINGLE};
+    pub use flow3d_core::{C, Q};
+
+    pub fn at_rest(single: bool, rho: f64, cell: &mut [f64; Q]) {
+        if single {
+            *cell = flow3d_core::single::equilibrium(rho as f32, [0.0; 3]).map(f64::from);
+        } else {
+            flow3d_core::equilibrium(rho, [0.0; 3], cell);
+        }
+    }
+
+    pub fn collide(single: bool, f: &[f64; Q], omega: f64) -> [f64; Q] {
+        let mut out = [0.0; Q];
+        if single {
+            out = flow3d_core::single::post_collision(&f.map(|x| x as f32), omega as f32).map(f64::from);
+        } else {
+            flow3d_core::post_collision(flow3d_core::Cell::Fluid, f, omega, [0.0; 3], &mut out);
+        }
+        out
+    }
+}
+
+/// Nine directions on a 2D grid.
+#[cfg(feature = "plane")]
+mod scheme {
+    pub use dyne_wire::abi::split::{LBM_PLANE_CELLS_PER_MESSAGE as PIECE, MODEL_LBM_PLANE as WIDE, MODEL_LBM_PLANE_SINGLE as SINGLE};
+    pub use flow3d_core::d2q9::{C, Q};
+    use flow3d_core::d2q9;
+
+    pub fn at_rest(single: bool, rho: f64, cell: &mut [f64; Q]) {
+        if single {
+            let mut e = [0.0f32; Q];
+            d2q9::single::equilibrium(rho as f32, [0.0; 3], &mut e);
+            *cell = e.map(f64::from);
+        } else {
+            d2q9::equilibrium(rho, [0.0; 3], cell);
+        }
+    }
+
+    pub fn collide(single: bool, f: &[f64; Q], omega: f64) -> [f64; Q] {
+        if single {
+            let mut out = [0.0f32; Q];
+            d2q9::single::post_collision(&f.map(|x| x as f32), omega as f32, &mut out);
+            out.map(f64::from)
+        } else {
+            let mut out = [0.0; Q];
+            d2q9::post_collision(f, omega, &mut out);
+            out
+        }
+    }
+}
+
 /// Most cells sent, over all links (a cell that two neighbours read counts twice).
 const SENT_MAX: usize = 2 * GHOSTS_MAX;
 /// The work area for messages: per link frame 4 + header 24 + count 8 + 8 per value, and the end mark.
@@ -239,7 +288,7 @@ impl State {
 
     fn init(&mut self) -> i32 {
         (self.ready, self.stepped, self.step, self.got) = (false, false, 0, [false; LINKS_MAX]);
-        if !(self.model == MODEL_LBM || self.model == MODEL_LBM_SINGLE) || self.n.contains(&0) || !(self.boundary == 0 || self.boundary == 2) || self.substeps == 0 {
+        if !(self.model == WIDE || self.model == SINGLE) || (cfg!(feature = "plane") && self.n[2] != 1) || self.n.contains(&0) || !(self.boundary == 0 || self.boundary == 2) || self.substeps == 0 {
             return -2;
         }
         if self.n_own > CELLS_MAX || self.send.refused || self.recv.refused {
@@ -263,11 +312,7 @@ impl State {
         }
         for cell in &mut self.f[..self.n_own] {
             let rho = cell[0];
-            if self.model == MODEL_LBM {
-                flow3d_core::equilibrium(rho, [0.0; 3], cell);
-            } else {
-                *cell = single::equilibrium(rho as f32, [0.0; 3]).map(f64::from);
-            }
+            scheme::at_rest(self.model == SINGLE, rho, cell);
         }
         // (the densities are gone: another start needs them again)
         self.n_init = 0;
@@ -277,13 +322,7 @@ impl State {
 
     /// The cell's populations after the collision.
     fn collide(&self, f: &[f64; Q]) -> [f64; Q] {
-        let mut out = [0.0; Q];
-        if self.model == MODEL_LBM {
-            flow3d_core::post_collision(Cell::Fluid, f, self.omega, [0.0; 3], &mut out);
-        } else {
-            out = single::post_collision(&f.map(|x| x as f32), self.omega as f32).map(f64::from);
-        }
-        out
+        scheme::collide(self.model == SINGLE, f, self.omega)
     }
 
     /// Which call of its step the next `dyne_step` is.
@@ -493,13 +532,13 @@ pub extern "C" fn dyne_set_step(step: u64) -> i32 {
     0
 }
 
-/// Number of values: nineteen per own cell.
+/// Number of values: nineteen per own cell, or nine.
 #[no_mangle]
 pub extern "C" fn dyne_len() -> u32 {
     (Q * state().n_own) as u32
 }
 
-/// Population `k % 19` of the `k / 19`-th own cell (in increasing order).
+/// Population `k % Q` of the `k / Q`-th own cell (in increasing order).
 #[no_mangle]
 pub extern "C" fn dyne_get(k: u32) -> f64 {
     let s = state();

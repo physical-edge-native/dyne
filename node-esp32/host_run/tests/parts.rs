@@ -141,10 +141,12 @@ fn a_second_run_and_lost_datagrams_change_nothing() {
 }
 
 #[test]
-fn the_airflow_in_three_dimensions_has_the_bits_of_one_device() {
+fn the_airflow_has_the_bits_of_one_device() {
     let room = "[problem]\nkind = \"lbm\"\ngrid = [8, 6, 6]\nspacing = 0.1\ndt = 0.01\nsteps = 6\n[coefficients]\ntau = 0.8\n";
-    for (name, format) in [("room-64", "f64"), ("room-32", "f32")] {
-        let s = split(name, room, 288, 1.0, &[format; 3]);
+    // (a plane has a build of its own, issue #680)
+    let plane = room.replace("[8, 6, 6]", "[20, 12]");
+    for (name, room, cells, format) in [("room-64", room, 288, "f64"), ("room-32", room, 288, "f32"), ("plane-64", &plane, 240, "f64"), ("plane-32", &plane, 240, "f32")] {
+        let s = split(name, room, cells, 1.0, &[format; 3]);
         // a border cell's populations need several messages per step
         bits_of_one_device(name, &s, &run(&s, 1, lossy), 1);
         std::fs::remove_dir_all(s.dir.parent().unwrap()).unwrap();

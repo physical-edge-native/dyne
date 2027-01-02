@@ -2089,7 +2089,7 @@ fi
 
 echo "== [98] a split lattice Boltzmann problem as modules on simulated boards (issue #561) =="
 if (cd crates/lbm-actor && cargo test --release --quiet > ../../target/ci-lbm-actor.log 2>&1); then
-  echo "lbm-actor        PASS (f64 and f32, walls and periodic, slabs, pillars and scattered parts, 20 % loss: the bits of the run on one device)"
+  echo "lbm-actor        PASS (two and three dimensions, f64 and f32, walls and periodic, slabs, pillars and scattered parts, 20 % loss: the bits of the run on one device)"
 else
   cat target/ci-lbm-actor.log; echo "lbm-actor        FAIL (issue #561)"; fail=1
 fi
@@ -2108,7 +2108,7 @@ echo "== [100] the parts of a plan through the firmware's own C code, one proces
 if [ -n "$EXE" ]; then
   echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
 elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
-  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device; six boards by the clock, messages lost and late, one board off: every recorded step computed again)"
+  echo "host-run         PASS (heat, wave, vibration, transport, airflow, rooms with walls; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device; six boards by the clock, messages lost and late, one board off: every recorded step computed again)"
 else
   cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
 fi

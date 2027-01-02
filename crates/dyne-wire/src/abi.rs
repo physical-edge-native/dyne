@@ -507,6 +507,12 @@ pub mod split {
     pub const CFG_SUBSTEPS: u32 = 28;
     /// Cells in one message ([`MODEL_LBM`]): 152 values, within one datagram of `node-esp32`.
     pub const LBM_CELLS_PER_MESSAGE: usize = 8;
+    /// [`MODEL_LBM`] on a 2D grid, nine values per cell (issue #680), in `f64`.
+    pub const MODEL_LBM_PLANE: u32 = 22;
+    /// [`MODEL_LBM_PLANE`] in `f32`.
+    pub const MODEL_LBM_PLANE_SINGLE: u32 = 23;
+    /// Cells in one message ([`MODEL_LBM_PLANE`]): 162 values.
+    pub const LBM_PLANE_CELLS_PER_MESSAGE: usize = 18;
     /// Diffusion with a coefficient per axis (issue #575), in `f64`: `u' = u + total`, where `total` starts at 0 and per axis
     /// with a [`CFG_COURANT`] other than 0, here `alpha·dt/h²` of that axis, gains `r·((lower − u) + (upper − u))`, in the
     /// order x, y, z. At an insulated edge the value outside is the vertex's own, at a fixed one 0. Grid, boundary and
