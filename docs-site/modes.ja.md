@@ -35,7 +35,7 @@ Dyneには2種類のユーザーが存在します。
 | 9 | 機器が落ちたとき | 最初からやり直す★ | 落ちたノードの計算を別のノードが引き継ぎ、最初から計算し直す | 1・2 | `--recovery none` |
 | | | 保存した時点に戻る | 落ちたノードの計算を別のノードが引き継ぎ、保存した時点から計算し直す | 1・2 | `--recovery rollback` |
 | | | 近傍の値から推定する | 落ちたノードの計算を別のノードが引き継ぎ、失われた値を近傍ノードから推定して続ける | 2 | `--recovery reconstruct` |
-| | | 引き継がない（実装予定） | 落ちたノードの計算を止め、残りの機器だけで続ける | 2 | — |
+| | | 引き継がない | 落ちたノードの計算を止め、残りの機器だけで続ける | 2 | `--on-loss go_on` |
 
 「指定のしかた」は、`dyne replace` を除いて `dyne partition` のオプションです。★は、指定しないときのモードです。すべてのモードを自由に組み合わせられるわけではなく、対応していない組み合わせは、その旨のエラーで止まります。一覧は [Status and limits](status.md#組み合わせられるモード) にあります。
 
@@ -307,7 +307,7 @@ flowchart TB
     Q3 --> W1(["保存した<br>時点に戻る"]) --> H1["別の機器が<br>引き継いで続行"]
     Q3 --> W2(["近傍の値から<br>推定する"]) --> H1
     Q3 --> W3(["最初から<br>やり直す"]) --> H1
-    Q3 -.->|"引き継がない"| H2["残りだけで続行<br>（実装予定）"]
+    Q3 -->|"引き継がない"| H2["残りだけで続行"]
 ```
 
 ### すべてAIモデル：重みを引き継ぐ
@@ -514,7 +514,7 @@ part 2 on pc2: 66 places
 
 ### 機器が落ちたとき
 
-`runtime.yaml` は、ステップ100で機器 `pc1` を止める指定です。故障は模擬で、`pc1` が落ちたことを記録するだけで、値を実際に消してはいません。そのため、値が本当に失われたときにも復旧できることは、これらの実行ではまだ示せていません（[#626](https://github.com/physical-edge-native/dyne/issues/626)）。
+`runtime.yaml` は、ステップ100で機器 `pc1` を止める指定です。故障は模擬で、`pc1` の値は実際に消えます。残るのは、ほかの機器がすでに受け取っていた値だけです。
 
 ```yaml runtime.yaml
 version: 1
@@ -568,7 +568,25 @@ largest absolute value: 0.10525668112312772
 equal to one device bit for bit: yes
 ```
 
-**引き継がずに、残りだけで続ける使い方は実装予定です。**また、変換した AI モデルの自己修復は限られています。重みを引き継いで変換したモデルは、機器が落ちた後に続けることが、まだできません。
+**引き継がない。** ほかの機器は、`pc1` から最後に受け取った値を使って、そのまま続けます。`pc1` が受け持っていた点は計算されなくなり、どの点かが表示されます（`W_DEGRADED`）。
+
+```console
+$ dyne partition heat.toml --devices device.yaml --on-loss go_on -o alone
+alone: 3 parts, 3 interfaces, global component: none
+part 0 on pc0: 62 units
+part 1 on pc1: 70 units
+part 2 on pc2: 60 units
+nobody takes over what a lost device computes (--on-loss go_on): no fallback plans were made and no state is saved, its neighbours go on with its last values, and it computes its parts again when it is back
+$ dyne run alone --runtime runtime.yaml
+2 of 3 parts ran 1500 steps; sha256 of the values at the end, some of them old, 53d87da60ac1b315e947be33e913ee2288726ffd03068c466d91f627acdbde31
+not computed from step 101 to the end, and not taken over: places 11 to 15, ...
+part 0 on pc0, plan from step 0: 0 steps not computed, 1399 steps on an older value
+part 1 on pc1, plan from step 0: 1399 steps not computed, 0 steps on an older value
+part 2 on pc2, plan from step 0: 0 steps not computed, 1399 steps on an older value
+self-healing: 0 switches, 1 rewrites of resource.yaml, 1500 steps computed
+```
+
+この使い方ができるのは、物理シミュレーションと、学習し直して変換したモデルです。変換したモデルでは、`runtime.yaml` に `on_loss: go_on` と書きます。重みを引き継いで変換した AI モデルの自己修復は限られています。メッセージをやり取りするネットワークは、残った機器で部分を分け直して続けられます。Transformer と、役割ごとに分けたモデルは、まだ続けられません。
 
 ## マイコン
 

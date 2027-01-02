@@ -29,7 +29,7 @@ This page lists the modes of Dyne. Dyne has many uses, so there are many setting
 | 9 | When a device is lost | Start again ★ | another device takes over the lost one's work, and the run starts from the beginning | users 1 and 2 | `--recovery none` |
 | | | Return to the last save | another device takes over, and the run goes on from the last saved state | users 1 and 2 | `--recovery rollback` |
 | | | Estimate from the neighbours | another device takes over, and the lost values are estimated from the neighbours' | user 2 | `--recovery reconstruct` |
-| | | No takeover (planned) | the lost device's work stops, and the other devices go on | user 2 | — |
+| | | No takeover | the lost device's work stops, and the other devices go on | user 2 | `--on-loss go_on` |
 
 The options belong to `dyne partition`, except `dyne replace`. A star marks what you get without the option. A mode can be used with many others but not with all: where a combination is not supported, the command stops with an error that says so. [Status and limits](status.md#which-modes-go-together) has the list.
 
@@ -297,7 +297,7 @@ flowchart TB
     Q3 --> W1(["Return to<br>the last save"]) --> H1["Another device<br>takes over"]
     Q3 --> W2(["Estimate from<br>neighbours"]) --> H1
     Q3 --> W3(["Start<br>again"]) --> H1
-    Q3 -.->|"No takeover"| H2["The rest goes on<br>(planned)"]
+    Q3 -->|"No takeover"| H2["The rest goes on"]
 ```
 
 ### All AI models, weights kept
@@ -504,7 +504,7 @@ A device with `parts: false` that is not named in `global_model` gets nothing to
 
 ### When a device is lost
 
-`runtime.yaml` stops the device `pc1` at step 100. The failure is simulated: `pc1` is marked as lost, but its values are not really taken away. So these runs do not show yet that recovery works when the values are really gone ([#626](https://github.com/physical-edge-native/dyne/issues/626)).
+`runtime.yaml` stops the device `pc1` at step 100. The failure is simulated, and `pc1` takes its values with it: only what the other devices had received is left.
 
 ```yaml runtime.yaml
 version: 1
@@ -558,7 +558,25 @@ largest absolute value: 0.10525668112312772
 equal to one device bit for bit: yes
 ```
 
-**Going on without a takeover is planned.** The self-healing of converted AI models is limited: one that keeps its weights cannot go on after a loss yet.
+**No takeover.** The other devices go on as they are, next to the last values of `pc1`. Its points are not computed any more, and the run names them (`W_DEGRADED`):
+
+```console
+$ dyne partition heat.toml --devices device.yaml --on-loss go_on -o alone
+alone: 3 parts, 3 interfaces, global component: none
+part 0 on pc0: 62 units
+part 1 on pc1: 70 units
+part 2 on pc2: 60 units
+nobody takes over what a lost device computes (--on-loss go_on): no fallback plans were made and no state is saved, its neighbours go on with its last values, and it computes its parts again when it is back
+$ dyne run alone --runtime runtime.yaml
+2 of 3 parts ran 1500 steps; sha256 of the values at the end, some of them old, 53d87da60ac1b315e947be33e913ee2288726ffd03068c466d91f627acdbde31
+not computed from step 101 to the end, and not taken over: places 11 to 15, ...
+part 0 on pc0, plan from step 0: 0 steps not computed, 1399 steps on an older value
+part 1 on pc1, plan from step 0: 1399 steps not computed, 0 steps on an older value
+part 2 on pc2, plan from step 0: 0 steps not computed, 1399 steps on an older value
+self-healing: 0 switches, 1 rewrites of resource.yaml, 1500 steps computed
+```
+
+This is for physics simulations, and for models converted by training with the line `on_loss: go_on` in `runtime.yaml`. The self-healing of AI models that keep their weights is limited: networks that pass messages go on after a loss, their parts divided again over the devices that are left; Transformers and models divided by roles cannot yet.
 
 ## Microcontrollers
 

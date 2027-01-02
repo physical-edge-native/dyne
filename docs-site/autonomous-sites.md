@@ -79,6 +79,6 @@ Each step below says what it is for, what already runs or has been checked, what
 ### 6. Safety, operation and maintenance
 
 - **What for.** To keep the whole going when a node of the network fails; to find and repair the one node or local model that is at fault; and to get the same result in every environment, so that a fault on site can be reproduced and examined elsewhere.
-- **What already runs.** Self-healing that follows the device map `device.yaml` ([commands](modes.md#when-a-device-is-lost)), on simulated devices. The failures are simulated: the lost device is marked as lost, but its values are not really taken away. That recovery works when the values are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)).
+- **What already runs.** Self-healing that follows the device map `device.yaml` ([commands](modes.md#when-a-device-is-lost)), on simulated devices. The failures are simulated: a stopped device takes its values with it, and the run goes on from saved states, from values estimated from the neighbours, or without that part.
 - **What is missing.** A run can go on after the loss of a device only if the remaining devices have enough memory and network. (If not, Dyne says so when it makes the split.)
 - **Goal.** Not settled yet. Ideas and comments are welcome in [GitHub Discussions](https://github.com/physical-edge-native/dyne/discussions).

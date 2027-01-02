@@ -201,8 +201,8 @@ equal to one device bit for bit: yes
 ```
 
 The two computers that are left went back to the last save, took over the points of `lab`, and finished with the same
-bits as before. The failure is simulated: `lab` is marked as lost, but its values are not really taken away. That recovery
-works when the values are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)).
+bits as before. The failure is simulated, and `lab` takes its values with it: only what the other computers had received
+is left. With `--on-loss go_on` nobody takes over, and the other computers go on without that part.
 
 ## Split a neural network that does not fit on one device
 

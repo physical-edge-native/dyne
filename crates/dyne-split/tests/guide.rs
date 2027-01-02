@@ -70,7 +70,7 @@ fn the_example_of_the_readme_prints_what_it_quotes_in_both_languages() {
 #[test]
 fn the_commands_of_the_documentation_site_print_what_it_quotes_in_both_languages() {
     std::thread::scope(|threads| {
-        for (page, counts) in [("quickstart", (4, 3)), ("modes", (6, 27))] {
+        for (page, counts) in [("quickstart", (4, 3)), ("modes", (6, 29))] {
             for language in ["", ".ja"] {
                 threads.spawn(move || {
                     let dir = folder(&format!("{page}{language}"));

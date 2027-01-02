@@ -12,7 +12,7 @@
 | Small models of a Structure-Native Model on microcontrollers | **In progress; not on a real board yet.** A model converted by training gets a file for every small model, whose memory is counted; the global model runs on a computer. Checked on one PC, divided and with messages, on simulated microcontrollers and with the C code of the firmware. Not for conversions that keep their weights |
 | Several parts on one device, computed one after another | **Works on CPUs** for inference with ONNX models and for heat, waves, vibration and airflow (`--parts`). **Planned** for training, for other problems and on microcontrollers |
 | Running in parallel and one after another, combined | the same |
-| Going on without a takeover when a device is lost | **Planned** |
+| Going on without a takeover when a device is lost | **Works** for physics simulations (`--on-loss go_on`) and for models converted by training (`on_loss: go_on` in `runtime.yaml`), in one process on one PC. Not possible where every part is needed for an answer: models split exactly, training, and conversions that keep their weights |
 | Numerical stability in the realtime mode | **Hard to guarantee**, see below |
 
 ## Numerical stability
@@ -52,7 +52,7 @@ Not every run keeps the parts apart in the same way, so the comparison with one 
 | Heat, waves, vibration, airflow and Poisson; training of a small dense network (`.dynm`); models divided by roles, and in the realtime mode those divided by the parts of a body | one process computes all parts. Values of another part are read only after they were handed over; if one is missing, the run stops. For heat, waves, vibration and airflow the values of all parts lie in one array and are computed in one loop: only this bookkeeping keeps the parts apart |
 | Training of ONNX models | the steps are computed in one run. With `--verify-single` every step is computed again by one thread for each part, as in the first row, and compared. Where the parameters are on disk, or the parts would together need more than 12 GiB, one computation is taken instead, and the run says so. `--verify-single` cannot be combined with `--save` or `--resume`. The parameters are updated in one place, and sending the updated ones is only counted |
 | **Models with operators that ONNX Runtime computes** | **not kept apart yet.** One computation runs, and Dyne counts what each device would hold and send. The result agrees with one device within the stated tolerance; that has not been measured with separated parts ([#636](https://github.com/physical-edge-native/dyne/issues/636)) |
-| **A lost device; a lost message in the synchronous mode** | **only recorded.** The lost device's values are not really taken away, and lost messages are counted. That recovery works when they are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)) |
+| A lost device; a lost message in the synchronous mode | simulated in one process; what is lost is really gone. A stopped device takes its values with it, except those that others had received. A lost message is not at its receiver until it is sent again. **Still only counted:** the lost messages of small dense networks (`.dynm`) and of coupling graphs given directly, and what the update of the parameters sends in training. That all devices agree on a loss is assumed |
 
 ### Public models checked with separate parts
 
@@ -72,7 +72,7 @@ The inputs were random numbers: this checks the split, not what the models are g
 
 **Some acceptance tests are weak: they would pass although the implementation is broken.** The acceptance tests follow Dyne's specification and are not public. On 2027-01-01 an AI assistant that had not worked on the library checked them, by breaking copies of the library on purpose; the tests that take long were read and not run. About half of them would still pass with some such break. That does not mean that the library is wrong in these places; it means that these tests do not show that it is right.
 
-Tests in the repository now plant such faults and require that Dyne reports them: a number that is not sent between two parts of an ONNX model or of a converted Transformer, a training step whose parts do not agree with it or that leaves its bound, and a part that fits on no device. Some of them cover small problems only. For a model that is not just a chain of dense layers, the test of the number that is not sent sees the fault in the counted bytes; it would not notice if `dyne run` went back to one computation for the values. The other weak tests are still to be repaired.
+Tests in the repository now plant such faults and require that Dyne reports them: a number that is not sent between two parts of an ONNX model or of a converted Transformer, a training step whose parts do not agree with it or that leaves its bound, and a part that fits on no device. Some of them cover small problems only. The other weak tests are still to be repaired.
 
 ## Which modes go together
 
@@ -80,7 +80,7 @@ Tests in the repository now plant such faults and require that Dyne reports them
 |---|---|
 | Realtime mode | physics simulations, and small dense networks in a `.dynm` file split exactly; models converted by training, models of message passing that keep their weights, and models divided by roles (`--roles-file`) or by the parts of a body (`--limbs-file`). Also Transformers whose tokens have places. Not for ONNX models split exactly |
 | Conversion into a Structure-Native Model | inference only |
-| Going on after the loss of a device | not for conversions that keep their weights |
+| Going on after the loss of a device | of the conversions that keep their weights only for networks that pass messages, in the synchronous mode |
 | Replacing a small model by a solver | in conversions made by training, the solvers of linear equations: heat, waves, vibration, flow in a direction, diffusion that differs by axis, and diffusion of fourth order; and airflow (`lbm`) |
 | Parts for microcontrollers | the physics simulations named in the first table, and models converted by training |
 
