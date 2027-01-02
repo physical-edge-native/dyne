@@ -1,8 +1,8 @@
 //! The backward sums of a convolution and of a softmax in 32 bits against loops written here.
 //!
-//! A gradient's slope test allows a tolerance, and so cannot tell in which order a sum was added; the split step is
-//! compared with a step of the same code. Here the gradients are worked out again by plain loops in `f32`, in the order
-//! the library documents, and have to have the same bits. In another order, or with one term twice, they must not:
+//! The library compares its computation by blocks with one element by element, which is its own too, and a gradient with
+//! a slope, which allows a tolerance. Here the gradients are worked out again by plain loops in `f32`, in the order the
+//! library documents, and have to have the same bits. In another order, or with one term twice, they must not:
 //! otherwise the numbers could not show it.
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-01.
