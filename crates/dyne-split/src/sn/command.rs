@@ -657,6 +657,13 @@ const INHERIT_TOKENS: [&str; 18] = [
 /// `E_BAD_INPUT` with the name of an option or flag that no conversion reads: the parts of a conversion have no
 /// fallback plans, and are not made of operators or for a problem's own solver.
 fn refuse_for_all(options: &[(&str, &str)], flags: &[&str]) -> SplitResult<()> {
+    if options.iter().any(|(k, _)| *k == "--on-loss") {
+        return Err(bad("--on-loss", "a conversion makes no plans for the loss of a device, so this is said when the model runs: the line `on_loss: go_on` in the file of `dyne run --runtime` (for a model converted by training; one that keeps its weights needs every part)"));
+    }
+    // (`never` is what a conversion does)
+    if options.iter().any(|(k, v)| *k == "--fallback-plans" && *v != "never") {
+        return Err(bad("--fallback-plans", "a conversion makes no plans for the loss of a device: only never is possible with --ai-mode structure-native"));
+    }
     let unread = ["--allow-no-fallback", "--global-replica", "--fallback", "--grain", "--actor", "--train-guarantee", "--optimizer", "--allow-suspended"];
     match options.iter().map(|(k, _)| k).chain(flags).find(|k| unread.contains(k)) {
         Some(k) => Err(bad(k, "it has no effect with --ai-mode structure-native")),
@@ -1073,7 +1080,7 @@ pub fn summary(dir: &Path, c: &Converted) -> String {
         c.equivalence.threshold.map_or("none".to_string(), |t| t.text()),
         c.equivalence.steps
     );
-    text += &c.plan.traffic.sensor_input_line();
+    text += &c.plan.traffic.two_amounts();
     for p in &c.plan.parts {
         let units: u64 = p.units.iter().map(|(a, b)| b - a + 1).sum();
         text += &format!("part {} on {}: {units} places\n", p.id, p.device);

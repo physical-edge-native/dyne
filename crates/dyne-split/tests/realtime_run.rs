@@ -4,7 +4,7 @@
 //!
 //! Written by an AI assistant (Claude Code), 2026-12-27.
 
-use dyne_split::builtin_run::{run_builtin, run_builtin_single};
+use dyne_split::builtin_run::{run_builtin, run_builtin_delivering, run_builtin_single};
 use dyne_split::device_map::DeviceMapInput;
 use dyne_split::entries::builtin_template;
 use dyne_split::exec::ExchangeTable;
@@ -117,6 +117,21 @@ fn the_exact_mode_sends_again_and_keeps_the_bits() {
         // a message that never arrives stops the synchronous mode
         let dead = |_: usize, step: u64, _: u64| step == 5;
         assert_eq!(run_builtin_resending(kind, &inst, &initial, &t, 20, &dead, 10).unwrap_err().code.as_str(), "E_MODE_UNSUPPORTED");
+    }
+}
+
+/// What a message carries is at its receiver only if it arrived: with one that is lost and not sent again the synchronous mode cannot compute the step
+/// (issue #626).
+#[test]
+fn a_message_that_is_lost_is_not_there() {
+    for (kind, inst, initial) in problems() {
+        let t = table(kind, &inst, 4);
+        let all = run_builtin_delivering(kind, &inst, &initial, &t, 20, &mut |_, _| Ok(true)).unwrap();
+        assert_eq!(all, run_builtin(kind, &inst, &initial, Some(&t), 20).unwrap());
+        for flow in (0..t.flows.len()).filter(|&i| all.measured[i].values_per_exchange > 0) {
+            let e = run_builtin_delivering(kind, &inst, &initial, &t, 20, &mut |i, step| Ok((i, step) != (flow, 13))).unwrap_err();
+            assert_eq!(e.code.as_str(), "E_PLAN_INVALID", "{kind}, flow {flow}: {}", e.message);
+        }
     }
 }
 

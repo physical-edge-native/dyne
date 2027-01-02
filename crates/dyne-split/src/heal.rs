@@ -91,6 +91,9 @@ pub struct HealSettings {
     /// A device is taken as lost when nothing was heard from it for longer than this. `None`: three heartbeat
     /// intervals.
     pub heartbeat_timeout_ns: Option<u64>,
+    /// Every message a device sends counts as its heartbeat ([`HealSettings::count_messages`]), in place of heartbeats every
+    /// [`HealSettings::heartbeat_interval_ns`].
+    pub messages_count: bool,
     /// The time between two readings of `device.yaml`. Default 1 s.
     pub poll_interval_ns: u64,
     /// A device that is observed this far (in metres) or farther from its recorded position, or in another zone,
@@ -103,6 +106,12 @@ pub struct HealSettings {
     pub flow_turn_degrees: f64,
     /// The split is made again when the flow stayed turned for this many steps in a row. Default 100.
     pub flow_turn_steps: u64,
+    /// Plans for the loss of every device are made beforehand (the default). `false`: the plan for a loss is made when it has happened, where
+    /// making one takes long and a loss is rare.
+    pub plans_ahead: bool,
+    /// Nobody takes over what a lost device computed: its parts wait for it, their neighbours go on with the last values they
+    /// got, and the plan stays. No fallback plans are made and nothing is saved.
+    pub go_on: bool,
     /// A device without a fallback plan is recorded as a single point of failure in place of `E_NO_FALLBACK`.
     pub allow_no_fallback: bool,
     /// The first split may leave units suspended (no device can take them) in place of the usual error.
@@ -124,11 +133,14 @@ impl Default for HealSettings {
             switch_margin_steps: 3,
             heartbeat_interval_ns: 100 * NS_PER_MS,
             heartbeat_timeout_ns: None,
+            messages_count: false,
             poll_interval_ns: NS_PER_S,
             move_threshold_m: 1.0,
             undelivered_limit: 10,
             flow_turn_degrees: 45.0,
             flow_turn_steps: 100,
+            plans_ahead: true,
+            go_on: false,
             allow_no_fallback: false,
             allow_suspended: false,
             global_replica: false,
@@ -166,6 +178,15 @@ impl HealSettings {
         Ok(heal)
     }
 
+    /// Every message a device sends counts as its heartbeat, and a device of which none came in `steps` steps of `step_ns` is taken as
+    /// lost. A device that has nothing to send in a step sends one heartbeat in it. The messages of a step are there when the next one begins.
+    pub fn count_messages(&mut self, steps: u64, step_ns: u64) {
+        self.messages_count = true;
+        self.heartbeat_interval_ns = 0;
+        // (a silence longer than this)
+        self.heartbeat_timeout_ns = Some(steps.saturating_mul(step_ns).saturating_sub(1));
+    }
+
     /// The silence after which a device is taken as lost.
     pub fn heartbeat_timeout(&self) -> u64 {
         self.heartbeat_timeout_ns.unwrap_or(3 * self.heartbeat_interval_ns)
@@ -173,6 +194,9 @@ impl HealSettings {
 
     /// The way of restoring state in `mode` (`exact` or `realtime`).
     pub fn recovery_in(&self, mode: &str) -> Recovery {
+        if self.go_on {
+            return Recovery::None;
+        }
         self.recovery.unwrap_or_else(|| Recovery::default_of(mode))
     }
 }
@@ -367,11 +391,18 @@ pub struct RunStats {
     /// Per interface of the running plan that lost a message at the first try: `(interface, sent again, missed)`.
     /// A message is sent again in the synchronous mode and missed in the realtime mode.
     pub interfaces: Vec<(usize, u64, u64)>,
+    /// Synchronous mode: for how long the steps waited for messages that were sent again, in nanoseconds. A lost message is noticed, and sent again, after
+    /// the way there and back.
+    pub resend_wait_ns: u64,
+    /// Synchronous mode: how often a sum for the global component, or a correction from it, was sent again because it was lost.
+    pub sums_resent: u64,
     /// The steps from which interfaces exchanged the other way because the flow ran against the direction the
     /// plan was made for. Not new splits: those are the [`Switch`]es with the cause [`Cause::FlowTurned`].
     pub direction_switches: Vec<u64>,
     /// Everything reported while running, in order (`W_DEGRADED`, and `E_BAD_INPUT` as a warning).
     pub warnings: Vec<Report>,
+    /// Every time a device was taken as lost, in order.
+    pub losses: Vec<Loss>,
     /// Heartbeats that came from devices the device map does not list, per sender. They change nothing.
     pub strangers: Vec<(String, u64)>,
     /// Events of the runtime file that changed nothing, because the run ended before they could.
@@ -388,6 +419,29 @@ pub struct RunStats {
     pub exchanged: Vec<Exchanged>,
     /// The number format in which the one device computes that the run is compared with; `None` where the model says it.
     pub single_device_format: Option<String>,
+}
+
+/// A device was taken as lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loss {
+    pub device: String,
+    /// When it stopped; `None`: it was running, and only nothing was heard from it.
+    pub stopped_ns: Option<u64>,
+    pub noticed_ns: u64,
+    /// The next step to compute when it was noticed.
+    pub step: u64,
+}
+
+#[cfg(feature = "std")]
+impl RunStats {
+    /// Keeps the losses among `rewrites`; `stopped`: when the devices stopped whose loss nobody noticed yet.
+    pub(crate) fn note_losses(&mut self, rewrites: &[Rewrite], stopped: &mut alloc::collections::BTreeMap<String, u64>, step: u64) {
+        for r in rewrites {
+            if let Cause::DeviceLost(device) = &r.cause {
+                self.losses.push(Loss { device: device.clone(), stopped_ns: stopped.remove(device), noticed_ns: r.at_ns, step });
+            }
+        }
+    }
 }
 
 /// How often a part was behind under one plan; a step computed again counts again.
@@ -586,6 +640,45 @@ pub struct Suspend<'a> {
     pub matcher: crate::matching::Settings,
     #[allow(clippy::type_complexity)]
     pub split: &'a dyn Fn(&crate::coupling::CouplingGraph, &DeviceMapInput) -> Result<Partitioned, SplitError>,
+}
+
+/// Makes up the values of the places of a lost part that nobody holds: Laplace's equation between the `known` ones, and between the values
+/// `fixed` outside the domain next to a place. `nb[i]`: the places next to place `i`.
+pub(crate) fn fill(x: &mut [f64], known: &[bool], nb: &[Vec<usize>], fixed: &[Vec<f64>]) {
+    let (s, c) = known.iter().zip(&*x).filter(|(k, _)| **k).fold((0.0, 0usize), |(s, c), (_, v)| (s + v, c + 1));
+    let mean = if c > 0 { s / c as f64 } else { 0.0 };
+    x.iter_mut().zip(known).filter(|(_, k)| !**k).for_each(|(x, _)| *x = mean);
+    // by sweeps in the order of the places (Gauss-Seidel, forward then backward) until nothing moves by more than one part in 10^13
+    let scale = x.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+    for _ in 0..200_000 {
+        let mut change = 0.0f64;
+        for i in (0..x.len()).chain((0..x.len()).rev()) {
+            let count = nb[i].len() + fixed[i].len();
+            if known[i] || count == 0 {
+                continue;
+            }
+            let sum: f64 = nb[i].iter().map(|&j| x[j]).sum::<f64>() + fixed[i].iter().sum::<f64>();
+            let v = sum / count as f64;
+            change = change.max((v - x[i]).abs());
+            x[i] = v;
+        }
+        if change <= 1e-13 * scale {
+            break;
+        }
+    }
+}
+
+/// Places in words: `place 4`, or `places 0 to 5, 9, 12 to 15`. `places`: in rising order.
+pub fn stretches(places: &[u64]) -> String {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &p in places {
+        match runs.last_mut() {
+            Some(r) if r.1 + 1 == p => r.1 = p,
+            _ => runs.push((p, p)),
+        }
+    }
+    let said: Vec<String> = runs.iter().map(|&(a, b)| if a == b { a.to_string() } else { alloc::format!("{a} to {b}") }).collect();
+    alloc::format!("{} {}", if places.len() == 1 { "place" } else { "places" }, said.join(", "))
 }
 
 /// Where the parts of a converted model go when some have lost their device. Such a part has weights of its own, so it
@@ -903,6 +996,51 @@ fn global_lost_decision(device: Option<&str>, code: &str) -> Decision {
     }
 }
 
+/// What leaves the devices' sensors when `lost` is gone and every part stays where `part`'s plan has it, without the global
+/// component if `lost` held that: for a plan that is kept for the loss of a device without a part. The split does not
+/// change, but the lost device may be the fastest, on which everything would be collected, or have sensors of its own.
+/// `None` if nothing changes.
+pub(crate) fn sensors_without(part: &mut Partitioned, sensors: &crate::traffic::Sensors, lost: &str) -> Result<Option<crate::plan::Traffic>, SplitError> {
+    let Some(d) = part.supply.devices.iter().position(|x| x.id == lost) else { return Ok(None) };
+    let global = part.plan.global.as_ref();
+    let gone = global.is_some_and(|g| g.device == lost);
+    if sensors.is_empty() || !(gone || part.supply.fastest() == Some(d) || sensors.delivers(lost)) {
+        return Ok(None);
+    }
+    let index = |id: &str| part.supply.devices.iter().position(|x| x.id == id);
+    let of_part: Vec<Option<usize>> = part.plan.parts.iter().map(|p| index(&p.device)).collect();
+    let of_global = global.filter(|_| !gone).and_then(|g| index(&g.device));
+    let global_units: Vec<(u64, u64)> = global.filter(|_| !gone).map_or(Vec::new(), |g| g.units.clone());
+    let in_global = |u: usize| global_units.iter().any(|&(a, b)| (a..=b).contains(&(u as u64)));
+    let units = part.plan.part_of_units_partial(part.demand.units.len());
+    let in_part = |u: usize| units[u] < of_part.len();
+    let device_of = |u: usize| if in_part(u) { of_part[units[u]] } else { of_global };
+    let mut traffic = crate::plan::Traffic {
+        networks: part.plan.traffic.networks.iter().map(|(n, _)| (n.clone(), crate::plan::TrafficRow::ZERO)).collect(),
+        total: crate::plan::TrafficRow::ZERO,
+        per_inference: None,
+    };
+    let was = core::mem::replace(&mut part.supply.devices[d].alive, false);
+    let counted = traffic.sensors(&sensors.of_units(&in_part, &in_global), &device_of, &part.supply);
+    part.supply.devices[d].alive = was;
+    counted.map(|()| Some(traffic))
+}
+
+/// Puts the figures of [`sensors_without`] into a plan, and the networks' loads that follow from them.
+pub(crate) fn state_sensors(plan: &mut crate::plan::PartitionPlan, of: &crate::plan::Traffic) {
+    let rows = plan.traffic.networks.iter_mut().map(|(_, r)| r).chain([&mut plan.traffic.total]);
+    let mut changed = false;
+    for (row, now) in rows.zip(of.networks.iter().map(|(_, r)| r).chain([&of.total])) {
+        changed |= row.sensor_input != now.sensor_input;
+        (row.raw_sensor, row.sensor_input, row.centralized_baseline) = (now.raw_sensor, now.sensor_input, now.centralized_baseline);
+    }
+    if changed {
+        for (net, (_, row)) in plan.networks.iter_mut().zip(&plan.traffic.networks) {
+            net.load_bps = row.load_bps().unwrap_or(net.load_bps);
+        }
+    }
+}
+
 /// The plan to go on with when the device of the global component is lost and the split without it failed with
 /// `why`. If the device held no part, it is the plan `main` without the global component. If it held a part
 /// too, the other units are split again without the units of the global component (`suspend` must be there for
@@ -1089,7 +1227,8 @@ fn prepare(
     let checkpoint_on = kept.on.clone();
     let (mut fallbacks, mut plans) = (Vec::new(), Vec::new());
     let mut single_points = Vec::new();
-    let lost_ones: Vec<&crate::resource::ResourceDevice> = base.devices.iter().filter(|d| d.observed.alive).collect();
+    // (none is prepared for where nobody takes over)
+    let lost_ones: Vec<&crate::resource::ResourceDevice> = base.devices.iter().filter(|d| d.observed.alive && !heal.go_on && heal.plans_ahead).collect();
     let state_without = |id: &str| -> Result<Resource, SplitError> {
         let mut without = base.clone();
         without.set_alive(id, false)?;
@@ -1100,6 +1239,24 @@ fn prepare(
     let pins: Vec<(usize, String)> = partitioned.demand.units.iter().enumerate().filter_map(|(u, x)| Some((u, x.pin.clone()?))).collect();
     let states = if saves { state_bytes(&partitioned, heal.saved_share) } else { Vec::new() };
     let threads = side_by_side.map_or(1, |_| splits_at_once(&partitioned.demand, base.devices.len()));
+    // what leaves the sensors when a device without a part is lost: such a loss keeps the plan as it is
+    let mut sensors_then: alloc::collections::BTreeMap<String, crate::plan::Traffic> = Default::default();
+    let idle = |id: &String| partitioned.plan.parts.iter().all(|p| &p.device != id);
+    let idle: Vec<&String> = lost_ones.iter().map(|d| &d.id).filter(|id| idle(id)).collect();
+    if !idle.is_empty() {
+        let sensors = crate::traffic::Sensors::of(&partitioned.demand);
+        for id in idle {
+            if let Some(traffic) = sensors_without(&mut partitioned, &sensors, id)? {
+                sensors_then.insert(id.clone(), traffic);
+            }
+        }
+    }
+    let with_sensors = |mut part: Partitioned, lost: &str| {
+        if let Some(t) = sensors_then.get(lost) {
+            state_sensors(&mut part.plan, t);
+        }
+        part
+    };
     // (a copy of the global component is placed with them at the end)
     if let Some(files) = files.as_mut().filter(|f| f.without_demand && !heal.global_replica) {
         // the parts' descriptions are written now, unless a fallback plan may be this plan with its parts: that of a device
@@ -1168,12 +1325,12 @@ fn prepare(
             Ok(Fallback { failed_device: lost.id.clone(), path: fallback_path(&lost.id), partitioned: part, unreachable, checkpoint_on })
         };
         let made = if let Some(part) = same_without(&partitioned, &without, &lost.id) {
-            as_fallback((part, Vec::new()))
+            as_fallback((with_sensors(part, &lost.id), Vec::new()))
         } else if without.devices.iter().any(|d| d.observed.alive) {
             made_ahead.remove(&n).unwrap_or_else(|| partition_observed(devices, &without, split, suspend)).and_then(&as_fallback).or_else(|e| {
                 // the global component alone has nowhere to go: degraded operation, not a stop
                 match degraded_without(&partitioned, devices, &without, &lost.id, &e, any_suspend) {
-                    Some(part) => as_fallback(part).map_err(|_| e),
+                    Some((part, unreachable)) => as_fallback((with_sensors(part, &lost.id), unreachable)).map_err(|_| e),
                     None => {
                         // what was in the cloud waits if nothing on site can take it
                         let gone = cloud_out_of_reach(&partitioned.plan, &without);

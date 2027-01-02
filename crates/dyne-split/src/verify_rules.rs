@@ -319,7 +319,12 @@ fn split_is_allowed(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, S
         if made.plan.global.as_ref().is_none_or(|g| g.device != lost) {
             return Err(e);
         }
+        let sensors = crate::traffic::Sensors::of(&made.demand);
+        let sensors = crate::heal::sensors_without(&mut made, &sensors, lost)?;
         crate::heal::lose_global(&mut made.plan, lost, &e);
+        if let Some(t) = sensors {
+            crate::heal::state_sensors(&mut made.plan, &t);
+        }
         made.plan.input.devices_sha256 = given.resource.sha256();
         Ok(made)
     });

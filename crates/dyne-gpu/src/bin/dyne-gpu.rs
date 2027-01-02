@@ -63,9 +63,9 @@ fn main() {
     match dyne_split::commands::main_with(&args, &mut Gpu) {
         Ok(text) => {
             print!("{text}");
-            // as in `dyne`: a replay that found a difference
-            if args.first().is_some_and(|a| a == "replay") && dyne_split::heal_cmd::differs(&text) {
-                std::process::exit(1);
+            // as in `dyne`: a replay that found a difference, or cannot tell
+            if args.first().is_some_and(|a| a == "replay") {
+                std::process::exit(dyne_split::heal_cmd::replay_status(&text));
             }
         }
         Err(e) => e.exit(),

@@ -380,6 +380,8 @@
 #      Add, Relu, Tanh and Sigmoid must pass. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
 #      On Linux also scripts/onnx_operator_audit.py: models of one node of every supported operator, for all number types and
 #      many attributes, against ONNX Runtime on random inputs: equal or refused with an error code, never different.
+#      And the same node cases through `dyne partition` and `dyne run --verify-single` on two devices (issue #648):
+#      scripts/onnx_node_split.py compares every case's result with scripts/onnx_node_split.txt.
 #  93. the one command and its Python package (issue #561): python/tests/test_dyne.py drives `dyne` through
 #      python/dyne (partition, resource, analyze, run with the one-device check, verify) and compares the files with
 #      those of the command itself; the errors arrive as DyneError with the command's code. Needs Python only.
@@ -2013,6 +2015,12 @@ if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
   else
     printf '%s\n' "$NC_GOT"; echo "onnx-node-cases  FAIL (issue #561)"; fail=1
   fi
+  cargo build -q --release -p dyne-split --bin dyne
+  if NC_GOT=$("$PY" scripts/onnx_node_split.py --out target/ci-648-node --dyne "target/release/dyne${EXE}" --ops-bin "target/release/dyne-onnx-ops${EXE}" 2>&1); then
+    echo "onnx-node-split  PASS ($(printf '%s\n' "$NC_GOT" | tail -1))"
+  else
+    printf '%s\n' "$NC_GOT"; echo "onnx-node-split  FAIL (issue #648)"; fail=1
+  fi
   if [ "$(uname -s)" != "Linux" ]; then
     echo "onnx-audit       SKIP (compared with ONNX Runtime on Linux only)"
   elif "$PY" -c "import onnxruntime" > /dev/null 2>&1; then
@@ -2223,6 +2231,34 @@ if (cd crates/motion-actor && cargo build --release --quiet --target wasm32-unkn
 else
   tail -n 40 target/ci-motion.log; echo "motion          FAIL (issue #666)"; fail=1
 fi
+
+echo "== [140] a device stops and nobody takes over: the others go on, and say which places are not computed (issue #621) =="
+GO_TMP=$(mktemp -d)
+cat > "$GO_TMP/heat.toml" <<'EOF'
+[problem]
+kind = "heat"
+grid = [12, 8]
+spacing = 0.05
+dt = 0.001
+steps = 60
+[coefficients]
+alpha = 0.5
+[boundary]
+kind = "insulated"
+EOF
+printf 'step_s: 0.05\nevents:\n  - {step: 20, stop_device: node1}\n  - {step: 40, start_device: node1}\n' > "$GO_TMP/runtime.yaml"
+if cargo build -q --release -p dyne-split --bin dyne \
+   && "target/release/dyne${EXE}" partition "$GO_TMP/heat.toml" --devices 4 --on-loss go_on -o "$GO_TMP/out" > "$GO_TMP/split.txt" \
+   && [ ! -e "$GO_TMP/out/fallback" ] \
+   && "target/release/dyne${EXE}" run "$GO_TMP/out" --runtime "$GO_TMP/runtime.yaml" --record "$GO_TMP/record" > "$GO_TMP/run.txt" 2> "$GO_TMP/err.txt" \
+   && grep -q '^not computed from step 21 to step 41, and not taken over: places ' "$GO_TMP/run.txt" \
+   && grep -q 'W_DEGRADED' "$GO_TMP/err.txt" && grep -q 'self-healing: 0 switches' "$GO_TMP/run.txt" \
+   && "target/release/dyne${EXE}" replay "$GO_TMP/record" | grep -q '"first_difference":null'; then
+  echo "going-on         PASS ($(grep '^not computed' "$GO_TMP/run.txt" | tr -d '\r'))"
+else
+  cat "$GO_TMP/split.txt" "$GO_TMP/run.txt" "$GO_TMP/err.txt" 2>/dev/null || true; echo "going-on         FAIL (issue #621)"; fail=1
+fi
+rm -rf "$GO_TMP"
 
 echo "== [150] the parts of a plan on several computers, here as processes (issue #625) =="
 # (broken connections, lost computers and refusals are in crates/dyne-split/tests/computers.rs, which cargo test ran)
