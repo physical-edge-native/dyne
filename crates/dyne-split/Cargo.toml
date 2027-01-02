@@ -9,7 +9,7 @@ description = "Dyne's common form of splitting: a problem graph, the devices at 
 [features]
 # the executor with one thread per device (src/threads.rs); off for microcontrollers
 default = ["std"]
-std = ["dep:mlp-core", "dep:dyne-core", "dep:dyne-wire", "dep:wasmi"]
+std = ["dep:mlp-core", "dep:dyne-core", "dep:dyne-wire", "dep:wasmi", "dep:getrandom"]
 # running the parts of a model that have no implementation of Dyne's own with ONNX Runtime (src/fallback_ort.rs).
 # Off by default. It links nothing: the runner calls a Python that has the onnx and onnxruntime packages.
 onnxruntime = ["std"]
@@ -28,6 +28,8 @@ dyne-core = { path = "../dyne-core", optional = true }
 # runs split-actor.wasm on simulated boards (src/boards_sim.rs; std only); the version dyne-core uses
 # (without the default feature `wat`: the text form of WebAssembly is not read, and its parser is large)
 wasmi = { version = "0.47", default-features = false, features = ["std"], optional = true }
+# random numbers of the operating system, for the keys of a run on several computers (src/computers.rs; std only)
+getrandom = { version = "0.4", optional = true }
 
 [dev-dependencies]
 dyne-native = { path = "../dyne-native" }
@@ -36,6 +38,10 @@ mlp-core = { path = "../mlp-core" }
 
 [[bin]]
 name = "dyne-split-plan"
+required-features = ["std"]
+
+[[bin]]
+name = "dyne-split-boards"
 required-features = ["std"]
 
 [[bin]]

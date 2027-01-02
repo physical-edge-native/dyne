@@ -41,6 +41,7 @@
 
 #include "wasm_export.h"
 #include "dyne_node.h"
+#include "dyne_buf.h"
 #include "dyne_wire2.h" /* 2026-11-08: ワイヤ形式v2の外箱 (起動時自己検査) */
 #include "node_v2.h"    /* 2026-11-08: メールボックス方式のアクター用の経路 */
 #include "dyne_ops.h"      /* 2026-11-11: OTA・計算部品のパーティション・自己確認・稼働時間の報告 */
@@ -86,15 +87,7 @@ static void log_heap(const char *when)
 /* ==== ワイヤ形式 (dyne-wire と同一・40バイト) ==== */
 uint32_t dyne_crc32(const uint8_t *d, size_t len)
 {
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) {
-        c ^= d[i];
-        for (int k = 0; k < 8; k++) {
-            uint32_t m = -(c & 1u);
-            c = (c >> 1) ^ (0xEDB88320u & m);
-        }
-    }
-    return ~c;
+    return dyne_crc32_add(0, d, len);
 }
 
 void dyne_wire_encode(uint8_t *b, uint16_t iface, uint64_t step, uint32_t seq,
@@ -535,6 +528,9 @@ static bool wasm_up(void)
                  (unsigned)cand[i].seq);
         if (wasm_try(buf, len, what)) {
             dyne_actor_set_loaded(&cand[i]);
+            uint32_t pn; /* 2027-01-01 (issue #573): a part of a split plan */
+            const uint8_t *part = dyne_actor_part(&pn);
+            dyne_v2_set_part(part, pn);
             return true;
         }
         free(buf);
@@ -545,6 +541,7 @@ static bool wasm_up(void)
     memcpy(wbuf, wasm_start, wsize);
     if (!wasm_try(wbuf, wsize, "embedded")) { free(wbuf); return false; }
     dyne_actor_set_loaded(NULL);
+    dyne_v2_set_part(NULL, 0);
     return true;
 }
 
@@ -929,17 +926,18 @@ static void run_bsp(void)
 
     /* 検証: 温度配列バイト列のCRC32 (M2と同じ) + 解析解誤差 (全域連結時のみ意味を持つ) */
     {
-        static uint8_t all[DYNE_MAX_IFACES == 2 ? 8 * 1024 : 8 * 1024]; /* n≤1024点まで */
+        uint32_t crc = 0; /* value by value: the solver takes up to 2048 points, a buffer for 1024 overran (issue #594) */
         double l2 = 0.0, linf = 0.0;
         double decay = exp(-c->alpha * M_PI * M_PI * (c->dt * (double)c->steps));
         for (int i = 0; i < c->n; i++) {
             double u = call_d(f_get, i);
-            memcpy(all + i * 8, &u, 8);
+            uint8_t b[8];
+            memcpy(b, &u, 8);
+            crc = dyne_crc32_add(crc, b, 8);
             double e = fabs(u - sin(M_PI * call_d(f_x, i)) * decay);
             l2 += e * e;
             if (e > linf) linf = e;
         }
-        uint32_t crc = dyne_crc32(all, (size_t)c->n * 8);
         l2 = sqrt(l2 / c->n);
         publish_rt(c->steps - 1);
         publish_field(c->steps - 1);

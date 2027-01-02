@@ -12,8 +12,9 @@
 //! **Inputs.** A network (`.dynm`) with as many outputs as inputs: its places are the grid `--places` names
 //! (x fastest) or the places a declaration file gives (`--places-file`, [`Places::from_text`]: the vertices of
 //! a mesh with their edges, the positions of an image's patches, or any other places); one of the two is
-//! required. A `heat` problem (`.toml`): the original model is one explicit step of the
-//! solver, read off by running the single-device solver on unit inputs; the places, their positions and their
+//! required. A problem (`.toml`) of a linear equation ([`LINEAR`]): the original model is one explicit step of the
+//! solver, read off by running the single-device solver on unit inputs (a place of a `wave` or a `vibration` has two values,
+//! the one now and the one a step earlier); the places, their positions and their
 //! couplings are the problem's coupling graph; it computes in the number format of its devices, f32 or f64. An ONNX model (`.onnx`) with places like a network's: it is known
 //! through recorded pairs, so `--data` must name a file with its inputs and outputs (`python -m
 //! dyne_export.pairs` writes one by running the model in ONNX Runtime).
@@ -31,6 +32,10 @@
 //! **`--limbs-file FILE`** converts the controller of a whole body: a small model per part of the body, trained on the original's
 //! outputs ([`crate::sn::limbs`]). Its small models are 256 wide with summaries of 32 numbers and 2 exchanges unless `--width`,
 //! `--summary-dim`, `--message-dim` and `--rounds` say otherwise; `--resume DIR` goes on with an earlier training and `--max-cpu-hours` limits all of them.
+//!
+//! **`--mode realtime`** makes the plan for the real-time mode ([`crate::sn::realtime`]), for trained small models, for a message-passing
+//! model that keeps its weights, and for a conversion by roles. A model that goes on from its own output (a problem, or `--recurrent`) needs `--allow-unverified`
+//! for it. `--rate-hz` matters there: one over it is the time a use of the model has.
 //!
 //! **Which place an element belongs to.** Without `--elements-file` the elements stand place by place. The file
 //! says otherwise for a model that stores an image colour by colour, or that has inputs or outputs without a place
@@ -254,6 +259,71 @@ pub fn heat_step(instance: &crate::template::ProblemInstance) -> SplitResult<Lin
     Ok(LinearModel { format: Format::F64, inputs: n, rows, constant })
 }
 
+/// The equations whose step is a linear model ([`problem_step`]).
+pub const LINEAR: [&str; 6] = ["heat", "wave", "vibration", "anisotropic_diffusion", "advection_upwind", "fourth_order"];
+
+/// The values a place has in the step of the equation `kind`: for `wave` and `vibration` the value now and the one a step
+/// earlier, in this order; else one.
+pub fn values_of(kind: &str) -> usize {
+    if matches!(kind, "wave" | "vibration") { 2 } else { 1 }
+}
+
+/// One explicit step of a problem as a linear model, place by place ([`values_of`]). It is read off the solver: of every place
+/// with every value it reads set to one, the others zero. `wave` and `vibration` take the step they take after the first;
+/// [`problem_start`] gives the values that make the first step the one from rest.
+///
+/// `E_MODE_UNSUPPORTED` for an equation that is not in [`LINEAR`], for solid cells, and for a flow that changes; for every equation
+/// but heat also for coefficients per place. `E_UNSTABLE` when the step does not meet the equation's condition.
+pub fn problem_step(file: &crate::problem_file::ProblemFile) -> SplitResult<LinearModel> {
+    use crate::exec::VertexModel;
+    if !LINEAR.contains(&file.kind.as_str()) {
+        return Err(SplitError::mode_unsupported("structure-native", format!("a small model is made from, or replaced by, one step of a linear equation ({}); {:?} is none of them", LINEAR.join(", "), file.kind)));
+    }
+    if file.voxel.is_some() || file.instance.solid.is_some() {
+        return Err(SplitError::mode_unsupported("structure-native", "a problem with solid cells is not taken"));
+    }
+    if file.kind == "heat" {
+        return heat_step(&file.instance);
+    }
+    let solver = crate::solvers::GridSolver::new(file)?;
+    let n: usize = file.instance.grid.iter().map(|&g| g as usize).product();
+    let values = values_of(&file.kind);
+    let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n * values);
+    for i in 0..n {
+        let read = core::cell::RefCell::new(std::collections::BTreeSet::new());
+        solver.update(i, 1, &(0.0, 0.0), &|j| {
+            read.borrow_mut().insert(j);
+            0.0
+        });
+        let mut row: Vec<(usize, f64)> = read.into_inner().into_iter().map(|j| (j * values, solver.update(i, 1, &(0.0, 0.0), &|k| f64::from(u8::from(k == j))).0)).collect();
+        row.push((i * values, solver.update(i, 1, &(1.0, 0.0), &|_| 0.0).0));
+        if values == 2 {
+            row.push((i * values + 1, solver.update(i, 1, &(0.0, 1.0), &|_| 0.0).0));
+        }
+        row.retain(|&(_, a)| a != 0.0);
+        row.sort_unstable_by_key(|&(j, _)| j);
+        rows.push(row);
+        if values == 2 {
+            // the value now is the one a step earlier of the next step
+            rows.push(vec![(i * values, 1.0)]);
+        }
+    }
+    Ok(LinearModel { format: Format::F64, inputs: n * values, constant: vec![0.0; rows.len()], rows })
+}
+
+/// The values the steps of [`problem_step`] start from: the problem's initial values, and for `wave` and `vibration`, which start from
+/// rest, the values a step earlier with which the first step is the solver's own (up to rounding).
+pub fn problem_start(file: &crate::problem_file::ProblemFile) -> SplitResult<Vec<f64>> {
+    use crate::exec::VertexModel;
+    let u = file.initial_state().map_err(SplitError::from)?;
+    if values_of(&file.kind) == 1 {
+        return Ok(u);
+    }
+    let solver = crate::solvers::GridSolver::new(file)?;
+    // the first step gives u + half, every other one 2 u - earlier + 2 half: they agree for earlier = u + half
+    Ok(u.iter().enumerate().flat_map(|(i, &v)| [v, solver.update(i, 0, &(v, 0.0), &|j| u[j]).0]).collect())
+}
+
 /// The original model and the places of an input (see the module's description). `E_MODE_UNSUPPORTED` for an
 /// input that has neither.
 pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places>) -> SplitResult<(Original, Places, &'static str)> {
@@ -272,15 +342,15 @@ pub fn original(input: &Input, grid: Option<[usize; 3]>, declared: Option<Places
             let count = |ids: &[usize]| ids.iter().map(|&v| graph.values[v].len()).sum();
             Ok((Original::Recorded { format: graph.format, inputs: count(&graph.inputs), outputs: count(&graph.outputs) }, given()?, "neural"))
         }
-        Input::Problem { file, .. } if file.kind == "heat" => {
+        Input::Problem { file, .. } if LINEAR.contains(&file.kind.as_str()) => {
             if grid.is_some() || declared.is_some() {
                 return Err(bad("--places", "a problem's places are its grid; --places is for a network"));
             }
             let graph = file.graph().map_err(SplitError::from)?.graph;
-            Ok((Original::Linear(heat_step(&file.instance)?), Places::from_coupling_graph(&graph)?, "classical"))
+            Ok((Original::Linear(problem_step(file)?), Places::from_coupling_graph(&graph)?, "classical"))
         }
-        Input::Problem { file, .. } => Err(SplitError::mode_unsupported("structure-native", format!("the conversion reads the original model off the heat solver or a network; the equation {:?} is not converted", file.kind))),
-        _ => Err(SplitError::mode_unsupported("structure-native", "the conversion needs a model that can be run: a network (.dynm), an ONNX model with recorded pairs (.onnx) or a heat problem (.toml)")),
+        Input::Problem { file, .. } => Err(SplitError::mode_unsupported("structure-native", format!("the conversion reads the original model off the solver of a linear equation ({}) or a network; the equation {:?} is not converted", LINEAR.join(", "), file.kind))),
+        _ => Err(SplitError::mode_unsupported("structure-native", "the conversion needs a model that can be run: a network (.dynm), an ONNX model with recorded pairs (.onnx) or a problem (.toml)")),
     }
 }
 
@@ -313,7 +383,7 @@ pub fn partition(input: &Input, devices: &DeviceMapInput, arguments: &Arguments,
     }
     // one step of a problem whose step limit was checked when the step was read off, with its own coefficients
     if matches!(input, Input::Problem { .. }) && converted.direct && !arguments.settings.recurrent {
-        converted.plan.guarantees.stability = own_step();
+        converted.plan.guarantees.stability = if matcher.mode == crate::matching::Mode::Realtime { super::stability::late(&own_step()) } else { own_step() };
     }
     Ok(converted)
 }
@@ -652,7 +722,10 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         return by_limbs(path, &limbs, options, flags, devices, settings, out).map(Some);
     }
     if mode.as_deref() != Some("train") && (mode.is_some() || option("--roles-file").is_some() || may_pass_messages(path)?) {
-        exact_inference(settings)?;
+        if option("--roles-file").is_none() && !may_pass_messages(path)? {
+            exact_inference(settings)?;
+        }
+        let settings = &for_mode(settings, false, flags)?;
         if let Some(roles) = option("--roles-file") {
             if let Some(k) = options.iter().map(|(k, _)| k).chain(flags).find(|k| !INHERIT_ROLES.contains(k)) {
                 return Err(bad(k, "it has no effect on a conversion by roles (--roles-file)"));
@@ -682,7 +755,7 @@ pub fn from_onnx_file(path: &Path, options: &[(&str, &str)], flags: &[&str], dev
         return Ok(None);
     }
     refuse_for(false, options, flags)?;
-    exact_inference(settings)?;
+    let settings = &for_mode(settings, flags.contains(&"--recurrent"), flags)?;
     let mut arguments = arguments(&option, &|name| flags.contains(&name))?;
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
     let (model, tensors, _) = declared(&bytes)?;
@@ -756,6 +829,25 @@ fn by_limbs(path: &Path, limbs: &str, options: &[(&str, &str)], flags: &[&str], 
     Ok(text)
 }
 
+/// The settings of a conversion for either mode: for the realtime mode the matcher's mode is set, the deadline is allowed, and the
+/// rest is checked as for the synchronous mode. A model that goes on from its own output (`feeds`) needs
+/// `--allow-unverified` there: nothing shows what late values do to it in the long run.
+fn for_mode(settings: &crate::commands::PartitionSettings, feeds: bool, flags: &[&str]) -> SplitResult<crate::commands::PartitionSettings> {
+    let mut s = settings.clone();
+    if settings.mode != "realtime" && settings.matcher.mode != crate::matching::Mode::Realtime {
+        exact_inference(&s)?;
+        return Ok(s);
+    }
+    s.mode = "exact".to_string();
+    s.matcher.deadline_s = None;
+    exact_inference(&s)?;
+    if feeds && !flags.contains(&"--allow-unverified") {
+        return Err(SplitError::stability_unverified("in the realtime mode a model that reads its own output goes on with values that can be late or lost, and nothing shows that this is stable; --allow-unverified makes the plan, which says so"));
+    }
+    (s.matcher.mode, s.matcher.deadline_s) = (crate::matching::Mode::Realtime, settings.matcher.deadline_s);
+    Ok(s)
+}
+
 fn exact_inference(settings: &crate::commands::PartitionSettings) -> SplitResult<()> {
     if settings.mode != "exact" || settings.task != "infer" {
         return Err(SplitError::mode_unsupported("structure-native", "the conversion is made for the synchronous mode (--mode exact) and --task infer"));
@@ -791,16 +883,32 @@ pub fn write_output(dir: &Path, input: &Input, devices: &DeviceMapInput, convert
 
 /// [`write_output`] with the files to put beside the conversion's own: `(name, content)`.
 pub fn write_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])]) -> SplitResult<()> {
-    staged_files(dir, devices, converted, more)?.commit_output()
+    staged_files(dir, devices, converted, more, false)?.commit_output()
 }
 
 /// [`write_files`] into the directory of the same conversion after a change of one part: its other files, as the copy
 /// of the input, stay.
 pub(crate) fn update_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])]) -> SplitResult<()> {
-    staged_files(dir, devices, converted, more)?.commit()
+    staged_files(dir, devices, converted, more, true)?.commit()
 }
 
-fn staged_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])]) -> SplitResult<StagedDir> {
+/// Copies what `from` has and `to` has not, but not the folders `but`.
+fn copy_missing(from: &Path, to: &Path, but: &[&str]) -> SplitResult<()> {
+    for entry in std::fs::read_dir(from).map_err(|e| SplitError::io(from, &e))? {
+        let name = entry.map_err(|e| SplitError::io(from, &e))?.file_name();
+        let (a, b) = (from.join(&name), to.join(&name));
+        if a.is_dir() && !but.iter().any(|n| name == *n) {
+            std::fs::create_dir_all(&b).map_err(|e| SplitError::io(&b, &e))?;
+            copy_missing(&a, &b, &[])?;
+        } else if a.is_file() && !b.exists() {
+            std::fs::copy(&a, &b).map_err(|e| SplitError::io(&a, &e))?;
+        }
+    }
+    Ok(())
+}
+
+/// `update`: the other files of `dir` stay, and are staged too, because the files for boards are made from some of them.
+fn staged_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, more: &[(&str, &[u8])], update: bool) -> SplitResult<StagedDir> {
     let staged = StagedDir::begin(dir)?;
     staged.write("plan.json", converted.plan_json().as_bytes())?;
     for (name, text) in &converted.artifacts {
@@ -812,6 +920,14 @@ fn staged_files(dir: &Path, devices: &DeviceMapInput, converted: &Converted, mor
     write_settings(&staged, &converted.settings.matcher)?;
     for (name, bytes) in more {
         staged.write(name, bytes)?;
+    }
+    if update {
+        copy_missing(dir, staged.path(), &["parts", crate::board_files::FOLDER])?;
+    }
+    if let Some(files) = crate::board_files::place(&staged, &converted.plan)? {
+        let mut with = converted.clone();
+        files.into_iter().zip(&mut with.plan.parts).for_each(|(f, p)| p.board_file = f);
+        staged.write("plan.json", with.plan_json().as_bytes())?;
     }
     Ok(staged)
 }
@@ -886,7 +1002,7 @@ pub fn from_command_line(
     if let Some(m) = options.iter().find(|(k, v)| *k == "--convert-mode" && *v != "train") {
         return Err(bad("--convert-mode", format!("train, not {:?}: only an ONNX model of message passing, or one with Attention, can keep its weights", m.1)));
     }
-    exact_inference(settings)?;
+    let settings = &for_mode(settings, flags.contains(&"--recurrent") || matches!(input, Input::Problem { .. }), flags)?;
     let option = |name: &str| options.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
     let arguments = arguments(&option, &|name| flags.contains(&name))?;
     // (what cannot be saved is said before the conversion is made)

@@ -1143,6 +1143,16 @@ fn not_served(rt: Runtime) -> Result<Runtime, SplitError> {
     }
 }
 
+/// What a runtime file says about the messages of a converted model in the realtime mode ([`crate::sn::realtime`]). Devices that
+/// are lost, and the other settings, are for the runs under self-healing and are refused.
+pub(crate) fn trouble_of(path: Option<&Path>) -> Result<crate::sn::realtime::Trouble, SplitError> {
+    let rt = runtime_of(path, &mut HealSettings::default())?;
+    if let Some(k) = rt.given.iter().find(|k| !["version", "message_delay_s", "drop_rate", "seed"].contains(&k.as_str())) {
+        return Err(SplitError::mode_unsupported("realtime", std::format!("runtime: {k} has no effect on a converted model in the realtime mode yet; message_delay_s, drop_rate and seed have")));
+    }
+    Ok(crate::sn::realtime::Trouble { delay_s: Some(rt.message_delay_s), loss: rt.drops.rate, seed: rt.drops.seed })
+}
+
 /// `dyne run out/ --runtime …`: the plan of an output directory under self-healing. See the module's description.
 pub fn run(dir: &Path, args: &RunArgs) -> Result<String, SplitError> {
     let plan_text = read(&dir.join("plan.json"))?;
@@ -1644,7 +1654,7 @@ fn train_under_healing(dir: &Path, args: &RunArgs) -> Result<String, SplitError>
         text += &std::format!("equal to one device bit for bit: {}\n", if v { "yes" } else { "NO" });
     }
     if let Some(path) = &args.stats {
-        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: differences.map(|d| d.0), largest_difference: differences.map(|d| d.1), text: String::new() };
+        let report = crate::commands::TrainReport { partitioned, losses, parameters_sha256: sha.clone(), verified, difference: differences.map(|d| d.0), largest_difference: differences.map(|d| d.1), largest_step_difference: None, sent: std::vec::Vec::new(), text: String::new() };
         // the statistics of any run under self-healing, with those of the training in front; it has no unit values
         let rest = stats_json(&stats, &record, &[], &plans);
         let rest = rest.replacen(&std::format!("\"values_sha256\":\"{}\"", crate::sha256::sha256_hex(&[])), &std::format!("\"values_sha256\":\"{sha}\""), 1);

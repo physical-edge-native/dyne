@@ -223,9 +223,8 @@ fn failures_are_structured_and_leave_nothing() {
     // no device map: nothing is split, whatever else is given
     fails(&["partition", s(&heat), "-o", s(&out)], "E_NO_DEVICE_MAP");
     fails(&["resource", "-o", s(&out)], "E_NO_DEVICE_MAP");
-    // modes that are not implemented
-    // the conversion is made for the synchronous mode only
-    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_MODE_UNSUPPORTED").contains("\"mode\":\"structure-native\""));
+    // a conversion that goes on from its own output is not stable for sure when messages are late: that has to be allowed
+    assert!(fails(&["partition", s(&heat), "--devices", "2", "--mode", "realtime", "--ai-mode", "structure-native", "-o", s(&out)], "E_STABILITY_UNVERIFIED").contains("--allow-unverified"));
     // a record that is not there
     fails(&["replay", "record.bin"], "E_BAD_INPUT");
     // wrong command lines and inputs
@@ -765,7 +764,13 @@ fn training_steps_run_on_the_split_and_agree_with_one_device() {
     let (text, out) = plan_of("sgd", &["--steps", "3", "--batch", "4", "--verify-single"]);
     assert!(text.contains("equal to one device bit for bit (gradients, parameters, optimizer state, every step): yes\n"), "{text}");
     let json = read(&out.join("training.json"));
-    assert!(json.starts_with("{\"batch\":4,\"difference\":{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0},\"guarantee\":\"bit_exact\",\"largest_difference\":{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0},\"losses\":[") && json.contains("\"optimizer\":\"sgd\"") && json.ends_with("\"steps\":3,\"verified\":true}\n"), "{json}");
+    assert!(json.starts_with("{\"batch\":4,\"difference\":{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0},\"guarantee\":\"bit_exact\",\"interfaces\":[{\"backward_bytes\":") && json.contains(",\"largest_difference\":{\"loss_relative\":0.0,\"parameters_relative_l2\":0.0},\"largest_step_difference\":null,\"losses\":[") && json.contains("\"optimizer\":\"sgd\"") && json.ends_with("\"steps\":3,\"verified\":true}\n"), "{json}");
+    // the bytes of every interface by direction are the bytes by kind
+    for i in json.split("{\"backward_bytes\":").skip(1) {
+        let n: Vec<u64> = i.split('}').next().unwrap().split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+        // (backward, a to b, b to a, forward, the interface)
+        assert!(n.len() == 5 && n[0] > 0 && n[3] > 0 && n[1] + n[2] == n[0] + n[3], "{json}");
+    }
     // gradient descent on one fixed batch with a small rate: the loss goes down from step to step
     let l = losses(&json);
     assert!(l.len() == 3 && l[0] > l[1] && l[1] > l[2] && l[2] > 0.0, "{l:?}");

@@ -200,6 +200,27 @@ pub fn allow(stability: &mut Stability) {
     }
 }
 
+/// The method of a record about the realtime mode: nothing was shown about late values.
+pub const LATE: &str = "late_values";
+
+/// The record of a model that goes on from its own output in the realtime mode, where values can be late or lost: what is known of the
+/// synchronous mode (`synchronous`) is kept as evidence and shows nothing for this one. Such a plan is only made when that was allowed.
+pub fn late(synchronous: &Stability) -> Stability {
+    let mut evidence = vec![("synchronous_status".to_string(), synchronous.status.clone()), ("synchronous_method".to_string(), synchronous.method.clone())];
+    evidence.extend(synchronous.evidence.iter().filter(|(k, _)| k != ALLOWED).cloned());
+    evidence.push((ALLOWED.to_string(), "--allow-unverified".to_string()));
+    Stability { status: "unverified".to_string(), method: LATE.to_string(), evidence }
+}
+
+/// The method of the record for the synchronous mode that a record holds: its own, or that in the evidence of [`late`].
+pub fn synchronous_method(said: &Stability) -> &str {
+    let inner = said.evidence.iter().find(|(k, _)| k == "synchronous_method").filter(|_| said.method == LATE);
+    inner.map_or(&said.method, |(_, m)| m)
+}
+
+/// The plan's note about a converted model in the realtime mode.
+pub const LATE_NOTE: &str = "realtime mode: a value that is late or lost is replaced by the last one of the same exchange that came; the measure and the tolerance of a conversion are about the synchronous mode, and what late values cost is measured by `dyne run` and bounded by nothing";
+
 /// Whether a converted model may be fed its own output again and again: its stability was verified, or running it
 /// unverified was allowed when it was made. `E_STABILITY_UNVERIFIED` otherwise.
 pub fn repeated(stability: &Stability) -> SplitResult<()> {

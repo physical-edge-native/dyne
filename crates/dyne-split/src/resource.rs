@@ -141,6 +141,10 @@ pub struct ResourceDevice {
     /// `None` (nothing in the file): by the device's class. The item is written to `resource.yaml` only when it
     /// was given, so a device map without it gives the same file as before the item existed.
     pub runtimes: Option<Vec<String>>,
+    /// Bytes per second from the device's storage, if the `device.yaml` stated it; written only then.
+    pub storage_bytes_per_s: Option<Rational>,
+    /// `false`: it gets no part ([`crate::device_map::DeviceDecl::parts`]). Written only when the `device.yaml` says it.
+    pub parts: Option<bool>,
     pub location: Location,
     /// The names of the items that were blank and hold a default, in the order of the file's keys. `pos` and `zone`
     /// have no default: a blank one stays `null`.
@@ -171,6 +175,9 @@ pub struct Resource {
     pub version: u32,
     /// 1 when made from a `device.yaml`; one more after every observed change.
     pub revision: u64,
+    /// The devices that may have the global model, in order of preference ([`DeviceMap::global_model`]); empty and not
+    /// written when the `device.yaml` names none. One that is not in `devices` counts as lost.
+    pub global_model: Vec<String>,
     /// In increasing order of id ([`crate::device_map::id_order`]); a network's position here is its index in the [`DeviceGraph`].
     pub networks: Vec<ResourceNetwork>,
     /// In increasing order of id ([`crate::device_map::id_order`]); a device's position here is its index in the [`DeviceGraph`].
@@ -246,6 +253,8 @@ impl Resource {
                         r.dedup();
                         r
                     }),
+                    storage_bytes_per_s: x.storage_bytes_per_s,
+                    parts: x.parts,
                     location: x.location.unwrap_or(Location::Site),
                     defaulted: DEVICE_ITEMS.into_iter().zip(blanks).filter(|(_, b)| *b).map(|(k, _)| k).collect(),
                     observed: Observed { alive: true, last_heartbeat_s: None, pos: None, zone: None },
@@ -253,7 +262,7 @@ impl Resource {
             })
             .collect();
         devices.sort_by(|a, b| id_order(&a.id, &b.id));
-        let r = Resource { version: FORMAT_VERSION, revision: 1, networks, devices, power_paths: false };
+        let r = Resource { version: FORMAT_VERSION, revision: 1, global_model: map.global_model.clone(), networks, devices, power_paths: false };
         r.validate()?;
         Ok(r)
     }
@@ -267,6 +276,9 @@ impl Resource {
         }
         if self.devices.is_empty() {
             return Err(bad_input("devices", None, "a device map needs at least one device"));
+        }
+        if self.devices.iter().all(|d| d.parts == Some(false)) {
+            return Err(bad_input("devices", None, crate::device_map::NO_DEVICE_FOR_PARTS));
         }
         for d in &self.devices {
             let place = format!("devices[{}]", d.id);
@@ -330,6 +342,7 @@ impl Resource {
             )
         };
         let mut s = format!("version: {}\nrevision: {}\n", self.version, self.revision);
+        s.push_str(&crate::device_map::global_model_yaml(&self.global_model));
         s.push_str(if self.networks.is_empty() { "networks: []\n" } else { "networks:\n" });
         for n in &self.networks {
             s.push_str(&format!("  - id: {}\n", yaml_str(&n.id)));
@@ -356,6 +369,12 @@ impl Resource {
             s.push_str(&format!("    sensors: {}\n", yaml_list(d.sensors.iter().map(|x| yaml_str(x)))));
             if let Some(r) = &d.runtimes {
                 s.push_str(&format!("    runtimes: {}\n", yaml_list(r.iter().map(|x| yaml_str(x)))));
+            }
+            if let Some(v) = d.storage_bytes_per_s {
+                s.push_str(&format!("    storage_bytes_per_s: {}\n", decimal(v)));
+            }
+            if let Some(v) = d.parts {
+                s.push_str(&format!("    parts: {v}\n"));
             }
             s.push_str(&format!("    location: {}\n", d.location.name()));
             s.push_str(&format!("    defaulted: {}\n", yaml_list(d.defaulted.iter().map(|k| k.to_string()))));
@@ -462,6 +481,7 @@ impl Resource {
             return Err(bad_input("version", None, format!("expected version {FORMAT_VERSION}")));
         }
         let revision = top.integer("revision")?.ok_or_else(|| bad_input("revision", None, "this item is required"))?;
+        let global_model = top.names("global_model")?;
         fn need<T>(v: Option<T>, place: &str, key: &str) -> Result<T, SplitError> {
             v.ok_or_else(|| bad_input(&format!("{place}.{key}"), None, "this item is required"))
         }
@@ -519,6 +539,8 @@ impl Resource {
                 zone: f.string("zone")?,
                 sensors: f.strings("sensors")?.unwrap_or_default(),
                 runtimes: f.strings("runtimes")?,
+                storage_bytes_per_s: crate::device_map::storage(f.number("storage_bytes_per_s")?, &place)?,
+                parts: f.boolean("parts")?,
                 location: need(f.word("location", Location::from_name, "`site`, `robot` or `cloud`")?, &place, "location")?,
                 defaulted: marks(f.strings("defaulted")?.unwrap_or_default(), &DEVICE_ITEMS, &format!("{place}.defaulted"))?,
                 observed,
@@ -532,7 +554,7 @@ impl Resource {
         }
         let power_paths = top.get("power_paths").is_some();
         top.finish()?;
-        let r = Resource { version: FORMAT_VERSION, revision, networks, devices, power_paths };
+        let r = Resource { version: FORMAT_VERSION, revision, global_model, networks, devices, power_paths };
         r.validate()?;
         if r.to_yaml() != text {
             return Err(bad_input("", None, "the text is not the canonical resource.yaml of its content (a derived fact or the layout differs)"));

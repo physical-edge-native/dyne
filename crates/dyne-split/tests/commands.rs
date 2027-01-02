@@ -330,7 +330,8 @@ fn a_problem_file_is_matched_planned_run_and_checked_against_one_device() {
     let out = dir.join("lbm");
     let o = run(&["--problem", lbm.to_str().unwrap(), "--devices", "3", "--out", out.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1));
-    assert!(text(&o.stderr).starts_with("{\"code\":\"E_MODE_UNSUPPORTED\""), "{}", text(&o.stderr));
+    // (after the warning that the method's stability condition does not suffice)
+    assert!(text(&o.stderr).lines().last().unwrap().starts_with("{\"code\":\"E_MODE_UNSUPPORTED\""), "{}", text(&o.stderr));
     assert!(!out.exists());
     let o = run(&["--problem", lbm.to_str().unwrap(), "--devices", "3", "--out", out.to_str().unwrap(), "--plan-only", "yes"]);
     assert!(o.status.success(), "{}", text(&o.stderr));

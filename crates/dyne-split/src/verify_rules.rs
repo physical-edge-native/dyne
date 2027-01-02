@@ -200,7 +200,14 @@ fn split_is_allowed(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, S
             return Err(SplitError::plan_invalid("REQ-MAP-8", place.clone(), format!("{id} is not alive in resource.yaml")));
         }
     }
+    let named_global = &given.resource.global_model;
+    if let Some((place, id)) = named.iter().skip(plan.parts.len()).find(|(_, id)| !named_global.is_empty() && !named_global.iter().any(|g| g == id)) {
+        return Err(SplitError::plan_invalid("REQ-MAP-1", place.clone(), format!("{id} is not among the devices that `global_model` in resource.yaml names ({})", named_global.join(", "))));
+    }
     for p in &plan.parts {
+        if devices.iter().any(|d| d.id == p.device && d.parts == Some(false)) {
+            return Err(SplitError::plan_invalid("REQ-MAP-1", format!("parts[{}].device", p.id), format!("resource.yaml says `parts: false` for {}", p.device)));
+        }
         if let Some(other) = seen.insert(&p.device, p.id) {
             return Err(SplitError::plan_invalid("REQ-SP-7", format!("parts[{}].device", p.id), format!("{} already has part {other}: a device has one part", p.device)));
         }
@@ -293,9 +300,30 @@ fn split_is_allowed(plan: &PartitionPlan, given: &Given<'_>) -> Result<String, S
         provenance.template_sha256 = Some(file.template().sha256_hex());
         provenance.instance_sha256 = Some(file.instance.sha256_hex());
     }
-    let mut devices = given.devices.with_observed(given.resource.clone());
-    devices.generated_from_nodes = plan.input.generated_device_yaml.as_ref().map(|_| given.resource.devices.len());
-    let made = crate::plan::partition_graph(split_graph, &devices, &matcher, &provenance, &options_for(plan, given, known.as_ref(), split_graph)?).map_err(|e| {
+    let options = options_for(plan, given, known.as_ref(), split_graph)?;
+    let split_for = |resource: &Resource| {
+        let mut devices = given.devices.with_observed(resource.clone());
+        devices.generated_from_nodes = plan.input.generated_device_yaml.as_ref().map(|_| resource.devices.len());
+        crate::plan::partition_graph(split_graph, &devices, &matcher, &provenance, &options)
+    };
+    let made = split_for(given.resource).or_else(|e| {
+        // a plan for going on without the global component, whose device held no part: the plan with that device there, less
+        // the component, as [`crate::heal`] makes it. That no other device can hold it is what the error just said.
+        let lost = plan.decisions.iter().find(|d| d.rule == "W_DEGRADED").and_then(|d| d.evidence.iter().find(|(k, _)| k == "failed_device")).map(|(_, id)| id.as_str());
+        let Some(lost) = lost.filter(|_| plan.global_lost() && plan.suspended.iter().all(|s| s.1 != "global")) else { return Err(e) };
+        let mut with = given.resource.clone();
+        if !with.set_alive(lost, true).unwrap_or(false) {
+            return Err(e);
+        }
+        let Ok(mut made) = split_for(&with) else { return Err(e) };
+        if made.plan.global.as_ref().is_none_or(|g| g.device != lost) {
+            return Err(e);
+        }
+        crate::heal::lose_global(&mut made.plan, lost, &e);
+        made.plan.input.devices_sha256 = given.resource.sha256();
+        Ok(made)
+    });
+    let made = made.map_err(|e| {
         if e.code == ErrorCode::PlanInvalid {
             return e;
         }
@@ -337,6 +365,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
     }
     let (mut want, artifacts) = (made.plan, made.artifacts);
     want.input.graph_sha256 = plan.input.graph_sha256.clone();
+    crate::board_files::taken_over(plan, &mut want);
     if let Some(traffic) = given.training_traffic {
         match traffic(&made.matching.part, plan.parts.len())? {
             Some(t) => want.set_training(&t)?,
@@ -364,6 +393,17 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
             want.fallback_blocks = plan.fallback_blocks.clone();
             not_compared.push("the nodes of the parts ONNX Runtime runs");
         }
+    }
+    // another runtime than Dyne's own computes parts of the model (the crate dyne-gpu): no bit is promised
+    if let Some(backend) = &plan.guarantees.backend {
+        if plan.guarantees.equivalence_tolerance.is_none() {
+            return Err(SplitError::plan_invalid("REQ-EX-1", "guarantees.equivalence.tolerance", format!("{backend} computes parts of the model, and the plan states no tolerance")));
+        }
+        want.guarantees.equivalence = "tolerance".to_string();
+        want.guarantees.equivalence_reference = None;
+        want.guarantees.equivalence_tolerance = plan.guarantees.equivalence_tolerance;
+        want.guarantees.backend = Some(backend.clone());
+        not_compared.push("the tolerance of the parts another runtime computes");
     }
     if matches!(given.source, Source::Problem { replaced: true, .. }) {
         let files = given.from_files.ok_or_else(|| SplitError::plan_invalid("REQ-HY-1", "parts", "the networks of the replaced solvers are missing"))?;
@@ -562,7 +602,7 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
             }
             o
         }
-        Source::Body => settings.plan_options("classical"),
+        Source::Body => PlanOptions { stability: Stability::of_joint_tree(), ..settings.plan_options("classical") },
         // (a converted model computes in one format of its own on devices of any; the plan made again from its files names it)
         Source::Rebuilt => PlanOptions { model_dtype: given.from_files.and_then(one_format), ..settings.plan_options("classical") },
         Source::Direct => PlanOptions { stability: Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() }, ..PlanOptions::default() },

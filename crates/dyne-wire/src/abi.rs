@@ -78,6 +78,12 @@ pub mod field2d {
     /// Face: north (larger y).
     pub const FACE_N: u32 = 3;
 
+    /// Links of a solver without the export `dyne_max_links() -> u32`: its faces are 0 to 3, as above.
+    pub const LINKS_DEFAULT: usize = 4;
+    /// The most links a solver may state with `dyne_max_links` (issue #594; pena-meta, decision of 2027-01-01): eight
+    /// neighbours and a global model. Faces 4 and up have no direction; each is one link.
+    pub const LINKS_MAX: usize = 9;
+
     /// Face kind: fixed value (Dirichlet); the points on the face keep a fixed value.
     pub const BC_DIRICHLET: u32 = 0;
     /// Face kind: border shared with a neighbouring region (values exchanged as `IFACE_BAND`).
@@ -501,7 +507,37 @@ pub mod split {
     pub const CFG_SUBSTEPS: u32 = 28;
     /// Cells in one message ([`MODEL_LBM`]): 152 values, within one datagram of `node-esp32`.
     pub const LBM_CELLS_PER_MESSAGE: usize = 8;
-    /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2).
+    /// Diffusion with a coefficient per axis (issue #575), in `f64`: `u' = u + total`, where `total` starts at 0 and per axis
+    /// with a [`CFG_COURANT`] other than 0, here `alpha·dt/h²` of that axis, gains `r·((lower − u) + (upper − u))`, in the
+    /// order x, y, z. At an insulated edge the value outside is the vertex's own, at a fixed one 0. Grid, boundary and
+    /// initial values as for [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`, and not those of
+    /// [`MODEL_FLUX`], whose sums run in another order. (12 and 13 are `small_model::MODEL_SMALL` and its `f32` form.)
+    pub const MODEL_DIFFUSION: u32 = 14;
+    /// [`MODEL_DIFFUSION`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_DIFFUSION_SINGLE: u32 = 15;
+    /// The fourth-order equation (issue #575), in `f64`: `u' = u − K·((−4d·near + 2·diagonal) + far)` with `K` in [`CFG_R`] and
+    /// `d` dimensions; `near` is the sum over the axes of `(lower − u) + (upper − u)`, `diagonal` and `far` sum `x − u` over
+    /// the diagonal neighbours and those two steps away. Outside the grid as for [`MODEL_DIFFUSION`]. Grid, boundary and initial
+    /// values as for [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`.
+    pub const MODEL_FOURTH_ORDER: u32 = 16;
+    /// [`MODEL_FOURTH_ORDER`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_FOURTH_ORDER_SINGLE: u32 = 17;
+    /// A field that drives another one (issue #575), in `f64`. The vertices of the source come first, then those of the
+    /// driven field, a grid each. The source changes in every step `s` with `(s + 1) % every == 0` ([`CFG_SOURCE_EVERY`]), by
+    /// the step of [`MODEL_DIFFUSION`] with [`CFG_SOURCE_R`] on every axis. The driven field takes that step with [`CFG_R`],
+    /// then adds [`CFG_DRIVE`] times the source's value at its place. Grid, boundary and initial values as for
+    /// [`MODEL_FLUX`]. The operations of `dyne_split::solvers::GridSolver`.
+    pub const MODEL_PAIR: u32 = 18;
+    /// [`MODEL_PAIR`] in `f32`, as [`MODEL_FLUX_SINGLE`] is of [`MODEL_FLUX`].
+    pub const MODEL_PAIR_SINGLE: u32 = 19;
+    /// Configuration key ([`MODEL_PAIR`]): the source's `every · alpha · dt / h²`.
+    pub const CFG_SOURCE_R: u32 = 29;
+    /// Configuration key ([`MODEL_PAIR`]): the source changes every this many steps, at least 1.
+    pub const CFG_SOURCE_EVERY: u32 = 30;
+    /// Configuration key ([`MODEL_PAIR`]): `gamma · dt`.
+    pub const CFG_DRIVE: u32 = 31;
+    /// Configuration key `CFG_COURANT + axis` ([`MODEL_UPWIND`]): `|velocity|·dt/h` along the axis (0, 1, 2); for
+    /// [`MODEL_DIFFUSION`] the axis's `alpha·dt/h²`.
     pub const CFG_COURANT: u32 = 22;
     /// Configuration key `CFG_FLOW_NEGATIVE + axis` ([`MODEL_UPWIND`]): 1 when the flow runs towards lower indices.
     pub const CFG_FLOW_NEGATIVE: u32 = 25;
@@ -546,4 +582,148 @@ pub mod split {
     /// `dyne_init2d` result: the plan is malformed (lists not increasing, too long, a vertex outside the grid, a
     /// received vertex that is also owned, or a link list on a face that is not an interface).
     pub const INIT_BAD_PLAN: i32 = -3;
+}
+
+/// Keys of `dyne_cfg` for `crates/motion-actor`, constant-velocity prediction of one area of a room (issue #656). In a step the
+/// neighbours exchange cells, and every board finds where its own patches go. Values are whole numbers.
+///
+/// Steps by the clock: after `dyne_init2d` the optional `dyne_by_clock()` (0 = yes) makes `dyne_inbox_write` take messages of any
+/// step, and `dyne_step` compute with the newest there are; `dyne_set_step(call)` says which call is next.
+pub mod motion {
+    /// Width of the room in patches of 3 by 3 cells.
+    pub const CFG_ROOM_W: u32 = 40;
+    /// Its height in patches.
+    pub const CFG_ROOM_H: u32 = 41;
+    /// Steps between the two pictures that are compared.
+    pub const CFG_BACK: u32 = 42;
+    /// Length of a step (ms).
+    pub const CFG_STEP_MS: u32 = 43;
+    /// A neighbour's cells that are older than so many steps are not used.
+    pub const CFG_OLDEST: u32 = 44;
+    /// A shift that was found longer ago than so many steps is not used.
+    pub const CFG_OLDEST_SHIFT: u32 = 45;
+    /// Rows of cells compared per step at most; 0: no limit.
+    pub const CFG_LIMIT: u32 = 46;
+    /// 1: every shift of every patch in full, to measure what that costs.
+    pub const CFG_FULL: u32 = 47;
+    /// Not 0: the solver makes its own moving picture, to measure without sensors; the number selects it.
+    pub const CFG_TEST_PICTURE: u32 = 48;
+    /// Four values per area, in patches: first column, first row, width, height. The own area first, then that of every
+    /// link in the order of the faces.
+    pub const CFG_AREA: u32 = 49;
+    /// Times ahead that are predicted (ms).
+    pub const AHEAD_MS: [i32; 4] = [500, 1000, 1500, 2000];
+    /// Numbers `dyne_get` gives per own patch: its nine present cells, 0 to 255, then how many cells to the right and down it will
+    /// have gone at each of [`AHEAD_MS`]. `dyne_input` takes the nine cells of every own patch.
+    pub const PER_PATCH: usize = 9 + 2 * AHEAD_MS.len();
+    /// Bytes in one value of a message: the value is the whole number with these as its lowest bytes, the first byte lowest.
+    pub const BYTES_PER_VALUE: usize = 6;
+}
+
+/// One small model of a converted model on a microcontroller (`crates/sn-actor`, issue #574): the keys of its
+/// configuration besides [`split::CFG_MODEL`], [`split::CFG_SUBSTEPS`] and the exact values of [`split::CFG_EXACT`].
+///
+/// With [`FORM_ITERATION`](small_model::FORM_ITERATION) the same solver computes one part of a linear system that is solved
+/// by iteration with a global component, as a Poisson problem is (issue #575): `u_i = c_i + sum_j w_ij u_j`, one value per
+/// place. The lists then mean: [`LIST_INPUT`](small_model::LIST_INPUT) the values to start from,
+/// [`LIST_OUTSIDE`](small_model::LIST_OUTSIDE) the constants `c_i`, [`LIST_WEIGHTS`](small_model::LIST_WEIGHTS) the different
+/// weights, [`LIST_NEIGHBORS`](small_model::LIST_NEIGHBORS) the slot of every `u_j` and the number of its weight, and
+/// [`LIST_PROJECTION`](small_model::LIST_PROJECTION) the one number that residuals are multiplied by before they are squared.
+///
+/// The configuration is a few lists. [`CFG_LIST`](small_model::CFG_LIST) begins one,
+/// [`CFG_ITEM`](small_model::CFG_ITEM) appends to it; every list is given once.
+pub mod small_model {
+    /// `split::CFG_MODEL`: a small model that computes in `f64`.
+    pub const MODEL_SMALL: u32 = 12;
+    /// The same in `f32`.
+    pub const MODEL_SMALL_SINGLE: u32 = 13;
+
+    /// Configuration key: begin the list with this number.
+    pub const CFG_LIST: u32 = 200;
+    /// Configuration key: append a value to the list.
+    pub const CFG_ITEM: u32 = 201;
+
+    /// Whole numbers: [`SHAPE_LEN`] of them (`SHAPE_*`), then `inputs, outputs, activation` of every layer of `phi` and
+    /// of `psi`.
+    pub const LIST_SHAPE: u32 = 0;
+    /// Whole numbers, three per own place: the end of its neighbours in [`LIST_NEIGHBORS`], its set of weights, and
+    /// the flags [`PLACE_BOUNDARY`] and [`PLACE_CLASSICAL`].
+    pub const LIST_PLACES: u32 = 1;
+    /// Whole numbers, two per neighbour of a place, in the order they are added: the neighbour's slot (own places
+    /// first, then what each link brings) and its relative position's or term's number.
+    pub const LIST_NEIGHBORS: u32 = 2;
+    /// `LIST_SEND + face`, whole numbers: the own places whose values go over that face's link.
+    pub const LIST_SEND: u32 = 3;
+    /// Numbers: the input values of the own places.
+    pub const LIST_INPUT: u32 = 12;
+    /// Numbers. Networks: the relative positions, three numbers each, then `phi` and `psi`, per layer the weights row
+    /// by row and the biases. Linear: every set's matrix for the place itself, then per term the matrix for the place
+    /// and the one for the neighbour.
+    pub const LIST_WEIGHTS: u32 = 13;
+    /// Numbers: what reaches every own place from outside the domain, one per output value.
+    pub const LIST_OUTSIDE: u32 = 14;
+    /// Numbers: the summary's projection (empty without a global model).
+    pub const LIST_PROJECTION: u32 = 15;
+    /// How many lists there are.
+    pub const LISTS: usize = 16;
+
+    /// Input values per place.
+    pub const SHAPE_VALUES_IN: usize = 0;
+    /// Output values per place.
+    pub const SHAPE_VALUES_OUT: usize = 1;
+    /// Rounds in one use of the model.
+    pub const SHAPE_ROUNDS: usize = 2;
+    /// [`FORM_LINEAR`], [`FORM_NETWORK`] or [`FORM_ITERATION`].
+    pub const SHAPE_FORM: usize = 3;
+    /// The face of the link to the global model; [`NO_GLOBAL`] for a part without one. Where the other parts have one,
+    /// such a part makes the same number of calls as they do.
+    pub const SHAPE_GLOBAL_FACE: usize = 4;
+    /// The layers of `phi`.
+    pub const SHAPE_PHI_LAYERS: usize = 5;
+    /// The layers of `psi`.
+    pub const SHAPE_PSI_LAYERS: usize = 6;
+    /// Sets of linear weights.
+    pub const SHAPE_SETS: usize = 7;
+    /// Relative positions (networks) or terms (linear).
+    pub const SHAPE_TERMS: usize = 8;
+    /// `SHAPE_RECEIVED + face`: the places whose values arrive over that face's link.
+    pub const SHAPE_RECEIVED: usize = 9;
+    /// How many of them there are.
+    pub const SHAPE_LEN: usize = 18;
+
+    /// [`SHAPE_FORM`]: a small model with linear weights.
+    pub const FORM_LINEAR: u32 = 0;
+    /// [`SHAPE_FORM`]: a small model with the networks `phi` and `psi`.
+    pub const FORM_NETWORK: u32 = 1;
+    /// [`SHAPE_FORM`]: a linear system solved by iteration. One iteration is three calls of `dyne_step`: the border values
+    /// go to the neighbours and the residuals are computed; their sum and the sum of their squares go to the global
+    /// component; it answers with [`ORDER_STOP`], [`ORDER_SWEEP`] or [`ORDER_CORRECT`], the correction of this part, and
+    /// that of the neighbour on every other face with a link, in the order of the faces.
+    pub const FORM_ITERATION: u32 = 2;
+    /// The calls of `dyne_step` in one iteration.
+    pub const ITERATION_CALLS: u64 = 3;
+    /// The solve has ended: the values stay as they are.
+    pub const ORDER_STOP: f64 = 0.0;
+    /// One sweep, without a correction before it (the first iteration).
+    pub const ORDER_SWEEP: f64 = 1.0;
+    /// The corrections, then one sweep.
+    pub const ORDER_CORRECT: f64 = 2.0;
+
+    /// [`SHAPE_GLOBAL_FACE`]: there is no global model.
+    pub const NO_GLOBAL: u32 = super::field2d::LINKS_MAX as u32;
+    /// The place is at the domain's boundary.
+    pub const PLACE_BOUNDARY: u32 = 1;
+    /// A classical solver's coefficients compute the place; the global model's correction is not applied.
+    pub const PLACE_CLASSICAL: u32 = 2;
+
+    /// `dyne_step` result: the model is to run again, but its output cannot be its next input, or `dyne_input` gave only some
+    /// of the values.
+    pub const STEP_NO_INPUT: i32 = 3;
+
+    /// Result of the optional export `dyne_input(k: u32, value: f64) -> i32` (issue #608): input value `k` of the next use is
+    /// taken. A solver with this export has `dyne_input_len() -> u32` too, the number of values of one use. All of them
+    /// are given in order from 0, before the use's first message is read from the outbox.
+    pub const INPUT_OK: i32 = 0;
+    /// `dyne_input` result: not now (within a use) or not this value (out of order or too many); nothing changed.
+    pub const INPUT_REFUSED: i32 = 1;
 }

@@ -154,6 +154,30 @@ pub struct PlanPart {
     /// For a part that is a module of its own (a microcontroller's): what `memory_bytes` is made of. Written only
     /// then.
     pub module: Option<PartModuleMemory>,
+    /// For a small model or a part of a Poisson problem on a microcontroller: its file for the board, which stands beside
+    /// the part's description ([`crate::board_files`]). Written only then.
+    pub board_file: Option<BoardFile>,
+}
+
+/// A part's file for a microcontroller, and the memory it needs there in bytes, besides `memory_bytes`, which are the units'
+/// values alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardFile {
+    /// Relative to the plan's directory.
+    pub path: String,
+    pub sha256: String,
+    /// What the solver in the file declares: its stack, the weights, lists and values.
+    pub declared: u64,
+    /// The solver's code, rounded up to 4096 bytes. The part's configuration in the file stays in flash and is not counted.
+    pub code: u64,
+    /// The firmware's buffers for the part's links.
+    pub links: u64,
+}
+
+impl BoardFile {
+    pub fn total(&self) -> u64 {
+        self.declared + self.code + self.links
+    }
 }
 
 /// What a part's module asks of its device, in bytes; the sum is the part's `memory_bytes`, without saved states. The first four fill the
@@ -454,6 +478,13 @@ impl Stability {
         };
         Stability { status: "not_applicable".to_string(), method: method.to_string(), evidence: vec![("note".to_string(), note.to_string())] }
     }
+
+    /// The record of a joint tree (an MJCF file): like a graph given directly it comes without an update formula, so
+    /// Dyne has nothing whose stability it could examine.
+    pub fn of_joint_tree() -> Stability {
+        let note = "a joint tree comes without an update formula; the program that runs the plan answers for its stability";
+        Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: vec![("note".to_string(), note.to_string())] }
+    }
 }
 
 /// The plan's guarantees.
@@ -555,6 +586,9 @@ pub struct Guarantees {
     pub conversion: Option<String>,
     /// The number format every sum is taken in (`f64`), rounded once to the format of the values. `None` when sums are in the format of the values; written only when present.
     pub sums: Option<String>,
+    /// What computes parts of the model in place of Dyne's own arithmetic (`onnxruntime-cuda`: the crate `dyne-gpu`). The
+    /// equivalence is then a tolerance. `None` otherwise; written only when present.
+    pub backend: Option<String>,
     pub conservation: Vec<Conservation>,
     pub stability: Stability,
     /// `approximate` when lost state is made up from the neighbours' values instead of restored exactly
@@ -1193,8 +1227,9 @@ pub fn build_plan_with_means(
         let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
         // the least that is needed on a device that reaches every part and has no room, with what it may use
         let mut no_room: Option<(u64, u64)> = None;
+        let named = supply.named_global(&m.parts.iter().map(|p| p.device).collect::<Vec<_>>())?;
         for (d, dev) in supply.devices.iter().enumerate() {
-            if !dev.alive {
+            if !supply.may_hold_global(d, named) {
                 continue;
             }
             let bytes = bytes_on(d);
@@ -1236,7 +1271,7 @@ pub fn build_plan_with_means(
         }
         let Some((_, _, d)) = best else {
             return Err(match no_room {
-                Some((needed, limit)) => SplitError::infeasible_memory(needed, limit),
+                Some((needed, limit)) => on_named(supply, SplitError::infeasible_memory(needed, limit)),
                 None => SplitError::global_without_coarse(name(m.global_fields[0])),
             });
         };
@@ -1313,6 +1348,7 @@ pub fn build_plan_with_means(
                     PartModuleMemory { state, buffers, stack: MODULE_STACK, static_data: linear.saturating_sub(state + buffers + MODULE_STACK), code }
                 })
             },
+            board_file: None,
         })
         .collect();
     let mut artifacts = Vec::with_capacity(parts.len());
@@ -1351,6 +1387,7 @@ pub fn build_plan_with_means(
         task_metric: None,
         conversion: None,
         sums: None,
+        backend: None,
         conservation,
         stability: if realtime && (!interfaces.is_empty() || global.is_some()) { with_late_values(&options.stability) } else { options.stability.clone() },
         recovery: None,
@@ -1808,7 +1845,18 @@ fn decisions(
             text: format!("A split over another number of devices was not possible: {message}."),
         });
     }
-    let spare: Vec<String> = m.unused_devices.iter().filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d) && !m.other_format_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    let spare: Vec<String> = m.unused_devices.iter().filter(|&&d| supply.devices[d].parts).filter(|d| !m.unreachable_devices.contains(d) && !m.ruled_out_devices.contains(d) && !m.other_format_devices.contains(d)).map(|&d| supply.devices[d].id.clone()).collect();
+    let without: Vec<String> = supply.devices.iter().filter(|d| !d.parts).map(|d| d.id.clone()).collect();
+    if !without.is_empty() {
+        out.push(Decision {
+            interface: None,
+            rule: "REQ-MAP-1".to_string(),
+            source: vec!["device".to_string()],
+            evidence: vec![("devices_without_parts".to_string(), without.join(","))],
+            alternatives: Vec::new(),
+            text: format!("Devices {} get no part: the device map says `parts: false` for them.", without.join(", ")),
+        });
+    }
     if !spare.is_empty() {
         out.push(Decision {
             interface: None,
@@ -1976,6 +2024,22 @@ fn decisions(
             },
         });
     }
+    // a condition that is necessary and not enough (lattice Boltzmann), or a split the user let through
+    if options.stability.status == "unverified" && options.stability.method != Stability::default().method {
+        let necessary = options.stability.evidence.iter().any(|(_, v)| v == NECESSARY_ONLY);
+        out.push(Decision {
+            interface: None,
+            rule: "W_STABILITY_UNVERIFIED".to_string(),
+            source: vec!["equation".to_string()],
+            evidence: vec![("method".to_string(), options.stability.method.clone())],
+            alternatives: Vec::new(),
+            text: if necessary {
+                "The stability of the run is not verified: the condition that was checked is met, and it is necessary, not sufficient. The values can still grow without bound.".to_string()
+            } else {
+                "The stability of the run is not verified: no condition is known that would show it. The values can grow without bound.".to_string()
+            },
+        });
+    }
     for &(a, b) in &m.order {
         let id = |f: usize| options.field_ids.as_ref().map_or(f as u64, |ids| ids[f]);
         out.push(Decision {
@@ -2069,6 +2133,10 @@ impl PartitionPlan {
                 if let Some(x) = &p.module {
                     let figures = [("state", x.state), ("buffers", x.buffers), ("stack", x.stack), ("static_data", x.static_data), ("code", x.code)];
                     keys.push(("memory", J::Obj(figures.map(|(k, v)| (k, J::Num(v as u128))).to_vec())));
+                }
+                if let Some(f) = &p.board_file {
+                    let figures = [("declared", f.declared), ("code", f.code), ("links", f.links), ("total", f.total())];
+                    keys.push(("board_file", J::Obj(vec![("path", J::s(f.path.clone())), ("sha256", J::s(f.sha256.clone())), ("memory", J::Obj(figures.map(|(k, v)| (k, J::Num(v as u128))).to_vec()))])));
                 }
                 if p.substeps > 1 {
                     keys.push(("substeps", J::Num(p.substeps as u128)));
@@ -2225,6 +2293,7 @@ impl PartitionPlan {
                         let mut members = vec![("kind", J::s(self.guarantees.equivalence.clone())), ("tolerance", J::s(t.text()))];
                         members.extend(self.guarantees.conversion.as_ref().map(|c| ("conversion", J::s(c.clone()))));
                         members.extend(self.guarantees.sums.as_ref().map(|f| ("sums", J::s(f.clone()))));
+                        members.extend(self.guarantees.backend.as_ref().map(|b| ("backend", J::s(b.clone()))));
                         J::Obj(members)
                     }
                     _ => J::Obj(vec![("kind", J::s(self.guarantees.equivalence.clone()))]),
@@ -2241,6 +2310,9 @@ impl PartitionPlan {
         }
         if let Some(t) = &self.guarantees.training {
             guarantees.push(("training", J::s(t.clone())));
+            if let Some(tolerance) = crate::train::TrainGuarantee::from_name(t).and_then(|t| t.step_tolerance()) {
+                guarantees.push(("training_step_tolerance", J::s(tolerance)));
+            }
         }
         if let Some(f) = &self.guarantees.fixed_point {
             guarantees.push((
@@ -2598,13 +2670,10 @@ impl PartitionPlan {
     /// exchange, exchanges)`, in the order of [`Self::exchange_table`]'s flows. The runtime's measurement must equal
     /// this (REQ-EXC-2). Where one direction of an interface is one exchange, its bytes are the plan's bytes of
     /// that direction; where pairs of fields with different periods make it several exchanges, each one's bytes
-    /// are those of the values it carries (a unit's value has the largest `bytes` of its edges).
+    /// are those of the values it carries (a unit's value has the largest `bytes` of its edges into the reading part).
     pub fn expected_exchange(&self, demand: &Demand, table: &crate::exec::ExchangeTable, steps: u64) -> Vec<(usize, usize, usize, u64, u64)> {
-        let mut value_bytes = vec![0u64; demand.units.len()];
-        for e in &demand.edges {
-            value_bytes[e.src] = value_bytes[e.src].max(e.bytes);
-        }
-        let full = |f: &crate::exec::Flow| -> u64 { f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u])).sum() };
+        let largest = demand.largest_into(&table.part, &|_| true);
+        let full = |f: &crate::exec::Flow| -> u64 { f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or_else(|| largest.get(&(u, f.to)).copied().unwrap_or(0))).sum() };
         table
             .flows
             .iter()
@@ -2772,9 +2841,9 @@ fn partition_or_describe(
             None => search(demand, supply, settings),
             Some(format) => {
                 let mut only = supply.clone();
-                only.devices.iter_mut().for_each(|d| d.alive &= d.numeric == format);
+                only.devices.iter_mut().for_each(|d| d.parts &= d.numeric == format);
                 let mut m = search(demand, &only, settings)?;
-                m.other_format_devices = (0..supply.devices.len()).filter(|&d| supply.devices[d].alive && !only.devices[d].alive).collect();
+                m.other_format_devices = (0..supply.devices.len()).filter(|&d| supply.devices[d].takes_parts() && !only.devices[d].parts).collect();
                 Ok(m)
             }
         },
@@ -2840,6 +2909,10 @@ fn partition_or_describe(
     };
     let (matching, supply_used) = found.map_err(explained)?;
     let supply = supply_used;
+    // (a division that was given is checked where it is described)
+    if given.is_none() {
+        crate::matching::check_placed(&demand, &supply, settings, &matching)?;
+    }
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: if graph_sha256.is_empty() { crate::dcg::sha256_hex(graph) } else { graph_sha256 },
@@ -2868,6 +2941,15 @@ fn partition_or_describe(
     options.analysis.notes.extend(provenance.notes.iter().cloned());
     let files = build_plan(&demand, &supply, settings, &matching, &options)?;
     Ok(Partitioned { plan: files.plan, artifacts: files.artifacts, modules: Vec::new(), fallback_files: Vec::new(), #[cfg(feature = "std")] operators: None, graph: None, resource_yaml, matching, demand: alloc::sync::Arc::new(demand), supply })
+}
+
+/// `e`, which the choice of the global component's device ended in, with the devices the map names for it, if it names any.
+pub(crate) fn on_named(supply: &Supply, mut e: SplitError) -> SplitError {
+    if !supply.global_model.is_empty() {
+        let named: Vec<String> = supply.global_model.iter().map(|d| format!("`{d}`")).collect();
+        e.message = format!("the global component has no room on {}, which the device map names for it (`global_model`): {}", named.join(", "), e.message);
+    }
+    e
 }
 
 /// [`partition_graph`] for a graph with fields of the role `global` (24.1 item 8): the other units are split as
@@ -2973,6 +3055,7 @@ fn partition_with_global_units(
         }
         None
     };
+    let named = supply.named_global(&part_device)?;
     let mut too_slow: Option<SplitError> = None;
     let mut best: Option<(u128, core::cmp::Reverse<u64>, usize)> = None;
     for (d, dev) in supply.devices.iter().enumerate() {
@@ -2984,7 +3067,20 @@ fn partition_with_global_units(
                 && u.sensor.as_ref().is_none_or(|x| dev.sensors.contains(x) && (u.zone.is_none() || u.zone == dev.zone))
                 && u.requires.as_ref().is_none_or(|x| dev.sensors.contains(&crate::matching::runtime_capability(x)))
         });
-        if !dev.alive || !allowed || !same_format(dev) || held.saturating_add(needed) > limit {
+        if !supply.may_hold_global(d, named) {
+            continue;
+        }
+        if named.is_some() {
+            // (the device is given: say what stands in the way)
+            if !allowed || !same_format(dev) {
+                let why = if allowed { format!("it computes in {}, and the parts do not", dev.numeric.name()) } else { "the global units are tied to another device, a sensor or a runtime".to_string() };
+                return Err(SplitError::bad_input("global_model", format!("`{}` cannot have the global units: {why}", dev.id)));
+            }
+            if held.saturating_add(needed) > limit {
+                return Err(on_named(supply, SplitError::infeasible_memory(held.saturating_add(needed), limit)));
+            }
+        }
+        if !allowed || !same_format(dev) || held.saturating_add(needed) > limit {
             continue;
         }
         let mut worst = 0u128;
@@ -3171,6 +3267,9 @@ pub(crate) fn with_late_values(exact: &Stability) -> Stability {
     s
 }
 
+/// The evidence of a stability condition that is met and does not suffice.
+const NECESSARY_ONLY: &str = "met; necessary, not sufficient";
+
 /// Why a realtime split's stability is not verified.
 pub(crate) const LATE_VALUES: &str = "neighbours' values arrive late; the condition was checked for a step with their newest values";
 
@@ -3203,7 +3302,7 @@ pub(crate) fn instance_stability(template: &crate::template::Template, instance:
             if !e.holds {
                 stability.evidence.push((format!("field {}: condition", e.field), "not met".to_string()));
             } else if e.necessary_only {
-                stability.evidence.push((format!("field {}: condition", e.field), "met; necessary, not sufficient".to_string()));
+                stability.evidence.push((format!("field {}: condition", e.field), NECESSARY_ONLY.to_string()));
             }
         }
     } else if check.verified {
@@ -3385,6 +3484,19 @@ impl PartitionPlan {
                         Some(PartModuleMemory { state: n("state")?, buffers: n("buffers")?, stack: n("stack")?, static_data: n("static_data")?, code: n("code")? })
                     }
                 },
+                board_file: match p.get("board_file") {
+                    None => None,
+                    Some(x) => {
+                        let place = "parts[].board_file";
+                        let memory = get(x, place, "memory")?;
+                        let n = |key: &'static str| num(memory, "parts[].board_file.memory", key);
+                        let f = BoardFile { path: text_of(x, place, "path")?, sha256: text_of(x, place, "sha256")?, declared: n("declared")?, code: n("code")?, links: n("links")? };
+                        if [f.declared, f.code, f.links].iter().try_fold(0u64, |t, &v| t.checked_add(v)) != Some(n("total")?) {
+                            return Err(bad("parts[].board_file.memory.total", "not the sum of the others"));
+                        }
+                        Some(f)
+                    }
+                },
             });
         }
         if parts.iter().enumerate().any(|(k, p)| p.id != k) {
@@ -3560,6 +3672,10 @@ impl PartitionPlan {
                 None => None,
                 Some(_) => Some(text_of(eq, "guarantees.equivalence", "sums")?),
             },
+            backend: match eq.get("backend") {
+                None => None,
+                Some(_) => Some(text_of(eq, "guarantees.equivalence", "backend")?),
+            },
             task_metric: match eq.get("metric") {
                 None => None,
                 Some(_) => Some(TaskMetric {
@@ -3591,7 +3707,15 @@ impl PartitionPlan {
             recovery: opt_key(gu, "guarantees", "recovery")?,
             training: match gu.get("training") {
                 None => None,
-                Some(_) => Some(text_of(gu, "guarantees", "training")?),
+                Some(_) => {
+                    let name = text_of(gu, "guarantees", "training")?;
+                    // (the bound goes with the guarantee; a plan from before it has none)
+                    let bound = crate::train::TrainGuarantee::from_name(&name).and_then(|t| t.step_tolerance());
+                    if gu.get("training_step_tolerance").is_some() && Some(text_of(gu, "guarantees", "training_step_tolerance")?.as_str()) != bound {
+                        return Err(SplitError::plan_invalid("REQ-TASK-3", "guarantees.training_step_tolerance", format!("it is not the bound of the guarantee `{name}`")));
+                    }
+                    Some(name)
+                }
             },
             fixed_point: match gu.get("fixed_point") {
                 None => None,

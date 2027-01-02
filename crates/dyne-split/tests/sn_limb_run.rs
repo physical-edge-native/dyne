@@ -230,3 +230,28 @@ fn others_take_over_when_a_device_stops() {
     assert!(!ok && said.contains("E_NO_FALLBACK"), "{said}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The global model is on a device of its own that the map names (issue #584): when it stops, every part of the body keeps its
+/// device, and the controller goes on without corrections.
+#[test]
+fn a_controller_goes_on_when_the_named_device_of_the_global_model_stops() {
+    let dir = prepared("named");
+    let server = MAP.replace("star, end]", "star, end, server]").replace("networks:", "global_model: server\nnetworks:") + "  - {id: server, class: cpu, parts: false}\n";
+    std::fs::write(dir.join("map.yaml"), &server).unwrap();
+    std::fs::remove_dir_all(dir.join("live")).unwrap();
+    let (ok, said) = split(&dir, "live", &["--resume", s(&dir.join("exact")), "--max-steps", "0", "--mode", "realtime", "--allow-unverified"]);
+    assert!(ok, "{said}");
+    let plan = PartitionPlan::from_json(&std::fs::read_to_string(dir.join("live/plan.json")).unwrap()).unwrap();
+    assert!(plan.global.unwrap().device == "server" && plan.parts.len() == 4 && plan.kind == "structure_native");
+    let (x, bytes) = inputs(60);
+    let ready = Ready::from_dir(&dir.join("exact")).unwrap();
+    let r = serve(&dir, "events:\n  - {step: 20, stop_device: server}\n", &bytes);
+    let same = |k: usize| r.outputs[k] == ready.single(&x[k], false);
+    assert!((0..=20).all(same) && !(22..60).any(same));
+    assert!(r.said.contains("W_DEGRADED") && r.stats.contains("\"from_step\":21,\"until_step\":null,\"reason\":\"no_global\""), "{}", r.stats);
+    assert!(r.stats.contains("\"taken_over\":[]"), "{}", r.stats);
+    // the same bits with another number of steps without it
+    let back = serve(&dir, "events:\n  - {step: 20, stop_device: server}\n  - {step: 30, start_device: server}\n", &bytes);
+    assert!(back.outputs[59] == ready.single(&x[59], false) && back.outputs[25] == r.outputs[25], "{}", back.stats);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -1,0 +1,129 @@
+//! New input at every use of a converted model on boards (issue #608): the firmware's own C code, one process per board,
+//! the global model on this computer, and values that come over UDP while they run. Nobody knows before which values a use
+//! takes, so the boards' records are computed again on one device, which must give their outputs bit for bit.
+//!
+//! Written by an AI assistant (Claude Code), 2027-01-01.
+#![cfg(unix)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::UdpSocket;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use dyne_split::commands::RunSettings;
+use dyne_split::device_map::DeviceMapInput;
+use dyne_split::num::Format;
+use dyne_split::part_boards::{join, live_boards, replay_records, PartBoard, SharedRun};
+use dyne_split::peer::Waits;
+use dyne_split::sn::feed::{datagram, Feed, Record};
+use dyne_split::sn::{self, Data, Distribution, Elements, LinearModel, Original, Places, Settings};
+
+/// A model of 3 inputs and 2 outputs per place for `boards` boards, its directory, the run and a port per part.
+fn prepare(name: &str, boards: usize, feed: Feed) -> (PathBuf, SharedRun, Vec<u16>) {
+    let dir = std::env::temp_dir().join(format!("dyne-live-input-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (inputs, outputs) = (24, 16);
+    let a: Vec<f64> = (0..inputs * outputs).map(|k| ((k * 7 % 23) as f64 - 11.0) / 100.0).collect();
+    let original = Original::Linear(LinearModel::from_matrix(Format::F32, outputs, inputs, &a, &vec![0.25; outputs]));
+    let settings = Settings { elements: Some(Elements::from_text("input places 0 8 3\noutput places 0 8 2\n").unwrap()), allow_unverified: true, metric_threshold: None, max_steps: 5, hidden: 4, batch: 4, data: Data::generated(4, 16, Distribution::Uniform), ..Settings::default() };
+    let ids: Vec<String> = (0..boards).map(|i| format!("m{i}")).collect();
+    let devices: String = ids.iter().map(|id| format!("  - {{id: {id}, class: mcu, numeric: f32}}\n")).collect();
+    let map = DeviceMapInput::from_yaml(&format!("networks:\n  - {{id: radio, kind: wireless, devices: [{}]}}\ndevices:\n{devices}", ids.join(", "))).unwrap();
+    let converted = sn::convert(&original, &Places::grid([4, 2, 1], 1.0).unwrap(), &map, &settings).unwrap();
+    sn::command::write_files(&dir.join("out"), &map, &converted, &[]).unwrap();
+    // two ports next to each other per board: the exchange and the input
+    let mut held = Vec::new();
+    while held.len() < boards + 1 {
+        let one = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let next = one.local_addr().unwrap().port().checked_add(1).and_then(|p| UdpSocket::bind(("127.0.0.1", p)).ok());
+        held.extend(next.map(|n| (one, n)));
+    }
+    let ports: Vec<u16> = held.iter().map(|s| s.0.local_addr().unwrap().port()).collect();
+    let addresses: BTreeMap<String, String> = ids.iter().map(String::as_str).chain(["global"]).zip(&ports).map(|(id, p)| (id.to_string(), format!("127.0.0.1:{p}"))).collect();
+    let run = live_boards(&dir.join("out"), &addresses, &RunSettings::default(), 5, feed).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    drop(held);
+    let of_parts = run.boards.iter().map(|b| ports[ids.iter().position(|id| *id == b.device).unwrap()]).collect();
+    (dir, run, of_parts)
+}
+
+fn start(dir: &std::path::Path, file: &[u8], b: &PartBoard, message: &str, port: u16) -> Child {
+    let (path, json) = (dir.join(format!("{}.wasm", b.part)), dir.join(format!("{}.json", b.part)));
+    std::fs::write(&path, file).unwrap();
+    std::fs::write(&json, message).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_board")).arg(path).arg(json).arg(port.to_string()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
+}
+
+#[test]
+fn boards_take_what_comes_while_they_run_and_their_records_have_the_bits_of_one_device() {
+    let feed = Feed { uses: 30, period_ms: 20 };
+    let (dir, run, ports) = prepare("run", 3, feed);
+    let began = Instant::now();
+    // a tenth of the exchange is lost; the input has a socket of its own
+    let boards: Vec<Child> = run.boards.iter().map(|b| start(&dir, &run.models.modules[b.part].bytes, b, &b.message.replace("\"mode\":{", "\"mode\":{\"test_drop\":0.1,"), ports[b.part])).collect();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // (never for the last place of part 0; whether a board is up yet is not known, so everything is sent again and again)
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut count = 0;
+            while !done.load(Ordering::Relaxed) {
+                for p in 0..3 {
+                    let to = run.input_address(p).unwrap();
+                    let (places, per_place) = run.models.input_size(p).unwrap();
+                    assert_eq!(per_place, 3);
+                    for first in 0..places - usize::from(p == 0) {
+                        let v = [count as f64 / 64.0, first as f64, p as f64 + 0.5];
+                        socket.send_to(&datagram(9, count, first as u32, 3, 0, &v).unwrap(), to).unwrap();
+                    }
+                    // what does not fit the model changes nothing: a place too many, two values, a broken datagram
+                    socket.send_to(&datagram(9, 0, places as u32, 3, 0, &[-7.0; 3]).unwrap(), to).unwrap();
+                    socket.send_to(&datagram(9, 0, 0, 2, 0, &[-7.0; 2]).unwrap(), to).unwrap();
+                    let mut broken = datagram(9, 0, 0, 3, 0, &[-7.0; 3]).unwrap();
+                    broken[40] ^= 1;
+                    socket.send_to(&broken, to).unwrap();
+                }
+                count += 1;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+        let joined = join(&run, None, &Waits { give_up: Duration::from_secs(30), drain: Duration::from_millis(1500), ..Waits::default() });
+        done.store(true, Ordering::Relaxed);
+        joined.unwrap_or_else(|e| panic!("{}", e.to_json()));
+    });
+    assert!(began.elapsed() >= Duration::from_millis(29 * 20), "a use no sooner than its period allows");
+    let texts: Vec<String> = boards.into_iter().map(|c| String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap()).collect();
+    for (p, t) in texts.iter().enumerate() {
+        // every board knows where all of them are
+        assert!(ports.iter().enumerate().all(|(q, at)| t.contains(&format!("board of part {q}: 127.0.0.1:{at}\n"))), "part {p}:\n{t}");
+        assert!(t.contains("\"state\":\"done\"") && t.contains("\"refused\":") && !t.contains("\"refused\":0,"), "part {p}:\n{t}");
+    }
+    let lines: String = texts.iter().flat_map(|t| t.lines()).filter(|l| l.starts_with("node/") && l.contains("/use ")).map(|l| format!("dyne/{l}\n")).collect();
+    let r = replay_records(&dir.join("out"), &RunSettings::default(), &lines).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!((r.uses, r.incomplete), (30, 0));
+    // one place of part 0 never got a value
+    assert!(r.from_file == 30 && r.oldest_ms.is_some());
+    let records: Vec<Record> = lines.lines().map(|l| Record::from_line(l).unwrap()).collect();
+    for p in 0..3 {
+        let own: Vec<&Record> = records.iter().filter(|r| r.part == p).collect();
+        assert_eq!(own[29].from_file, u64::from(p == 0), "{:?}", own[29]);
+        assert!(own.iter().all(|r| !r.input.contains(&-7.0)));
+        let inputs: BTreeSet<Vec<u64>> = own.iter().map(|r| r.input.iter().map(|v| v.to_bits()).collect()).collect();
+        assert!(inputs.len() > 5, "part {p} took {} different inputs", inputs.len());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_solver_that_takes_no_new_input_is_refused_before_the_run() {
+    let (dir, run, ports) = prepare("old", 2, Feed { uses: 2, period_ms: 0 });
+    let b = &run.boards[0];
+    let mut old = run.models.modules[0].bytes.clone();
+    let at = old.windows(14).position(|w| w == b"dyne_input_len").unwrap();
+    old[at] = b'x';
+    let refused = start(&dir, &old, b, &b.message, ports[0]).wait_with_output().unwrap();
+    assert!(String::from_utf8(refused.stdout).unwrap().contains("live input needs a part whose solver takes it"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

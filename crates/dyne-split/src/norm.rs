@@ -79,6 +79,11 @@ impl Measure {
         Ok(m)
     }
 
+    /// What every part multiplies its residuals by before it squares them.
+    pub fn factor(&self) -> f64 {
+        self.factor
+    }
+
     /// The square of a residual, as the sums have it.
     #[inline]
     pub fn square(&self, r: f64) -> f64 {

@@ -323,7 +323,8 @@ pub fn assignments(points: usize) -> Vec<Vec<usize>> {
 /// Checks, for every assignment of [`assignments`], that the split inference and the split training step have
 /// the bits of one device, and that one device sends nothing. Returns the single-device outputs.
 pub fn check_split(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor]) -> Vec<Tensor> {
-    use dyne_split::oprun::{infer, infer_split, sgd_step, sgd_step_split};
+    use dyne_split::oprun::{infer, infer_split, sgd_step, sgd_step_split, sgd_step_split_in};
+    use dyne_split::train::TrainGuarantee;
     let single = infer(g, inputs).unwrap();
     let step = sgd_step(g, inputs, targets, 0.05).unwrap();
     assert!(step.loss.is_finite() && step.gradients.iter().all(|t| t.data.iter().all(|v| v.is_finite())), "the step has numbers that are not finite");
@@ -333,6 +334,16 @@ pub fn check_split(g: &OpGraph, inputs: &[Tensor], targets: &[Tensor]) -> Vec<Te
         let split = sgd_step_split(g, assign, inputs, targets, 0.05).unwrap();
         assert!(split.step.same_bits(&step), "the training step differs, assignment {a}");
         assert_eq!(split.forward_bytes, run.bytes, "a training step sends forward what inference sends");
+        // every device by itself: the same values, and what they really send is what the split step counts
+        let (outputs, _, bytes) = dyne_split::oprun::turns::run_apart(g, assign, inputs).unwrap();
+        assert!(same_bits(&outputs, &single) && bytes == run.bytes, "divided inference differs, assignment {a}");
+        let (apart, sent) = dyne_split::oprun::apart::sgd_step_apart(g, assign, inputs, targets, 0.05, TrainGuarantee::BitExact).unwrap();
+        assert!(apart.same_bits(&step), "the divided training step differs, assignment {a}: {:?}", g.nodes.iter().map(|n| n.onnx_op.to_string()).collect::<Vec<_>>());
+        assert_eq!((&sent.forward_bytes, &sent.backward_bytes), (&split.forward_bytes, &split.backward_bytes), "assignment {a}");
+        let sums = sgd_step_split_in(g, assign, inputs, targets, 0.05, 0, TrainGuarantee::Deterministic).unwrap();
+        let (apart, sent) = dyne_split::oprun::apart::sgd_step_apart(g, assign, inputs, targets, 0.05, TrainGuarantee::Deterministic).unwrap();
+        assert!(apart.same_bits(&sums.step), "the divided training step with sums differs, assignment {a}");
+        assert_eq!((&sent.forward_bytes, &sent.backward_bytes), (&sums.forward_bytes, &sums.backward_bytes), "sums, assignment {a}");
         if a == 0 {
             assert!(run.bytes.iter().chain(&split.backward_bytes).chain(&split.update_bytes).all(|&b| b == 0), "one device sends nothing");
         } else if g.nodes.iter().any(|n| !n.op.is_elementwise()) {
@@ -550,4 +561,27 @@ pub fn computes_in_its_own_format(dir: &std::path::Path, base: &[String], n: usi
         }
         dyne(&["verify", out]).unwrap();
     }
+}
+
+pub fn bits_of(x: &dyne_split::sn::realtime::Numbers) -> Vec<u64> {
+    x.iter().flatten().map(|v| v.to_bits()).collect()
+}
+
+/// Statements R1 and R2 of docs/design/2027-01-01-converted-models-in-realtime.md for `model`: with every message in time the run is
+/// the synchronous one, and the same seed gives the same run. The result is a run with late and lost messages.
+pub fn late_messages<M: dyne_split::sn::realtime::Model>(name: &str, model: &M, given: &dyne_split::sn::realtime::Given<'_>) -> dyne_split::sn::realtime::Series {
+    use dyne_split::sn::{mailbox::all_late, realtime::series};
+    let w = model.workers();
+    let run = |late: u64, loss: f64| {
+        let mut all = Vec::new();
+        let r = series(model, given, 40, all_late(w, late), loss, 5, &mut |_, late, sync| all.push((bits_of(late), bits_of(sync)))).unwrap();
+        (r, all)
+    };
+    let (r, all) = run(0, 0.0);
+    assert!(all.iter().all(|(a, b)| a == b) && r.errors.iter().all(|&e| e == 0.0) && r.in_time.iter().all(|&t| t), "{name}: in time");
+    assert!(r.counts.sent > 0 && r.counts.older == 0, "{name}: {:?}", r.counts);
+    let (late, all) = run(1, 0.1);
+    assert_eq!(run(1, 0.1), (late.clone(), all), "{name}: the same seed");
+    assert!(late.counts.lost > 0 && late.counts.oldest >= 2 && late.mean_and_most().0 > 0.0, "{name}: {:?}", late.counts);
+    late
 }
