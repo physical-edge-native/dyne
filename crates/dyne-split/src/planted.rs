@@ -195,6 +195,14 @@ mod tests {
         let apart = || crate::oprun::turns::run_apart(&g, &halves, &x).unwrap().0;
         assert!(same_bits(&one, &apart()));
         assert!(!same_bits(&one, &with(Fault::NumberNotSent, apart)));
+        // a chain of dense layers, read from its file, as `dyne run --inputs` runs it
+        let dir = folder("chain");
+        std::fs::write(dir.join("chain.onnx"), two_layers(false)).unwrap();
+        let net = crate::dense_stream::DenseStream::from_onnx_file(dir.join("chain.onnx")).unwrap();
+        let (halves_of_chain, limits) = ((0..net.units()).map(|u| u % 2).collect::<Vec<usize>>(), crate::dense_stream::Limits::default());
+        let chain = || crate::dense_stream::infer_split(&net, &halves_of_chain, &[x[0].data.clone()], &limits);
+        assert!(chain().is_ok() && with(Fault::NumberNotSent, chain).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
         for guarantee in [TrainGuarantee::BitExact, TrainGuarantee::Deterministic] {
             let step = || crate::oprun::apart::sgd_step_apart(&g, &halves, &x, &target, 0.1, guarantee).unwrap().0;
             let counted = crate::oprun::sgd_step_split_in(&g, &halves, &x, &target, 0.1, 0, guarantee).unwrap().step;
