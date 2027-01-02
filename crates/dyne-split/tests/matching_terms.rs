@@ -66,7 +66,7 @@ impl Model {
         }
         edges.sort();
         let field = DemandField { id: 0, name: "state".to_string(), reach: Reach::Finite { hops: 1 }, iterative: false, conserved: None, flux_form: false };
-        Demand { shared: vec![], sends: vec![], held: vec![], received_in_units: false, values_in_device_format: false, units, edges: edges.into(), fields: vec![field] }
+        Demand { shared: vec![], sends: vec![], deliveries: vec![], held: vec![], received_in_units: false, values_in_device_format: false, units, edges: edges.into(), fields: vec![field] }
     }
 }
 
@@ -85,6 +85,7 @@ fn supply(devices: usize, nets: &Nets) -> Supply {
         zone: None,
         pos: None,
         alive: true,
+        parts: true,
     };
     let networks = nets.iter().enumerate().map(|(i, n)| SupplyNetwork { id: format!("n{i}"), wireless: false, capacity_bps: n.0, latency_ns: n.1, energy_j_per_bit: ratio(1, 1_000_000_000) });
     let members: Vec<Vec<usize>> = nets.iter().map(|n| n.2.clone()).collect();
