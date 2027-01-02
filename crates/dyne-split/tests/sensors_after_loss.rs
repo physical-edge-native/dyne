@@ -146,6 +146,12 @@ fn what_is_said_about_a_lost_global_place_waits() {
     assert!(lost.global_lost() && lost.suspended.iter().map(|s| s.0).eq([6]), "{}", lost.to_json());
     assert_eq!(split.figures(Some("server")), (Some(int(70)), int(1000 + 70), CHAIN + 70 * 8));
     assert_eq!(split.figures(Some("s")), (Some(int(30)), int(1000 + 30), CHAIN + summary + 30 * 8));
+    // the same from a device that is not the next one to collect on and has no raw readings: 11 bytes, which nobody collects
+    // while the place waits
+    let split = Split::new("global-place-s", &graph(&[(0, "s", 7), (6, "s", 11)], true, false), &map("global_model: server\n"));
+    assert_eq!(split.figures(None), (Some(int(180)), int(1000 + 180), CHAIN + summary + 180 * 8));
+    assert_eq!(split.figures(Some("server")), (Some(int(70)), int(1000 + 70), CHAIN + 70 * 8));
+    assert_eq!(split.figures(Some("s")), (Some(int(0)), int(1000), CHAIN + summary));
 }
 
 /// The same where the global component is the one a solve by iteration gets, which has no place of the graph.

@@ -323,10 +323,17 @@ In dyne train of an ONNX model the training goes on with one computation that co
 --verify-single also takes every step with every part by itself and compares the two.
 ";
 
+/// What a script reads from the end of `dyne replay`.
+const REPLAY_STATUS: &str = "
+dyne replay ends with status 0 if the states are equal and 1 if they differ (or for an error). With
+--old-record, which replays a record of version 1, a replay that shows no difference ends with status 3: such
+a record does not hold all that the parts received, so whether its steps were computed right is not known.
+";
+
 /// [`USAGE`] for reading: every command on lines of its own, no line wider than 110 characters where the options
 /// allow, and the options of the conversion after them.
 pub fn help_text() -> String {
-    folded(USAGE) + EXACT + "\nWith --ai-mode structure-native, dyne partition also takes:\n        " + &folded(crate::sn::command::USAGE)
+    folded(USAGE) + REPLAY_STATUS + EXACT + "\nWith --ai-mode structure-native, dyne partition also takes:\n        " + &folded(crate::sn::command::USAGE)
 }
 
 fn folded(usage: &str) -> String {

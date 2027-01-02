@@ -350,7 +350,8 @@ values are not a number there. Two records turned out to lack something, and wer
 
 The form of the record is version 2. A record of version 1 does not say all that a part received, so `dyne replay` refuses it (decided 2027-01-02). With
 `--old-record` it is replayed as before, every part seeing all values; the text then says that the steps are not shown to be right, and a replay without a
-difference gives `"first_difference":"not_known"`, never `null`. The version is the first line of the file: a record of version 2 that lost its messages and whose
+difference gives `"first_difference":"not_known"`, never `null`, and ends with the exit status 3: not 0, so that a script that reads only the status cannot take it for
+equal, and not 1, which is a difference or an error (decided 2027-01-02). The version is the first line of the file: a record of version 2 that lost its messages and whose
 first line was changed is refused in the same way. *Alternative:* replay it with a note, as at first; whoever reads only the result took it for equal.
 Older versions of dyne do not read version 2.
 

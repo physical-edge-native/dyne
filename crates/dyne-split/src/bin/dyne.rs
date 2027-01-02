@@ -18,9 +18,9 @@ fn main() {
     match dyne_split::commands::main(&args) {
         Ok(text) => {
             print!("{text}");
-            // a replay that found a difference: the result is printed, and the status says it
-            if args.first().is_some_and(|a| a == "replay") && dyne_split::heal_cmd::differs(&text) {
-                std::process::exit(1);
+            // a replay that found a difference, or cannot tell: the result is printed, and the status says it
+            if args.first().is_some_and(|a| a == "replay") {
+                std::process::exit(dyne_split::heal_cmd::replay_status(&text));
             }
         }
         Err(e) => e.exit(),

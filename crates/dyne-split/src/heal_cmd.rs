@@ -2318,20 +2318,28 @@ fn stepper_of(record: &Record, folder: &Path) -> Result<std::boxed::Box<dyn Step
     }
 }
 
-/// Whether the text of [`replay`] reports a difference. That is a result of the comparison and no error (it has no
-/// code), but the command ends with the exit status 1, so that a script notices.
-pub fn differs(replay_text: &str) -> bool {
-    replay_text.lines().last().is_some_and(|l| l.starts_with("{\"first_difference\":{"))
+/// The exit status of `dyne replay` when it cannot tell whether a record's steps were computed right.
+pub const NOT_KNOWN: i32 = 3;
+
+/// The exit status of `dyne replay` for what [`replay`] returned: 0 for equal states, 1 for a difference, and
+/// [`NOT_KNOWN`] for a record of version 1 that shows none, so that a script does not take it for equal.
+pub fn replay_status(replay_text: &str) -> i32 {
+    match replay_text.lines().last() {
+        Some(l) if l.starts_with("{\"first_difference\":null,") => 0,
+        Some(l) if l.starts_with("{\"first_difference\":\"not_known\",") => NOT_KNOWN,
+        _ => 1,
+    }
 }
 
 /// `dyne replay <record> [--compare <record>] [--stats stats.json] [--old-record]`: computes the recorded run again on one
 /// computer and compares its states with the record's own, or with those of the record given to compare with.
 /// The last line printed is JSON: `{"first_difference":null,"steps":N}` or
 /// `{"first_difference":{"step":S,"part":P,"recorded_sha256":H,"replayed_sha256":H},"steps":N}`: the smallest step,
-/// and at it the smallest part, whose hash differs, with both hashes; the exit status is then 1 ([`differs`]). A record is a file, or a folder that holds `record.txt`.
+/// and at it the smallest part, whose hash differs, with both hashes; the exit status is then 1 ([`replay_status`]). A record is a file, or a folder that holds `record.txt`.
 ///
 /// A record of version 1 does not say all that a part received, so its replay cannot show that the steps were computed right: it is refused unless `old`
-/// is set (`--old-record`), and then the text says so and never that the states are equal.
+/// is set (`--old-record`), and then the text says so and never that the states are equal: `{"first_difference":"not_known","steps":N}`, with
+/// the exit status [`NOT_KNOWN`] ([`replay_status`]).
 pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>, old: bool) -> Result<String, SplitError> {
     let field = record_of(record)?;
     let other = match compare {

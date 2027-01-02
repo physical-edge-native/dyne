@@ -18,6 +18,7 @@ fn every_message_of_a_record_is_needed() {
     std::fs::create_dir_all(&dir).unwrap();
     let at = |n: &str| dir.join(n).to_str().unwrap().to_string();
     let run = |a: &[&str]| main(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>()).unwrap_or_else(|e| panic!("{a:?}: {}", e.message));
+    let status = |a: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_dyne")).args(a).output().unwrap().status.code().unwrap();
     std::fs::write(at("map.yaml"), MAP).unwrap();
     // places that conduct better take small steps of their own, and the flow turns round half way
     let alpha: Vec<&str> = (0..24).map(|p| if (9..15).contains(&p) { "1.5" } else { "0.1" }).collect();
@@ -74,6 +75,7 @@ fn every_message_of_a_record_is_needed() {
             let e = main(&["replay".to_string(), rec.clone()]).unwrap_err();
             assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("version 1") && e.message.contains("--old-record"), "{name}: {}", e.message);
             let t = run(&["replay", &rec, "--old-record"]);
+            assert_eq!(status(&["replay", &rec, "--old-record"]), 3, "{name}: not the status of a record that was checked");
             assert!(t.contains("does not show that the steps were computed right") && t.contains("{\"first_difference\":\"not_known\","), "{name}: {t}");
             assert!(!t.contains("equal") && !t.contains("null"), "{name}: {t}");
         }
@@ -82,8 +84,10 @@ fn every_message_of_a_record_is_needed() {
         let digit = if old.as_bytes()[at_state] == b'0' { "1" } else { "0" };
         std::fs::write(&record, format!("{}{digit}{}", &old[..at_state], &old[at_state + 1..])).unwrap();
         assert!(run(&["replay", &rec, "--old-record"]).contains("the first difference from the record: step "), "{name}");
+        assert_eq!(status(&["replay", &rec, "--old-record"]), 1, "{name}");
         // and nothing of this is for a record of this version
         std::fs::write(&record, &whole).unwrap();
+        assert_eq!((status(&["replay", &rec]), status(&["replay", &rec, "--old-record"])), (0, 1), "{name}");
         assert!(main(&["replay".to_string(), rec.clone(), "--old-record".to_string()]).unwrap_err().message.contains("version 2"));
     }
     std::fs::remove_dir_all(&dir).unwrap();
