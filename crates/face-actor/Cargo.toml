@@ -1,0 +1,27 @@
+[package]
+name = "face-actor"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "WebAssembly solver: one device's share of a heat, wave or vibration problem given as a list of faces, for coefficients per place and solid cells, bit-exact with dyne-split's run"
+
+# Issue #675. It speaks the same interface as split-actor, so node-esp32 runs it unchanged.
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Wire format v2 and the solver interface constants (abi::field2d, abi::split)
+dyne-wire = { path = "../dyne-wire" }
+
+[features]
+# For a part of at most 448 units, in one page of 64 KiB with an 8 KiB stack; without it 1024 units and two pages
+small = []
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[workspace]

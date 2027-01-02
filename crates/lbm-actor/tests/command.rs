@@ -61,9 +61,18 @@ fn a_room_on_microcontrollers() {
     std::fs::write(&file, problem("[4, 24, 24]")).unwrap();
     let e = dyne(&["partition", s(&file), "--devices", s(&devices), "-o", s(&dir.join("large"))]).unwrap_err();
     assert!(e.contains("\"code\":\"E_INFEASIBLE_MEMORY\"") && e.contains("at most 640 units"), "{e}");
-    // the method in two dimensions has no such solver: a plan without modules that says why
-    std::fs::write(&file, problem("[12, 9]")).unwrap();
-    let text = ok(&["partition", s(&file), "--devices", s(&devices), "-o", s(&dir.join("flat"))]);
-    assert!(text.contains("no artifact for part(s) ") && text.contains("three-dimensional"), "{text}");
+    // in two dimensions another build, which holds more cells (issue #680)
+    std::fs::write(&file, problem("[30, 24]")).unwrap();
+    let flat = dir.join("flat");
+    ok(&["partition", s(&file), "--devices", s(&devices), "-o", s(&flat)]);
+    let plan = PartitionPlan::from_json(&std::fs::read_to_string(flat.join("plan.json")).unwrap()).unwrap();
+    for part in &plan.parts {
+        let cells: u64 = part.units.iter().map(|(a, b)| b - a + 1).sum();
+        let memory = part.module.as_ref().expect("the plan counts the module");
+        assert_eq!(memory.total() - memory.code, if cells <= 192 { 65536 } else { 131072 }, "{cells} cells");
+    }
+    ok(&["verify", s(&flat)]);
+    let ran = ok(&["run", s(&flat), "--verify-single"]);
+    assert!(ran.contains("the parts' modules on simulated boards give the same values bit for bit: yes\n"), "{ran}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

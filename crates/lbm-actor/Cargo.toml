@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/physical-edge-native/dyne"
-description = "WebAssembly solver: one device's cells of a split lattice Boltzmann problem (D3Q19), speaking Dyne's 2D solver interface, bit-exact with dyne-split's run"
+description = "WebAssembly solver: one device's cells of a split lattice Boltzmann problem (D3Q19, or D2Q9), speaking Dyne's 2D solver interface, bit-exact with dyne-split's run"
 
 # Issue #561. The configuration keys are split-actor's; a crate of its own, because a cell has nineteen values and
 # split-actor's memory is laid out for one.
@@ -24,6 +24,10 @@ flow3d-core = { path = "../flow3d-core" }
 # (at most 256), and without a feature 4 pages (at most 640)
 small = []
 medium = []
+# A 2D grid, nine directions, in place of a 3D one with nineteen (issue #680): at most 192, 512 and 1280 cells
+plane = []
+plane-small = ["plane", "small"]
+plane-medium = ["plane", "medium"]
 
 [dev-dependencies]
 # The modules of a plan, the simulated boards, and the reference run
