@@ -62,9 +62,17 @@ int dyne_mqtt_pub_bin(const char *sub, const void *d, int len, int qos, int max)
     return 0;
 }
 
-int64_t dyne_time_now_us(void) { return 0; }
+/* the PC's clock stands for the synchronised one, but only for a message that says steps by the clock: the other runs see a board
+ * without a synchronised time */
+static bool s_synced;
+int64_t dyne_time_now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return s_synced ? (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000 : 0;
+}
 int64_t dyne_time_at_local(int64_t t) { (void)t; return 0; }
-bool dyne_time_synced(void) { return false; }
+bool dyne_time_synced(void) { return s_synced; }
 bool dyne_range_take(dyne_range_frame_t *o, uint32_t *l, uint32_t *s) { (void)o; (void)l; (void)s; return false; }
 int dyne_range_sensors(uint32_t *id, double *x, double *y, double *yaw, int max) { (void)id; (void)x; (void)y; (void)yaw; (void)max; return 0; }
 int dyne_range_actor_zone_row(void) { return -1; }
@@ -81,6 +89,7 @@ int host_board(const uint8_t *part, uint32_t part_len, const char *message, int 
     cJSON *m = cJSON_ParseWithLength(message, strlen(message));
     const cJSON *i = cJSON_GetObjectItem(cJSON_GetObjectItem(m, "node"), "idx");
     s_id = i ? i->valueint : 0;
+    s_synced = cJSON_GetObjectItem(m, "clock") != NULL;
     cJSON_Delete(m);
     s_rand = 2463534242u + 7919u * (uint32_t)s_id;
     dyne_v2_on_cfg(message, (int)strlen(message));

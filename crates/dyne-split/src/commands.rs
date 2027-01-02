@@ -28,7 +28,7 @@
 //! dyne verify out/
 //! dyne onnx-coverage <model.onnx>
 //! dyne sn-diagnose <model> --places-file F --devices device.yaml|N --data FILE|FOLDER [-o out.json]   (see [`crate::sn::diagnose`])
-//! dyne replay <record> [--compare <record>]
+//! dyne replay <record> [--compare <record>] [--old-record]
 //! ```
 //!
 //! Every command is one function here ([`analyze`], [`partition`], [`write_output`], [`run`], [`verify`],
@@ -239,7 +239,7 @@ use crate::sha256::sha256_hex;
 use crate::solvers::GridSolver;
 
 /// The commands and their options, on one line.
-pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: the options at the end of `dyne --help`)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--parts auto|N [--inferences N] [--time-limit SECONDS] [--periodic]] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] [--weights-on-disk] -o out/ | resource device.yaml -o resource.yaml | measure [FILE] [--format f32|f64] | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run out/ --save FOLDER|--resume FOLDER [--save-every N] | run out/ --engine NAME | run out/ --on computers.txt | node --listen IP:PORT [--folder FOLDER] [--once] [--allow-any-address] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | sn-diagnose <model> (--places-file F | --places AxBxC) [--elements-file F] --devices device.yaml|N --data FILE|FOLDER [--division AxB[xC]|FILE] [--neighbors RULE] [--seed S] [--sample K] [--halo H] [--probes N] [--directions N] [--run-with COMMAND] [-o out.json] | replay <record> [--compare <record>] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--global-replica] [--allow-no-fallback] [--on-loss take_over|go_on] [--fallback-plans always|never] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified] | --solver problem.toml [--values FILE --data FILE])";
+pub const USAGE: &str = "dyne analyze <input> [--grain G] [--input-shape S] -o graph.dcg | partition <input>|--from-graph graph.dcg --devices device.yaml|N [--mode exact|realtime] [--ai-mode exact|structure-native (with it: the options at the end of `dyne --help`)] [--task infer|train] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--grain auto|element|axis:K] [--recurrent] [--actor split_actor.wasm] [--input-shape [NAME=]N,N,...]... [--fallback auto|forbid] [--allow-unverified] [--allow-suspended] [--parts auto|N [--inferences N] [--time-limit SECONDS] [--periodic]] [--set KEY=VALUE]... -o out/ | train <model.dynm> --devices device.yaml|N [--steps N] [--rate R] [--batch N] [--optimizer sgd|momentum|adam] [--recompute N] [--parameters names.txt] [--train-guarantee bit_exact|deterministic] [--input-seed S | --inputs FOLDER] [--input-range NAME:LO:HI]... [--target-seed T] [--verify-single] [--weights-on-disk] -o out/ | resource device.yaml -o resource.yaml | measure [FILE] [--format f32|f64] | run out/ [--steps N] [--verify-single] [--input-seed S | --inputs FOLDER [--outputs FOLDER]] [--input-range NAME:LO:HI]... [--stats stats.json] | run out/ --save FOLDER|--resume FOLDER [--save-every N] | run out/ --engine NAME | run out/ --on computers.txt | node --listen IP:PORT [--folder FOLDER] [--once] [--allow-any-address] | run <lbm problem.toml> --parts NxMxK [--steps N] [--verify-single] | verify out/ | onnx-coverage <model.onnx> | sn-diagnose <model> (--places-file F | --places AxBxC) [--elements-file F] --devices device.yaml|N --data FILE|FOLDER [--division AxB[xC]|FILE] [--neighbors RULE] [--seed S] [--sample K] [--halo H] [--probes N] [--directions N] [--run-with COMMAND] [-o out.json] | replay <record> [--compare <record>] [--old-record] | partition ... [--recovery rollback|reconstruct|none] [--checkpoint-interval N] [--replicas N] [--global-replica] [--allow-no-fallback] [--on-loss take_over|go_on] [--fallback-plans always|never] | verify out/ --plan fallback/without-<device>.json | run out/ --runtime runtime.yaml [--stats stats.json] [--record folder] | replace out/ --part N (--artifact FILE | --solver nn.dynm [--allow-unverified] | --solver problem.toml [--values FILE --data FILE])";
 
 /// The file of an output directory of the task `train` with the options the split was made with.
 pub const TASK_FILE: &str = "task.json";
@@ -316,6 +316,11 @@ run by ONNX Runtime agree within a tolerance. The plan states what holds.
 --mode says how the devices run, and not how the model is split. --mode exact, the default, is the
 synchronous mode: a device waits until its neighbours' values are there. --mode realtime is the realtime mode:
 no device waits, and each goes on with the last values that arrived.
+
+--verify-single compares a run with the same model on one device. Both use the same arithmetic of Dyne, so it does
+not notice a mistake that both make, such as sums added in another order.
+In dyne train of an ONNX model the training goes on with one computation that counts what the parts would send;
+--verify-single also takes every step with every part by itself and compares the two.
 ";
 
 /// [`USAGE`] for reading: every command on lines of its own, no line wider than 110 characters where the options
@@ -1283,6 +1288,11 @@ fn finish_output(staged: StagedDir, plan: &PartitionPlan, more: &[(String, Vec<u
         staged.write(name, bytes)?;
     }
     staged.write("plan.json", plan.to_json().as_bytes())?;
+    if let Some(files) = crate::board_files::place(&staged, plan)? {
+        let mut with = plan.clone();
+        files.into_iter().zip(&mut with.parts).for_each(|(f, p)| p.board_file = f);
+        staged.write("plan.json", with.to_json().as_bytes())?;
+    }
     staged.commit_output()
 }
 
@@ -1390,6 +1400,11 @@ pub(crate) fn onnx_of(dir: &Path) -> Result<Option<PathBuf>, SplitError> {
     }
 }
 
+/// What a run on several devices says where every part computed by itself.
+fn by_itself(devices: usize) -> &'static str {
+    if devices > 1 { ", each by itself with its own and received values" } else { "" }
+}
+
 /// Runs the plan of a dense ONNX model: one inference of the input of the seed, each part reading its rows from
 /// the weights' file by their position ([`crate::dense_stream::unit_values_split`]). The values are those of
 /// every unit (the inputs, then each layer's rows). One exchange per interface and direction is reported: all
@@ -1423,7 +1438,7 @@ fn run_onnx(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream, settin
     let equal = if settings.verify_single { Some(same_bits(&crate::dense_stream::unit_values(net, &x, &limits)?, &values)) } else { None };
     let values_sha256 = digest(&values);
     let mut text = format!("network: one inference ({steps} steps) of the input of seed {}, the weights read from their file\n", settings.input_seed);
-    text += &format!("{} parts ran {steps} steps; sha256 of the final values {values_sha256}\n", plan.parts.len());
+    text += &format!("{} parts ran {steps} steps{}; sha256 of the final values {values_sha256}\n", plan.parts.len(), by_itself(split.devices));
     for (interface, from, to, bytes, exchanges) in &measured {
         text += &format!("interface {interface}, part {from} to part {to}: {exchanges} exchanges of {bytes} bytes\n");
     }
@@ -1479,7 +1494,7 @@ fn run_onnx_inputs(plan: &PartitionPlan, net: &crate::dense_stream::DenseStream,
         values.extend(out);
     }
     let values_sha256 = digest(&values);
-    text = format!("network: {runs} inferences ({steps} steps each), the weights read from their file\n{text}{devices} parts ran {steps} steps; sha256 of the final values {values_sha256}\n");
+    text = format!("network: {runs} inferences ({steps} steps each), the weights read from their file\n{text}{devices} parts ran {steps} steps{}; sha256 of the final values {values_sha256}\n", by_itself(devices));
     let mut measured = Vec::new();
     for i in &plan.interfaces {
         for (from, to) in [(i.a, i.b), (i.b, i.a)] {
@@ -1687,6 +1702,7 @@ fn verify_read(dir: &Path, out: &Output, to_run: bool) -> Result<String, SplitEr
             crate::part_module::check_memory(part, bytes)?;
         }
     }
+    crate::board_files::check(dir, &out.plan)?;
     // the mandatory rules (REQ-IN-1), for the plan and for every fallback plan
     let expanded_graph = if out.blocks_only { None } else { Some(expanded_of(dir, out)?) };
     let settings_path = dir.join(crate::verify_rules::SETTINGS_FILE);
@@ -2467,7 +2483,7 @@ fn run_operators(plan: &PartitionPlan, g: &crate::opgraph::OpGraph, unit_of_poin
         values.extend(set_values);
     }
     let values_sha256 = digest(&values);
-    text += &format!("{} parts ran 1 step{}; sha256 of the final values {values_sha256}\n", plan.parts.len(), if apart && devices > 1 { ", each by itself with its own and received values" } else { "" });
+    text += &format!("{} parts ran 1 step{}; sha256 of the final values {values_sha256}\n", plan.parts.len(), by_itself(if apart { devices } else { 1 }));
     let fallback_runtime = blocks.runner.versions();
     if let Some(runtime) = &fallback_runtime {
         text += &format!("operators without an implementation of Dyne's own were run by {runtime}\n");
@@ -3721,6 +3737,12 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     let mut sent = Vec::new();
     for done in losses.len() as u64 + 1..=run.steps {
         let (step, next) = train_step_on_plan(&net, &mut part, &inputs, &targets, rate, &hyper, &state, guarantee)?;
+        #[cfg(test)]
+        let step = {
+            let mut step = step;
+            step.step.loss = crate::planted::off(crate::planted::Fault::SplitStep, step.step.loss);
+            step
+        };
         sent = sent_by_interface(&part.plan, step.devices, &step.forward_bytes, &step.backward_bytes);
         losses.push(step.step.loss);
         finite.look(losses.len(), step.step.loss, step.step.gradients.numbers(), step.step.updated.numbers());
@@ -3941,7 +3963,7 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
     let (command, rest) = args.split_first().ok_or_else(usage)?;
     // positional arguments, options with a value, and flags
     let with_value = ["-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--steps", "--input-seed", "--compare", "--parts", "--task", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--set", "--stats", "--recovery", "--on-loss", "--fallback-plans", "--checkpoint-interval", "--replicas", "--plan", "--runtime", "--record", "--part", "--artifact", "--rate", "--target-seed", "--fallback", "--solver", "--inputs", "--outputs", "--grain", "--actor", "--input-range", "--sample", "--probes", "--directions", "--division", "--run-with", "--time-limit", "--inferences", "--format", "--save", "--save-every", "--engine", "--on", "--listen", "--folder", "--values"];
-    let flags = ["--periodic", "--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--global-replica", "--skip-verify", "--weights-on-disk", "--serve", "--without-exchange", "--once", "--allow-any-address"];
+    let flags = ["--periodic", "--verify-single", "--allow-unverified", "--allow-suspended", "--allow-no-fallback", "--global-replica", "--skip-verify", "--weights-on-disk", "--serve", "--without-exchange", "--once", "--allow-any-address", "--old-record"];
     // the options of the conversion (`--ai-mode structure-native`) are listed by its own module
     let with_value: Vec<&str> = with_value.iter().copied().chain(crate::sn::command::OPTIONS).collect();
     let flags: Vec<&str> = flags.iter().copied().chain(crate::sn::command::FLAGS).collect();
@@ -4044,7 +4066,7 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
             // an ONNX model that is converted from recorded pairs need not be read as a graph of operators: its
             // declared shapes are enough. Where the file declares none, the graph gives them
             match crate::sn::command::from_onnx_file(&path, &options, &set, &devices, &settings, &out) {
-                Ok(Some(text)) => return Ok(text),
+                Ok(Some(text)) => return Ok(text + &crate::board_files::text(&out)?),
                 Ok(None) => {}
                 Err(e) if e.code == crate::error::ErrorCode::DynamicShape => {}
                 Err(e) => return Err(e),
@@ -4052,7 +4074,7 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
             let input = settings.read_input_on(&path, Some(&devices))?;
             // `--ai-mode structure-native` converts instead of splitting: its own module, its own output
             if let Some(text) = crate::sn::command::from_command_line(&options, &set, &input, &devices, &settings, &out)? {
-                return Ok(text);
+                return Ok(text + &crate::board_files::text(&out)?);
             }
             if let Some(wish) = &wish {
                 if let Some(other) = ["--recovery", "--fallback-plans", "--checkpoint-interval", "--replicas", "--actor"].into_iter().find(|n| option(n).is_some()).or(["--allow-no-fallback", "--global-replica"].into_iter().find(|n| set.contains(n))) {
@@ -4161,7 +4183,7 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
                 }
             }
             text += &crate::heal_cmd::run_note(&part.plan, &input, &settings);
-            Ok(text + &crate::part_module::modules_text(&part))
+            Ok(text + &crate::part_module::modules_text(&part) + &crate::board_files::text(&out)?)
         }
         "train" => {
             allowed(&["-o", "--devices", "--nodes", "--mode", "--train-guarantee", "--batch", "--optimizer", "--recompute", "--parameters", "--input-shape", "--grain", "--set", "--steps", "--rate", "--input-seed", "--target-seed", "--inputs", "--input-range", "--verify-single", "--weights-on-disk", "--allow-unverified", "--save", "--resume", "--save-every"])?;
@@ -4428,8 +4450,8 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
             onnx_coverage(&one("model")?)
         }
         "replay" => {
-            allowed(&["--compare", "--stats"])?;
-            crate::heal_cmd::replay(&one("record")?, option("--compare").map(Path::new), option("--stats").map(Path::new))
+            allowed(&["--compare", "--stats", "--old-record"])?;
+            crate::heal_cmd::replay(&one("record")?, option("--compare").map(Path::new), option("--stats").map(Path::new), set.contains(&"--old-record"))
         }
         "replace" => {
             allowed(&["--part", "--artifact", "--solver", "--values", "--data", "--allow-unverified"])?;
@@ -4454,7 +4476,8 @@ pub fn main_with(args: &[String], make: &mut dyn crate::engine::Engines) -> Resu
                     if set.contains(&"--allow-unverified") {
                         return Err(SplitError::bad_input("--allow-unverified", "for a converted model the conversion's own option applies"));
                     }
-                    return crate::sn::kept::replace(&one("output directory")?, part, Path::new(solver));
+                    let dir = one("output directory")?;
+                    return Ok(crate::sn::kept::replace(&dir, part, Path::new(solver))? + &crate::board_files::text(&dir)?);
                 }
                 (Some(_), None) if one("output directory")?.join(crate::sn::kept::FILE).exists() => {
                     return Err(SplitError::mode_unsupported("replace", "in a converted model a part's solver is replaced by a heat problem (.toml), not by a network"));

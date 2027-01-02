@@ -235,8 +235,13 @@ fn c1_processes_have_the_bits_of_one_device() {
             assert!(sent(&text) > 0, "{name}: {text}");
         }
     }
-    drop(nodes);
+    // (a node deletes a run's folder after the run has ended here, so it is not ended before that)
+    let ended = Instant::now();
+    while dir.left() > 0 && ended.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(dir.left(), 0, "the nodes delete what they were sent");
+    drop(nodes);
 }
 
 #[test]

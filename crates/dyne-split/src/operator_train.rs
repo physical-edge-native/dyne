@@ -547,6 +547,8 @@ fn take_steps(
         let before = measured.then(|| state.clone());
         let mut file = files.next()?;
         let (step, sent) = advance(&model, Some(part.into()), &inputs, &targets, rate, &hyper, &mut state, settings.recompute, guarantee, storage(on_disk, &mut file), None)?;
+        #[cfg(test)]
+        let step = Advance { loss: crate::planted::off(crate::planted::Fault::SplitStep, step.loss), ..step };
         // what a run to compare with gives is read again only by its next step
         let mut own_file = || if step_number < run.steps { files.next() } else { Ok(None) };
         losses.push(step.loss);

@@ -360,27 +360,58 @@ fn a_module_of_another_format_is_not_a_replacement() {
     assert_eq!(check_replacement(&same[0].bytes, &other[0].bytes).unwrap_err().code.as_str(), "E_INTERFACE_MISMATCH");
 }
 
-/// Transport by a constant flow, in `f64` and in `f32`: the bits of the PC's solver on one device, for flows along and
-/// against the axes, with parts that only send, and over a network that loses messages.
+/// Transport by a constant flow, for flows along and against the axes, with parts that only send.
 #[test]
 fn the_transport_modules_give_the_bits_of_the_solver_on_one_device() {
+    as_on_one_device("advection_upwind", &[("[60]", 60, "[1.3]"), ("[60]", 60, "[-1.3]"), ("[10, 8]", 80, "[0.7, -0.9]"), ("[10, 8]", 80, "[0, 0.9]"), ("[5, 4, 6]", 120, "[-0.4, 0.5, 0.6]")], |v| format!("[flow]\nvelocity = {v}\n"));
+}
+
+/// Diffusion with a coefficient per axis, one of them zero too, and on a grid that is two and one points wide.
+#[test]
+fn the_modules_of_diffusion_along_the_axes_give_the_bits_of_the_solver_on_one_device() {
+    let cases = [("[60]", 60, "0.5"), ("[10, 8]", 80, "0.4, 0.05"), ("[10, 8]", 80, "0, 0.4"), ("[5, 4, 6]", 120, "0.2, 0.27, 0.01"), ("[3, 20]", 60, "0.3, 0.1"), ("[1, 60]", 60, "0.2, 0.3")];
+    as_on_one_device("anisotropic_diffusion", &cases, |k| format!("[coefficients]\n{}", k.split(", ").zip(["x", "y", "z"]).map(|(k, a)| format!("alpha_{a} = {k}\n")).collect::<String>()));
+}
+
+/// The fourth-order equation, which reads diagonal neighbours and those two steps away.
+#[test]
+fn the_modules_of_the_fourth_order_equation_give_the_bits_of_the_solver_on_one_device() {
+    let cases = [("[60]", 60, "0.04"), ("[10, 8]", 80, "0.01"), ("[5, 5, 6]", 150, "0.004"), ("[10, 8]", 80, "0")];
+    as_on_one_device("fourth_order", &cases, |k| format!("[coefficients]\nkappa = {k}\n"));
+}
+
+/// A field that drives another one, the source changing in every step or in every third or fourth.
+#[test]
+fn the_modules_of_a_driven_field_give_the_bits_of_the_solver_on_one_device() {
+    let cases = [("[60]", 60, "1 0.5 0.3 2"), ("[10, 8]", 80, "3 0.3 0.1 0.7"), ("[5, 4, 6]", 120, "4 0.2 0.05 1"), ("[1, 60]", 60, "4 0.3 0.05 1"), ("[10, 8]", 80, "3 0.3 0 1"), ("[10, 8]", 80, "3 0.3 0.1 0")];
+    as_on_one_device("one_way_pair", &cases, |k| {
+        let k: Vec<&str> = k.split(' ').collect();
+        format!("source_every = {}\n[coefficients]\nalpha = {}\nalpha_source = {}\ngamma = {}\n", k[0], k[1], k[2], k[3])
+    });
+}
+
+/// The modules of `kind` in `f64` and in `f32`, over a network that loses messages: the bits of the PC's solver on one
+/// device. `cases`: the grid, its points and what `section` makes the equation's numbers of.
+fn as_on_one_device(kind: &str, cases: &[(&str, usize, &str)], section: impl Fn(&str) -> String) {
     use dyne_split::builtin_run::Arithmetic;
     use dyne_split::exec::run_single;
     use dyne_split::part_module::flux_part_modules_in;
     use dyne_split::solvers::GridSolver;
     let actor = actor();
-    for (grid, points, velocity) in [("[60]", 60usize, "[1.3]"), ("[60]", 60, "[-1.3]"), ("[10, 8]", 80, "[0.7, -0.9]"), ("[10, 8]", 80, "[0, 0.9]"), ("[5, 4, 6]", 120, "[-0.4, 0.5, 0.6]")] {
+    for &(grid, points, numbers) in cases {
         for boundary in ["insulated", "fixed", "periodic"] {
             let values: Vec<f64> = (0..points).map(|i| (i % 7) as f64 / 3.0 + if i > points / 2 { 0.7 } else { 0.0 }).collect();
             let bytes_of: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
             let text = format!(
-                "[problem]\nkind = \"advection_upwind\"\ngrid = {grid}\nspacing = 0.7\ndt = 0.3\nsteps = 1\n[flow]\nvelocity = {velocity}\n[boundary]\nkind = \"{boundary}\"\n[initial]\nfile = \"x.f64\"\nsha256 = \"{}\"\n",
+                "[problem]\nkind = \"{kind}\"\ngrid = {grid}\nspacing = 0.7\ndt = 0.3\nsteps = 1\n{}[boundary]\nkind = \"{boundary}\"\n[initial]\nfile = \"x.f64\"\nsha256 = \"{}\"\n",
+                section(numbers),
                 sha256_hex(&bytes_of)
             );
             let mut file = parse(&text).unwrap();
             file.apply_initial(&bytes_of).unwrap();
             let problem = file.graph().unwrap().graph.to_problem();
-            let split = Split { device: (0..points).map(|v| v * 3 / points).collect() };
+            let units = problem.len(); // (a pair of fields has two per point)
+            let split = Split { device: (0..units).map(|v| v * 3 / units).collect() };
             let mut last = Vec::new();
             for arithmetic in [Arithmetic::F64, Arithmetic::F32] {
                 let modules = flux_part_modules_in(&actor, arithmetic, &file, &split).unwrap_or_else(|e| panic!("{}", e.to_json()));
@@ -388,11 +419,11 @@ fn the_transport_modules_give_the_bits_of_the_solver_on_one_device() {
                 for steps in [1u64, 2, 90] {
                     let one = run_single(&problem, &solver, steps).unwrap().values;
                     let (got, _) = run_part_modules(&bytes(&modules), steps, &NetOptions::new(0.2, 1000, 1500)).unwrap_or_else(|e| panic!("{}", e.to_json()));
-                    assert!(same_bits(&got, &one), "{} {grid} {velocity} {boundary}, {steps} steps", arithmetic.name());
+                    assert!(same_bits(&got, &one), "{} {grid} {numbers} {boundary}, {steps} steps", arithmetic.name());
                     last = if steps == 90 { [last, vec![one]].concat() } else { last };
                 }
             }
-            assert_ne!(last[0], last[1], "{grid} {velocity} {boundary}: 32 bits are not 64");
+            assert_ne!(last[0], last[1], "{grid} {numbers} {boundary}: 32 bits are not 64");
         }
     }
 }

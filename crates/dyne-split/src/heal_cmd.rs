@@ -8,7 +8,7 @@
 //! | `dyne verify out/ --plan fallback/without-<device>.json` | Checks one fallback plan: against the graph, against the `resource.yaml` that `device.yaml` gives without the device, and that it uses no device that is not alive there |
 //! | `dyne run out/ --runtime runtime.yaml [--stats stats.json] [--record folder]` (`--runtime` or `--record` selects this run) | Runs the plan under self-healing ([`crate::heal_run::HealRun`]) with the events of `runtime.yaml`; writes the statistics, the record (`folder/record.txt`), the rewritten `resource.yaml` and every plan made while running (`replans/`) |
 //! | `dyne run out/ --serve [--runtime runtime.yaml] [--stats stats.json] [--record folder]` of a controller split with `--mode realtime` | The same for a converted controller whose inputs come on the standard input ([`serve`], [`crate::sn::limb_run`]) |
-//! | `dyne replay <record> [--compare <record>] [--stats stats.json]` | Computes a recorded run again on one computer and reports the first step and part whose state differs from the record (or from the record given with `--compare`) |
+//! | `dyne replay <record> [--compare <record>] [--stats stats.json] [--old-record]` | Computes a recorded run again on one computer and reports the first step and part whose state differs from the record (or from the record given with `--compare`) |
 //! | `dyne replace out/ --part N --artifact FILE` | Puts another description in place of part N's, if it exchanges in the same form; only that part's hash changes |
 //!
 //! # `runtime.yaml`
@@ -2324,19 +2324,29 @@ pub fn differs(replay_text: &str) -> bool {
     replay_text.lines().last().is_some_and(|l| l.starts_with("{\"first_difference\":{"))
 }
 
-/// `dyne replay <record> [--compare <record>] [--stats stats.json]`: computes the recorded run again on one
+/// `dyne replay <record> [--compare <record>] [--stats stats.json] [--old-record]`: computes the recorded run again on one
 /// computer and compares its states with the record's own, or with those of the record given to compare with.
 /// The last line printed is JSON: `{"first_difference":null,"steps":N}` or
 /// `{"first_difference":{"step":S,"part":P,"recorded_sha256":H,"replayed_sha256":H},"steps":N}`: the smallest step,
 /// and at it the smallest part, whose hash differs, with both hashes; the exit status is then 1 ([`differs`]). A record is a file, or a folder that holds `record.txt`.
-pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>) -> Result<String, SplitError> {
+///
+/// A record of version 1 does not say all that a part received, so its replay cannot show that the steps were computed right: it is refused unless `old`
+/// is set (`--old-record`), and then the text says so and never that the states are equal.
+pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>, old: bool) -> Result<String, SplitError> {
     let field = record_of(record)?;
-    let stepper = stepper_of(&field, if record.is_dir() { record } else { record.parent().unwrap_or(Path::new(".")) })?;
-    let (replayed, state) = replay_record(&field, &stepper)?;
     let other = match compare {
         Some(p) => record_of(p)?,
         None => field.clone(),
     };
+    let is_old = field.version < 2 || other.version < 2;
+    if is_old && !old {
+        return Err(SplitError::mode_unsupported("replay", "the record is of version 1, from an earlier dyne, and does not say all that the parts received, so its replay cannot show that the steps were computed right; --old-record replays it all the same"));
+    }
+    if old && !is_old {
+        return Err(bad("--old-record", "it is for a record of version 1, and this one is of version 2"));
+    }
+    let stepper = stepper_of(&field, if record.is_dir() { record } else { record.parent().unwrap_or(Path::new(".")) })?;
+    let (replayed, state) = replay_record(&field, &stepper)?;
     let difference = first_difference(&other, &replayed);
     if let Some(path) = stats {
         let st = RunStats { steps: replayed.steps.len() as u64, steps_computed: replayed.steps.len() as u64, ..RunStats::default() };
@@ -2344,10 +2354,14 @@ pub fn replay(record: &Path, compare: Option<&Path>, stats: Option<&Path>) -> Re
     }
     let against = if compare.is_some() { "the record compared with" } else { "the record" };
     let mut text = std::format!("replayed {} steps on one computer\n", replayed.steps.len());
-    if field.version < 2 {
-        text += "the record is of version 1, from an earlier dyne: a message that is missing in it does not show in this replay\n";
+    if is_old {
+        text += "the record is of version 1, from an earlier dyne: a message or a flux that is missing in it, and a part that used a value it never received, do not show in this replay\n";
     }
     match &difference {
+        None if is_old => {
+            text += "no difference was found in what the record holds, which does not show that the steps were computed right\n";
+            text += &std::format!("{{\"first_difference\":\"not_known\",\"steps\":{}}}\n", replayed.steps.len());
+        }
         None => {
             text += &std::format!("every step's state equals {against} bit for bit\n");
             text += &std::format!("{{\"first_difference\":null,\"steps\":{}}}\n", replayed.steps.len());

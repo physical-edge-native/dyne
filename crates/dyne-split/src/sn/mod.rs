@@ -1104,6 +1104,8 @@ pub fn convert(original: &Original, places: &Places, devices: &DeviceMapInput, s
         }
     }
     let Layout { graph, coupling, mut part, part_of_place, device_of_part, by_hand, decided, resource } = layout(places, format, devices, settings, (values_in, values_out))?;
+    // (before the training, which can take long)
+    crate::board_files::room_for_the_smallest(&part.plan, &resource, settings.matcher.memory_share)?;
     let parts = device_of_part.len();
     if settings.global == GlobalSetting::Required {
         // a device that is named and will not do is said before anything is trained

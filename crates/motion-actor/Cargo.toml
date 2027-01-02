@@ -1,0 +1,26 @@
+[package]
+name = "motion-actor"
+version = "0.3.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/physical-edge-native/dyne"
+description = "Constant-velocity prediction of what moves in one board's area of a room, in whole numbers, with a limit on the work per step"
+
+[lib]
+# cdylib = the WebAssembly solver / rlib = native tests
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Wire format v2 and the constants of the solver interface
+dyne-wire = { path = "../dyne-wire" }
+
+[dev-dependencies]
+# Runs the built .wasm and counts its instructions
+wasmi = "0.47"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+
+[workspace]

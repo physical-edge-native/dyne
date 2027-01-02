@@ -433,7 +433,10 @@ fn gradients<'g>(g: &'g OpGraph, trace: &Trace, inputs: &[Tensor], targets: &[Te
     }
     squares.sort_by_key(|x| (x.0, x.1));
     let loss = squares.into_iter().fold(0.0, |sum, x| f.a(sum, x.2));
-    Ok((f.d(loss, count as f64), all, sent))
+    let loss = f.d(loss, count as f64);
+    #[cfg(test)]
+    let loss = crate::planted::off(crate::planted::Fault::PartsByThemselves, loss);
+    Ok((loss, all, sent))
 }
 
 /// The most memory that [`fits`] lets the devices of a divided step take together.

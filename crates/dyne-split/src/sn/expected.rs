@@ -54,6 +54,7 @@ pub fn expected_plan(dir: &Path, plan: &PartitionPlan) -> SplitResult<PartitionP
     // the warnings, and what is said of every interface, are figures; the rest of the reasons are the search's words
     crate::verify_rules::same_reasons(plan, &made)?;
     made.decisions.clone_from(&plan.decisions);
+    crate::board_files::taken_over(plan, &mut made);
     made.analysis.notes.clone_from(&plan.analysis.notes);
     Ok(made)
 }

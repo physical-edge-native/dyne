@@ -65,10 +65,26 @@ fn every_message_of_a_record_is_needed() {
         }
         // (once the flow has turned round the plan sends both ways, and a step reads what comes with the flow)
         assert_eq!(shown, if name == "flow" { all / 2 } else { all }, "{name}");
-        // a record of an earlier version is read, and what its replay does not show is said
+        // a record of an earlier version does not hold all this: it is refused, or replayed on request without ever being called equal. A record of this
+        // version without its messages and with the first line of the earlier one is the same
         let old: String = lines.iter().filter(|l| !l.starts_with("flux ")).map(|l| if *l == "dyne-record 2" { "dyne-record 1\n".to_string() } else { format!("{l}\n") }).collect();
-        std::fs::write(&record, old).unwrap();
-        assert!(replay().contains("\"first_difference\":null") && replay().contains("the record is of version 1"), "{name}: {}", replay());
+        let stripped: String = old.lines().filter(|l| !l.starts_with("message ")).map(|l| format!("{l}\n")).collect();
+        for earlier in [&old, &stripped] {
+            std::fs::write(&record, earlier).unwrap();
+            let e = main(&["replay".to_string(), rec.clone()]).unwrap_err();
+            assert!(e.code.as_str() == "E_MODE_UNSUPPORTED" && e.message.contains("version 1") && e.message.contains("--old-record"), "{name}: {}", e.message);
+            let t = run(&["replay", &rec, "--old-record"]);
+            assert!(t.contains("does not show that the steps were computed right") && t.contains("{\"first_difference\":\"not_known\","), "{name}: {t}");
+            assert!(!t.contains("equal") && !t.contains("null"), "{name}: {t}");
+        }
+        // a difference that it does show is named
+        let at_state = old.find("\nstate ").unwrap() + 7;
+        let digit = if old.as_bytes()[at_state] == b'0' { "1" } else { "0" };
+        std::fs::write(&record, format!("{}{digit}{}", &old[..at_state], &old[at_state + 1..])).unwrap();
+        assert!(run(&["replay", &rec, "--old-record"]).contains("the first difference from the record: step "), "{name}");
+        // and nothing of this is for a record of this version
+        std::fs::write(&record, &whole).unwrap();
+        assert!(main(&["replay".to_string(), rec.clone(), "--old-record".to_string()]).unwrap_err().message.contains("version 2"));
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

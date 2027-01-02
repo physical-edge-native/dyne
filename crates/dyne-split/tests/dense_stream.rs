@@ -15,7 +15,7 @@ mod dense_files;
 use dense_files::{devices_yaml, number, scratch, write_model, Form, Layer, Place};
 use dyne_split::blocks::dense_graph;
 use dyne_split::dense::{infer, infer_split, Network};
-use dyne_split::dense_stream::{self, DenseStream, Limits};
+use dyne_split::dense_stream::{self, DenseStream, Limits, Sends};
 use dyne_split::device_map::DeviceMapInput;
 use dyne_split::error::ErrorCode;
 use dyne_split::matching::Settings;
@@ -370,4 +370,52 @@ fn the_command_handles_a_model_above_the_edge_limit() {
     // a realtime split of such a model is refused, not made as one for the synchronous mode
     let e = main(&args(&["partition", model.to_str().unwrap(), "--devices", yaml.to_str().unwrap(), "--mode", "realtime", "-o", dir.join("out-rt").to_str().unwrap()])).unwrap_err();
     assert_eq!(e.code, ErrorCode::ModeUnsupported, "{}", e.to_json());
+}
+
+/// Every device of a split run is by itself (issue #636): it has its own values and those it was sent, and nothing else. So
+/// a value that is left out of a message stops the run, whichever value it is, and the run that is complete is a measurement.
+#[test]
+fn a_device_that_was_not_sent_a_value_cannot_go_on() {
+    let layers = [
+        Layer { n_in: 7, n_out: 9, form: Form::GemmRows, bias: true, act: Some("Relu") },
+        Layer { n_in: 9, n_out: 6, form: Form::MatMul, bias: true, act: Some("Tanh") },
+        Layer { n_in: 6, n_out: 4, form: Form::GemmCols, bias: false, act: None },
+    ];
+    let dir = scratch("left-out");
+    let path = write_model(&dir, "model.onnx", &layers, false, 17, Place::Inside);
+    let (net, memory) = (DenseStream::from_onnx_file(&path).unwrap(), Network::from_onnx_file(&path).unwrap());
+    let (x, limits) = (inputs(7, 3), Limits { memory_bytes: 16, ..Limits::default() });
+    let single = infer(&memory, &x).unwrap();
+    let units = net.units();
+    // halves of every level's units taken together, units in turn, a device without units (1), and a device for every unit
+    let assignments: [Vec<usize>; 4] = [(0..units).map(|u| u * 2 / units).collect(), (0..units).map(|u| u % 3).collect(), (0..units).map(|u| u % 2 * 2).collect(), (0..units).collect()];
+    for device in assignments {
+        let sends = Sends::of(&net, &device, &limits).unwrap();
+        let split = dense_stream::infer_with_sends(&net, &device, &sends, &x, &limits).unwrap();
+        assert_eq!(split, infer_split(&memory, &device, &x).unwrap());
+        assert!(same_bits(&split.outputs, &single));
+        let mut left_out = 0;
+        for (l, of) in sends.0.iter().enumerate() {
+            for (m, (_, _, stretches)) in of.iter().enumerate() {
+                for (k, &(a, b)) in stretches.iter().enumerate() {
+                    let mut fewer = sends.clone();
+                    fewer.0[l][m].2.splice(k..=k, [(a, (a + b) / 2), ((a + b) / 2 + 1, b)]);
+                    let e = dense_stream::infer_with_sends(&net, &device, &fewer, &x, &limits).unwrap_err();
+                    assert!(e.message.contains(&format!("of layer {l} reads value {} ", (a + b) / 2)), "{}", e.message);
+                    left_out += 1;
+                }
+                let mut fewer = sends.clone();
+                fewer.0[l].remove(m);
+                assert!(dense_stream::infer_with_sends(&net, &device, &fewer, &x, &limits).is_err());
+            }
+        }
+        assert!(left_out > 0);
+    }
+    // messages of another assignment or model are refused before anything runs
+    let device: Vec<usize> = (0..units).map(|u| u % 2).collect();
+    let mut wrong = Sends::of(&net, &device, &limits).unwrap();
+    wrong.0[0][0].1 = 2;
+    assert!(dense_stream::infer_with_sends(&net, &device, &wrong, &x, &limits).is_err());
+    wrong.0.pop();
+    assert!(dense_stream::infer_with_sends(&net, &device, &wrong, &x, &limits).is_err());
 }
