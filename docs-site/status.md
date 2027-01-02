@@ -72,7 +72,7 @@ The inputs were random numbers: this checks the split, not what the models are g
 
 **Some acceptance tests are weak: they would pass although the implementation is broken.** The acceptance tests follow Dyne's specification and are not public. On 2027-01-01 an AI assistant that had not worked on the library checked them, by breaking copies of the library on purpose; the tests that take long were read and not run. About half of them would still pass with some such break. That does not mean that the library is wrong in these places; it means that these tests do not show that it is right.
 
-Tests in the repository now plant such faults and require that Dyne reports them: a number that is not sent between two parts of an ONNX model or of a converted Transformer, a training step whose parts do not agree with it or that leaves its bound, and a part that fits on no device. Some of them cover small problems only. For a model with several kinds of operator, the test of the number that is not sent sees the fault in the counted bytes; it would not notice if `dyne run` went back to one computation for the values. The other weak tests are still to be repaired.
+Tests in the repository now plant such faults and require that Dyne reports them: a number that is not sent between two parts of an ONNX model or of a converted Transformer, a training step whose parts do not agree with it or that leaves its bound, and a part that fits on no device. Some of them cover small problems only. For a model that is not just a chain of dense layers, the test of the number that is not sent sees the fault in the counted bytes; it would not notice if `dyne run` went back to one computation for the values. The other weak tests are still to be repaired.
 
 ## Which modes go together
 
