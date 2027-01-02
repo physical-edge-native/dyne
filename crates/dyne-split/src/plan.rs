@@ -3352,7 +3352,8 @@ fn partition_with_global_units(
     let mut deliveries = Demand::from_graph(graph).deliveries;
     deliveries.retain(|x| is_global(x.unit as u64));
     let device_of = |u: u64| out.plan.parts.iter().position(|p| p.units.iter().any(|&(a, b)| (a..=b).contains(&u))).map_or(d, |k| part_device[k]);
-    let raw: Vec<usize> = graph.couplings().iter().filter(|c| c.raw).map(|c| device_of(c.src)).collect();
+    // (readings between global units are not in the collected amount, so they do not stand for anything in it)
+    let raw: Vec<usize> = graph.couplings().iter().filter(|c| c.raw && !is_global(c.src) && !is_global(c.dst)).map(|c| device_of(c.src)).collect();
     out.plan.traffic.deliver(&deliveries, &|_| Some(d), &|x| raw.contains(&x), supply)?;
     if !deliveries.is_empty() {
         for (net, (_, row)) in out.plan.networks.iter_mut().zip(&out.plan.traffic.networks) {

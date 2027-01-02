@@ -371,3 +371,23 @@ fn readings_count_once_beside_what_is_said_of_a_global_unit() {
         assert_eq!(p.traffic.total.centralized_baseline, int(collected), "{readings:?}");
     }
 }
+
+/// Readings between units of the global model are not among the collected ones, so they do not stand for what its device says.
+#[test]
+fn readings_of_global_units_do_not_hide_what_is_said() {
+    for raw in [false, true] {
+        let base = line(true);
+        let mut whole = Field::new(1, Reach::Global);
+        whole.role = FieldRole::Global;
+        let (mut units, mut couplings) = (base.units().to_vec(), base.couplings().to_vec());
+        units.extend([4, 5].map(|i| Unit::new(i, 1, 100, 8, int(10))));
+        couplings.extend((0..4).flat_map(|i| [(i, 4), (4, i)]).map(|(a, b)| Coupling::new(a, b, Rational::new(1, 50).unwrap(), Timescale::Inf, Kind::Info, 8)));
+        let mut read_there = Coupling::new(4, 5, Rational::new(1, 5).unwrap(), Timescale::Inf, Kind::Info, 100);
+        read_there.raw = raw;
+        couplings.push(read_there);
+        let said = base.deliveries().iter().cloned().chain([read(4, "b", 9)]).collect();
+        let g = CouplingGraph::new(vec![base.fields()[0].clone(), whole], units, couplings).unwrap().with_deliveries(said).unwrap();
+        let p = plan(&g, &format!("global_model: b\n{}", two_boards(false)), &PlanOptions::default()).unwrap();
+        assert_eq!(p.traffic.total.centralized_baseline, int(180 + 90), "raw between global units: {raw}");
+    }
+}
