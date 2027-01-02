@@ -34,12 +34,14 @@ fn prepare(name: &str, boards: usize, feed: Feed) -> (PathBuf, SharedRun, Vec<u1
     let map = DeviceMapInput::from_yaml(&format!("networks:\n  - {{id: radio, kind: wireless, devices: [{}]}}\ndevices:\n{devices}", ids.join(", "))).unwrap();
     let converted = sn::convert(&original, &Places::grid([4, 2, 1], 1.0).unwrap(), &map, &settings).unwrap();
     sn::command::write_files(&dir.join("out"), &map, &converted, &[]).unwrap();
-    // two ports next to each other per board: the exchange and the input
+    // three ports next to each other per board: the exchange, the input, and one for an application's own messages
     let mut held = Vec::new();
     while held.len() < boards + 1 {
         let one = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let next = one.local_addr().unwrap().port().checked_add(1).and_then(|p| UdpSocket::bind(("127.0.0.1", p)).ok());
-        held.extend(next.map(|n| (one, n)));
+        let after = |k| one.local_addr().unwrap().port().checked_add(k).and_then(|p| UdpSocket::bind(("127.0.0.1", p)).ok());
+        if let (Some(a), Some(b)) = (after(1), after(2)) {
+            held.push((one, a, b));
+        }
     }
     let ports: Vec<u16> = held.iter().map(|s| s.0.local_addr().unwrap().port()).collect();
     let addresses: BTreeMap<String, String> = ids.iter().map(String::as_str).chain(["global"]).zip(&ports).map(|(id, p)| (id.to_string(), format!("127.0.0.1:{p}"))).collect();
@@ -125,5 +127,50 @@ fn a_solver_that_takes_no_new_input_is_refused_before_the_run() {
     old[at] = b'x';
     let refused = start(&dir, &old, b, &b.message, ports[0]).wait_with_output().unwrap();
     assert!(String::from_utf8(refused.stdout).unwrap().contains("live input needs a part whose solver takes it"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An application's own task beside the run (issue #697): `node-esp32/app_example` takes the sensor's frames, gives the model its
+/// input and sends the other boards messages of its own. Runs when the build has it: `DYNE_APP_DIR=../app_example cargo test`.
+#[cfg(dyne_app)]
+#[test]
+fn an_applications_task_gives_the_input_and_the_records_have_the_bits_of_one_device() {
+    let feed = Feed { uses: 60, period_ms: 25 };
+    let (dir, run, ports) = prepare("app", 3, feed);
+    // 20 frames, one every 50 ms; frame k measures k * 100 mm in every zone but the first, which is not measured
+    let frames: String = (0..20).map(|k| format!("F,{},{k},64,31,{}{}0\n", 1000 + 50 * k, "9000,".to_string() + &format!("{},", k * 100).repeat(63), "255,".to_string() + &"5,".repeat(63))).collect();
+    // (a line cut off, as at the end of a recording, and one that is no frame)
+    std::fs::write(dir.join("frames.csv"), format!("#BOOT\n{frames}F,9999,20,64,31,5,5,5\n")).unwrap();
+    let boards: Vec<Child> = run
+        .boards
+        .iter()
+        .map(|b| {
+            let (path, json) = (dir.join(format!("{}.wasm", b.part)), dir.join(format!("{}.json", b.part)));
+            std::fs::write(&path, &run.models.modules[b.part].bytes).unwrap();
+            std::fs::write(&json, &b.message).unwrap();
+            let gain = format!("{{\"cmd\":\"example\",\"gain\":{}}}", b.part + 1);
+            Command::new(env!("CARGO_BIN_EXE_board")).args([&path, &json]).arg(ports[b.part].to_string()).env("DYNE_HOST_FRAMES", dir.join("frames.csv")).env("DYNE_HOST_CTL", gain).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
+        })
+        .collect();
+    join(&run, None, &Waits { give_up: Duration::from_secs(30), drain: Duration::from_millis(1500), ..Waits::default() }).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let texts: Vec<String> = boards.into_iter().map(|c| String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap()).collect();
+    let lines: String = texts.iter().flat_map(|t| t.lines()).filter(|l| l.starts_with("node/") && l.contains("/use ")).map(|l| format!("dyne/{l}\n")).collect();
+    let r = replay_records(&dir.join("out"), &RunSettings::default(), &lines).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    assert_eq!((r.uses, r.incomplete), (60, 0));
+    let records: Vec<Record> = lines.lines().map(|l| Record::from_line(l).unwrap()).collect();
+    for (p, t) in texts.iter().enumerate() {
+        // what the application computes from a frame: gain * (metres + place)
+        let allowed: Vec<f64> = (0..20).map(|k| f64::from((p + 1) as f32 * (f64::from(k * 100) / 1000.0) as f32)).collect();
+        let mut seen = BTreeSet::new();
+        for r in records.iter().filter(|r| r.part == p && r.from_file == 0) {
+            seen.insert(allowed.iter().position(|a| *a == r.input[0]).unwrap_or_else(|| panic!("part {p}: {}", r.input[0])));
+            let step = (r.input[3] - r.input[0]) / (p + 1) as f64;
+            assert!((step - 1.0).abs() < 1e-5, "the second place: {step}");
+        }
+        assert!(seen.len() > 10, "part {p} used {} different frames", seen.len());
+        let report = t.lines().rfind(|l| l.contains("/example ")).unwrap_or_else(|| panic!("no report:\n{t}"));
+        assert!(report.contains(&format!("\"gain\":{}.000", p + 1)) && !report.contains("\"heard\":0,") && !report.contains("\"given\":0,"), "{report}");
+        assert!(!t.contains("did not take its command"));
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
