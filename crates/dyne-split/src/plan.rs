@@ -157,6 +157,9 @@ pub struct PlanPart {
     /// For a part of a model with kept weights whose outputs a solver gives: what it still computes of the network, for the
     /// other parts ([`crate::sn::strip`]). Written only then.
     pub strip: Option<PartStrip>,
+    /// For a small model or a part of a Poisson problem on a microcontroller: its file for the board, which stands beside
+    /// the part's description ([`crate::board_files`]). Written only then.
+    pub board_file: Option<BoardFile>,
 }
 
 /// The rest of the network in a part whose outputs a solver gives.
@@ -169,6 +172,27 @@ pub struct PartStrip {
     /// The operations of the network in one use, and what they were without the solver (whose own are not in them).
     pub work: u64,
     pub work_before: u64,
+}
+
+/// A part's file for a microcontroller, and the memory it needs there in bytes, besides `memory_bytes`, which are the units'
+/// values alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardFile {
+    /// Relative to the plan's directory.
+    pub path: String,
+    pub sha256: String,
+    /// What the solver in the file declares: its stack, the weights, lists and values.
+    pub declared: u64,
+    /// The solver's code, rounded up to 4096 bytes. The part's configuration in the file stays in flash and is not counted.
+    pub code: u64,
+    /// The firmware's buffers for the part's links.
+    pub links: u64,
+}
+
+impl BoardFile {
+    pub fn total(&self) -> u64 {
+        self.declared + self.code + self.links
+    }
 }
 
 /// What a part's module asks of its device, in bytes; the sum is the part's `memory_bytes`, without saved states. The first four fill the
@@ -469,6 +493,13 @@ impl Stability {
             _ => ("single_pass", "each input goes through the network once; feeding it its own output was not examined"),
         };
         Stability { status: "not_applicable".to_string(), method: method.to_string(), evidence: vec![("note".to_string(), note.to_string())] }
+    }
+
+    /// The record of a joint tree (an MJCF file): like a graph given directly it comes without an update formula, so
+    /// Dyne has nothing whose stability it could examine.
+    pub fn of_joint_tree() -> Stability {
+        let note = "a joint tree comes without an update formula; the program that runs the plan answers for its stability";
+        Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: vec![("note".to_string(), note.to_string())] }
     }
 }
 
@@ -1444,6 +1475,7 @@ pub fn build_plan_with_means(
                 })
             },
             strip: None,
+            board_file: None,
         })
         .collect();
     let mut artifacts = Vec::with_capacity(parts.len());
@@ -2191,6 +2223,22 @@ fn decisions(
             },
         });
     }
+    // a condition that is necessary and not enough (lattice Boltzmann), or a split the user let through
+    if options.stability.status == "unverified" && options.stability.method != Stability::default().method {
+        let necessary = options.stability.evidence.iter().any(|(_, v)| v == NECESSARY_ONLY);
+        out.push(Decision {
+            interface: None,
+            rule: "W_STABILITY_UNVERIFIED".to_string(),
+            source: vec!["equation".to_string()],
+            evidence: vec![("method".to_string(), options.stability.method.clone())],
+            alternatives: Vec::new(),
+            text: if necessary {
+                "The stability of the run is not verified: the condition that was checked is met, and it is necessary, not sufficient. The values can still grow without bound.".to_string()
+            } else {
+                "The stability of the run is not verified: no condition is known that would show it. The values can grow without bound.".to_string()
+            },
+        });
+    }
     for &(a, b) in &m.order {
         let id = |f: usize| options.field_ids.as_ref().map_or(f as u64, |ids| ids[f]);
         out.push(Decision {
@@ -2284,6 +2332,10 @@ impl PartitionPlan {
                 if let Some(x) = &p.module {
                     let figures = [("state", x.state), ("buffers", x.buffers), ("stack", x.stack), ("static_data", x.static_data), ("code", x.code)];
                     keys.push(("memory", J::Obj(figures.map(|(k, v)| (k, J::Num(v as u128))).to_vec())));
+                }
+                if let Some(f) = &p.board_file {
+                    let figures = [("declared", f.declared), ("code", f.code), ("links", f.links), ("total", f.total())];
+                    keys.push(("board_file", J::Obj(vec![("path", J::s(f.path.clone())), ("sha256", J::s(f.sha256.clone())), ("memory", J::Obj(figures.map(|(k, v)| (k, J::Num(v as u128))).to_vec()))])));
                 }
                 if p.substeps > 1 {
                     keys.push(("substeps", J::Num(p.substeps as u128)));
@@ -2462,6 +2514,9 @@ impl PartitionPlan {
         }
         if let Some(t) = &self.guarantees.training {
             guarantees.push(("training", J::s(t.clone())));
+            if let Some(tolerance) = crate::train::TrainGuarantee::from_name(t).and_then(|t| t.step_tolerance()) {
+                guarantees.push(("training_step_tolerance", J::s(tolerance)));
+            }
         }
         if let Some(f) = &self.guarantees.fixed_point {
             guarantees.push((
@@ -2819,13 +2874,10 @@ impl PartitionPlan {
     /// exchange, exchanges)`, in the order of [`Self::exchange_table`]'s flows. The runtime's measurement must equal
     /// this (REQ-EXC-2). Where one direction of an interface is one exchange, its bytes are the plan's bytes of
     /// that direction; where pairs of fields with different periods make it several exchanges, each one's bytes
-    /// are those of the values it carries (a unit's value has the largest `bytes` of its edges).
+    /// are those of the values it carries (a unit's value has the largest `bytes` of its edges into the reading part).
     pub fn expected_exchange(&self, demand: &Demand, table: &crate::exec::ExchangeTable, steps: u64) -> Vec<(usize, usize, usize, u64, u64)> {
-        let mut value_bytes = vec![0u64; demand.units.len()];
-        for e in &demand.edges {
-            value_bytes[e.src] = value_bytes[e.src].max(e.bytes);
-        }
-        let full = |f: &crate::exec::Flow| -> u64 { f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or(value_bytes[u])).sum() };
+        let largest = demand.largest_into(&table.part, &|_| true);
+        let full = |f: &crate::exec::Flow| -> u64 { f.units.iter().map(|&u| demand.listed_bytes(u, f.to, &|w| table.part[w]).unwrap_or_else(|| largest.get(&(u, f.to)).copied().unwrap_or(0))).sum() };
         table
             .flows
             .iter()
@@ -2993,9 +3045,9 @@ fn partition_or_describe(
             None => search(demand, supply, settings),
             Some(format) => {
                 let mut only = supply.clone();
-                only.devices.iter_mut().for_each(|d| d.alive &= d.numeric == format);
+                only.devices.iter_mut().for_each(|d| d.parts &= d.numeric == format);
                 let mut m = search(demand, &only, settings)?;
-                m.other_format_devices = (0..supply.devices.len()).filter(|&d| supply.devices[d].takes_parts() && !only.devices[d].alive).collect();
+                m.other_format_devices = (0..supply.devices.len()).filter(|&d| supply.devices[d].takes_parts() && !only.devices[d].parts).collect();
                 Ok(m)
             }
         },
@@ -3061,6 +3113,10 @@ fn partition_or_describe(
     };
     let (matching, supply_used) = found.map_err(explained)?;
     let supply = supply_used;
+    // (a division that was given is checked where it is described)
+    if given.is_none() {
+        crate::matching::check_placed(&demand, &supply, settings, &matching)?;
+    }
     let mut options = options.clone();
     options.input = PlanInput {
         graph_sha256: if graph_sha256.is_empty() { crate::dcg::sha256_hex(graph) } else { graph_sha256 },
@@ -3472,6 +3528,9 @@ pub(crate) fn late_values(exact: &Stability, weights: Option<crate::rational::Ra
     s
 }
 
+/// The evidence of a stability condition that is met and does not suffice.
+const NECESSARY_ONLY: &str = "met; necessary, not sufficient";
+
 /// Why a realtime split's stability is not verified.
 pub(crate) const LATE_VALUES: &str = "neighbours' values arrive late; the condition was checked for a step with their newest values";
 
@@ -3504,7 +3563,7 @@ pub(crate) fn instance_stability(template: &crate::template::Template, instance:
             if !e.holds {
                 stability.evidence.push((format!("field {}: condition", e.field), "not met".to_string()));
             } else if e.necessary_only {
-                stability.evidence.push((format!("field {}: condition", e.field), "met; necessary, not sufficient".to_string()));
+                stability.evidence.push((format!("field {}: condition", e.field), NECESSARY_ONLY.to_string()));
             }
         }
     } else if check.verified {
@@ -3692,6 +3751,19 @@ impl PartitionPlan {
                     Some(x) => {
                         let n = |key: &'static str| num(x, "parts[].strip", key);
                         Some(PartStrip { rounds: n("rounds")?, vertices: n("vertices")?, work: n("work")?, work_before: n("work_before")? })
+                    }
+                },
+                board_file: match p.get("board_file") {
+                    None => None,
+                    Some(x) => {
+                        let place = "parts[].board_file";
+                        let memory = get(x, place, "memory")?;
+                        let n = |key: &'static str| num(memory, "parts[].board_file.memory", key);
+                        let f = BoardFile { path: text_of(x, place, "path")?, sha256: text_of(x, place, "sha256")?, declared: n("declared")?, code: n("code")?, links: n("links")? };
+                        if [f.declared, f.code, f.links].iter().try_fold(0u64, |t, &v| t.checked_add(v)) != Some(n("total")?) {
+                            return Err(bad("parts[].board_file.memory.total", "not the sum of the others"));
+                        }
+                        Some(f)
                     }
                 },
             });
@@ -3908,7 +3980,15 @@ impl PartitionPlan {
             recovery: opt_key(gu, "guarantees", "recovery")?,
             training: match gu.get("training") {
                 None => None,
-                Some(_) => Some(text_of(gu, "guarantees", "training")?),
+                Some(_) => {
+                    let name = text_of(gu, "guarantees", "training")?;
+                    // (the bound goes with the guarantee; a plan from before it has none)
+                    let bound = crate::train::TrainGuarantee::from_name(&name).and_then(|t| t.step_tolerance());
+                    if gu.get("training_step_tolerance").is_some() && Some(text_of(gu, "guarantees", "training_step_tolerance")?.as_str()) != bound {
+                        return Err(SplitError::plan_invalid("REQ-TASK-3", "guarantees.training_step_tolerance", format!("it is not the bound of the guarantee `{name}`")));
+                    }
+                    Some(name)
+                }
             },
             fixed_point: match gu.get("fixed_point") {
                 None => None,

@@ -20,11 +20,12 @@
 //!   rows, so that strength times bytes is the sum over the couplings it stands for. The plan's figures per
 //!   interface (bytes, the units sent, the number of cut couplings, the smallest and largest strength cut) are
 //!   those of the rows. A row is never divided.
-//! - [`infer`] runs the model on one device and [`infer_split`] over devices; each device reads the rows it has
-//!   by their position in the file. Both have the bits of [`crate::dense::infer`].
+//! - [`infer`] runs the model on one device and [`infer_split`] over devices. There every device is a thread with
+//!   values of its own: it reads the rows it has by their position in the file and gets the values of other
+//!   devices as messages ([`Sends`]). Both have the bits of [`crate::dense::infer`].
 //!
 //! **Memory.** A band is at most [`Limits::memory_bytes`] / 16 bytes of values and never more than 1 MiB (at
-//! least one row). Besides the bands, memory grows with the number of rows (units, row sums, activations) and
+//! least one row); the devices of a split run share that memory, each with a band of its own. Besides the bands, memory grows with the number of rows (units, row sums, activations) and
 //! with the number of runs the matcher sees, not with the number of weights; that part is not limited here.
 //! `tests/dense_stream_memory.rs` measures the peak for a model of 225 MiB of weights.
 //!
@@ -42,6 +43,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::string::{String, ToString};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::vec;
 use std::vec::Vec;
 
@@ -986,6 +988,8 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
             unit += n;
         }
     }
+    // (the runs are single rows for a narrow model: their list is as long)
+    drop(rows);
     // (sending run, receiving run) -> (number of couplings, smallest and largest strength)
     let mut of_pair: BTreeMap<(usize, usize), (u64, Rational, Rational)> = BTreeMap::new();
     for (l, pairs) in analysed.pairs.iter().enumerate() {
@@ -1008,7 +1012,6 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
         }
     }
     coarse.edges.sort();
-    drop(rows);
     // different runs may read different rows of one run: which, so that a device is sent each once
     for (l, runs) in analysed.senders.iter().enumerate() {
         for (a, groups) in runs.iter().enumerate() {
@@ -1019,6 +1022,7 @@ pub fn partition(net: &DenseStream, analysed: &Analysed, devices: &DeviceMapInpu
         }
     }
     let found = crate::matching::match_split(&coarse, &supply, settings)?;
+    crate::matching::check_placed(&coarse, &supply, settings, &found)?;
     let matching = expand(&found, &coarse, &run_first, &run_len, &of_pair, value_bytes, graph.blocks());
     drop((coarse, of_pair));
     let rows = rows_of_graph();
@@ -1165,7 +1169,9 @@ fn check_inputs(net: &DenseStream, inputs: &[Vec<f64>]) -> SplitResult<()> {
 }
 
 /// Rows `first .. first + count` of layer `l` applied to every sample of `below`, into `above`.
-fn apply_rows(net: &DenseStream, l: usize, first: usize, count: usize, limits: &Limits, band: &mut Vec<f64>, below: &[Vec<f64>], above: &mut [Vec<f64>]) -> SplitResult<()> {
+/// `missing`: the values of `below` that the device does not have; a row that reads one is an error.
+#[allow(clippy::too_many_arguments)]
+fn apply_rows(net: &DenseStream, l: usize, first: usize, count: usize, limits: &Limits, band: &mut Vec<f64>, missing: &[usize], below: &[Vec<f64>], above: &mut [Vec<f64>]) -> SplitResult<()> {
     let ly = &net.layers[l];
     let n = net.arithmetic.format;
     let step = limits.band_rows(ly.n_in);
@@ -1173,6 +1179,11 @@ fn apply_rows(net: &DenseStream, l: usize, first: usize, count: usize, limits: &
     while row < first + count {
         let rows = step.min(first + count - row);
         net.read_rows(l, row, rows, band)?;
+        for (k, w) in band.chunks_exact(ly.n_in).enumerate() {
+            if let Some(j) = missing.iter().find(|&&j| !net.prune_zero_weights || w[j] != 0.0) {
+                return Err(bad("a divided run", format!("row {} of layer {l} reads value {j} of the layer below, which its device does not have and was not sent", row + k)));
+            }
+        }
         for (a, next) in below.iter().zip(above.iter_mut()) {
             for (k, w) in band.chunks_exact(ly.n_in).enumerate() {
                 let mut acc = 0.0f64;
@@ -1200,70 +1211,192 @@ fn levels(net: &DenseStream, inputs: &[Vec<f64>], limits: &Limits) -> SplitResul
     let mut band = Vec::new();
     for (l, ly) in net.layers.iter().enumerate() {
         let mut next = vec![vec![0.0; ly.n_out]; inputs.len()];
-        apply_rows(net, l, 0, ly.n_out, limits, &mut band, &all[l], &mut next)?;
+        apply_rows(net, l, 0, ly.n_out, limits, &mut band, &[], &all[l], &mut next)?;
         all.push(next);
     }
     Ok(all)
 }
 
-/// [`levels`] with the units spread over devices, and what the devices exchange and keep.
-fn levels_split(net: &DenseStream, device_of_unit: &[usize], inputs: &[Vec<f64>], limits: &Limits) -> SplitResult<(Vec<Vec<Vec<f64>>>, SplitRun)> {
-    check_inputs(net, inputs)?;
-    let widths = net.widths();
-    let off = crate::build::mlp_offsets(&widths);
+/// What the devices of a split run send each other: for every layer, from which device to which, and which values of the
+/// layer below (`[first, end)`, in order). Made by [`Sends::of`]; [`infer_with_sends`] sends these and nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sends(pub Vec<Vec<(usize, usize, Vec<(usize, usize)>)>>);
+
+impl Sends {
+    /// Every value goes once to each other device with a row of the next layer (that reads it, if zero weights are pruned).
+    pub fn of(net: &DenseStream, device_of_unit: &[usize], limits: &Limits) -> SplitResult<Sends> {
+        net.check()?;
+        check_assignment(net, device_of_unit)?;
+        let off = crate::build::mlp_offsets(&net.widths());
+        let marks = net.marks(limits)?;
+        let of_layer = |(l, ly): (usize, &StreamLayer)| {
+            let owners = &device_of_unit[off[l + 1]..off[l + 2]];
+            let have = &device_of_unit[off[l]..off[l + 1]];
+            let mut readers = owners.to_vec();
+            readers.sort_unstable();
+            readers.dedup();
+            let mut sent: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+            for to in readers {
+                let read = marks.as_ref().map(|m| m[l].columns_read((0..ly.n_out as u64).filter(|&r| owners[r as usize] == to)));
+                for (j, &from) in have.iter().enumerate() {
+                    if from != to && read.as_ref().is_none_or(|r| r[j]) {
+                        let stretches = sent.entry((from, to)).or_default();
+                        match stretches.last_mut() {
+                            Some(last) if last.1 == j => last.1 = j + 1,
+                            _ => stretches.push((j, j + 1)),
+                        }
+                    }
+                }
+            }
+            sent.into_iter().map(|((from, to), stretches)| (from, to, stretches)).collect()
+        };
+        let sends: Vec<Vec<_>> = net.layers.iter().enumerate().map(of_layer).collect();
+        #[cfg(test)]
+        let sends = crate::planted::shortened(sends);
+        Ok(Sends(sends))
+    }
+}
+
+fn check_assignment(net: &DenseStream, device_of_unit: &[usize]) -> SplitResult<()> {
     if device_of_unit.len() != net.units() {
         return Err(bad("device_of_unit", format!("{} entries for a network of {} units", device_of_unit.len(), net.units())));
     }
+    Ok(())
+}
+
+/// The stretches of `owners` that are device `d`'s.
+fn stretches_of(owners: &[usize], d: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (i, _) in owners.iter().enumerate().filter(|x| *x.1 == d) {
+        match out.last_mut() {
+            Some(last) if last.1 == i => last.1 = i + 1,
+            _ => out.push((i, i + 1)),
+        }
+    }
+    out
+}
+
+/// What a device says when it waits for one that has ended: the error of the other one is the one to report.
+const GONE: &str = "another device of the run has stopped";
+
+/// What one device ends with.
+struct Done {
+    /// its own values of every level that was asked for, stretch after stretch and input vector after input vector
+    values: Vec<Vec<f64>>,
+    /// bytes sent to every device
+    sent: Vec<u64>,
+    memory_bytes: u64,
+}
+
+/// One device of a split run.
+struct Device<'a> {
+    net: &'a DenseStream,
+    sends: &'a Sends,
+    d: usize,
+    /// its own units, level by level
+    own: Vec<Vec<(usize, usize)>>,
+    to: BTreeMap<usize, Sender<Vec<f64>>>,
+    from: BTreeMap<usize, Receiver<Vec<f64>>>,
+}
+
+impl Device<'_> {
+    /// Computes this device's rows from its own values and those it is sent. Of `inputs` it reads its own units only.
+    fn run(self, inputs: &[Vec<f64>], from_level: usize, limits: &Limits) -> SplitResult<Done> {
+        let (net, n) = (self.net, self.net.arithmetic.format);
+        let gone = || bad("a divided run", GONE);
+        let count = |of: &[(usize, usize)]| of.iter().map(|x| x.1 - x.0).sum::<usize>();
+        let take = |level: &[Vec<f64>], of: &[(usize, usize)]| level.iter().flat_map(|x| of.iter().flat_map(move |&(a, b)| x[a..b].iter().copied())).collect::<Vec<f64>>();
+        let mut done = Done { values: Vec::new(), sent: vec![0; self.to.keys().last().map_or(0, |&d| d + 1)], memory_bytes: count(&self.own[0]) as u64 * n.bytes() };
+        // (a number that the device does not have is NaN, and noted as missing below)
+        let mut below = vec![vec![f64::NAN; net.layers[0].n_in]; inputs.len()];
+        for (mine, x) in below.iter_mut().zip(inputs) {
+            self.own[0].iter().for_each(|&(a, b)| (a..b).for_each(|j| mine[j] = n.round(x[j])));
+        }
+        if from_level == 0 {
+            done.values.push(take(&below, &self.own[0]));
+        }
+        let mut band = Vec::new();
+        for (l, ly) in net.layers.iter().enumerate() {
+            for (_, to, stretches) in self.sends.0[l].iter().filter(|x| x.0 == self.d) {
+                let message = take(&below, stretches);
+                done.sent[*to] += message.len() as u64 * n.bytes();
+                self.to[to].send(message).map_err(|_| gone())?;
+            }
+            let mut have = vec![false; ly.n_in];
+            self.own[l].iter().for_each(|&(a, b)| have[a..b].fill(true));
+            for (from, _, stretches) in self.sends.0[l].iter().filter(|x| x.1 == self.d) {
+                let message = self.from[from].recv().map_err(|_| gone())?;
+                if message.len() != count(stretches) * inputs.len() {
+                    return Err(bad("a divided run", format!("device {from} sent {} numbers for layer {l}, not {}", message.len(), count(stretches) * inputs.len())));
+                }
+                let mut next = message.into_iter();
+                for x in below.iter_mut() {
+                    stretches.iter().for_each(|&(a, b)| x[a..b].iter_mut().zip(&mut next).for_each(|(x, v)| *x = v));
+                }
+                stretches.iter().for_each(|&(a, b)| have[a..b].fill(true));
+                done.memory_bytes += count(stretches) as u64 * n.bytes();
+            }
+            let rows = &self.own[l + 1];
+            done.memory_bytes += count(rows) as u64 * net.bytes_per_weight() * (ly.n_in as u64 + 1);
+            let missing: Vec<usize> = (0..ly.n_in).filter(|&j| !have[j]).collect();
+            let mut next = vec![vec![f64::NAN; ly.n_out]; inputs.len()];
+            for &(a, b) in rows {
+                apply_rows(net, l, a, b - a, limits, &mut band, &missing, &below, &mut next)?;
+            }
+            below = next;
+            if l + 1 >= from_level {
+                done.values.push(take(&below, rows));
+            }
+        }
+        Ok(done)
+    }
+}
+
+/// The values of every level from `from_level` on, with every device by itself, and what the devices sent and keep.
+fn levels_split(net: &DenseStream, device_of_unit: &[usize], sends: &Sends, inputs: &[Vec<f64>], from_level: usize, limits: &Limits) -> SplitResult<(Vec<Vec<Vec<f64>>>, SplitRun)> {
+    check_inputs(net, inputs)?;
+    check_assignment(net, device_of_unit)?;
+    let widths = net.widths();
+    let off = crate::build::mlp_offsets(&widths);
     let nd = device_of_unit.iter().max().map_or(1, |&d| d + 1);
-    let n = net.arithmetic.format;
-    let mut memory_bytes = vec![0u64; nd];
-    let mut bytes = vec![0u64; nd * nd];
-    for &d in &device_of_unit[..widths[0]] {
-        memory_bytes[d] += n.bytes();
+    let within = |&(from, to, ref of): &(usize, usize, Vec<(usize, usize)>), n_in: usize| from != to && from.max(to) < nd && of.iter().all(|&(a, b)| a <= b && b <= n_in);
+    if sends.0.len() != net.layers.len() || sends.0.iter().zip(&net.layers).any(|(of, ly)| !of.iter().all(|x| within(x, ly.n_in))) {
+        return Err(bad("sends", "what the devices send is not of this model and assignment"));
     }
-    let mut all: Vec<Vec<Vec<f64>>> = vec![inputs.iter().map(|x| x.iter().map(|&v| n.round(v)).collect()).collect()];
-    let mut band = Vec::new();
-    let marks = net.marks(limits)?;
-    for (l, ly) in net.layers.iter().enumerate() {
-        let owners = &device_of_unit[off[l + 1]..off[l + 2]];
-        let mut readers: Vec<usize> = owners.to_vec();
-        for &d in owners {
-            memory_bytes[d] += net.bytes_per_weight() * (ly.n_in as u64 + 1);
+    let mut devices: Vec<Device<'_>> = (0..nd)
+        .map(|d| Device { net, sends, d, own: (0..widths.len()).map(|l| stretches_of(&device_of_unit[off[l]..off[l + 1]], d)).collect(), to: BTreeMap::new(), from: BTreeMap::new() })
+        .collect();
+    for &(from, to, _) in sends.0.iter().flatten() {
+        if !devices[from].to.contains_key(&to) {
+            let (tx, rx) = channel();
+            devices[from].to.insert(to, tx);
+            devices[to].from.insert(from, rx);
         }
-        readers.sort_unstable();
-        readers.dedup();
-        // every unit of the layer below goes once per input vector to each other device with a row of this layer
-        // (that reads it, if zero weights are pruned)
-        let reads: Option<Vec<Vec<bool>>> = marks.as_ref().map(|m| readers.iter().map(|&d| m[l].columns_read((0..ly.n_out as u64).filter(|&r| owners[r as usize] == d))).collect());
-        for j in 0..ly.n_in {
-            let owner = device_of_unit[off[l] + j];
-            for (k, &d) in readers.iter().enumerate() {
-                if d != owner && reads.as_ref().is_none_or(|r| r[k][j]) {
-                    memory_bytes[d] += n.bytes();
-                    bytes[owner * nd + d] += n.bytes() * inputs.len() as u64;
-                }
+    }
+    // (the devices compute at the same time and share the memory for bands)
+    let each = Limits { memory_bytes: limits.memory_bytes / nd as u64, ..*limits };
+    let results: Vec<SplitResult<Done>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = devices.into_iter().map(|device| scope.spawn(move || device.run(inputs, from_level, &each))).collect();
+        threads.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    if let Some(e) = results.iter().filter_map(|r| r.as_ref().err()).min_by_key(|e| e.message.contains(GONE)) {
+        return Err(e.clone());
+    }
+    let mut run = SplitRun { outputs: Vec::new(), devices: nd, bytes: vec![0; nd * nd], memory_bytes: vec![0; nd] };
+    let mut all: Vec<Vec<Vec<f64>>> = widths[from_level..].iter().map(|&w| vec![vec![f64::NAN; w]; inputs.len()]).collect();
+    for (d, done) in results.into_iter().flatten().enumerate() {
+        run.memory_bytes[d] = done.memory_bytes;
+        run.bytes[d * nd..][..done.sent.len()].copy_from_slice(&done.sent);
+        for (k, (level, values)) in all.iter_mut().zip(done.values).enumerate() {
+            let own = stretches_of(&device_of_unit[off[from_level + k]..off[from_level + k + 1]], d);
+            let mut next = values.into_iter();
+            for x in level.iter_mut() {
+                own.iter().for_each(|&(a, b)| x[a..b].iter_mut().zip(&mut next).for_each(|(x, v)| *x = v));
             }
         }
-        let mut next = vec![vec![0.0; ly.n_out]; inputs.len()];
-        // device by device: each reads its own rows, as runs of consecutive rows
-        for &d in &readers {
-            let mut i = 0;
-            while i < ly.n_out {
-                if owners[i] != d {
-                    i += 1;
-                    continue;
-                }
-                let first = i;
-                while i < ly.n_out && owners[i] == d {
-                    i += 1;
-                }
-                apply_rows(net, l, first, i - first, limits, &mut band, &all[l], &mut next)?;
-            }
-        }
-        all.push(next);
     }
-    let outputs = all.last().cloned().unwrap_or_default();
-    Ok((all, SplitRun { outputs, devices: nd, bytes, memory_bytes }))
+    run.outputs = all.last().cloned().unwrap_or_default();
+    Ok((all, run))
 }
 
 /// Runs the network on one device, reading the weights a band of rows at a time: one output vector per input
@@ -1273,12 +1406,18 @@ pub fn infer(net: &DenseStream, inputs: &[Vec<f64>], limits: &Limits) -> SplitRe
 }
 
 /// Runs the network with the units spread over devices: `device_of_unit[u]` is the device of unit `u` (inputs
-/// first, then the rows layer by layer). Each device in turn reads the rows it has from the file, by their
-/// position, and computes them from the values it holds or was sent. The result (outputs, bytes between
-/// devices, memory per device) is that of [`crate::dense::infer_split`] for the same model held in memory; the
-/// outputs have the bits of [`infer`] for every assignment.
+/// first, then the rows layer by layer). Every device is a thread by itself: it reads the rows it has from the file,
+/// by their position, and computes them from its own values and those it was sent as messages; a row that needs
+/// another value stops the run. The result (outputs, bytes between devices, memory per device) is that of
+/// [`crate::dense::infer_split`] for the same model held in memory; the outputs have the bits of [`infer`] for
+/// every assignment.
 pub fn infer_split(net: &DenseStream, device_of_unit: &[usize], inputs: &[Vec<f64>], limits: &Limits) -> SplitResult<SplitRun> {
-    Ok(levels_split(net, device_of_unit, inputs, limits)?.1)
+    infer_with_sends(net, device_of_unit, &Sends::of(net, device_of_unit, limits)?, inputs, limits)
+}
+
+/// [`infer_split`] with the messages given: a test can leave one out and see that it is noticed (issue #636).
+pub fn infer_with_sends(net: &DenseStream, device_of_unit: &[usize], sends: &Sends, inputs: &[Vec<f64>], limits: &Limits) -> SplitResult<SplitRun> {
+    Ok(levels_split(net, device_of_unit, sends, inputs, net.layers.len(), limits)?.1)
 }
 
 /// The value of every unit after one inference of `input` on one device: the inputs (as the model's format holds
@@ -1289,7 +1428,7 @@ pub fn unit_values(net: &DenseStream, input: &[f64], limits: &Limits) -> SplitRe
 
 /// [`unit_values`] with the units spread over devices as in [`infer_split`], and that run's exchanges.
 pub fn unit_values_split(net: &DenseStream, device_of_unit: &[usize], input: &[f64], limits: &Limits) -> SplitResult<(Vec<f64>, SplitRun)> {
-    let (all, run) = levels_split(net, device_of_unit, &[input.to_vec()], limits)?;
+    let (all, run) = levels_split(net, device_of_unit, &Sends::of(net, device_of_unit, limits)?, &[input.to_vec()], 0, limits)?;
     Ok((all.into_iter().flat_map(|mut level| level.swap_remove(0)).collect(), run))
 }
 

@@ -1429,11 +1429,8 @@ fn run_graph(
     // the bytes of one value of unit `u` on its way to part `to`
     // (a summary to a unit of the global component is another message: the plan's interfaces do not count it)
     let global_units = plan.global.as_ref().map_or(&[][..], |g| &g.units);
-    let mut largest = vec![0u64; demand.units.len()];
-    for e in demand.edges.iter().filter(|e| !global_units.iter().any(|&(a, b)| (a..=b).contains(&(e.dst as u64)))) {
-        largest[e.src] = largest[e.src].max(e.bytes);
-    }
-    let value_bytes = |u: usize, to: usize| demand.listed_bytes(u, to, &|w| table.part[w]).unwrap_or(largest[u]);
+    let largest = demand.largest_into(&table.part, &|u| !global_units.iter().any(|&(a, b)| (a..=b).contains(&(u as u64))));
+    let value_bytes = |u: usize, to: usize| demand.listed_bytes(u, to, &|w| table.part[w]).unwrap_or_else(|| largest.get(&(u, to)).copied().unwrap_or(0));
     let mut measured: Vec<crate::exec::Measured> = table
         .flows
         .iter()

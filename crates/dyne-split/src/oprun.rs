@@ -69,6 +69,7 @@ use crate::products::{add_products, Real};
 use crate::run_list::RunList;
 use crate::train::TrainGuarantee;
 
+pub mod apart;
 pub mod turns;
 
 const FREE: u32 = u32::MAX;
@@ -742,6 +743,8 @@ struct State<'g> {
     /// two numbers of the row last computed for (node, first element of the row, device)
     row: Option<((usize, usize, u32), (f64, f64))>,
     err: Option<SplitError>,
+    /// in a step of devices that are apart: what becomes of the terms ([`apart`])
+    sink: Option<Box<apart::Sink>>,
 }
 
 /// How much of one stored tensor left in its file a run keeps in memory while a node reads it. A matrix read by its
@@ -851,15 +854,32 @@ impl Patches {
 
     /// The input's numbers under the kernel for the `width` output positions from `s0` on, zero outside the input: a row per
     /// (input channel, kernel position) and a column per output position, or the other way round (`turned`).
-    fn fill<T: Real>(&self, into: &mut Vec<T>, input: &[T], (channels, isz, ksz): (usize, usize, usize), s0: usize, width: usize, turned: bool) {
+    fn fill<T: Real>(&self, into: &mut Vec<T>, input: &[T], (channels, isz, ksz): (usize, usize, usize), positions: &[usize], turned: bool) {
+        let width = positions.len();
         let line = channels * ksz;
         into.clear();
         into.resize(line * width, T::default());
-        for (s, taps) in self.taps[s0..s0 + width].iter().enumerate() {
+        if !turned {
+            // one kernel position after another, each along the output positions: the numbers of a line of `into` are
+            // next to each other, and nearly so those it takes from the input
+            let mut of_position: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ksz];
+            for (s, &position) in positions.iter().enumerate() {
+                self.taps[position].iter().for_each(|&(kp, at)| of_position[kp as usize].push((s as u32, at)));
+            }
+            for (c, lines) in into.chunks_exact_mut((ksz * width).max(1)).enumerate() {
+                let input = &input[c * isz..(c + 1) * isz];
+                for (to, taps) in lines.chunks_exact_mut(width).zip(&of_position) {
+                    taps.iter().for_each(|&(s, at)| to[s as usize] = input[at as usize]);
+                }
+            }
+            return;
+        }
+        for (s, &position) in positions.iter().enumerate() {
+            let taps = &self.taps[position];
             for c in 0..channels {
                 for &(kp, at) in taps {
                     let q = c * ksz + kp as usize;
-                    into[if turned { s * line + q } else { q * width + s }] = input[c * isz + at as usize];
+                    into[s * line + q] = input[c * isz + at as usize];
                 }
             }
         }
@@ -962,6 +982,9 @@ impl<'g> State<'g> {
         }
         let (rv, re) = self.g.root(v, e);
         if self.grad[rv].len() == 0 {
+            return;
+        }
+        if self.sink.as_mut().is_some_and(|s| s.takes(rv, re, t)) {
             return;
         }
         if self.given.is_some() && self.elsewhere(d, rv, re) {
@@ -1374,9 +1397,10 @@ impl<'g> State<'g> {
             }
             Op::Softmax { x, base, offs } => {
                 // the slope of result i by input j is y[i] * ((i == j) - y[j]); the device computes y[j] again
-                // from the row it read, which gives the bits of the forward computation
+                // from the row it read, which gives the bits of the forward computation (here they are looked up, unless the
+                // devices are apart and the results of others are not there)
                 let b = base.at(i);
-                let again = if self.outside.is_some() { Some(self.soft_row(k, d, *x, b, offs)) } else { None };
+                let again = if self.outside.is_some() || self.sink.is_some() { Some(self.soft_row(k, d, *x, b, offs)) } else { None };
                 for &o in offs {
                     let j = b + o as usize;
                     let yj = match again {
@@ -1730,7 +1754,8 @@ impl<'g> State<'g> {
             let owner = |s: &Self, r: usize, col: usize| s.split.as_ref().map_or(FREE, |x| x.owner[node.out][(t * rows + r) * cols + col]);
             for (lines, across, by_row) in [(*rows, *cols, true), (*cols, *rows, false)] {
                 // (of a stored matrix a device reads whole columns: noted as such, and not number by number)
-                if let (true, false, Some(root)) = (self.only_reads, by_row, g.whole_stored(*b).filter(|_| g.values[*b].len() == inner * cols)) {
+                // (where a parameter's first reader counts, number by number)
+                if let (true, false, Some(root)) = (self.only_reads && self.split.as_ref().is_some_and(|s| s.home.iter().all(Vec::is_empty)), by_row, g.whole_stored(*b).filter(|_| g.values[*b].len() == inner * cols)) {
                     self.read_columns(k, t, root);
                     continue;
                 }
@@ -1786,6 +1811,25 @@ impl<'g> State<'g> {
             Held::Narrow(x) => T::same32(&x[re..re + count]),
             Held::Wide(x) => T::same64(&x[re..re + count]),
             Held::Columns { .. } => None,
+        }
+    }
+
+    /// The columns `some` of a matrix of `lines` x `cols` elements from element `first` of value `v` on, where they are:
+    /// if `v` holds these columns and no others.
+    fn columns_in_place<T: Real>(&self, v: usize, first: usize, lines: usize, cols: usize, some: (usize, usize)) -> Option<&[T]> {
+        if lines == 0 || self.outside.is_some() || self.only_reads {
+            return None;
+        }
+        let (rv, re, step, n) = self.g.root_stretch(v, None, first);
+        let Held::Columns { numbers, period, first: from, width } = &self.val[rv] else { return None };
+        if step != 1 || n < lines * cols || *period != cols || re % cols != 0 || (*from, from + width) != some {
+            return None;
+        }
+        let at = re / cols * width..(re / cols + lines) * width;
+        match &**numbers {
+            Held::Narrow(x) => T::same32(x.get(at)?),
+            Held::Wide(x) => T::same64(x.get(at)?),
+            _ => None,
         }
     }
 
@@ -1845,6 +1889,34 @@ impl<'g> State<'g> {
     }
 
     /// The sums of [`State::products`], before `alpha` and `c`; `None` if a number is not one of the format `T`.
+    /// Whether the matrix of `inner` x `cols` elements from element `first` of value `v` on lies column after column.
+    fn lies_turned(&self, v: usize, first: usize, inner: usize, cols: usize) -> bool {
+        let at = |q: usize, c: usize| self.g.root(v, first + q * cols + c).1;
+        inner > 1 && cols > 1 && at(0, 0).abs_diff(at(1, 0)) < at(0, 0).abs_diff(at(0, 1))
+    }
+
+    /// `some` columns of a matrix of `inner` x `cols` elements that lies column after column, as `inner` lines of `some`
+    /// numbers in `piece`; `first` is the first element of the first of them.
+    fn turned_piece<T: Real>(&self, v: usize, first: usize, (inner, cols): (usize, usize), some: usize, piece: &mut Vec<T>) -> Option<()> {
+        piece.clear();
+        piece.resize(inner * some, T::default());
+        // blocks of 16 columns are turned at a time: a column's numbers are next to each other
+        let mut line: Vec<T> = Vec::new();
+        for l1 in (0..some).step_by(16) {
+            let now = 16.min(some - l1);
+            line.clear();
+            for l in l1..l1 + now {
+                self.column(v, first + l, cols, inner, &mut line)?;
+            }
+            for q in 0..inner {
+                for (l, x) in piece[q * some + l1..q * some + l1 + now].iter_mut().enumerate() {
+                    *x = line[l * inner + q];
+                }
+            }
+        }
+        Some(())
+    }
+
     fn products_in<T: Real>(&self, k: usize) -> Option<Vec<T>> {
         let g = self.g;
         let Op::MatMul { a, b, rows, inner, cols, ba, bb, .. } = &g.nodes[k].op else { return None };
@@ -1852,8 +1924,7 @@ impl<'g> State<'g> {
         let mut out = Vec::with_capacity(ba.len() * rows * cols);
         // `b` is taken in pieces along the direction its numbers lie in, so that a stored matrix is read once, in
         // the order of the file: columns of a transposed one, else rows
-        let at = |q: usize, c: usize| g.root(*b, bb.first().map_or(0, |&m| m as usize) * inner * cols + q * cols + c);
-        let turned = inner > 1 && cols > 1 && !ba.is_empty() && at(0, 0).1.abs_diff(at(1, 0).1) < at(0, 0).1.abs_diff(at(0, 1).1);
+        let turned = !ba.is_empty() && self.lies_turned(*b, bb.first().map_or(0, |&m| m as usize) * inner * cols, inner, cols);
         let most = (self.piece / core::mem::size_of::<T>()).max(1);
         let (across, along) = if turned { (inner, cols) } else { (cols, inner) };
         let step = (most / across.max(1)).clamp(1, along.max(1));
@@ -1873,24 +1944,10 @@ impl<'g> State<'g> {
                 let lines = step.min(along - l0);
                 let width = if turned { lines } else { cols };
                 if have != Some((mb, l0)) {
-                    piece.clear();
                     if turned {
-                        piece.resize(inner * lines, T::default());
-                        // blocks of 16 lines are turned at a time: a column's numbers are next to each other in `b`
-                        let mut line: Vec<T> = Vec::new();
-                        for l1 in (0..lines).step_by(16) {
-                            let some = 16.min(lines - l1);
-                            line.clear();
-                            for l in l1..l1 + some {
-                                self.column(*b, first_b + l0 + l, cols, inner, &mut line)?;
-                            }
-                            for q in 0..inner {
-                                for (l, x) in piece[q * lines + l1..q * lines + l1 + some].iter_mut().enumerate() {
-                                    *x = line[l * inner + q];
-                                }
-                            }
-                        }
+                        self.turned_piece(*b, first_b + l0, (inner, cols), lines, &mut piece)?;
                     } else {
+                        piece.clear();
                         self.copy(*b, first_b + l0 * cols, lines * cols, &mut piece)?;
                     }
                     have = Some((mb, l0));
@@ -2160,8 +2217,9 @@ impl<'g> State<'g> {
         let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
         let line = cg * ksz;
         let mut result = vec![T::default(); g.values[out].len()];
-        let step = (self.piece / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
+        let step = (self.piece.min(PIECE_BYTES / 8) / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
         let mut patch: Vec<T> = Vec::new();
+        let positions: Vec<usize> = (0..osz).collect();
         for gi in 0..*group {
             let mut kernels: Vec<T> = Vec::with_capacity(per_group * line);
             self.copy(*w, gi * per_group * line, per_group * line, &mut kernels)?;
@@ -2172,7 +2230,7 @@ impl<'g> State<'g> {
                 for s0 in (0..osz).step_by(step) {
                     let width = step.min(osz - s0);
                     // row (channel, kernel position), column (output position)
-                    patches.fill(&mut patch, &input, (cg, isz, ksz), s0, width, false);
+                    patches.fill(&mut patch, &input, (cg, isz, ksz), &positions[s0..s0 + width], false);
                     add_products(&kernels, line, 0, &patch, width, &mut result[first..first + per_group * osz], osz, s0);
                 }
             }
@@ -2298,6 +2356,7 @@ impl<'g> State<'g> {
         }
         let step = (PIECE_BYTES / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
         let mut patch: Vec<T> = Vec::new();
+        let positions: Vec<usize> = (0..osz).collect();
         for n in 0..xd[0] {
             for gi in 0..*group {
                 let (w0, x0, first) = (gi * per_group * line, (n * xd[1] + gi * cg) * isz, (n * m + gi * per_group) * osz);
@@ -2315,7 +2374,7 @@ impl<'g> State<'g> {
                         let input: Vec<T> = (0..cg * isz).map(|e| of(self.pk(*x, x0 + e))).collect();
                         let mut sums: Vec<T> = (0..of_rows.len() * line).map(|e| of(self.error_at(giver, *w, at(e)))).collect();
                         for s0 in (s_first..s_end).step_by(step) {
-                            patches.fill(&mut patch, &input, (cg, isz, ksz), s0, step.min(s_end - s0), true);
+                            patches.fill(&mut patch, &input, (cg, isz, ksz), &positions[s0..s_end.min(s0 + step)], true);
                             add_products(&errors, osz, s0, &patch, line, &mut sums, line, 0);
                         }
                         sums.into_iter().enumerate().for_each(|(e, v)| self.set_error(giver, *w, at(e), v.into()));
@@ -2576,7 +2635,7 @@ fn prepare<'g>(g: &'g OpGraph, inputs: &[Tensor], device_of_point: Option<Device
             last_of[first_reader[v].expect("a parameter is read by a node")].push(j);
         }
     }
-    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, graded: if train { g.graded() } else { Vec::new() }, last_of, release, tasks, takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, unsent: 0.0, outside: None, runner: None, ran: Vec::new(), row: None, err: None })
+    Ok(State { g, f, val, stored, grad, given: None, split, near: g.inputs.iter().copied().collect(), train, graded: if train { g.graded() } else { Vec::new() }, last_of, release, tasks, takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, unsent: 0.0, outside: None, runner: None, ran: Vec::new(), row: None, err: None, sink: None })
 }
 
 /// The output of node `k` of `g`, all of whose operands are stored in the model (used when a model is read).
@@ -2593,7 +2652,7 @@ pub(crate) fn fold(g: &OpGraph, k: usize) -> SplitResult<Vec<f64>> {
             }
         }
     }
-    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, unsent: 0.0, outside: None, runner: None, ran: Vec::new(), row: None, err: None };
+    let mut st = State { g, f: g.format, val, stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, unsent: 0.0, outside: None, runner: None, ran: Vec::new(), row: None, err: None, sink: None };
     let data: Vec<f64> = (0..g.values[out].len()).map(|i| st.forward(k, i, 0)).collect();
     match st.err {
         Some(e) => Err(e),
@@ -2614,6 +2673,10 @@ pub fn infer_with(g: &OpGraph, inputs: &[Tensor], runner: &dyn Runner) -> SplitR
     st.run_forward()?;
     Ok(st.outputs())
 }
+
+/// What a run says before it compares a split with one device, where both are one computation: [`infer_split`] and the
+/// training step go through the model once and count what every device would hold and send (issue #636).
+pub const ONE_COMPUTATION: &str = "one computation stood for all parts: what follows holds by construction and was not measured by a divided run\n";
 
 /// The result of [`infer_split`].
 #[derive(Clone, Debug, PartialEq)]
@@ -2641,7 +2704,8 @@ fn memory(g: &OpGraph, s: &Split<'_>) -> Vec<u64> {
 }
 
 /// Runs the model with its points spread over devices: `device_of_point[p]` is the device of point `p`
-/// ([`OpGraph::point_ranges`]). The outputs have the bits of [`infer`] for every assignment.
+/// ([`OpGraph::point_ranges`]). The outputs have the bits of [`infer`] for every assignment, by construction: it is one
+/// computation that counts what the devices would hold and send. [`turns::run_apart`] runs them apart.
 pub fn infer_split<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor]) -> SplitResult<SplitRun> {
     infer_split_with(g, device_of_point, inputs, &crate::fallback::NoRunner)
 }
@@ -2700,11 +2764,8 @@ impl Step {
     }
 }
 
-/// The forward and the backward computation of a training step; returns the loss. `done` is called for the parameters of
-/// [`State::last_of`], by their place in [`OpGraph::params`], as soon as their gradient is complete.
-fn run_backward<'g>(st: &mut State<'g>, targets: &[Tensor], rate: f64, done: &mut dyn FnMut(&mut State<'g>, usize) -> SplitResult<()>) -> SplitResult<f64> {
-    let g = st.g;
-    let f = st.f;
+/// The number of output elements of a model that can be trained against `targets`, or why it cannot.
+fn checked_targets(g: &OpGraph, targets: &[Tensor]) -> SplitResult<usize> {
     if targets.len() != g.outputs.len() {
         return Err(bad("targets", format!("the model has {} outputs and {} targets were given", g.outputs.len(), targets.len())));
     }
@@ -2712,9 +2773,6 @@ fn run_backward<'g>(st: &mut State<'g>, targets: &[Tensor], rate: f64, done: &mu
         if t.dims != g.values[v].dims || g.values[v].int {
             return Err(bad(&format!("target of {}", g.values[v].name), format!("a tensor of shape {:?} for a floating-point output of shape {:?}", t.dims, g.values[v].dims)));
         }
-    }
-    if !rate.is_finite() {
-        return Err(bad("rate", "the learning rate must be a finite number"));
     }
     let count: usize = g.outputs.iter().map(|&v| g.values[v].len()).sum();
     if count == 0 {
@@ -2724,6 +2782,18 @@ fn run_backward<'g>(st: &mut State<'g>, targets: &[Tensor], rate: f64, done: &mu
     if let Some(block) = g.fallback.first() {
         return Err(crate::fallback::no_device(block, "the model is to be trained, and a part run by ONNX Runtime cannot be trained"));
     }
+    Ok(count)
+}
+
+/// The forward and the backward computation of a training step; returns the loss. `done` is called for the parameters of
+/// [`State::last_of`], by their place in [`OpGraph::params`], as soon as their gradient is complete.
+fn run_backward<'g>(st: &mut State<'g>, targets: &[Tensor], rate: f64, done: &mut dyn FnMut(&mut State<'g>, usize) -> SplitResult<()>) -> SplitResult<f64> {
+    let g = st.g;
+    let f = st.f;
+    if !rate.is_finite() {
+        return Err(bad("rate", "the learning rate must be a finite number"));
+    }
+    let count = checked_targets(g, targets)?;
     if let Some(s) = st.split.as_mut() {
         s.weigh(g.inputs.iter().copied());
     }
@@ -2782,19 +2852,8 @@ fn node_backward(st: &mut State<'_>, k: usize) {
     st.open_errors(out);
     st.gather(out);
     node.op.operands().into_iter().for_each(|v| st.open_errors(v));
-    let operands = node.op.operands();
-    let takes = |v: Option<&usize>| v.is_some_and(|&v| st.graded[v]);
-    st.takes = (takes(operands.first()), takes(operands.get(1)));
-    let by_blocks = !st.by_element && (st.products_back(k) || st.convolution_back(k) || st.softmax_back(k));
-    for i in 0..if by_blocks { 0 } else { g.values[out].len() } {
-        // (a result its own backward computation does not read may be gone)
-        let (y, gi) = (if st.val[out].len() > 0 { st.val[out].get(i) } else { f64::NAN }, st.grad[out].get(i));
-        let d = match &st.split {
-            None => 0,
-            Some(s) => s.owner[out][i],
-        };
-        st.backward(k, i, d, y, gi);
-    }
+    st.takes = st.takes_of(k);
+    st.terms_of(k);
     // nothing reads them again
     st.grad[out] = Held::NONE;
     if let Some(s) = &mut st.split {
@@ -2802,6 +2861,30 @@ fn node_backward(st: &mut State<'_>, k: usize) {
         s.close_errors(out);
         if st.val[out].len() == 0 {
             s.pack(out);
+        }
+    }
+}
+
+impl State<'_> {
+    /// [`State::takes`] for node `k`.
+    fn takes_of(&self, k: usize) -> (bool, bool) {
+        let operands = self.g.nodes[k].op.operands();
+        let takes = |v: Option<&usize>| v.is_some_and(|&v| self.graded[v]);
+        (takes(operands.first()), takes(operands.get(1)))
+    }
+
+    /// Gives the error terms of all results of node `k`, whose own are complete, by blocks where there is a way.
+    fn terms_of(&mut self, k: usize) {
+        let out = self.g.nodes[k].out;
+        let by_blocks = !self.by_element && (self.products_back(k) || self.convolution_back(k) || self.softmax_back(k));
+        for i in 0..if by_blocks { 0 } else { self.g.values[out].len() } {
+            // (a result its own backward computation does not read may be gone)
+            let (y, gi) = (if self.val[out].len() > 0 { self.val[out].get(i) } else { f64::NAN }, self.grad[out].get(i));
+            let d = match &self.split {
+                None => 0,
+                Some(s) => s.owner[out][i],
+            };
+            self.backward(k, i, d, y, gi);
         }
     }
 }
@@ -3182,7 +3265,7 @@ impl NodeOperator<'_> {
 
     fn state<'a>(&'a self, n: Format, x: &'a dyn Values, visit: Option<&'a mut dyn FnMut(usize, usize)>, emit: Option<&'a mut dyn FnMut(usize, usize, f64)>) -> State<'a> {
         let outside = Outside { operands: self.graph.nodes[self.node].op.operands(), x, visit, emit };
-        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, unsent: 0.0, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None }
+        State { g: self.graph, f: n, val: Vec::new(), stored: Vec::new(), grad: Vec::new(), given: None, split: None, near: BTreeSet::new(), train: false, graded: Vec::new(), last_of: Vec::new(), release: Vec::new(), tasks: Vec::new(), takes: (true, true), by_element: false, only_reads: false, columns: BTreeMap::new(), piece: PIECE_BYTES, unsent: 0.0, outside: Some(outside), runner: None, ran: Vec::new(), row: None, err: None, sink: None }
     }
 }
 

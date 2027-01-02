@@ -241,6 +241,12 @@ fn storage(on_disk: bool, file: &mut Option<NumbersFile>) -> Storage<'_> {
     }
 }
 
+/// What a training says before it compares, where every step was taken by parts that are apart too.
+const PARTS_APART: &str = "every step was taken again by every part by itself, with its own and received numbers, and compared\n";
+
+/// The note of a plan for training a model of operators: what its guarantee rests on.
+pub const ONE_COMPUTATION_NOTE: &str = "a training step of this model is one computation that counts what every part would hold and send, so guarantees.training holds by construction; a run with --verify-single takes every step again with every part by itself and compares, unless the parameters are on disk or the parts need too much memory for one computer, which it says; that comparison makes the update of the parameters for all parts in one place, from the gradients the parts worked out, and the updated parameters a part sends to another are counted, not sent";
+
 /// Which stored numbers a training step updates, for the plan's notes.
 pub(crate) fn trained_note(g: &OpGraph) -> String {
     let numbers = |of: &mut dyn Iterator<Item = ValueId>| of.fold((0usize, 0usize), |(n, sum), v| (n + 1, sum + g.values[v].len()));
@@ -352,8 +358,8 @@ pub fn train(input: &Input, devices: &DeviceMapInput, settings: &PartitionSettin
     // the points run where the plan puts them: the numbers of the parts stand for the devices
     let part = crate::commands::part_of_points(&partitioned)?;
     let steps = take_steps(graph, &part, &mut partitioned.plan, &settings, guarantee, optimizer, run)?;
-    let TrainSteps { losses, parameters_sha256, verified, difference, largest_difference, text } = steps;
-    Ok(TrainReport { partitioned, losses, parameters_sha256, verified, difference, largest_difference, text })
+    let TrainSteps { losses, parameters_sha256, verified, difference, largest_difference, largest_step_difference, sent, text } = steps;
+    Ok(TrainReport { partitioned, losses, parameters_sha256, verified, difference, largest_difference, largest_step_difference, sent, text })
 }
 
 /// [`train`] for the commands: `split` gets the split before the first step, to compare its plan (`dyne run`) or to write it
@@ -508,15 +514,22 @@ fn take_steps(
         state.powers = (a, b);
         text += &crate::schedule::resumed(found.done, run.steps, "steps");
     }
+    // the comparison runs every part by itself where there is room for it
+    let nd = 1 + part.runs().map(|r| *r.0).max().unwrap_or(0);
+    let apart = run.verify_single && !on_disk && nd > 1 && crate::oprun::apart::fits(graph, nd);
+    let mut uncounted = 0;
     let measured = (run.verify_single || guarantee == TrainGuarantee::Deterministic) && saves.is_none();
     let mut worst = Difference { loss_relative: 0.0, parameters_relative_l2: 0.0 };
     let mut now = worst;
+    let mut in_one_step = worst;
     let mut last: Option<SplitStep> = None;
     for step_number in losses.len() as u64 + 1..=run.steps {
         // the state before the step is kept only if another run is to start from it
         let before = measured.then(|| state.clone());
         let mut file = files.next()?;
         let (step, sent) = advance(&model, Some(part.into()), &inputs, &targets, rate, &hyper, &mut state, settings.recompute, guarantee, storage(on_disk, &mut file), None)?;
+        #[cfg(test)]
+        let step = Advance { loss: crate::planted::off(crate::planted::Fault::SplitStep, step.loss), ..step };
         // what a run to compare with gives is read again only by its next step
         let mut own_file = || if step_number < run.steps { files.next() } else { Ok(None) };
         losses.push(step.loss);
@@ -530,12 +543,36 @@ fn take_steps(
             now = difference(&single, &step);
             worst = worst.or(&now);
             let equal = single.same_bits(&step);
+            if guarantee == TrainGuarantee::Deterministic {
+                // one step from the same state, which the run on one device has left where it went its own way
+                let one = if single_run.is_none() {
+                    now
+                } else {
+                    let to = if on_disk { Storage::Nowhere } else { Storage::Memory };
+                    let (same_start, _) = advance(&model, None, &inputs, &targets, rate, &hyper, &mut before.clone(), settings.recompute, guarantee, to, Some(&step.updated))?;
+                    difference(&same_start, &step)
+                };
+                one.within_step_tolerance(step_number)?;
+                in_one_step = in_one_step.or(&one);
+            }
             // its parameters go before the next step starts, unless they are to be kept
             single_run = match (single_run.take(), single.updated) {
                 (None, _) if equal => None,
                 (before, updated) => Some((advanced(before.map_or_else(|| model.clone(), |r| r.0), updated), single_next, single_file)),
             };
+            let divided = if apart {
+                let (divided, really) = crate::oprun::apart::advance_apart(&model, part.into(), &inputs, &targets, rate, &hyper, &mut before.clone(), guarantee)?;
+                let counted = sent.as_ref().expect("a split step");
+                if (&really.forward_bytes, &really.backward_bytes) != (&counted.forward_bytes, &counted.backward_bytes) {
+                    return Err(SplitError::plan_invalid("REQ-EXC-2", "traffic of a training step", "the parts by themselves sent other amounts than the split step counted"));
+                }
+                uncounted = really.uncounted;
+                Some(divided.same_bits(&step))
+            } else {
+                None
+            };
             let same = match guarantee {
+                TrainGuarantee::Deterministic if divided.is_some() => true,
                 TrainGuarantee::BitExact => equal,
                 TrainGuarantee::Deterministic if !run.verify_single => true,
                 TrainGuarantee::Deterministic => {
@@ -551,7 +588,7 @@ fn take_steps(
                     same
                 }
             };
-            verified = verified.map(|v| v && same);
+            verified = verified.map(|v| v && same && divided != Some(false));
         }
         model = advanced(model, step.updated);
         // (the file of the step before goes here)
@@ -585,6 +622,8 @@ fn take_steps(
         .filter(|t| t.2 + t.3 > 0)
         .collect();
     plan.set_training(&traffic)?;
+    let forward: std::vec::Vec<u64> = step.forward_bytes.iter().zip(&step.update_bytes).map(|(a, b)| a + b).collect();
+    let sent = crate::commands::sent_by_interface(plan, step.devices, &forward, &step.backward_bytes);
     plan.task = "train".to_string();
     plan.guarantees.training = Some(guarantee.name().to_string());
 
@@ -609,14 +648,18 @@ fn take_steps(
     text += &finite.text();
     if guarantee == TrainGuarantee::Deterministic {
         // (a run that is saved is not compared: the run to compare with is not in the save)
-        text += &if measured { crate::commands::differences_text(&now, &worst) } else { "not compared with one device, because the run is saved\n".to_string() };
+        text += &if measured { crate::commands::differences_text(&now, &worst) + &crate::commands::step_difference_text(&in_one_step) } else { "not compared with one device, because the run is saved\n".to_string() };
     }
     verified = verified.map(|v| v && finite.holds());
     if let Some(v) = verified {
+        text += if apart { PARTS_APART } else { crate::oprun::ONE_COMPUTATION };
+        if uncounted > 0 {
+            text += &format!("note: the last step sent {uncounted} bytes more than the plan counts: terms for numbers that are computed from stored ones only, which every part computes for itself\n");
+        }
         match guarantee {
             TrainGuarantee::BitExact => text += &format!("equal to one device bit for bit (gradients, parameters, optimizer state, every step): {}\n", yes(v)),
             TrainGuarantee::Deterministic => text += &format!("a second split run gave the same bits: {}\n", yes(v)),
         }
     }
-    Ok(TrainSteps { losses, parameters_sha256, verified, difference: measured.then_some(now), largest_difference: measured.then_some(worst), text })
+    Ok(TrainSteps { losses, parameters_sha256, verified, difference: measured.then_some(now), largest_difference: measured.then_some(worst), largest_step_difference: (measured && guarantee == TrainGuarantee::Deterministic).then_some(in_one_step), sent, text })
 }

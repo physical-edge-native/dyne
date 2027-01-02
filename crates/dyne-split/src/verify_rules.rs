@@ -365,6 +365,7 @@ fn compare(plan: &PartitionPlan, made: crate::plan::Partitioned, given: &Given<'
     }
     let (mut want, artifacts) = (made.plan, made.artifacts);
     want.input.graph_sha256 = plan.input.graph_sha256.clone();
+    crate::board_files::taken_over(plan, &mut want);
     if let Some(traffic) = given.training_traffic {
         match traffic(&made.matching.part, plan.parts.len())? {
             Some(t) => want.set_training(&t)?,
@@ -602,7 +603,7 @@ fn options_for(plan: &PartitionPlan, given: &Given<'_>, known: Option<&Partition
             }
             o
         }
-        Source::Body => settings.plan_options("classical"),
+        Source::Body => PlanOptions { stability: Stability::of_joint_tree(), ..settings.plan_options("classical") },
         // (a converted model computes in one format of its own on devices of any; the plan made again from its files names it)
         Source::Rebuilt => PlanOptions { model_dtype: given.from_files.and_then(one_format), ..settings.plan_options("classical") },
         Source::Direct => PlanOptions { stability: Stability { status: "not_applicable".to_string(), method: "none".to_string(), evidence: Vec::new() }, ..PlanOptions::default() },

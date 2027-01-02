@@ -53,7 +53,8 @@ m2-esp32 はマイルストーン成果物として凍結し、以後の実機�
 ### 変換したモデルの小モデル(issue #574)
 
 `dyne partition --ai-mode structure-native` で変換したモデルも、小モデルをマイコンで、大域モデルを PC などの大きな機器で
-動かせる。入力の値が部分のファイルに入るので、ファイルは `dyne-split-boards` が書く。
+動かせる。`dyne partition` が `boards/part-NNNN.wasm` に書くファイルの入力は、指定のない `dyne run` と同じもの。別の入力のファイルと、
+各台への設定は `dyne-split-boards` が書く。
 
 1. `boards.txt` に、大域モデルの行 `global IP:ポート` を足す(PC のアドレス)。
 2. `dyne-split-boards out/ --addresses boards.txt --input-seed 0 -o messages/` が、`messages/parts/part-NNNN.wasm` と

@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use dyne_split::onnx_run::Tensor;
 use dyne_split::opgraph::OpGraph;
-use dyne_split::oprun::turns::{run, run_with, size, trace, Hooks, Turn, Turns};
+use dyne_split::oprun::turns::{run_apart, run, run_with, size, trace, Hooks, Turn, Turns};
 use dyne_split::oprun::{infer, infer_split, Devices};
 use dyne_split::schedule::{spread, Along};
 
@@ -148,6 +148,49 @@ fn turns_that_leave_out_a_node_are_refused() {
     let mut t = turns(&g, 2, false);
     t.turns[1].nodes.0 += 1;
     assert!(run(&g, None, &t, &[vec![input(&[5, 4], 1, true)]]).is_err());
+}
+
+/// Every part by itself: a number that a part reads and was not sent is missing there and changes the result. Each message
+/// of each model is left out once; where the run without it still has the right bits, the numbers of that message were 0 or
+/// could not be seen in the output, which must be the exception (issue #636).
+#[test]
+fn a_part_that_reads_a_value_it_was_not_sent_is_noticed() {
+    for (name, g, x, _) in models() {
+        let one = infer(&g, &x).unwrap();
+        let halves: Vec<usize> = (0..g.points()).map(|p| p * 2 / g.points().max(1)).collect();
+        let (mut left_out, mut noticed) = (0, 0);
+        for assignment in assignments(g.points()).iter().chain([&halves]).take(4) {
+            assert!(same_bits(&one, &run_apart(&g, assignment, &x).unwrap().0), "{name}");
+            let messages: Vec<(usize, usize)> = trace(&g, Devices::from(assignment)).unwrap().sent.iter().enumerate().flat_map(|(v, of)| (0..of.len()).map(move |i| (v, i))).collect();
+            for &(v, i) in messages.iter().step_by(messages.len().div_ceil(12).max(1)) {
+                let mut t = trace(&g, Devices::from(assignment)).unwrap();
+                t.sent[v].remove(i);
+                left_out += 1;
+                // (a value of which nothing is there stops the run)
+                let run = std::panic::catch_unwind(|| run(&g, Some(&t), &turns(&g, 1, false), std::slice::from_ref(&x)));
+                noticed += usize::from(!matches!(run, Ok(Ok(r)) if same_bits(&one, &r.outputs[0])));
+            }
+        }
+        assert!(left_out > 0 && noticed * 10 >= left_out * 8, "{name}: {noticed} of {left_out} missing messages are noticed");
+    }
+}
+
+/// A device that reads only some columns of a convolution's stored kernels keeps them as a tensor with zeros: the
+/// convolution looks at all numbers of its kernels. (Found with a public model, issue #636.)
+#[test]
+fn a_device_that_reads_some_columns_of_kernels() {
+    let path = std::env::temp_dir().join(format!("dyne-turns-kernels-{}.onnx", std::process::id()));
+    // kernels of 1 x 4 that step by 4: every output position reads the same columns of the kernels, and with a padding of two
+    // the first one reads the last two columns alone
+    let constants = [tensor("w", &[6, 1, 1, 4], &numbers(3, 24), false)];
+    let nodes = [node("Conv", &["x", "w"], "y", &[ints_attr("kernel_shape", &[1, 4]), ints_attr("strides", &[1, 4]), ints_attr("pads", &[0, 2, 0, 2])])];
+    std::fs::write(&path, model_with(&nodes, &constants, &[Input { name: "x", int: false, dims: &[Some(1), Some(1), Some(1), Some(8)] }], &["y"], false, 17)).unwrap();
+    let g = OpGraph::from_onnx_file_leaving(&path, &[], Some(1)).unwrap();
+    let x = vec![input(&[1, 1, 1, 8], 5, false)];
+    let positions = g.points() / 6;
+    let by_position: Vec<usize> = (0..g.points()).map(|p| (p % positions).min(1)).collect();
+    assert!(same_bits(&infer(&g, &x).unwrap(), &run_apart(&g, &by_position, &x).unwrap().0));
+    std::fs::remove_file(&path).unwrap();
 }
 
 /// Every device has a state of its own, with the elements it computes and those it was sent (issue #636). Here all other elements

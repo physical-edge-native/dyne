@@ -6,7 +6,7 @@
 //!
 //! 1. The places are divided as for the other conversions, every place with the same work: what the model as it is takes for
 //!    one on average.
-//! 2. The model is rewritten for this division, run once, and what it sends goes into the plan: between parts, to the
+//! 2. The model is rewritten for this division, run once with every part by itself, and what it sends goes into the plan: between parts, to the
 //!    global model (the means) and back (their keys and values, and those of the tokens without a place). The amounts do
 //!    not depend on the input.
 //! 3. With `--pool 1` the plan promises the original's result within `1e-4 (1 + |expected|)`; the run of step 2 is compared
@@ -220,14 +220,14 @@ fn finish(ground: Ground, part_of_place: &[usize], device_of_part: &[String], de
     let parts = device_of_part.len();
     let rewritten = ground.rewrite(part_of_place)?;
     let x = ground.drawn(0)?;
-    let run = crate::oprun::infer_split(&rewritten.graph, &rewritten.worker, &x)?;
+    let (outputs, workers, bytes) = turns::run_apart(&rewritten.graph, &rewritten.worker, &x)?;
     if reach.pool == 1 {
-        let worst = differences(&run.outputs, &crate::oprun::infer(&ground.graph, &x)?).iter().map(|d| d.0).fold(0.0, f64::max);
+        let worst = differences(&outputs, &crate::oprun::infer(&ground.graph, &x)?).iter().map(|d| d.0).fold(0.0, f64::max);
         if worst > TOLERANCE {
             return Err(SplitError::mode_unsupported("--convert-mode inherit", format!("with groups of one token the converted model differs from the original by {worst:e} (1 + |expected|), more than {TOLERANCE:e}")));
         }
     }
-    let planned = sent(&run.bytes, run.devices, parts);
+    let planned = sent(&bytes, workers, parts);
     // the numbers of two parts that are not neighbours have no way
     let apart: std::collections::BTreeSet<(usize, usize)> = planned.between.keys().map(|&(a, b)| (a.min(b), a.max(b))).filter(|&(a, b)| !decided.parts.iter().any(|p| (p.a, p.b) == (a, b))).collect();
     if !apart.is_empty() {
@@ -496,8 +496,14 @@ impl crate::sn::realtime::Model for Ready {
     }
 }
 
-/// `dyne run out/` for this conversion. With `verify_single` every output is compared with the original's; with groups of
-/// one token that is passed or failed ([`TOLERANCE`]).
+/// The same numbers, bit for bit, in the same shapes.
+fn equal_bits(a: &[Tensor], b: &[Tensor]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.dims == b.dims && a.data.iter().map(|v| v.to_bits()).eq(b.data.iter().map(|v| v.to_bits())))
+}
+
+/// `dyne run out/` for this conversion: every part by itself, with only its own numbers and those it was sent
+/// ([`turns::run_apart`]). With `verify_single` the outputs must have the bits of the converted model on one device, and are
+/// compared with the original's; with groups of one token that is passed or failed too ([`TOLERANCE`]).
 pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| SplitError::io(&dir.join(name), &e));
     let plan = PartitionPlan::from_json(&read("plan.json")?)?;
@@ -512,22 +518,24 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     };
     let (mut values, mut counted) = (Vec::new(), Sent::default());
     let mut worst: Vec<(f64, f64)> = vec![(0.0, 0.0); g.outputs.len()];
+    let mut same_bits = true;
     for (name, inputs) in &sets {
         if let Some((k, t)) = inputs.iter().enumerate().find(|(k, t)| t.dims != g.values[g.inputs[*k]].dims) {
             return Err(SplitError::bad_input("--inputs", format!("input {k} of {name:?} has the shape {:?}; the model reads {:?}", t.dims, g.values[g.inputs[k]].dims)));
         }
-        let run = crate::oprun::infer_split(&c.rewritten.graph, &c.rewritten.worker, inputs)?;
-        counted = sent(&run.bytes, run.devices, parts);
+        let (outputs, workers, bytes) = turns::run_apart(&c.rewritten.graph, &c.rewritten.worker, inputs)?;
+        counted = sent(&bytes, workers, parts);
         if let Some(folder) = &settings.outputs {
-            for (k, t) in run.outputs.iter().enumerate() {
+            for (k, t) in outputs.iter().enumerate() {
                 crate::error::write_file_atomic(folder.join(name).join(format!("output_{k}.pb")), &t.to_bytes())?;
             }
         }
         if settings.verify_single {
-            let d = differences(&run.outputs, &crate::oprun::infer(g, inputs)?);
+            same_bits &= equal_bits(&outputs, &crate::oprun::infer(&c.rewritten.graph, inputs)?);
+            let d = differences(&outputs, &crate::oprun::infer(g, inputs)?);
             worst.iter_mut().zip(d).for_each(|(w, d)| *w = (w.0.max(d.0), w.1.max(d.1)));
         }
-        values.extend(run.outputs.iter().flat_map(|t| t.data.iter().copied()));
+        values.extend(outputs.iter().flat_map(|t| t.data.iter().copied()));
     }
     let count = sets.len() as u64;
     let mut text = format!("converted model ({}), weights inherited: {parts} small models, {} Attentions, {count} inferences\n", plan.kind, c.rewritten.attentions);
@@ -543,14 +551,17 @@ pub fn run_dir(dir: &Path, settings: &RunSettings) -> SplitResult<RunReport> {
     }
     let mut equal = None;
     if settings.verify_single {
+        text += &format!("the parts, each with only its own and its received numbers, against the converted model on one device: the same bits: {}\n", if same_bits { "yes" } else { "no" });
         for (&v, (most, l2)) in g.outputs.iter().zip(&worst) {
             text += &format!("output {:?} against the original model on one device: largest |got - expected| / (1 + |expected|) = {most:e}, relative L2 distance = {l2:e}\n", g.values[v].name);
         }
         if c.ground.reach.pool == 1 {
             let within = worst.iter().all(|w| w.0 <= TOLERANCE);
-            equal = Some(within);
+            equal = Some(within && same_bits);
             text += &format!("within {TOLERANCE:e}: {}\n", if within { "yes" } else { "no" });
         } else {
+            // against the original there is no limit, but the parts must compute what the converted model computes
+            equal = (!same_bits).then_some(false);
             text += "an approximation (--pool above 1): not passed or failed\n";
         }
     }

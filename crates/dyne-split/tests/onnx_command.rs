@@ -197,6 +197,7 @@ fn a_chain_of_dense_layers_is_read_in_a_stream_and_any_other_model_as_operators(
     assert!(out.join("model").join("dense.onnx").exists() && !out.join("model.shapes").exists());
     let report = ok(&["run", s(&out), "--verify-single"]);
     assert!(report.contains("the weights read from their file"), "{report}");
+    assert!(report.contains("each by itself with its own and received values"), "{report}");
     assert!(report.trim_end().ends_with("bit for bit: yes"), "{report}");
     ok(&["verify", s(&out)]);
     // the same file for training is read as operators: the graph counts a training step

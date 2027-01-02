@@ -417,7 +417,7 @@
 #      global component there (issue #575). Then boards that get new input over UDP while they run (issue #608): their
 #      records of every use, computed again on one device, have the same bits. Linux and macOS
 # 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
-#      boards over MQTT that run the firmware's C code of step 100: its seven cases pass, and a wrong checksum, a board
+#      boards over MQTT that run the firmware's C code of step 100: its nine cases pass, and a wrong checksum, a board
 #      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
 #      parts' files without the C code
 # 102. the commands with an ONNX model on the documentation's page "Modes" (issue #578): scripts/docs_modes_check.py makes
@@ -2108,7 +2108,7 @@ echo "== [100] the parts of a plan through the firmware's own C code, one proces
 if [ -n "$EXE" ]; then
   echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
 elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
-  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device)"
+  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device; six boards by the clock, messages lost and late, one board off: every recorded step computed again)"
 else
   cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
 fi
@@ -2210,6 +2210,14 @@ else
   echo "warm-jac        SKIP (numpy not installed)"
 fi
 rm -rf "$WJ_TMP"
+
+echo "== [120] constant-velocity prediction of one board's area: six boards against one, the module's bits and instructions (issue #666) =="
+if (cd crates/motion-actor && cargo build --release --quiet --target wasm32-unknown-unknown && cargo test --release -- --nocapture) > target/ci-motion.log 2>&1 \
+     && grep -q '^module: .* memory 65536 bytes' target/ci-motion.log; then
+  echo "motion          PASS ($(grep '^limit 700' target/ci-motion.log | cut -d';' -f1))"
+else
+  tail -n 40 target/ci-motion.log; echo "motion          FAIL (issue #666)"; fail=1
+fi
 
 echo "== [150] the parts of a plan on several computers, here as processes (issue #625) =="
 # (broken connections, lost computers and refusals are in crates/dyne-split/tests/computers.rs, which cargo test ran)

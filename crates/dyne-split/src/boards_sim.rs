@@ -1178,7 +1178,8 @@ mod tests {
             }
             crate::Split { device }
         };
-        let timing = Some(Timing { ns_per_instruction: 100.0 });
+        // (so that a step takes longer than a message, which the ages show only then)
+        let timing = Some(Timing { ns_per_instruction: 200.0 });
         let net = NetOptions::new(0.0, 500, 0);
         let none = Schedule::default();
         let mut ages = Vec::new();

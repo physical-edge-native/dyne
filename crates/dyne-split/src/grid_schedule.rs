@@ -61,17 +61,21 @@ pub struct Compared {
 pub fn point_work(pf: &ProblemFile) -> f64 {
     let axes = pf.instance.grid.len() as f64;
     if pf.kind == "lbm" {
-        return if axes < 3.0 { 6800.0 } else { 16500.0 };
+        return if axes < 3.0 { 4700.0 } else { 11300.0 };
     }
-    let leapfrog = if pf.kind == "heat" { 0.0 } else { 100.0 };
+    let leapfrog = if pf.kind == "heat" { 0.0 } else { 15.0 };
     if pf.instance.solid.is_none() && axes > 1.0 {
         // whole rows at a time
-        110.0 + 25.0 * axes + leapfrog
+        72.0 * axes - 83.0 + leapfrog
     } else {
         // every point looks for its neighbours
         600.0 + 550.0 * axes + leapfrog
     }
 }
+
+/// Writing one number of the initial state, and reading it at the end, in the same operations: what a run takes however few
+/// steps it has.
+const ENDS: f64 = 1450.0;
 
 fn arithmetic_of(numeric: Numeric) -> SplitResult<Arithmetic> {
     match numeric {
@@ -121,9 +125,10 @@ fn slab_memory(p: &GridProblem<'_>, pf: &ProblemFile, slabs: &Slabs, d: usize, t
 #[cold]
 fn estimate(p: &GridProblem<'_>, pf: &ProblemFile, slabs: &Slabs, machines: &[&Machine], steps: u64, message: &dyn Fn(usize, usize, u64) -> f64) -> Estimate {
     let work = point_work(pf) * p.layer as f64;
+    let ends = (p.layers * p.layer * p.shown()) as f64 * ENDS / machines[0].flops;
     if slabs.whole() {
         let computing = steps as f64 * work * p.layers as f64 / machines[0].flops;
-        return Estimate { total: computing, computing, ..Estimate::default() };
+        return Estimate { total: computing + ends, computing, ..Estimate::default() };
     }
     let rounds = steps as f64 / slabs.block as f64;
     let (mut slowest, mut of_slowest) = (0.0, Estimate::default());
@@ -147,7 +152,7 @@ fn estimate(p: &GridProblem<'_>, pf: &ProblemFile, slabs: &Slabs, machines: &[&M
         }
     }
     let e = of_slowest;
-    Estimate { total: rounds * e.total, loading: rounds * e.loading, exchanging: rounds * e.exchanging, computing: rounds * e.computing, network: rounds * e.network }
+    Estimate { total: rounds * e.total + ends, loading: rounds * e.loading, exchanging: rounds * e.exchanging, computing: rounds * e.computing, network: rounds * e.network }
 }
 
 struct Planner<'a> {
@@ -316,13 +321,21 @@ impl GridSchedule {
         form(self.devices.len(), self.slabs.turns(), self.slabs.block, self.slabs.ahead)
     }
 
+    /// The estimated time for the beginning and the end of a run, and for `steps` steps between them.
+    fn expected(&self, steps: u64) -> (f64, f64) {
+        let e = &self.estimate;
+        let steps_of = e.computing + e.exchanging + e.network;
+        ((e.total - steps_of).max(0.0), steps_of * steps as f64 / self.steps.max(1) as f64)
+    }
+
     /// The estimate for people; `steps`: for that many steps.
     #[cold]
     pub fn estimate_text(&self, steps: u64) -> String {
         let share = steps as f64 / self.steps.max(1) as f64;
+        let (ends, between) = self.expected(steps);
         let e = &self.estimate;
         let network = if self.devices.len() > 1 { format!(", messages {}", seconds(share * e.network)) } else { String::new() };
-        format!("estimated time: {} for {steps} steps (computing {}, waiting for parts to load and store {}{network}), from the speeds in resource.yaml\n", seconds(share * e.total), seconds(share * e.computing), seconds(share * e.exchanging))
+        format!("estimated time: {} for {steps} steps (computing {}, waiting for parts to load and store {}{network}, writing the first state and reading the last {}), from the speeds in resource.yaml\n", seconds(ends + between), seconds(share * e.computing), seconds(share * e.exchanging), seconds(ends))
     }
 
     /// What `dyne partition` prints.
@@ -597,7 +610,9 @@ pub fn run(dir: &Path, v: &Value, settings: &RunSettings, said: &mut dyn FnMut(&
         text += &resumed(before, steps, "steps");
         text += &s.text();
     }
-    text += &s.estimate.beside(places.as_ref(), nd, (steps - before) as f64 / s.steps.max(1) as f64, wall);
+    let (ends, between) = s.expected(steps - before);
+    let network = s.estimate.network * (steps - before) as f64 / s.steps.max(1) as f64;
+    text += &crate::schedule::beside(places.as_ref(), nd, ends + between, network, wall);
     text += &format!("largest absolute value: {:?}{}\n", r.largest, if r.finite { "" } else { ": the run did not stay finite" });
     let mut equal = None;
     if settings.verify_single && steps > 0 {

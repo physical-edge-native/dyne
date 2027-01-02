@@ -61,6 +61,10 @@ pub struct Trace {
     pub sent: Vec<Vec<(usize, usize, Vec<Stretch>)>>,
     /// per stored value and device: the numbers the device reads
     pub read: Vec<Vec<Vec<Stretch>>>,
+    /// for training, per parameter and device: the numbers the device is the first to read. It adds their gradients
+    pub home: Vec<Vec<Vec<Stretch>>>,
+    /// the stored values that something else than a matrix product reads
+    read_by_others: BTreeSet<usize>,
 }
 
 pub fn size(stretches: &[Stretch]) -> usize {
@@ -146,17 +150,60 @@ pub fn loaded_by(g: &OpGraph, k: usize) -> BTreeSet<usize> {
 /// anything.
 #[cold]
 pub fn trace(g: &OpGraph, device_of_point: Devices<'_>) -> SplitResult<Trace> {
+    trace_for(g, device_of_point, None)
+}
+
+/// Per node that looks up rows of a stored table: the table's element of every result, for these inputs of the model.
+#[cold]
+fn elements_looked_up(g: &OpGraph, inputs: &[Tensor]) -> SplitResult<BTreeMap<usize, Vec<Option<usize>>>> {
+    let mut out = BTreeMap::new();
+    let of_stored = |k: usize| looked_up(g, k).iter().any(|&r| matches!(g.values[r].kind, Kind::Const { .. }));
+    let Some(last) = (0..g.nodes.len()).rev().find(|&k| of_stored(k)) else { return Ok(out) };
+    let mut st = prepare(g, inputs, None, None, false)?;
+    let done = last_readers(g);
+    for k in 0..=last {
+        if of_stored(k) {
+            out.insert(k, (0..g.values[g.nodes[k].out].len()).map(|i| st.lookup(k, 0, i, false)).collect());
+        }
+        st.compute(k, true)?;
+        st.give_back(&done[k]);
+    }
+    Ok(out)
+}
+
+/// [`trace()`]; for a training step with these inputs of the model also who owns the gradient of every parameter's number
+/// ([`Trace::home`]), and which elements of stored tables are read.
+#[cold]
+pub fn trace_for(g: &OpGraph, device_of_point: Devices<'_>, step: Option<&[Tensor]>) -> SplitResult<Trace> {
+    let training = step.is_some();
+    let looked = step.map_or(Ok(BTreeMap::new()), |inputs| elements_looked_up(g, inputs))?;
     let empty: Vec<Tensor> = g.inputs.iter().map(|&v| Tensor { name: String::new(), dtype: if g.values[v].int { Dtype::I64 } else if g.format == Format::F32 { Dtype::F32 } else { Dtype::F64 }, dims: g.values[v].dims.clone(), data: vec![0.0; g.values[v].len()] }).collect();
     let mut st = prepare(g, &empty, Some(device_of_point), None, false)?;
     st.only_reads = true;
+    if let (Some(s), true) = (&mut st.split, training) {
+        g.params.iter().for_each(|&v| s.home[v] = (0..g.values[v].len().div_ceil(MARKED)).map(|_| Home::None).collect());
+    }
     let nd = st.split.as_ref().map_or(1, |s| s.nd);
     let count = g.values.len();
-    let mut out = Trace { devices: nd, own: vec![Vec::new(); count], sent: vec![Vec::new(); count], read: vec![Vec::new(); count] };
+    let mut out = Trace { devices: nd, own: vec![Vec::new(); count], sent: vec![Vec::new(); count], read: vec![Vec::new(); count], home: vec![vec![Vec::new(); nd]; if training { count } else { 0 }], read_by_others: BTreeSet::new() };
+    for node in g.nodes.iter().filter(|n| !matches!(n.op, Op::MatMul { .. })) {
+        for v in node.op.operands() {
+            roots_of(g, v, &mut |r| {
+                out.read_by_others.insert(r);
+            });
+        }
+    }
     let done = last_readers(g);
     for k in 0..g.nodes.len() {
         st.attend(st.of_node(k));
         st.split.as_mut().expect("a split").open(g.nodes[k].out, g.values[g.nodes[k].out].len());
         st.note_reads(k);
+        if let (Some(elements), Op::Lookup { table, .. }) = (looked.get(&k), &g.nodes[k].op) {
+            for (i, e) in elements.iter().enumerate().filter_map(|(i, e)| Some((i, (*e)?))) {
+                let d = st.split.as_ref().expect("a split").owner[g.nodes[k].out][i];
+                st.rd(d, *table, e);
+            }
+        }
         for &v in &done[k] {
             out.take(&mut st, v);
         }
@@ -167,6 +214,14 @@ pub fn trace(g: &OpGraph, device_of_point: Devices<'_>) -> SplitResult<Trace> {
         }
     }
     let s = st.split.as_ref().expect("a split");
+    for &v in g.params.iter().filter(|_| training) {
+        for e in 0..g.values[v].len() {
+            let d = s.home_of(v, e);
+            if d != FREE {
+                add(&mut out.home[v][d as usize], e, e + 1);
+            }
+        }
+    }
     for (v, value) in g.values.iter().enumerate() {
         if !matches!(value.kind, Kind::Const { .. }) {
             continue;
@@ -195,7 +250,7 @@ pub fn trace(g: &OpGraph, device_of_point: Devices<'_>) -> SplitResult<Trace> {
     }
     // what is computed from stored numbers only, by everyone, is read by everyone
     for node in &g.nodes {
-        if out.own[node.out].windows(2).any(|w| w[0].iter().any(|a| w[1].iter().any(|b| a.0 < b.1 && b.0 < a.1))) {
+        if nd == 1 || out.own[node.out].windows(2).any(|w| w[0].iter().any(|a| w[1].iter().any(|b| a.0 < b.1 && b.0 < a.1))) {
             for v in node.op.operands() {
                 roots_of(g, v, &mut |r| {
                     if matches!(g.values[r].kind, Kind::Const { .. }) {
@@ -204,6 +259,10 @@ pub fn trace(g: &OpGraph, device_of_point: Devices<'_>) -> SplitResult<Trace> {
                 });
             }
         }
+    }
+    #[cfg(test)]
+    {
+        out.sent = crate::planted::shortened(std::mem::take(&mut out.sent));
     }
     Ok(out)
 }
@@ -235,6 +294,14 @@ impl Trace {
         }
         self.own[v] = own;
         self.sent[v] = sent.into_iter().map(|((a, b), e)| (a, b, e)).collect();
+    }
+
+    /// The columns that device `d` keeps of the stored matrix `v`, if it reads columns and only products read it. (A
+    /// convolution looks at all numbers of its kernels to see whether they are finite, and those it does not compute
+    /// with must be there as 0.)
+    #[cold]
+    pub fn columns(&self, g: &OpGraph, v: usize, d: usize) -> Option<Columns> {
+        columns_of(&self.read[v][d], g.values[v].len()).filter(|_| !self.read_by_others.contains(&v))
     }
 
     /// The bytes every device sends to every other one in one inference, `[from * devices + to]`.
@@ -400,7 +467,7 @@ impl<'g> State<'g> {
     }
 
     /// Computes the elements `own` of node `k`.
-    fn compute_own(&mut self, k: usize, own: &[Stretch]) -> SplitResult<()> {
+    pub(super) fn compute_own(&mut self, k: usize, own: &[Stretch]) -> SplitResult<()> {
         let g = self.g;
         let out = g.nodes[k].out;
         if own == [(0, g.values[out].len())] {
@@ -446,12 +513,26 @@ impl<'g> State<'g> {
                     let mut room = Vec::new();
                     let left = self.numbers(*a, (ba[t] as usize * rows + r.0) * inner, height * inner, &mut room)?;
                     let mut sum = vec![T::default(); height * width];
-                    let in_place = if width == *cols { self.in_place(*b, bb[t] as usize * inner * cols, inner * cols) } else { None };
+                    let first = bb[t] as usize * inner * cols;
+                    let in_place = if width == *cols { self.in_place(*b, first, inner * cols) } else { self.columns_in_place(*b, first, inner, *cols, col) };
                     if let Some(right) = in_place {
                         add_products(left, inner, 0, right, width, &mut sum, width, 0);
                     }
-                    let step = (self.piece / core::mem::size_of::<T>() / width).clamp(1, inner.max(1));
-                    for q0 in (0..if in_place.is_some() { 0 } else { inner }).step_by(step) {
+                    let most = self.piece / core::mem::size_of::<T>();
+                    let turned = in_place.is_none() && self.lies_turned(*b, first, inner, *cols);
+                    if turned {
+                        let step = (most / inner).clamp(1, width);
+                        for c0 in (col.0..col.1).step_by(step) {
+                            let some = (c0, (c0 + step).min(col.1));
+                            if have != Some((bb[t], some, 0)) {
+                                self.turned_piece(*b, first + c0, (inner, *cols), some.1 - c0, &mut piece)?;
+                                have = Some((bb[t], some, 0));
+                            }
+                            add_products(left, inner, 0, &piece, some.1 - c0, &mut sum, width, c0 - col.0);
+                        }
+                    }
+                    let step = (most / width).clamp(1, inner.max(1));
+                    for q0 in (0..if turned || in_place.is_some() { 0 } else { inner }).step_by(step) {
                         if have != Some((bb[t], col, q0)) {
                             piece.clear();
                             for q in q0..(q0 + step).min(inner) {
@@ -490,26 +571,33 @@ impl<'g> State<'g> {
                 let (osz, isz, ksz) = (win.out_len(), win.in_len(), win.kernel_len());
                 let line = cg * ksz;
                 let mut patch: Vec<T> = Vec::new();
-                // (a "batch" here is one group of one input)
+                // (a "batch" here is one group of one input; the output positions of the same channels are taken together)
+                let mut parts: Vec<((usize, Stretch), Vec<usize>)> = Vec::new();
                 for (t, o, s) in blocks(own, per_group, osz) {
+                    match parts.iter_mut().rev().find(|p| p.0 == (t, o)) {
+                        Some(p) => p.1.extend(s.0..s.1),
+                        None => parts.push(((t, o), (s.0..s.1).collect())),
+                    }
+                }
+                let (mut kernels, mut input): (Vec<T>, Vec<T>) = (Vec::new(), Vec::new());
+                let step = (self.piece.min(super::PIECE_BYTES / 8) / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
+                for ((t, o), positions) in parts {
                     let (n, gi) = (t / group, t % group);
-                    let mut kernels: Vec<T> = Vec::new();
+                    kernels.clear();
                     self.copy(*w, (gi * per_group + o.0) * line, (o.1 - o.0) * line, &mut kernels)?;
-                    let mut input: Vec<T> = Vec::new();
+                    input.clear();
                     self.copy(*x, (n * xd[1] + gi * cg) * isz, cg * isz, &mut input)?;
-                    let step = (self.piece / 8 / core::mem::size_of::<T>() / line.max(1)).clamp(1, osz.max(1));
-                    for s0 in (s.0..s.1).step_by(step) {
-                        let width = step.min(s.1 - s0);
-                        patches.fill(&mut patch, &input, (cg, isz, ksz), s0, width, false);
-                        let mut sum = vec![T::default(); (o.1 - o.0) * width];
-                        add_products(&kernels, line, 0, &patch, width, &mut sum, width, 0);
+                    for some in positions.chunks(step) {
+                        patches.fill(&mut patch, &input, (cg, isz, ksz), some, false);
+                        let mut sum = vec![T::default(); (o.1 - o.0) * some.len()];
+                        add_products(&kernels, line, 0, &patch, some.len(), &mut sum, some.len(), 0);
                         for (e, y) in sum.into_iter().enumerate() {
-                            let channel = gi * per_group + o.0 + e / width;
+                            let channel = gi * per_group + o.0 + e / some.len();
                             let y = match b {
                                 Some(b) => y + T::of(self.pk(*b, channel))?,
                                 None => y,
                             };
-                            self.val[out].set((n * m + channel) * osz + s0 + e % width, y.into());
+                            self.val[out].set((n * m + channel) * osz + some[e % some.len()], y.into());
                         }
                     }
                 }
@@ -564,7 +652,7 @@ impl<'g> Held<'g> {
     }
 
     /// The elements `of`, one after another.
-    fn taken(&self, of: &[Stretch]) -> Held<'g> {
+    pub(super) fn taken(&self, of: &[Stretch]) -> Held<'g> {
         match self {
             Held::Wide(x) => Held::Wide(Cow::Owned(of.iter().flat_map(|s| &x[s.0..s.1]).copied().collect())),
             Held::Narrow(x) => Held::Narrow(Cow::Owned(of.iter().flat_map(|s| &x[s.0..s.1]).copied().collect())),
@@ -572,8 +660,18 @@ impl<'g> Held<'g> {
         }
     }
 
+    /// A copy with the elements `of` and 0 for the others.
+    pub(super) fn only(&self, of: &[Stretch]) -> Held<'g> {
+        let mut out = match self {
+            Held::Narrow(x) => Held::Narrow(Cow::Owned(vec![0.0; x.len()])),
+            _ => Held::Wide(Cow::Owned(vec![0.0; self.len()])),
+        };
+        out.give(of, &self.taken(of));
+        out
+    }
+
     /// The elements `of` become the numbers `x`, which [`Held::taken`] gave.
-    fn give(&mut self, of: &[Stretch], x: &Held<'_>) {
+    pub(super) fn give(&mut self, of: &[Stretch], x: &Held<'_>) {
         let mut at = 0;
         for &(a, b) in of {
             match x {
@@ -596,7 +694,7 @@ fn load<'g>(g: &'g OpGraph, trace: Option<&Trace>, d: usize, values: &[usize]) -
         let whole = [(0, value.len())];
         let wanted = near_together(trace.map_or(&whole[..], |t| &t.read[v][d]), 16384);
         let narrow = data.stored_type() == Some(Format::F32);
-        if let Some(c) = trace.and_then(|t| columns_of(&t.read[v][d], value.len())) {
+        if let Some(c) = trace.and_then(|t| t.columns(g, v, d)) {
             // the whole matrix is read, some rows at a time, and its columns are kept
             let rows = ((1 << 20) / (c.period * 8)).max(1) * c.period;
             let kept = value.len() / c.period * c.width;
@@ -920,6 +1018,16 @@ impl<'g> Worker<'g, '_> {
         for (v, value) in g.values.iter().enumerate() {
             if let (Some(_), Kind::Const { data, .. }) = (&self.st.stored[v], &value.kind) {
                 self.st.stored[v] = Some(RefCell::new(data.reader(turns.kept)));
+            }
+        }
+        // of the tensors that are in memory and not in a file, a device has a copy of the numbers it reads and no others
+        if let Some(t) = trace {
+            let whole: BTreeSet<usize> = (0..g.nodes.len()).filter(|&k| !t.own[g.nodes[k].out][d].is_empty()).flat_map(|k| looked_up(g, k)).collect();
+            for (v, value) in g.values.iter().enumerate() {
+                if matches!(value.kind, Kind::Const { .. }) && self.st.stored[v].is_none() {
+                    let all = [(0, value.len())];
+                    self.st.val[v] = self.st.val[v].only(if whole.contains(&v) { &all } else { &t.read[v][d] });
+                }
             }
         }
         let mut here: BTreeSet<usize> = BTreeSet::new();
@@ -1259,6 +1367,32 @@ pub fn run_with(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<T
     }
     let (live, spent) = go(g, trace, turns, (0, turns.turns.len()), sets, live, hooks)?;
     Ok(TurnsRun { outputs: end(g, trace, sets, live)?, bytes: bytes_of(g, trace, sets.len()), spent })
+}
+
+/// One inference with every device by itself: a thread that has its own elements, those it was sent and the stored numbers
+/// it reads from the model's file, and nothing of another device (issue #636). `device_of_point`: as for
+/// [`super::infer_split`], whose devices share one memory and only count what they would send.
+///
+/// A number that a device reads and was not sent is 0 there, so a mistake in who sends what changes the result.
+/// Small stored tensors, which are not left in the file, are in one memory that all devices read.
+/// Gives the outputs and the bytes sent, `[from * devices + to]`.
+#[cold]
+pub fn run_apart<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor]) -> SplitResult<(Vec<Tensor>, usize, Vec<u64>)> {
+    let trace = trace(g, device_of_point.into())?;
+    // the devices are on one computer here: they have the stored numbers of one node at a time, as [`super::infer`] does
+    let (mut turns, mut first, mut loaded) = (Vec::new(), 0, false);
+    for k in 0..g.nodes.len() {
+        let loads = !loaded_by(g, k).is_empty();
+        if loads && loaded {
+            turns.push(Turn { nodes: (first, k), streamed: Vec::new() });
+            first = k;
+        }
+        loaded |= loads;
+    }
+    turns.push(Turn { nodes: (first, g.nodes.len()), streamed: Vec::new() });
+    let turns = Turns { turns, ahead: false, piece: PIECE_BYTES, kept: PIECE_BYTES };
+    let mut r = run(g, Some(&trace), &turns, std::slice::from_ref(&inputs.to_vec()))?;
+    Ok((r.outputs.remove(0), trace.devices, r.bytes))
 }
 
 /// The bytes the devices send each other for `sets` inferences.

@@ -1,4 +1,4 @@
-//! Builds `crates/split-actor`, `crates/lbm-actor` and `crates/sn-actor`, the solvers for microcontrollers, for `wasm32-unknown-unknown`, so that they are part
+//! Builds `crates/split-actor`, `crates/lbm-actor`, `crates/sn-actor` and `crates/motion-actor`, the solvers for microcontrollers, for `wasm32-unknown-unknown`, so that they are part
 //! of this library and `dyne partition` can write a module for every part on a microcontroller without being told
 //! where the solver is (issue #561).
 //!
@@ -46,10 +46,11 @@ fn lay_out(crates: &Path, stage: &Path, name: &str) -> Result<(), String> {
         std::fs::create_dir_all(&to).map_err(io)?;
         std::fs::write(to.join("num.rs"), std::fs::read_to_string(&from).map_err(io)?.replace("\r\n", "\n")).map_err(io)?;
     }
-    let packages: Vec<(&str, Vec<&str>)> = if fluid { vec![("dyne-wire", vec![]), ("flow3d-core", vec!["libm"]), (name, vec!["dyne-wire", "flow3d-core"])] } else { vec![("dyne-wire", vec![]), (name, vec!["dyne-wire", "libm"])] };
+    let moving = name == "motion-actor";
+    let packages: Vec<(&str, Vec<&str>)> = if moving { vec![("dyne-wire", vec![]), (name, vec!["dyne-wire"])] } else if fluid { vec![("dyne-wire", vec![]), ("flow3d-core", vec!["libm"]), (name, vec!["dyne-wire", "flow3d-core"])] } else { vec![("dyne-wire", vec![]), (name, vec!["dyne-wire", "libm"])] };
     let write = |name: &str, text: String| std::fs::write(stage.join(name), text).map_err(io);
     let head = lock.split("[[package]]").next().unwrap_or("");
-    let mut locked = vec![("libm", format!("[[package]]\n{libm}\n"))];
+    let mut locked = if moving { vec![] } else { vec![("libm", format!("[[package]]\n{libm}\n"))] };
     for (package, uses) in &packages {
         copy_sources(&crates.join(package).join("src"), &stage.join(package).join("src")).map_err(io)?;
         let mut text = format!("[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n");
@@ -72,7 +73,7 @@ fn lay_out(crates: &Path, stage: &Path, name: &str) -> Result<(), String> {
     }
     // the release profile of the solvers' own Cargo.toml
     let members: Vec<String> = packages.iter().map(|(p, _)| format!("{p:?}")).collect();
-    write("Cargo.toml", format!("[workspace]\nresolver = \"2\"\nmembers = [{}]\n\n[profile.release]\npanic = \"abort\"\nopt-level = \"z\"\nlto = true\nstrip = \"symbols\"\n", members.join(", ")))?;
+    write("Cargo.toml", format!("[workspace]\nresolver = \"2\"\nmembers = [{}]\n\n[profile.release]\npanic = \"abort\"\nopt-level = \"{}\"\nlto = true\nstrip = \"symbols\"\n", members.join(", "), if moving { "s" } else { "z" }))?;
     locked.sort_unstable();
     write("Cargo.lock", format!("{head}{}", locked.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n")))
 }
@@ -139,6 +140,40 @@ fn build(crates: &Path, out: &Path, name: &str, size: Option<&str>) -> Result<Ve
     std::fs::read(&wasm).map_err(|e| format!("{}: {e}", wasm.display()))
 }
 
+/// The modules whose code `dyne partition` never or hardly ever calls: runs, trainings, the operators' kernels, the
+/// structure-native mode. ([`keep_apart`])
+const APART: [&str; 34] = [
+    "boards_sim", "builtin_run", "flow_run", "flow_turn", "global_realtime", "grid_schedule", "grid_turns", "heal_infer", "heal_live", "heal_run",
+    "heal_train", "keeper", "measures", "multirate_run", "netrun", "operator_train", "oprun", "optrain", "part_boards", "part_module", "peer",
+    "pipeline", "poisson_boards", "realtime_run", "record", "replica", "saves", "schedule", "sn", "suspend", "threads", "train",
+    "train_traffic", "transport_run",
+];
+
+/// Puts the code of [`APART`] and of the WebAssembly interpreter into a section of its own in the programs of this crate
+/// (Linux, optimized builds). The system maps a program in windows of 64 KiB and more around what is called, so mixed
+/// with the rest, this code counted in the memory of `dyne partition` (issue #658). Only the place of the functions in the
+/// file changes. A function belongs to a module when its symbol names the module, which includes the generic functions
+/// made for it; one that no pattern finds stays where it was.
+fn keep_apart(here: &Path, out: &Path) {
+    let is = |name: &str, value: &str| std::env::var(name).is_ok_and(|v| v == value);
+    if !is("CARGO_CFG_TARGET_OS", "linux") || is("OPT_LEVEL", "0") || std::env::var_os("CARGO_FEATURE_STD").is_none() {
+        return;
+    }
+    let mut script = String::from("SECTIONS {\n  .text.apart : {\n");
+    for m in APART {
+        let src = here.join("src");
+        assert!(src.join(format!("{m}.rs")).exists() || src.join(m).join("mod.rs").exists(), "build.rs: APART names the module {m}, which is not in src/");
+        script += &format!("    *(.text.*10dyne_split{}{m}*)\n", m.len());
+    }
+    for m in ["5wasmi", "10wasmparser", "8wasmi_ir", "5gimli"] {
+        script += &format!("    *(.text.*{m}*)\n");
+    }
+    script += "  }\n}\nINSERT AFTER .text;\n";
+    let file = out.join("apart.ld");
+    std::fs::write(&file, script).expect("OUT_DIR can be written");
+    println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", file.display());
+}
+
 fn main() -> std::process::ExitCode {
     if std::env::var_os(COMPILING).is_some() {
         return compile();
@@ -147,7 +182,8 @@ fn main() -> std::process::ExitCode {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("set by cargo"));
     let crates = here.parent().unwrap_or(&here).to_path_buf();
     println!("cargo:rerun-if-changed=build.rs");
-    for path in ["split-actor/src", "split-actor/Cargo.toml", "split-actor/Cargo.lock", "lbm-actor/src", "lbm-actor/Cargo.toml", "flow3d-core/src", "flow3d-core/Cargo.toml", "dyne-wire/src", "dyne-wire/Cargo.toml", "sn-actor/src", "sn-actor/Cargo.toml", "dyne-split/src/num.rs"] {
+    keep_apart(&here, &out);
+    for path in ["split-actor/src", "split-actor/Cargo.toml", "split-actor/Cargo.lock", "lbm-actor/src", "lbm-actor/Cargo.toml", "flow3d-core/src", "flow3d-core/Cargo.toml", "dyne-wire/src", "dyne-wire/Cargo.toml", "sn-actor/src", "sn-actor/Cargo.toml", "motion-actor/src", "motion-actor/Cargo.toml", "dyne-split/src/num.rs"] {
         println!("cargo:rerun-if-changed={}", crates.join(path).display());
     }
     // the library without `std` is for microcontrollers, which make no modules
@@ -161,6 +197,7 @@ fn main() -> std::process::ExitCode {
         ("sn_actor.wasm", "sn-actor", None),
         ("sn_actor_medium.wasm", "sn-actor", Some("medium")),
         ("sn_actor_small.wasm", "sn-actor", Some("small")),
+        ("motion_actor.wasm", "motion-actor", None),
     ];
     let made = if std::env::var_os("CARGO_FEATURE_STD").is_none() {
         Err("this library was built without the feature std".to_string())

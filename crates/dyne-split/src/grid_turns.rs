@@ -69,6 +69,8 @@ struct Loaded {
     count: usize,
     now: Vec<f64>,
     before: Vec<f64>,
+    /// room for the next step's values, used again from step to step
+    room: Vec<f64>,
 }
 
 impl<'a> GridProblem<'a> {
@@ -118,7 +120,7 @@ impl<'a> GridProblem<'a> {
     }
 
     /// Values of a point's state in the result.
-    fn shown(&self) -> usize {
+    pub fn shown(&self) -> usize {
         match self.rule {
             Rule::Flux { .. } => 1,
             Rule::Lattice { lattice, .. } => lattice.q,
@@ -203,7 +205,9 @@ impl<'a> GridProblem<'a> {
         // the first step of a leapfrog scheme takes half the coefficient
         let k = if leapfrog && first { f.mul(0.5, k) } else { k };
         let fixed = self.inst.boundary == Boundary::Fixed;
-        let mut next = vec![0.0; x.now.len()];
+        let mut next = std::mem::take(&mut x.room);
+        next.clear();
+        next.resize(x.now.len(), 0.0);
         for l in from..end {
             let layer = (x.first + l as isize).rem_euclid(self.layers as isize) as usize;
             // away from edges and walls every neighbour is at a fixed distance: whole rows at a time
@@ -253,9 +257,7 @@ impl<'a> GridProblem<'a> {
             }
         }
         let now = std::mem::replace(&mut x.now, next);
-        if leapfrog {
-            x.before = now;
-        }
+        x.room = if leapfrog { std::mem::replace(&mut x.before, now) } else { now };
     }
 
     fn step_lattice(&self, x: &mut Loaded, (from, end): (usize, usize), whole: bool, lat: Lattice, omega: f64) {
@@ -266,7 +268,9 @@ impl<'a> GridProblem<'a> {
             let v = a * self.layer + i;
             *out = lat.collide(self.arithmetic, &x.now[v * lat.q..(v + 1) * lat.q], omega);
         }
-        let mut next = vec![0.0; x.now.len()];
+        let mut next = std::mem::take(&mut x.room);
+        next.clear();
+        next.resize(x.now.len(), 0.0);
         for l in from..end {
             let layer = (x.first + l as isize).rem_euclid(self.layers as isize) as usize;
             for p in 0..self.layer {
@@ -284,7 +288,7 @@ impl<'a> GridProblem<'a> {
                 }
             }
         }
-        x.now = next;
+        x.room = std::mem::replace(&mut x.now, next);
     }
 
     /// The state before the first step of the layers `from..end`, as a file holds it.
@@ -322,14 +326,14 @@ impl<'a> GridProblem<'a> {
     #[cold]
     fn unpack(&self, first: isize, count: usize, file: Vec<f64>) -> Loaded {
         if !matches!(self.rule, Rule::Flux { leapfrog: true, .. }) {
-            return Loaded { first, count, now: file, before: Vec::new() };
+            return Loaded { first, count, now: file, before: Vec::new(), room: Vec::new() };
         }
         let (mut now, mut before) = (Vec::with_capacity(count * self.layer), Vec::with_capacity(count * self.layer));
         for both in file.chunks(2 * self.layer) {
             now.extend_from_slice(&both[..self.layer]);
             before.extend_from_slice(&both[self.layer..]);
         }
-        Loaded { first, count, now, before }
+        Loaded { first, count, now, before, room: Vec::new() }
     }
 
     #[cold]
@@ -354,7 +358,7 @@ impl<'a> GridProblem<'a> {
             if now.len() != kept || before.len() != if x.before.is_empty() { 0 } else { kept } {
                 return Err(SplitError::bad_input("an engine", "it gave another number of values than it was asked for"));
             }
-            let kept = Loaded { first: 0, count: inside.1 - inside.0, now, before };
+            let kept = Loaded { first: 0, count: inside.1 - inside.0, now, before, room: Vec::new() };
             return Ok(self.pack(&kept, 0, kept.count));
         }
         for s in 0..count {
@@ -780,14 +784,15 @@ struct Result_<'a> {
     p: &'a GridProblem<'a>,
     hash: crate::sha256::Sha256,
     values: Option<Vec<f64>>,
-    most: usize,
     largest: f64,
     finite: bool,
 }
 
 impl<'a> Result_<'a> {
     fn new(p: &'a GridProblem<'a>, most: usize) -> Result_<'a> {
-        Result_ { p, hash: crate::sha256::Sha256::new(), values: Some(Vec::new()), most, largest: 0.0, finite: true }
+        // (more than are given back are not kept until that shows)
+        let all = (0..p.layers).map(|l| (0..p.layer).filter(|&q| !p.is_solid(l, q)).count() * p.shown()).sum::<usize>();
+        Result_ { p, hash: crate::sha256::Sha256::new(), values: (all <= most).then(|| Vec::with_capacity(all)), largest: 0.0, finite: true }
     }
 
     /// The layers from `first` on, as a file holds them.
@@ -801,9 +806,8 @@ impl<'a> Result_<'a> {
                 self.largest = self.largest.max(v.abs());
                 self.finite &= v.is_finite();
             }
-            match &mut self.values {
-                Some(all) if all.len() + values.len() <= self.most => all.extend(values),
-                _ => self.values = None,
+            if let Some(all) = &mut self.values {
+                all.extend(values);
             }
         }
     }
