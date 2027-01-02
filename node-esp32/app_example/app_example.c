@@ -72,7 +72,7 @@ static void give(const dyne_range_frame_t *f, uint32_t *given)
             n++;
         }
     if (n == 0) return;
-    for (uint32_t k = 0; k < places * per_place; k++) s_values[k] = s_gain * (float)(sum / n / 1000.0 + k / per_place);
+    for (uint32_t k = 0; k < places * per_place; k++) s_values[k] = (double)s_gain * (sum / n / 1000.0 + k / per_place);
     if (dyne_input_put(0, places, per_place, s_values, f->t_local_us) == 0) (*given)++;
 }
 
