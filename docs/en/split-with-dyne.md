@@ -62,7 +62,7 @@ results. `global_model: server`, at the top of the map, names the device of the 
 global model of a [Structure-Native Model](https://physical-edge-native.github.io/dyne/structure-native-model/); with both
 lines the server has that and nothing else. `global_model: [server, desk]` names several in order of preference: the next
 one is for when the first is lost during the run, which has been tried in simulation only. Without `global_model`, `dyne`
-chooses a device.
+chooses a device. On a split that has neither, such as the heat example here, `global_model` has no effect.
 
 ## 4. Split it
 
