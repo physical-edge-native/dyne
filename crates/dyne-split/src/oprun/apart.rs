@@ -435,7 +435,11 @@ fn gradients<'g>(g: &'g OpGraph, trace: &Trace, inputs: &[Tensor], targets: &[Te
     let loss = squares.into_iter().fold(0.0, |sum, x| f.a(sum, x.2));
     let loss = f.d(loss, count as f64);
     #[cfg(test)]
-    let loss = crate::planted::off(crate::planted::Fault::PartsByThemselves, loss);
+    let loss = crate::planted::off(crate::planted::Fault::LossOfTheParts, loss);
+    #[cfg(test)]
+    if let Some(first) = all.first_mut() {
+        first.set(0, crate::planted::off(crate::planted::Fault::GradientOfTheParts, first.get(0)));
+    }
     Ok((loss, all, sent))
 }
 
