@@ -2,8 +2,8 @@
 
 Dyne is a Rust library that provides the following:
 
-- It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a GPU, together with a map of the devices you have, and splits it into models or subdomain solvers (one solver per subdomain, as in the domain decomposition method, DDM) that run in parallel, or one after another from a queue *(planned)*, on **cheaper GPUs**.
-- It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a GPU, together with a map of the devices you have, and splits it into models or subdomain solvers that run in parallel, or one after another from a queue *(planned)*, on **CPUs**.
+- It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a GPU, together with a map of the devices you have, and splits it into models or subdomain solvers (one solver per subdomain, as in the domain decomposition method, DDM) that run in parallel, or one after another from a queue, on **cheaper GPUs**.
+- It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a GPU, together with a map of the devices you have, and splits it into models or subdomain solvers that run in parallel, or one after another from a queue, on **CPUs**.
 - It takes a training or inference task of a Physical AI model, or a physics simulation, that needs a CPU, together with a map of the devices you have, and splits it into models or subdomain solvers that run in parallel, or one after another from a queue *(planned)*, on **microcontrollers**.
 - It provides the runtime for GPUs *(in progress)*, CPUs and microcontrollers *(in progress)* that runs these models and subdomain solvers.
 

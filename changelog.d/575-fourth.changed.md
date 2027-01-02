@@ -1,1 +1,0 @@
-The solver for microcontrollers (`split-actor`) takes about a third fewer instructions for a heat step (93,021 instead of 136,221 on the busiest of four boards in the example `predict_board_steps`, counted): the lookup of a value and its rare fallback are two functions now. The results are the same bits (#575).

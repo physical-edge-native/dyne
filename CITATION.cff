@@ -1,32 +1,37 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
-title: "Dyne: physical models split across cooperating microcontrollers"
+title: "Dyne: a library for splitting AI models and physics simulations over the devices at hand"
 type: software
 abstract: >-
-  Dyne runs a physical model split across many microcontrollers. Each device
-  computes the physics of its own patch of space and exchanges only the values
-  at the borders with its neighbours, so the patches together form one
-  simulation of the whole space without a central server doing the computation.
-  Numerical models are compiled once to WebAssembly, and a solution split over
-  N devices matches the single-device solution bit for bit. A deterministic
-  network simulator (packet loss, delay, pauses, partitions) makes every run
-  reproducible. Dyne is the first toolchain of the Physical-Edge Native
-  Architecture project.
+  Dyne is a Rust library with a command-line tool. It takes a neural network
+  (training or inference) or a physics simulation, together with a map of the
+  available devices, and splits it into parts that exchange values. The parts
+  are meant for cheaper GPUs, CPUs and microcontrollers, and run in parallel
+  or, on CPUs, one after another. By default the split is exact: the result
+  has the same bits as Dyne's run on one device. A neural network can also be
+  converted into small models that talk to their neighbours and one global
+  model; the converted model is an approximation. The runtime computes on
+  CPUs; the runtimes for GPUs and microcontrollers are in progress, and the
+  runs were checked with several devices simulated on one computer. Dyne is
+  part of the Physical-Edge Native Architecture project.
 authors:
   - family-names: "Koyabu"
     given-names: "Natsuhi"
 doi: "10.5281/zenodo.24241009"
 repository-code: "https://github.com/physical-edge-native/dyne"
 version: "0.3.0"
-date-released: "2026-12-26"
+date-released: "2027-01-02"
 # Dyne is dual licensed: MIT OR Apache-2.0, at your option (see LICENSE-MIT and LICENSE-APACHE).
 # Zenodo's GitHub integration accepts only a single SPDX identifier here (a list makes the
 # metadata import fail), so the Apache-2.0 half is declared. The MIT option still applies.
 license: "Apache-2.0"
 keywords:
+  - model parallelism
+  - domain decomposition
+  - distributed training
+  - distributed inference
+  - Physical AI
   - edge computing
   - microcontrollers
+  - reproducibility
   - WebAssembly
-  - domain decomposition
-  - digital twin
-  - physics-informed neural networks

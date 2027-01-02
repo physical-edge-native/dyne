@@ -28,8 +28,8 @@ Dyneには2種類のユーザーが存在します。
 | | | 学習しなおす(蒸留する) | 元のモデルを教師モデルとして、小モデル群と大域モデル（生徒モデル）を学習する | 2 | `--convert-mode train` |
 | 7 | 機器の使い方 | 並列：全部の機器を使う★ | 渡した機器すべてに、計算能力に応じてモデルを配布する| 1・2 | `--set parts=all` |
 | | | 並列：使用する機器の最適化 | 最もトータルの計算能力が高くなる台数を Dyne が指定する | 1・2 | `--set parts=auto` |
-| | | 順番に実行（実装予定） | 1台の機器で、分割した部分を順番に計算する | 1 | — |
-| | | 並列と順番の組み合わせ（実装予定） | 複数の機器に部分を割り当て、各機器が担当の部分を順番に計算する。全機器のメモリの合計に収まらないモデルも扱える | 1 | — |
+| | | 順番に実行 | 1台の機器で、分割した部分を順番に計算する | 1 | `--parts auto`、`--parts N` |
+| | | 並列と順番の組み合わせ | 複数の機器に部分を割り当て、各機器が担当の部分を順番に計算する。全機器のメモリの合計に収まらないモデルも扱える | 1 | `--parts auto`、`--parts N` |
 | 8 | 実行のしかた | 同期モード★ | 近傍ノードの値が届くまで待ってから進む | 1・2 | `--mode exact` |
 | | | リアルタイムモード | 近傍ノードから最新の値が届いていなければ、すでに受け取っている古い値を使う。 | 2 | `--mode realtime` |
 | 9 | 機器が落ちたとき | 最初からやり直す★ | 落ちたノードの計算を別のノードが引き継ぎ、最初から計算し直す | 1・2 | `--recovery none` |
@@ -74,7 +74,7 @@ python path/to/dyne/examples/structure-native/make_models.py models
 
 `policy.dynm` は、ロボットの歩行の制御モデルくらいの大きさのネットワークです。`models/` には、網目の上のネットワーク（`mesh.onnx`）と、ある場を次の時刻の場に変えるネットワーク（`field.onnx`）ができます。重みは乱数か、例のために作った値で、コマンドを示すためのものです。実際には、自分の `model.onnx` を渡してください。
 
-`--verify-single` は、分割した結果を1台の結果と比べます。このページで、機器を落とさずにこれを使う例では、部分どうしが必要な値を実際に受け渡しています。自分の ONNX モデルを厳密分割した場合は、まだそうなっていません（[実行で確かめていること](status.md#1台の-pc-での実行で確かめていること)）。
+`--verify-single` は、分割した結果を1台の結果と比べます。このページで、機器を落とさずにこれを使う例では、部分どうしが必要な値を実際に受け渡しています。自分の ONNX モデルでは例外があります（[実行で確かめていること](status.md#1台の-pc-での実行で確かめていること)）。
 
 ## ユーザー1
 
@@ -100,12 +100,12 @@ flowchart TB
 
     Q3 --> W1(["渡した機器を<br>全部使う"]) --> P1["並列に実行"]
     Q3 --> W2(["最も速い台数を<br>Dyne が選ぶ"]) --> P1
-    Q3 -.->|"1台"| P2["順番に実行<br>（実装予定）"]
-    Q3 -.->|"複数台だが<br>メモリが足りない"| P3["並列と順番の<br>組み合わせ<br>（実装予定）"]
+    Q3 -->|"1台"| P2["順番に実行"]
+    Q3 -->|"複数台だが<br>メモリが足りない"| P3["並列と順番の<br>組み合わせ"]
 
     P1 --> R["同期モード"]
-    P2 -.-> R
-    P3 -.-> R
+    P2 --> R
+    P3 --> R
 ```
 
 ### AIモデル：推論
@@ -214,7 +214,68 @@ fallback plans for the loss of a device: 3 of 3, in fallback/; no state is saved
 note: Devices pc1, pc2 get no part: using them would not shorten the step.
 ```
 
-**1台の機器で複数の部分を順番に計算する使い方と、並列実行との組み合わせは、実装予定です。**いまは、機器のメモリの合計に収まらないモデルは `E_INFEASIBLE_MEMORY` で止まります。
+### 機器の数より多い部分に分ける
+
+モデルがメモリに収まらないときは、機器の数より多い部分に分けます。各機器が担当の部分を順番に計算し、複数の機器があれば分担します。`--parts auto` を付けると分け方を Dyne が選び、`--parts 4` なら4つに分けます。Dyne は動かし方を比べ、実行の前に時間の見込みを表示します。次の例では、古い計算機2台が2つずつ順番に計算します（小さな問題でも分担したほうが速くなるように、`old.yaml` の計算の速度をとても低くしてあります）。
+
+```yaml old.yaml
+networks:
+  - {id: lan, kind: wired, latency_s: 0.0001, devices: [old0, old1]}
+devices:
+  - {id: old0, class: cpu, flops: 1000000}
+  - {id: old1, class: cpu, flops: 1000000}
+```
+
+```console
+$ dyne partition heat.toml --devices old.yaml --parts 4 -o turns
+turns: 4 parts: 2 devices x 2 turns, 1 step per load, loading ahead
+old0: layers 0 to 5, up to 3 at a time, needs 2048 bytes of memory
+old1: layers 6 to 11, up to 3 at a time, needs 2176 bytes of memory
+compared:
+  1 device x 4 turns, 1 step per load: 17.9 s
+  1 device x 4 turns, 1 step per load, loading ahead: 17.9 s
+  1 device x 4 turns, 1 step per load: 17.9 s
+  1 device x 4 turns, 1 step per load, loading ahead: 17.9 s
+  2 devices x 2 turns, 1 step per load: 9.2 s
+  2 devices x 2 turns, 1 step per load, loading ahead: 9.2 s
+estimated time: 9.2 s for 1500 steps (computing 8.8 s, waiting for parts to load and store 4 ms, messages 165 ms, writing the first state and reading the last 278 ms), from the speeds in resource.yaml
+$ dyne run turns --verify-single
+problem: heat, 1500 steps
+4 parts ran, 2 devices x 2 turns, 1 step per load, loading ahead; sha256 of the final values 4b479ad30dda97c7dc63a74441ea51578e934a36c90c6f16cb16f6d744ac50c0
+old0 to old1: 192000 bytes in 1500 exchanges
+old1 to old0: 192000 bytes in 1500 exchanges
+measured time: ...
+the estimate ...
+largest absolute value: 0.10525668112312772
+equal to one device bit for bit: yes
+```
+
+AIモデルも同じです。
+
+```text
+$ dyne partition models/field.onnx --devices old.yaml --parts 4 -o aiturns
+aiturns: 4 parts: 2 devices x 2 turns, sharing along the first dimension, loading ahead
+turn 0 on old0: operators 0 to 1, loads 0 bytes, needs 82688 bytes of memory
+turn 0 on old1: operators 0 to 1, loads 0 bytes, needs 82688 bytes of memory
+turn 1 on old0: operators 2 to 3, loads 0 bytes, needs 82816 bytes of memory
+turn 1 on old1: operators 2 to 3, loads 0 bytes, needs 82816 bytes of memory
+compared:
+  1 device x 4 turns, loading ahead: 226 ms
+  1 device x 4 turns: 226 ms
+  2 devices x 2 turns, sharing along the first dimension, loading ahead: 114 ms
+  2 devices x 2 turns, sharing along the first dimension: 114 ms
+estimated time: 114 ms (computing 114 ms, waiting for parts to load 0.000 ms, messages 0.110 ms), from the speeds in resource.yaml
+$ dyne run aiturns --verify-single
+model: 1 inferences (192 points, 1 outputs)
+4 parts ran, 2 devices x 2 turns, sharing along the first dimension, loading ahead; sha256 of the final values ...
+old0 to old1: 128 bytes
+old1 to old0: 128 bytes
+measured time: ...
+the estimate ...
+equal to one device bit for bit: yes
+```
+
+時間の見込みは、機器のマップの数値から計算します。自分の計算機の数値は `dyne measure` で測れます。この使い方ができるのは、ONNX モデルの推論と、熱伝導・波動・振動・気流（`lbm`）を、CPU で計算する場合です。学習とマイコンでは実装予定で、収まらないモデルは `E_INFEASIBLE_MEMORY` で止まります。長い計算は、`--save` と `--resume` で、途中から再開できます。
 
 ## ユーザー2
 
@@ -303,7 +364,7 @@ equal to the same converted model on one device, every step, bit for bit: yes
 
 ### 小モデルの一部が物理シミュレーション
 
-先に学習し直して変換し、そのあとで、小モデルを1つずつソルバーに差し替えます。いま差し替えられるのは、熱伝導のソルバーだけです。ここでは、元のモデルも熱伝導の問題です。
+先に学習し直して変換し、そのあとで、小モデルを1つずつソルバーに差し替えます。差し替えられるのは、線形の方程式のソルバーです（熱伝導、波動、振動、向きのある流れ、軸ごとに違う拡散、4階の拡散）。気流（`lbm`）にも使えます。ここでは、元のモデルも熱伝導の問題です。
 
 ```console
 $ dyne partition heat.toml --devices device.yaml --ai-mode structure-native --convert-mode train --data-gen seed=3,count=64 --direct-conversion forbid --metric-threshold none --max-steps 60 -o mixed
@@ -330,7 +391,34 @@ equal to the same converted model on one device, every step, bit for bit: yes
 
 ### すべて物理シミュレーション
 
-Structure-Native Model には、大域モデルを必ず1つ置きます。物理シミュレーションのうち、いま大域モデルがあるのはポアソン方程式だけです。熱伝導・波動・気流は、厳密分割と同じく、大域モデルなしで分割しています。これらの大域モデルは実装予定です。
+Structure-Native Model には、大域モデルを必ず1つ置きます。熱伝導・向きのある流れ・気流・波動・振動では、`--convert-mode solvers` を付けると、近傍どうしの受け渡しの過不足を補う大域モデルが加わります。同期モードでは、計算結果を変えません。リアルタイムモードでは、遅れたり失われたりした値の分を補います。
+
+```console
+$ dyne partition heat.toml --devices device.yaml --ai-mode structure-native --convert-mode solvers -o balanced
+balanced: 3 parts, 3 interfaces, global component: yes
+kind structure_native: the parts compute with the equation's own solver; the global model on pc0 balances what they exchange every 50 steps
+its summaries and answers add 1920.0 bytes per second to the 360000.0 that the parts exchange: a split without a global model (--ai-mode exact) sends less
+part 0 on pc0: 62 units
+part 1 on pc1: 70 units
+part 2 on pc2: 60 units
+fallback plans for the loss of a device: 3 of 3, in fallback/; no state is saved (--recovery rollback saves it)
+note: `dyne run --runtime` cannot go on with this split after the loss of a device: a global model that balances what the parts exchange (--convert-mode solvers) runs without --runtime only, so far
+$ dyne run balanced --verify-single
+problem: heat, 1500 steps, initial pattern "centre_block"
+3 parts ran 1500 steps; sha256 of the final values 4b479ad30dda97c7dc63a74441ea51578e934a36c90c6f16cb16f6d744ac50c0
+interface 0, part 0 to part 1: 1500 exchanges of 64 bytes
+interface 1, part 0 to part 2: 1500 exchanges of 72 bytes
+interface 0, part 1 to part 0: 1500 exchanges of 48 bytes
+interface 2, part 1 to part 2: 1500 exchanges of 56 bytes
+interface 1, part 2 to part 0: 1500 exchanges of 72 bytes
+interface 2, part 2 to part 1: 1500 exchanges of 48 bytes
+the global model on pc0 balanced what the parts exchange every 50 steps: 90 summaries, 90 answers, 0 late, 0 lost; largest change of a cell: 0e0
+the whole before step 1450, as the global model saw it: total 2e1, values from 1.029620100155122e-1 to 1.0536605432491107e-1
+largest absolute value: 0.10525668112312772
+equal to one device bit for bit: yes
+```
+
+ポアソン方程式には、問題を粗くした大域モデルがあり、反復の回数を減らします。
 
 ```toml poisson.toml
 [problem]
@@ -393,7 +481,36 @@ number format of the one device compared with: f64
 relative L2 difference of the final state from one device: 2.275174049648792e-2 (largest over the steps 2.3843706910999598e-2); within the tolerance 1e-5: NO
 ```
 
-最後の行が、1台の結果との比較です。この例では、どのメッセージも1ステップ遅れて届き、違いは約2%です。熱の計算では、値が遅れても届かなくても、結果が際限なく大きくなることはなく、分割計画にもそう書かれます（`guarantees.stability`）。ただし、1台の結果との差がどこまでに収まるかは保証しません。ほかの問題では、リアルタイムモードの安定性は確かめられていないので、Dyne は警告（`W_STABILITY_UNVERIFIED`）を出します。波動方程式は、値が遅れると結果が大きくなっていくことがわかっています。変換した AI モデルのうち、いまリアルタイムモードで動くのは、体の部位ごとに分けたロボットの制御モデル（`--limbs-file`）だけです。ほかのモデルでは実装予定です。
+最後の行が、1台の結果との比較です。この例では、どのメッセージも1ステップ遅れて届き、違いは約2%です。熱の計算では、値が遅れても届かなくても、結果が際限なく大きくなることはなく、分割計画にもそう書かれます（`guarantees.stability`）。ただし、1台の結果との差がどこまでに収まるかは保証しません。また、失われた分を補う大域モデルを使う場合（`--ai-mode structure-native --convert-mode solvers`）は、補正が値に加わるため、この保証の対象外で、「確かめられていない」と表示します。ほかの問題では、リアルタイムモードの安定性は確かめられていないので、Dyne は警告（`W_STABILITY_UNVERIFIED`）を出します。波動方程式は、値が遅れると結果が大きくなっていくことがわかっています。
+
+変換した AI モデルも、変換するときに同じオプションを付けると、リアルタイムモードで動きます（学習し直したもの、重みを引き継いだもの、役割ごと（`--roles-file`）や体の部位ごと（`--limbs-file`）に分けたもの）。`dyne run` は、変換した同じモデルを同期モードで動かした結果との差を表示します。通信の遅れと損失は、1台の PC の中で模擬します。自分の出力を次の入力にするモデルは、値が遅れたり失われたりしても問題がないことを示せる場合だけ「確認済み」とし、示せない場合は `--allow-unverified` を求めます。
+
+### 大域モデルを置く機器を選ぶ
+
+大域モデルを置く機器は、Dyne が選びます。自分で選ぶときは、機器のマップに `global_model` を書きます。`parts: false` は、小モデルを置かない機器の印です。次の例では、server が大域モデルだけを受け持ちます。
+
+```yaml server.yaml
+global_model: server
+networks:
+  - {id: lan, kind: wired, bandwidth_bps: 1000000000, devices: [pc0, pc1, pc2, server]}
+devices:
+  - {id: pc0, class: cpu}
+  - {id: pc1, class: cpu}
+  - {id: pc2, class: cpu}
+  - {id: server, class: cpu, parts: false}
+```
+
+```console
+$ dyne partition heat.toml --devices server.yaml --ai-mode structure-native --data-gen seed=3,count=64 -o placed
+placed: kind structure_native, 3 small models, 3 neighbour pairs, global model: on server
+computes in f64, the devices' number format
+weights cut out of the Jacobian: one_minus_relative_l2 = ...
+part 0 on pc0: 63 places
+part 1 on pc1: 63 places
+part 2 on pc2: 66 places
+```
+
+`parts: false` と書いて `global_model` に書かない機器には、何も計算させません（状態を表示するだけの PC など）。どちらの設定もポアソン方程式で使えます。`parts: false` は、どの分割でも使えます。
 
 ### 機器が落ちたとき
 
@@ -455,4 +572,4 @@ equal to one device bit for bit: yes
 
 ## マイコン
 
-マップで `class: mcu` と書いた機器には、物理シミュレーションの担当部分が WebAssembly のモジュールとして出力されます。例は [`dyne` コマンドの手引き](guide/split-with-dyne.md#6-put-a-part-on-a-microcontroller)（英語）にあります。このモジュールをマイコンの実機で動かすことは、実装中です。
+マップで `class: mcu` と書いた機器には、物理シミュレーションの担当部分が WebAssembly のモジュールとして出力されます。例は [`dyne` コマンドの手引き](guide/split-with-dyne.md#6-put-a-part-on-a-microcontroller)（英語）にあります。ポアソン方程式と、学習し直して変換したモデルのファイルも、`boards/` に出力します。大域モデルは計算機で動かします。Dyne はファイルに必要なメモリを数え、マイコンのメモリが足りなければ止まります。どれも、確認は1台の PC の中で、部分に分けてメッセージを受け渡しながら行いました。マイコンの実機で動かすことは、実装中です。

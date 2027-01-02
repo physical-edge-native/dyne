@@ -1,17 +1,17 @@
 # Status and limits
 
-**Research prototype (v0.x).** The library itself is almost complete; interfaces still change without notice. As of 2027-01-01.
+**Research prototype (v0.x).** The library itself is almost complete; interfaces still change without notice. The `dyne` command was checked only with several devices simulated on one computer, not yet with several real ones. As of 2027-01-02.
 
-## What does not work yet
+## What does not work yet, or only in part
 
 | What | State |
 |---|---|
-| Runtime for GPUs | **In progress.** Dyne splits AI models and physics simulations for GPUs, but its runtime computes on CPUs. A run for a map of GPUs computes on the CPU of your PC |
-| Runtime for microcontrollers | **In progress** for what the `dyne` command makes: it writes WebAssembly modules for heat, waves, vibration, 3D airflow and transport at a constant speed, checked on simulated microcontrollers only. The earlier runtime of this repository has run on boards ([below](#results-on-boards-with-the-earlier-runtime)) |
-| Several computers | **Not checked yet.** A split runs on one PC ([how far its parts are kept apart](#what-a-run-on-one-pc-shows)). Nothing sends the parts to other computers yet |
-| Small models of a Structure-Native Model on microcontrollers | **Never run yet.** A converted model cannot be written out for microcontrollers |
-| Several parts on one device, computed one after another | **Planned.** Every device has one part. A model that does not fit stops with `E_INFEASIBLE_MEMORY` |
-| Running in parallel and one after another, combined | **Planned** |
+| Runtime for GPUs | **In progress.** Dyne splits AI models and physics simulations for GPUs, but its runtime computes on CPUs. A run for a map of GPUs computes on the CPU of your PC. Code that computes the parts on a GPU (`crates/dyne-gpu`) is in the repository; it has not been run on a GPU yet |
+| Runtime for microcontrollers | **In progress** for what the `dyne` command makes: it writes WebAssembly modules for heat, waves, vibration, 3D airflow and transport at a constant speed, and for the Poisson equation, whose global component runs on a computer. They were checked on one PC, divided and with messages, on simulated microcontrollers and with the C code of the firmware. None has run on a real board yet. The earlier runtime of this repository has run on boards ([below](#results-on-boards-with-the-earlier-runtime)) |
+| Several computers | **Tried on one computer only.** `dyne run --on` runs a split made with `--parts` on several computers ([guide](guide/split-with-dyne.md#run-the-parts-on-several-computers)). It was tested with several processes on one PC, not yet on two real computers. All other runs are on one PC ([how far the parts are kept apart](#what-a-run-on-one-pc-shows)) |
+| Small models of a Structure-Native Model on microcontrollers | **In progress; not on a real board yet.** A model converted by training gets a file for every small model, whose memory is counted; the global model runs on a computer. Checked on one PC, divided and with messages, on simulated microcontrollers and with the C code of the firmware. Not for conversions that keep their weights |
+| Several parts on one device, computed one after another | **Works on CPUs** for inference with ONNX models and for heat, waves, vibration and airflow (`--parts`). **Planned** for training, for other problems and on microcontrollers |
+| Running in parallel and one after another, combined | the same |
 | Going on without a takeover when a device is lost | **Planned** |
 | Numerical stability in the realtime mode | **Hard to guarantee**, see below |
 
@@ -21,11 +21,11 @@ What Dyne guarantees depends on the run. `plan.json` states it (`guarantees.stab
 
 | Run | What holds |
 |---|---|
-| Physics simulation with a known condition on the time step, synchronous mode | Dyne checks the condition before the run and refuses a step that breaks it (`E_UNSTABLE`). The split run has the bits of the run on one device, so splitting adds no instability |
+| Physics simulation with a known condition on the time step, synchronous mode | Dyne checks the condition before the run and refuses a step that breaks it (`E_UNSTABLE`). The split run has the bits of the run on one device, so splitting adds no instability. For airflow the known condition is necessary but not sufficient, and Dyne warns (`W_STABILITY_UNVERIFIED`) |
 | Problem solved by iteration (Poisson), synchronous mode | the run ends when the remaining error is within the tolerance; if it does not get there, it stops with an error |
 | AI model used once per input | the question does not arise: nothing is fed back |
 | AI model that reads its own output again | Dyne refuses it unless a bound can be shown or you accept the risk (`--allow-unverified`) |
-| **Realtime mode** | **no general guarantee.** For heat conduction and for transport by a constant flow, in floating point, late or lost values cannot make the run grow without bound. For everything else the condition was checked only for values that arrive in time, and Dyne warns (`W_STABILITY_UNVERIFIED`). Where it can be computed, a run reports how far it is from one device |
+| **Realtime mode** | **no general guarantee.** For heat conduction and for transport by a constant flow, in floating point, late or lost values cannot make the run grow without bound. This does not cover a run with the global model that balances what was lost (`--convert-mode solvers`). For everything else the condition was checked only for values that arrive in time, and Dyne warns (`W_STABILITY_UNVERIFIED`). Where it can be computed, a run reports how far it is from one device |
 
 What is proven and what is open is on the page [Theory](theory.md).
 
@@ -48,20 +48,41 @@ Not every run keeps the parts apart in the same way, so the comparison with one 
 
 | What runs | How the parts are kept apart |
 |---|---|
-| Inference with a small dense network (`.dynm`); conversions by training; conversions that keep the weights of a network that passes messages | one thread for each part. It has only its own values, and gets the others as messages |
-| Heat, waves, vibration, airflow and Poisson; training of a small dense network (`.dynm`) | one process computes the parts one after another. Values of another part are read only after they were handed over; if one is missing, the run stops |
-| **Models from ONNX files split exactly (inference and training); conversions of Transformers that keep the weights** | **not kept apart yet.** One computation runs, and Dyne counts what each device would hold and send. That the bits equal one device's follows from the fixed order of computation; it has not been measured with separated parts (in progress, [#636](https://github.com/physical-edge-native/dyne/issues/636)) |
+| Inference with ONNX models, also in turns (`--parts`); inference with a small dense network (`.dynm`); conversions by training; conversions that keep the weights of a network that passes messages, and of Transformers in the synchronous mode | one thread for each part. It has only its own values, and gets the others as messages |
+| Heat, waves, vibration, airflow and Poisson; training of a small dense network (`.dynm`); models divided by roles, and in the realtime mode those divided by the parts of a body | one process computes all parts. Values of another part are read only after they were handed over; if one is missing, the run stops. For heat, waves, vibration and airflow the values of all parts lie in one array and are computed in one loop: only this bookkeeping keeps the parts apart |
+| Training of ONNX models | the steps are computed in one run. With `--verify-single` every step is computed again by one thread for each part, as in the first row, and compared. Where the parameters are on disk, or the parts would together need more than 12 GiB, one computation is taken instead, and the run says so. `--verify-single` cannot be combined with `--save` or `--resume`. The parameters are updated in one place, and sending the updated ones is only counted |
+| **Models with operators that ONNX Runtime computes** | **not kept apart yet.** One computation runs, and Dyne counts what each device would hold and send. The result agrees with one device within the stated tolerance; that has not been measured with separated parts ([#636](https://github.com/physical-edge-native/dyne/issues/636)) |
 | **A lost device; a lost message in the synchronous mode** | **only recorded.** The lost device's values are not really taken away, and lost messages are counted. That recovery works when they are really gone is not shown yet ([#626](https://github.com/physical-edge-native/dyne/issues/626)) |
+
+### Public models checked with separate parts
+
+Until 2 January 2027 every divided run of an ONNX model was one computation that only counted what each device would send. Since then `dyne run` computes a model whose operators are all Dyne's own with separate values for each part; the table above says what is still one computation. These public models were computed again in this way, split exactly into four parts ([record](https://github.com/physical-edge-native/dyne/blob/main/docs/2027-01-02-public-models-with-separate-parts.md)):
+
+| Model | Inference | One training step |
+|---|---|---|
+| ResNet-18 | the bits of one device | the bits of one device |
+| DistilBERT | the bits of one device | the bits of one device |
+| Depth Anything 3 Small | the bits of one device | the bits of one device |
+| SmolVLA | the bits of one device | not run |
+| **GraphCast, π0** | **not checked in this way yet** | **not checked in this way yet** |
+
+The inputs were random numbers: this checks the split, not what the models are good for. Which part sends which number comes from one table made for all parts together, and the bytes that such a run prints are computed from that table, not counted when a message is sent.
+
+## How far the tests go
+
+**Some acceptance tests are weak: they would pass although the implementation is broken.** The acceptance tests follow Dyne's specification and are not public. On 2027-01-01 an AI assistant that had not worked on the library checked them, by breaking copies of the library on purpose; the tests that take long were read and not run. About half of them would still pass with some such break. That does not mean that the library is wrong in these places; it means that these tests do not show that it is right.
+
+Tests in the repository now plant such faults and require that Dyne reports them: a number that is not sent between two parts of an ONNX model or of a converted Transformer, a training step whose parts do not agree with it or that leaves its bound, and a part that fits on no device. Some of them cover small problems only. For a model that is not just a chain of dense layers, the test of the number that is not sent sees the fault in the counted bytes; it would not notice if `dyne run` went back to one computation for the values. The other weak tests are still to be repaired.
 
 ## Which modes go together
 
 | Mode | Limits |
 |---|---|
-| Realtime mode | physics simulations, and small dense networks in a `.dynm` file split exactly; of the converted models only robot controllers divided by body parts; not for other ONNX models |
+| Realtime mode | physics simulations, and small dense networks in a `.dynm` file split exactly; models converted by training, models of message passing that keep their weights, and models divided by roles (`--roles-file`) or by the parts of a body (`--limbs-file`). Also Transformers whose tokens have places. Not for ONNX models split exactly |
 | Conversion into a Structure-Native Model | inference only |
 | Going on after the loss of a device | not for conversions that keep their weights |
-| Replacing a small model by a solver | the heat solver, in conversions made by training |
-| Parts for microcontrollers | the physics simulations named above; not Poisson |
+| Replacing a small model by a solver | in conversions made by training, the solvers of linear equations: heat, waves, vibration, flow in a direction, diffusion that differs by axis, and diffusion of fourth order; and airflow (`lbm`) |
+| Parts for microcontrollers | the physics simulations named in the first table, and models converted by training |
 
 ## Speed
 
@@ -85,6 +106,7 @@ The results with a room's digital twin are in [biot](https://github.com/physical
 ## Other limits
 
 - **A speed limit set by the network.** With exchange between neighbours only, information crosses one region per exchange. Following a field in real time requires region size ÷ exchange delay to exceed the speed at which the physics propagates. With the radio delays measured so far this excludes fast phenomena such as sound.
+- **The split is found by a search.** It is not always the one with the shortest estimated step time.
 - **Losses cost time.** In the synchronous mode devices wait for missing messages, so loss becomes delay and not error.
 - **Honest devices only.** The guarantees assume faults (loss, delay, devices that fail), not attacks. Authentication is future work.
 - **No claim of superiority** over centralised or GPU-based systems, and no attempt to replace packages for computational fluid dynamics.
