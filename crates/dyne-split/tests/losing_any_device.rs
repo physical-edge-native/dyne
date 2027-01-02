@@ -1,7 +1,8 @@
 //! Whichever device is lost, and whenever: the run goes back to the latest save and ends with the bits of a run without a
 //! loss.
 //!
-//! The steps of the loss lie right after a save, in the middle and right before the next one, early and late in the run.
+//! There is a loss after every single save of the run, right after it, in the middle or right before the next one, each time
+//! of the next device.
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-02.
 
@@ -13,7 +14,7 @@ use dyne_split::heal::{partition_with_fallbacks, HealSettings};
 use dyne_split::heal_run::{BuiltinStepper, HealRun, Progress};
 
 const STEPS: u64 = 610;
-const SAVE: u64 = 30;
+const SAVE: u64 = 20;
 
 #[test]
 fn every_loss_goes_back_to_the_latest_save_and_keeps_the_bits() {
@@ -26,12 +27,11 @@ fn every_loss_goes_back_to_the_latest_save_and_keeps_the_bits() {
         let input = Input::Problem { file: file.clone(), text: text.clone() };
         let settings = PartitionSettings::default();
         let devices = DeviceMapInput::from_yaml("networks:\n  - {id: bus, kind: wired, devices: [x, y, z]}\ndevices:\n  - {id: x, class: cpu}\n  - {id: y, class: cpu}\n  - {id: z, class: cpu}\n").unwrap();
-        for (k, at) in [31, 75, 89, 301, 345, 479, 481, 524, 569, 585].into_iter().enumerate() {
-            for lost in ["x", "y", "z"] {
-                // (the second problem with every third loss)
-                if kind != "heat" && k % 3 != 0 {
-                    continue;
-                }
+        for k in 1..STEPS / SAVE {
+            // (the second problem after every fourth save)
+            if kind == "heat" || k % 4 == 1 {
+                let at = k * SAVE + [1, SAVE / 2, SAVE - 1][(k / 3 % 3) as usize];
+                let lost = ["x", "y", "z"][(k % 3) as usize];
                 let heal = HealSettings { checkpoint_interval: SAVE, ..HealSettings::default() };
                 let clock = MockClock::new();
                 let prepared = partition_with_fallbacks(&input, &devices, &settings, &heal).unwrap();

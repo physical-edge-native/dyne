@@ -2,9 +2,10 @@
 //!
 //! How close a converted controller's outputs are to the original's on recorded samples does not say whether it does its
 //! work: its errors come back to it through the body. Here the loop is closed. The body is made up: a trunk, two arms and a
-//! tail with six joints, each of which falls over when left alone and pushes the joints of the parts beside it. The
-//! original controller holds every joint against its own fall and against the push of the others, so a part has to know the joints
-//! of other parts. The converted one runs divided over four devices at every step.
+//! tail with six joints, each of which falls over when left alone, leans to one side, and pushes joints of other parts. The
+//! original controller holds every joint against all three, so a part has to know the joints of other parts: of the trunk, which
+//! tells it, and of parts it is not joined to, which only the global model can pass on, as the parts exchange once. The
+//! converted one runs divided over four devices at every step.
 //!
 //! Written by an AI assistant (Claude Code), 2027-01-02.
 
@@ -27,18 +28,20 @@ input state 0 joints all x 2
 output force 0 joints all
 ";
 const JOINTS: usize = 6;
-/// The pairs of joints that push each other: each of the trunk's with the other parts'.
-const PUSH: [(usize, usize); 6] = [(0, 2), (0, 3), (0, 4), (1, 2), (1, 3), (1, 5)];
+/// The pairs of joints that push each other: the trunk's with the other parts', and the left arm's with the tail's.
+const PUSH: [(usize, usize); 6] = [(0, 2), (0, 3), (1, 4), (1, 5), (2, 4), (3, 5)];
+/// What pulls every joint to one side.
+const LEAN: [f64; JOINTS] = [1.5, -1.0, 2.0, -2.0, 1.5, -1.5];
 /// Per second squared: how fast a joint falls, and how strongly a pair pushes.
 const FALL: f64 = 2.0;
 const PUSHES: f64 = 6.0;
 const DT: f64 = 0.02;
-/// A joint further than this from upright has fallen.
-const FALLEN: f64 = 1.0;
+/// A joint further than this from upright counts as fallen.
+const FALLEN: f64 = 0.25;
 /// 20 seconds.
 const STEPS: usize = 1000;
 
-/// `force[i] = sum of gain[i][j] * state[j]`: the joints' angles, then their speeds.
+/// `force[i] = sum of gain[i][j] * state[j] - LEAN[i]`: the joints' angles, then their speeds.
 fn gain() -> Vec<f64> {
     let mut k = vec![0.0; JOINTS * 2 * JOINTS];
     for i in 0..JOINTS {
@@ -59,7 +62,7 @@ fn loop_closed(controller: &mut dyn FnMut(&[f32]) -> Vec<f32>) -> (usize, Vec<Ve
     for step in 0..STEPS {
         let state: Vec<f32> = angle.iter().chain(&speed).map(|&v| v as f32).collect();
         let force = controller(&state);
-        let mut a: Vec<f64> = (0..JOINTS).map(|i| FALL * angle[i] + f64::from(force[i])).collect();
+        let mut a: Vec<f64> = (0..JOINTS).map(|i| FALL * angle[i] + LEAN[i] + f64::from(force[i])).collect();
         for (i, j) in PUSH {
             a[i] += PUSHES * angle[j];
             a[j] += PUSHES * angle[i];
@@ -84,7 +87,7 @@ fn a_body_stays_up_with_the_converted_controller_and_falls_without_what_the_part
     std::fs::create_dir_all(&dir).unwrap();
     let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
     let k = gain();
-    let original = |x: &[f32]| -> Vec<f32> { (0..JOINTS).map(|i| (0..2 * JOINTS).map(|j| k[i * 2 * JOINTS + j] * f64::from(x[j])).sum::<f64>() as f32).collect() };
+    let original = |x: &[f32]| -> Vec<f32> { (0..JOINTS).map(|i| ((0..2 * JOINTS).map(|j| k[i * 2 * JOINTS + j] * f64::from(x[j])).sum::<f64>() - LEAN[i]) as f32).collect() };
     // the original does its work, and it is needed
     assert_eq!(loop_closed(&mut |x| original(x)).0, STEPS);
     assert!(loop_closed(&mut |_| vec![0.0; JOINTS]).0 < 100);
@@ -94,13 +97,13 @@ fn a_body_stays_up_with_the_converted_controller_and_falls_without_what_the_part
     std::fs::write(at("map.yaml"), "networks:\n  - {id: bus, kind: wired, devices: [d0, d1, d2, d3]}\ndevices:\n".to_string() + &(0..4).map(|d| format!("  - {{id: d{d}, class: cpu}}\n")).collect::<String>()).unwrap();
     // (the file's product has the state on the left: the gains by column)
     let by_column: Vec<f64> = (0..2 * JOINTS).flat_map(|j| (0..JOINTS).map(move |i| (i, j))).map(|(i, j)| k[i * 2 * JOINTS + j]).collect();
-    let nodes = [node("Concat", &["state"], "x", &[int_attr("axis", 1)]), node("MatMul", &["x", "gain"], "force", &[])];
-    let model = model_with(&nodes, &[tensor("gain", &[2 * JOINTS, JOINTS], &by_column, false)], &[Input { name: "state", int: false, dims: &[Some(1), Some(2 * JOINTS)] }], &["force"], false, 18);
+    let nodes = [node("Concat", &["state"], "x", &[int_attr("axis", 1)]), node("MatMul", &["x", "gain"], "held", &[]), node("Add", &["held", "lean"], "force", &[])];
+    let model = model_with(&nodes, &[tensor("gain", &[2 * JOINTS, JOINTS], &by_column, false), tensor("lean", &[1, JOINTS], &LEAN.map(|v| -v), false)], &[Input { name: "state", int: false, dims: &[Some(1), Some(2 * JOINTS)] }], &["force"], false, 18);
     std::fs::write(at("controller.onnx"), model).unwrap();
     let samples: String = (0..3000).map(|s| numbers(70_000 + s, 2 * JOINTS).iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" ") + "\n").collect();
     std::fs::write(at("samples.txt"), samples).unwrap();
     let args = ["partition", &at("controller.onnx"), "--ai-mode", "structure-native", "--convert-mode", "train", "--limbs-file", &at("limbs.txt"), "--data", &at("samples.txt"), "--devices", &at("map.yaml"), "-o", &at("out")];
-    let more = ["--width", "32", "--summary-dim", "8", "--message-dim", "8", "--batch", "64", "--learning-rate", "0.003", "--max-steps", "3000"];
+    let more = ["--width", "32", "--summary-dim", "8", "--message-dim", "8", "--rounds", "1", "--batch", "64", "--learning-rate", "0.003", "--max-steps", "3000"];
     dyne_split::commands::main(&args.iter().chain(&more).map(|a| a.to_string()).collect::<Vec<_>>()).unwrap_or_else(|e| panic!("{}", e.to_json()));
 
     let ready = Ready::from_dir(&dir.join("out")).unwrap();
