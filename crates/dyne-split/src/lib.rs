@@ -125,6 +125,8 @@ mod planted;
 pub mod traffic;
 pub mod placement;
 #[cfg(feature = "std")]
+mod lanes;
+#[cfg(feature = "std")]
 mod products;
 pub mod problem_file;
 pub mod rational;

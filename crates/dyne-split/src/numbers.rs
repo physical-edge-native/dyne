@@ -461,6 +461,38 @@ impl Reader<'_> {
         }
     }
 
+    /// Adds the elements `e`, `e + step`, ... (`n` of them) at the end of `into`: as [`Reader::get`] gives them one by one, and
+    /// faster where they lie side by side. `false` if one is not a number of the format `T`.
+    pub(crate) fn extend<T: crate::products::Real>(&mut self, into: &mut Vec<T>, e: usize, step: isize, n: usize) -> bool {
+        let numbers = self.numbers;
+        match numbers {
+            Numbers::Narrow(v) if step == 1 && e + n <= v.len() => {
+                T::narrow(&v[e..e + n], into);
+                return true;
+            }
+            Numbers::Stored(p) if step == 1 && p.dtype == Format::F32 && e + n <= p.len => {
+                const IN_BLOCK: usize = BLOCK_BYTES / 4;
+                let mut at = e;
+                while at < e + n {
+                    let (b, inside) = (at / IN_BLOCK, at % IN_BLOCK);
+                    let count = (IN_BLOCK - inside).min(e + n - at);
+                    let slot = b % self.blocks.len();
+                    if self.blocks[slot].0 != b && !self.load(p, b, slot) {
+                        break;
+                    }
+                    let raw = &self.blocks[slot].1[inside * 4..(inside + count) * 4];
+                    T::extend_narrow(into, raw.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().expect("four bytes"))));
+                    at += count;
+                }
+                // (after a failed read: not-a-number)
+                T::extend_narrow(into, (at..e + n).map(|_| f32::NAN));
+                return true;
+            }
+            _ => {}
+        }
+        (0..n as isize).all(|i| T::of(self.get(e.wrapping_add_signed(i * step))).map(|x| into.push(x)).is_some())
+    }
+
     #[cold]
     fn outside(&mut self, e: usize) -> f64 {
         if self.error.is_none() {
