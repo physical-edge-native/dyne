@@ -204,6 +204,9 @@ fn flux_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
 /// [`crate::solvers::GridSolver`]. What a part reads of a flow comes from upstream only, so on most links values go one way.
 fn per_axis_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
     use dyne_wire::abi::split::{CFG_COURANT, CFG_FLOW_NEGATIVE, CFG_MODEL, MODEL_DIFFUSION, MODEL_DIFFUSION_SINGLE, MODEL_FOURTH_ORDER, MODEL_FOURTH_ORDER_SINGLE, MODEL_UPWIND, MODEL_UPWIND_SINGLE};
+    if !file.velocity_schedule.entries.is_empty() {
+        return changing_flow_modules(actor, arithmetic, file, split);
+    }
     // (it refuses what it does not compute: a flow that changes, solid cells, a coefficient per place)
     let solver = crate::solvers::GridSolver::new(file)?;
     let (along, negative) = solver.per_axis().ok_or_else(|| no("the equation has no coefficient per axis".to_string()))?;
@@ -244,6 +247,35 @@ fn pair_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, s
 
 /// The modules of the lattice Boltzmann method (`crates/lbm-actor`): the bits of [`crate::builtin_run`]'s run. A
 /// border cell travels as its nineteen populations, as the plan counts, in several messages per step.
+/// Transport by a flow that changes during the run (issue #575). Every part knows all velocities of the run. Neighbours exchange in every
+/// step what any of them needs, so nothing has to switch when the flow turns.
+fn changing_flow_modules(actor: Solver<'_>, arithmetic: Arithmetic, file: &ProblemFile, split: &Split) -> Result<Vec<PartModule>, SplitError> {
+    use dyne_wire::abi::split::{CFG_COURANT, CFG_FLOW_FROM, CFG_FLOW_NEGATIVE, CFG_MODEL, FLOWS_MAX, MODEL_UPWIND, MODEL_UPWIND_SINGLE};
+    let initial = file.initial_state()?;
+    // (a run may have more steps than the file says: all velocities)
+    let steps = file.velocity_schedule.entries.last().map_or(0, |e| e.0 + 1);
+    let (flows, reads) = crate::flow_run::for_boards(arithmetic, &file.instance, &file.velocity_schedule, &initial, steps)?;
+    if flows.len() > FLOWS_MAX {
+        return Err(no(format!("the flow has {} velocities during the run, and the solver holds {FLOWS_MAX}", flows.len())));
+    }
+    let mut problem = file.graph().map_err(SplitError::from)?.graph.to_problem();
+    problem.inputs = reads;
+    let model = if arithmetic == Arithmetic::F32 { MODEL_UPWIND_SINGLE } else { MODEL_UPWIND };
+    let grid = crate::fixed_run::grid_only(&file.instance, initial, 0.0);
+    modules(actor, &problem, split, &|own| {
+        let mut values = grid.actor_values(own);
+        values[0] = (CFG_MODEL, Val::Int(u64::from(model)));
+        for (step, courant, negative) in &flows {
+            for a in 0..3 {
+                values.push((CFG_COURANT + a as u32, Val::Float(courant[a])));
+                values.push((CFG_FLOW_NEGATIVE + a as u32, Val::Int(u64::from(negative[a]))));
+            }
+            values.push((CFG_FLOW_FROM, Val::Int(*step)));
+        }
+        values
+    }, &|_| None)
+}
+
 /// Whether the problem is one of `crates/face-actor`: solid cells, or heat with a coefficient per place.
 fn needs_faces(file: &ProblemFile) -> bool {
     let inst = &file.instance;
@@ -735,12 +767,11 @@ pub(crate) fn counted_code(solver: u64) -> u64 {
 /// when this library was built without the solver.
 pub fn sizes_for(file: &ProblemFile, actor: Option<&[u8]>) -> Result<Option<crate::matching::ModuleSizes>, SplitError> {
     let inst = &file.instance;
-    let steady_flow = file.kind == "advection_upwind" && file.velocity_schedule.entries.is_empty();
     let plane = inst.grid.len() == 2;
     let fluid = file.kind == "lbm" && fluid_not_computed(file).is_none();
     let faces = needs_faces(file);
     let whole_steps = crate::template::whole_steps_only(&file.template(), inst).is_ok();
-    let computed = (faces && whole_steps) || (fluid || steady_flow || ["heat", "anisotropic_diffusion", "fourth_order", "one_way_pair", "wave", "vibration"].contains(&file.kind.as_str())) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && whole_steps;
+    let computed = (faces && whole_steps) || (fluid || ["heat", "advection_upwind", "anisotropic_diffusion", "fourth_order", "one_way_pair", "wave", "vibration"].contains(&file.kind.as_str())) && inst.solid.is_none() && inst.coefficients.values().all(|c| c.values.is_none()) && whole_steps;
     if !computed {
         return Ok(None);
     }
@@ -952,6 +983,10 @@ pub fn add_modules(made: &mut crate::plan::Partitioned, file: &ProblemFile, acto
             modules.retain(|m| chosen.contains(&m.part));
             record_modules(&mut made.plan, &mut made.artifacts, &modules)?;
             state_what_modules_send(made, &chosen);
+            if !file.velocity_schedule.entries.is_empty() {
+                let list: Vec<String> = chosen.iter().map(|i| i.to_string()).collect();
+                made.plan.analysis.notes.push(format!("the modules of part(s) {} exchange in every step what any velocity of the run needs, both ways where the flow turns; the interfaces' bytes are those of `dyne run`, which switches when it turns", list.join(", ")));
+            }
             made.modules = modules.into_iter().map(|m| (m.path, m.bytes)).collect();
         }
         Err(e) if e.code == crate::error::ErrorCode::ModeUnsupported => {

@@ -569,6 +569,12 @@ pub mod split {
     pub const CFG_COURANT: u32 = 22;
     /// Configuration key `CFG_FLOW_NEGATIVE + axis` ([`MODEL_UPWIND`]): 1 when the flow runs towards lower indices.
     pub const CFG_FLOW_NEGATIVE: u32 = 25;
+    /// Configuration key ([`MODEL_UPWIND`]): the velocity given last ([`CFG_COURANT`], [`CFG_FLOW_NEGATIVE`]) holds from this step on,
+    /// until the next one given so. Steps increase, the first is 0, at most [`FLOWS_MAX`] of them. Without this key the velocity
+    /// holds for the whole run.
+    pub const CFG_FLOW_FROM: u32 = 32;
+    /// See [`CFG_FLOW_FROM`].
+    pub const FLOWS_MAX: usize = 32;
     /// Configuration key `CFG_PEER_INT_BITS + face` ([`MODEL_HEAT_FIXED`]): [`CFG_INT_BITS`] of the device at the other
     /// end of the link on `face`.
     pub const CFG_PEER_INT_BITS: u32 = 150;

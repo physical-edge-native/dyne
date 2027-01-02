@@ -211,3 +211,32 @@ fn the_run_takes_the_prepared_exchange_from_the_plan() {
     assert!(switched > 5, "{switched}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// On boards (issue #575): every board knows all velocities of the run, and neighbours exchange what any of them needs.
+#[test]
+fn the_modules_give_the_bits_of_one_device_when_the_flow_turns() {
+    use dyne_split::builtin_run::Arithmetic;
+    use dyne_split::flow_run::run_advection_single_in;
+    use dyne_split::part_module::{flux_part_modules_in, run_part_modules, solver_for};
+    for boundary in ["insulated", "fixed", "periodic"] {
+        let f = problem("velocity_schedule = [[0, 10, 4], [20, -10, 4], [40, -10, -4], [41, 0, 0], [45, 3, 0]]", boundary);
+        let initial = f.initial_state().unwrap();
+        let split = dyne_split::Split { device: (0..initial.len()).map(|v| v * 3 / initial.len()).collect() };
+        for arithmetic in [Arithmetic::F64, Arithmetic::F32] {
+            let modules = flux_part_modules_in(solver_for(1).unwrap(), arithmetic, &f, &split).unwrap_or_else(|e| panic!("{}", e.to_json()));
+            let bytes: Vec<&[u8]> = modules.iter().map(|m| m.bytes.as_slice()).collect();
+            // (before, at and after every change)
+            for steps in [1, 20, 21, 40, 41, 42, 46, 60] {
+                let got = run_part_modules(&bytes, steps, &dyne_split::netrun::NetOptions::new(0.2, 1000, 1500)).unwrap().0;
+                let want = run_advection_single_in(arithmetic, &f.instance, &f.velocity_schedule, &initial, steps).unwrap();
+                assert!(got.iter().zip(want.last().unwrap()).all(|(a, b)| a.to_bits() == b.to_bits()), "{boundary}, {steps} steps");
+            }
+        }
+    }
+    // more velocities than a board holds
+    let many: Vec<String> = (0..33).map(|s| format!("[{s}, {}, 0]", 1 + s % 2)).collect();
+    let f = problem(&format!("velocity_schedule = [{}]", many.join(", ")), "insulated");
+    let split = dyne_split::Split { device: vec![0; f.initial_state().unwrap().len()] };
+    let e = flux_part_modules_in(solver_for(1).unwrap(), Arithmetic::F64, &f, &split).unwrap_err();
+    assert!(e.to_json().contains("33 velocities"), "{}", e.to_json());
+}

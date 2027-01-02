@@ -247,6 +247,32 @@ impl Setup {
     }
 }
 
+/// The velocities of a run on boards (issue #575): from which step each holds, the first from 0, as Courant numbers
+/// and directions, and the units each unit reads at any of them. Every velocity of `steps` steps is stable.
+#[allow(clippy::type_complexity)]
+pub(crate) fn for_boards(arithmetic: Arithmetic, instance: &ProblemInstance, schedule: &FlowSchedule, initial: &[f64], steps: u64) -> Result<(Vec<(u64, [f64; 3], [bool; 3])>, Vec<Vec<usize>>), SplitError> {
+    let s = setup(arithmetic, instance, schedule, initial, steps)?;
+    let mut flows = Vec::new();
+    if schedule.entries.first().is_none_or(|e| e.0 > 0) {
+        flows.push((0, s.start));
+    }
+    flows.extend(schedule.entries.iter().filter(|e| e.0 < steps).copied());
+    let mut reads = vec![BTreeSet::new(); initial.len()];
+    let mut out = Vec::with_capacity(flows.len());
+    for (step, v) in flows {
+        let courant = s.courant(&v)?;
+        for (p, reads) in reads.iter_mut().enumerate() {
+            for a in (0..s.ndim).filter(|&a| courant[a] != 0.0) {
+                if let Up::Unit(w) = s.upstream(p, a, &v) {
+                    reads.insert(w);
+                }
+            }
+        }
+        out.push((step, courant, v.negative));
+    }
+    Ok((out, reads.into_iter().map(|r| r.into_iter().collect()).collect()))
+}
+
 /// The advection of `instance` on one device, as a plain loop over the grid: the reference of [`run_advection`].
 /// Returns the value of every unit after every step.
 pub fn run_advection_single(instance: &ProblemInstance, schedule: &FlowSchedule, initial: &[f64], steps: u64) -> Result<Vec<Vec<f64>>, SplitError> {

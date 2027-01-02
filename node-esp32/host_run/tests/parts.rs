@@ -115,6 +115,17 @@ fn heat_wave_vibration_diffusion_and_transport_have_the_bits_of_one_device() {
     }
 }
 
+/// A flow that turns twice, along both axes (issue #575).
+#[test]
+fn a_flow_that_changes_has_the_bits_of_one_device() {
+    for (n, (boundary, format)) in [("periodic", "f64"), ("insulated", "f32"), ("fixed", "f64")].into_iter().enumerate() {
+        let problem = format!("[problem]\nkind = \"advection_upwind\"\ngrid = [10, 6]\nspacing = 0.1\ndt = 0.0025\nsteps = 40\n[flow]\nvelocity = [10, 3]\nvelocity_schedule = [[12, -10, 0], [25, 0, -8.5], [31, 7, 7]]\n[boundary]\nkind = \"{boundary}\"\n");
+        let s = split(&format!("flow-{n}"), &problem, 60, 1.0, &[format; 3]);
+        bits_of_one_device(boundary, &s, &run(&s, 2, lossy), 2);
+        std::fs::remove_dir_all(s.dir.parent().unwrap()).unwrap();
+    }
+}
+
 /// A room of 10 by 6 cells: a wall with a door, and a pillar.
 fn walls() -> Vec<u8> {
     (0..60).map(|p| { let (x, y) = (p % 10, p / 10); u8::from((x == 5 && y != 2) || (x == 2 && y == 4)) }).collect()

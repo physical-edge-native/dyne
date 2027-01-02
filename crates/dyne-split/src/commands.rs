@@ -3080,7 +3080,7 @@ fn run_plan(plan: &PartitionPlan, graph: &CouplingGraph, model: &Model, resource
                 } else {
                     None
                 };
-                measured = split.measured.iter().map(|m| (m.interface.unwrap_or(usize::MAX), m.from, m.to, m.bytes_per_exchange, m.exchanges)).collect();
+                measured = split.measured.iter().map(|m| (m.interface.unwrap_or(usize::MAX), m.from, m.to, m.bytes_per_exchange * if wide(m.from, m.to) { 2 } else { 1 }, m.exchanges)).collect();
                 values = split.states.last().cloned().unwrap_or(pattern);
             }
             _ => {
