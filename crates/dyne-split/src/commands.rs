@@ -319,6 +319,8 @@ no device waits, and each goes on with the last values that arrived.
 
 --verify-single compares a run with the same model on one device. Both use the same arithmetic of Dyne, so it does
 not notice a mistake that both make, such as sums added in another order.
+In dyne train of an ONNX model the training goes on with one computation that counts what the parts would send;
+--verify-single also takes every step with every part by itself and compares the two.
 ";
 
 /// [`USAGE`] for reading: every command on lines of its own, no line wider than 110 characters where the options
