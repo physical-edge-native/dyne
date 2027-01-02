@@ -174,3 +174,34 @@ fn an_applications_task_gives_the_input_and_the_records_have_the_bits_of_one_dev
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The solver for what moves takes the cells of an application at every step, by the clock (issue #697).
+#[cfg(dyne_app)]
+#[test]
+fn an_applications_task_gives_the_motion_solver_its_cells() {
+    use dyne_split::motion::{trial, Clock, Trial};
+    let dir = std::env::temp_dir().join(format!("dyne-live-motion-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("frames.csv"), format!("F,0,0,64,31,{}{}0\n", "500,".repeat(64), "5,".repeat(64))).unwrap();
+    let port = loop {
+        let one = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let p = one.local_addr().unwrap().port();
+        if p < 65533 && (1..3).all(|k| UdpSocket::bind(("127.0.0.1", p + k)).is_ok()) {
+            break p;
+        }
+    };
+    let names = ["m0".to_string()];
+    let addresses = BTreeMap::from([("m0".to_string(), format!("127.0.0.1:{port}"))]);
+    let t0_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64 + 1_000_000;
+    let made = trial(&names, &addresses, Trial { steps: 20, limit: Some(700), clock: Some(Clock { period_ms: 50, wait_ms: 5, t0_us }), live: true }, 1).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let (path, json) = (dir.join("0.wasm"), dir.join("0.json"));
+    std::fs::write(&path, &made.modules[0].bytes).unwrap();
+    std::fs::write(&json, &made.boards[0].message).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_board")).args([&path, &json]).arg(port.to_string()).env("DYNE_HOST_FRAMES", dir.join("frames.csv")).stderr(Stdio::null()).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("\"state\":\"done\"") && !text.contains("\"state\":\"error\""), "{text}");
+    // the example gives place k the value k + 0.5, and a cell holds whole numbers: nothing moves, so the prediction is what was given
+    assert!(text.contains("\"min\":0,\"max\":24}") && text.contains("\"from_file\":0,"), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -72,7 +72,10 @@ class Board(FakeNode):
                 self.pub_status({"error": "err"}.get(state, state), **d)
             elif topic.endswith("/rt"):
                 self.pub(topic, d)
-            elif topic.endswith("/use"):
+            elif topic.endswith(("/use", "/step")):
                 self.pub(topic, d, qos=1)
+            elif topic.startswith("node/") and topic.count("/") == 2 and not topic.endswith("/field2d"):
+                # an application's own report (issue #697): under the board's number, which the program does not know
+                self.pub(f"node/{self.nid}/{topic.split('/')[2]}", d, qos=1)
         if not ended:
             self.pub_status("err", err=p.stderr.read().strip()[-200:] or "the run ended without a result")

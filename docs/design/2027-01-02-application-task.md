@@ -11,6 +11,9 @@ session; what was weighed is below.
   UDP ports of their own.
 - **Without the option nothing is compiled.** The added lines in `main.c` stand behind `#ifdef DYNE_APP`, after the last place that
   uses a line number, so the compiler gets the same text with the same line numbers as before.
+- The solver for what moves can take an application's cells: `dyne-split-boards --motion STEPS,ROWS,live` writes its files without the
+  test picture. In steps by the clock the boards publish what they took from each other, not the cells they were given, so such a
+  run cannot be computed again from its records.
 - The PC build of the firmware (`node-esp32/host_run`) has the same option. Frames of the distance sensor come from a file there, in
   the form in which the recording firmware writes them, so a recording can be played to an application.
 

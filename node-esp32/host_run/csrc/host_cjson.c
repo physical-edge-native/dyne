@@ -107,3 +107,7 @@ int cJSON_IsNumber(const cJSON *v) { return v && v->type == T_NUMBER; }
 int cJSON_IsString(const cJSON *v) { return v && v->type == T_STRING; }
 int cJSON_IsArray(const cJSON *v) { return v && v->type == T_ARRAY; }
 int cJSON_IsTrue(const cJSON *v) { return v && v->type == T_TRUE; }
+int cJSON_IsFalse(const cJSON *v) { return v && v->type == T_FALSE; }
+int cJSON_IsBool(const cJSON *v) { return cJSON_IsTrue(v) || cJSON_IsFalse(v); }
+int cJSON_IsNull(const cJSON *v) { return v && v->type == T_NULL; }
+int cJSON_IsObject(const cJSON *v) { return v && v->type == T_OBJECT; }

@@ -110,7 +110,7 @@ fn prepare(n: usize, steps: u64, limit: u32) -> (Made, Vec<String>, Vec<u16>, Ve
     let addresses: BTreeMap<String, String> = names.iter().zip(&ports).map(|(d, p)| (d.clone(), format!("127.0.0.1:{p}"))).collect();
     // (the first step a while from now: the processes have to start)
     let clock = Clock { period_ms: PERIOD_MS, wait_ms: 10, t0_us: now_us() + 2_500_000 };
-    let made = trial(&names, &addresses, Trial { steps, limit: Some(limit), clock: Some(clock) }, 1).unwrap_or_else(|e| panic!("{}", e.to_json()));
+    let made = trial(&names, &addresses, Trial { steps, limit: Some(limit), clock: Some(clock), live: false }, 1).unwrap_or_else(|e| panic!("{}", e.to_json()));
     let mut ways = Vec::new();
     let messages = made.boards.iter().map(|b| {
         ports.iter().fold(b.message.clone(), |m, &to| {

@@ -2112,7 +2112,7 @@ if [ -n "$EXE" ]; then
   echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
 elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1 \
        && DYNE_APP_DIR=../app_example cargo test --quiet --target-dir target/app --test live_input > ../../target/ci-host-app.log 2>&1 \
-       && grep -q "3 passed" ../../target/ci-host-app.log); then
+       && grep -q "4 passed" ../../target/ci-host-app.log); then
   echo "host-run         PASS (heat, wave, vibration, transport, airflow, rooms with walls; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device; six boards by the clock, messages lost and late, one board off: every recorded step computed again; an application's own task)"
 else
   cat target/ci-host-run.log target/ci-host-app.log; echo "host-run         FAIL (issue #573)"; fail=1
