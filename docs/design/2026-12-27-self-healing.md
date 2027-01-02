@@ -367,3 +367,15 @@ Older versions of dyne do not read version 2.
 computer. Between computers the messages go over TCP, which sends again what the network loses; a broken connection is made again or ends the run.
 `dyne run --on` together with `--runtime` is therefore refused, and so is `oprun::turns::go` with both hooks. *Alternative:* losses simulated on top of TCP; they
 would say nothing about the network that is really there.
+
+## A lost device without a part still changes what the sensors send (2027-01-02, issue #689)
+
+When a device is lost that holds no part, the fallback plan is the plan as it is: nothing moves and nothing is searched again. Three figures
+of the traffic can change all the same, and they were copied: the amount that would be collected on one device, if the lost one was the fastest;
+what devices work out from their sensors, if the lost one has a sensor; and both, if it held the global component and its places wait.
+`dyne verify` works the figures out from the inputs and refused the directory.
+
+The figures are now counted again for such a loss, by the function that counts them for every plan (`Traffic::sensors`), and `dyne verify` uses
+the same for a plan that lost a solve's global component. What is needed for it is taken before the matcher's tables are given back, so the
+memory a split with many devices takes stays as it was. *Alternative:* split again without the device; this could move parts for the loss of a device that
+does nothing, and costs a search.

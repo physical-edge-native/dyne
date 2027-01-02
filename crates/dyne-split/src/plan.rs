@@ -1652,26 +1652,7 @@ pub fn build_plan_with_means(
     for (n, x) in summary_net.into_iter().enumerate() {
         plan.traffic.networks[n].1.summary = x;
     }
-    // every raw edge's data, from the device of its sensor to the fastest device
-    let fastest = supply.fastest();
-    for e in demand.edges.iter().filter(|e| e.raw) {
-        let (Some(to), from) = (fastest, m.device[e.src]) else { continue };
-        let rate = demand.units[e.src].rate_hz;
-        let per_second = ratio(e.bytes as u128 * rate.num(), rate.den());
-        // raw edges are never cut: nothing of them is between devices in this plan
-        if m.device[e.dst] != from {
-            plus(&mut plan.traffic.total.raw_sensor, per_second);
-        }
-        if from != to {
-            if let Some(path) = &supply.paths[from][to] {
-                plus(&mut plan.traffic.total.centralized_baseline, per_second);
-                for &n in &path.networks {
-                    plus(&mut plan.traffic.networks[n].1.centralized_baseline, per_second);
-                }
-            }
-        }
-    }
-    plan.traffic.deliver(&demand.deliveries, &|u| Some(m.device[u]), supply)?;
+    plan.traffic.sensors(&crate::traffic::Sensors::of(demand), &|u| Some(m.device[u]), supply)?;
     if !demand.deliveries.is_empty() {
         for (net, (_, row)) in plan.networks.iter_mut().zip(&plan.traffic.networks) {
             net.load_bps = row.load_bps().unwrap_or(net.load_bps);

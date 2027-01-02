@@ -22,6 +22,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 
+use alloc::vec::Vec;
 use crate::error::SplitError;
 use crate::exec::Measured;
 use crate::matching::{ratio, Ratio};
@@ -122,7 +123,68 @@ pub fn training_traffic(plan: &PartitionPlan, steps_per_second: Ratio) -> Result
     measured_traffic_at(plan, &RunCounts { steps: 1, measured: &measured, summaries: 0, corrections: 0 }, steps_per_second)
 }
 
+/// What of a demand leaves devices' sensors: all that the figures `raw_sensor`, `sensor_input` and `centralized_baseline`
+/// are counted from. Small beside the demand, so it can be kept when that is given back.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Sensors {
+    /// The raw couplings: the sending unit, the receiving one, and bytes per second.
+    raw: Vec<(usize, usize, Ratio)>,
+    deliveries: Vec<crate::matching::DemandDelivery>,
+}
+
+impl Sensors {
+    pub(crate) fn of(demand: &crate::matching::Demand) -> Sensors {
+        let per_second = |e: &crate::matching::DemandEdge| {
+            let rate = demand.units[e.src].rate_hz;
+            Ratio::new(e.bytes as u128 * rate.num(), rate.den())
+        };
+        Sensors { raw: demand.edges.iter().filter(|e| e.raw).filter_map(|e| Some((e.src, e.dst, per_second(&e)?))).collect(), deliveries: demand.deliveries.clone() }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.raw.is_empty() && self.deliveries.is_empty()
+    }
+
+    /// Whether the device `id` says something about a unit's place.
+    pub(crate) fn delivers(&self, id: &str) -> bool {
+        self.deliveries.iter().any(|d| d.device == id)
+    }
+
+    /// Without what belongs to units that are left out: `part` says of a unit whether a part has it, `global` whether the
+    /// global component has it. (A raw coupling counts between units of parts only.)
+    pub(crate) fn of_units(&self, part: &dyn Fn(usize) -> bool, global: &dyn Fn(usize) -> bool) -> Sensors {
+        Sensors {
+            raw: self.raw.iter().filter(|(a, b, _)| part(*a) && part(*b)).copied().collect(),
+            deliveries: self.deliveries.iter().filter(|d| part(d.unit) || global(d.unit)).cloned().collect(),
+        }
+    }
+}
+
 impl Traffic {
+    /// Adds what leaves the devices' sensors: every raw coupling's data, from the device of its sensor to the fastest
+    /// device, as `centralized_baseline` (and as `raw_sensor` if it were between devices in this plan), and what
+    /// [`Traffic::deliver`] says. The one place where a plan's collected amount is counted.
+    pub(crate) fn sensors(&mut self, sensors: &Sensors, device_of: &dyn Fn(usize) -> Option<usize>, supply: &crate::matching::Supply) -> Result<(), SplitError> {
+        let plus = |x: &mut Ratio, y: Ratio| *x = x.checked_add(y).unwrap_or(*x);
+        let fastest = supply.fastest();
+        for &(src, dst, per_second) in &sensors.raw {
+            let (Some(to), Some(from)) = (fastest, device_of(src)) else { continue };
+            // raw couplings are never cut: nothing of them is between devices in a plan
+            if device_of(dst) != Some(from) {
+                plus(&mut self.total.raw_sensor, per_second);
+            }
+            if from != to {
+                if let Some(path) = &supply.paths[from][to] {
+                    plus(&mut self.total.centralized_baseline, per_second);
+                    for &n in &path.networks {
+                        plus(&mut self.networks[n].1.centralized_baseline, per_second);
+                    }
+                }
+            }
+        }
+        self.deliver(&sensors.deliveries, device_of, supply)
+    }
+
     /// Adds what devices' sensors say about the units' places ([`crate::coupling::Delivery`]): from the device of the
     /// sensor to the one that computes the unit (`device_of`; `None`: nothing computes it now), on every network of the
     /// path and once in the total, as `sensor_input`; and from the device of the sensor to the fastest device as
