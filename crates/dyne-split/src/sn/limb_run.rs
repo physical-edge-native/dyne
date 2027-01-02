@@ -76,6 +76,8 @@ struct Inner {
     channels: BTreeMap<(What, usize, String), Channel>,
     sent: BTreeMap<u64, Values>,
     counts: Counts,
+    /// The devices that sent messages to others in the last step, and whether one of them is not lost.
+    heard: BTreeMap<String, bool>,
 }
 
 /// The converted model as a computation of [`crate::heal_run::HealRun`]: a unit is a part of the body, its state the outputs.
@@ -143,6 +145,8 @@ impl Controller {
             channel.under_way.retain(|m| m.0 > step);
         }
         let (drops, counts) = (self.drops, &mut inner.counts);
+        let heard = &mut inner.heard;
+        heard.clear();
         let mut send = |what: What, of: usize, to: usize, way: Option<Way>, channels: &mut BTreeMap<(What, usize, String), Channel>| {
             let name = if to < around.stands.len() { device(to) } else { global.expect("it is there") };
             let channel = channels.entry((what, of, name.to_string())).or_default();
@@ -152,7 +156,10 @@ impl Controller {
                     let late = steps_late(way, exchange(what, s.has_global));
                     counts.lag = counts.lag.max(late.min(1 << 20));
                     let kind = match what { What::Summary => 0, What::Correction => 1, What::Round(r) => 2 + r as u64 };
-                    if drops.0 > 0.0 && drawn(drops.1, [kind, of as u64, to as u64], step) < drops.0 {
+                    let lost = drops.0 > 0.0 && drawn(drops.1, [kind, of as u64, to as u64], step) < drops.0;
+                    let from = if what == What::Correction { global.expect("it is there") } else { device(part_of[of]) };
+                    *heard.entry(from.to_string()).or_default() |= !lost;
+                    if lost {
                         counts.lost_messages += 1;
                     } else if late == 0 {
                         channel.newest = Some(step);
@@ -301,7 +308,8 @@ impl Stepper for Controller {
         let mut older = vec![false; around.stands.len()];
         // (without a summary of every part the global model does not answer)
         let answered = around.global_there && uses(&self.net.shape).zip(&used).all(|((what, ..), at)| what != What::Summary || at.is_some());
-        let counts = &mut self.inner.borrow_mut().counts;
+        let inner = &mut *self.inner.borrow_mut();
+        let (counts, heard) = (&mut inner.counts, inner.heard.clone());
         for ((_, _, by), at) in uses(&self.net.shape).zip(&used) {
             let computed = by.map_or(answered, |p| !around.stands[part_of[p]]);
             if computed && *at != Some(step) {
@@ -311,7 +319,7 @@ impl Stepper for Controller {
                 }
             }
         }
-        Some(Ok(Own { after, used, older, corrected: answered && self.net.shape.has_global }))
+        Some(Ok(Own { after, used, older, corrected: answered && self.net.shape.has_global, heard }))
     }
     fn replay_own(&self, st: &StepRecord, state: &[f64]) -> Option<Result<Vec<f64>, SplitError>> {
         self.take_inputs(&st.inputs);

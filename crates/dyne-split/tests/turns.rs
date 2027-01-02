@@ -231,3 +231,17 @@ fn a_device_reads_nothing_that_it_was_not_sent() {
     println!("{left_out} messages, {harmless} without effect");
     assert!(left_out > 20 && harmless == 0, "{harmless} of {left_out}");
 }
+
+/// Between computers the messages go over TCP: simulated losses are for devices that are all here (issue #672).
+#[test]
+fn simulated_losses_are_refused_between_computers() {
+    let (_, g, x, _) = models().into_iter().next().unwrap();
+    let t = trace(&g, Devices::from(&assignments(g.points())[0])).unwrap();
+    let send = |_: usize, _: usize, _: &[f64]| panic!("nothing may be sent");
+    let mut nothing = Default::default();
+    let away = dyne_split::computers::Away { here: (0..t.devices).collect(), send: &send, receive: &mut nothing };
+    let deliver = |_: usize, _: usize, _: u64| Ok(true);
+    let mut hooks = Hooks { away: Some(away), deliver: Some(&deliver), ..Hooks::default() };
+    let e = run_with(&g, Some(&t), &turns(&g, 1, false), std::slice::from_ref(&x), &mut hooks).err().expect("must be refused");
+    assert!(e.message.contains("all on this computer"), "{}", e.message);
+}

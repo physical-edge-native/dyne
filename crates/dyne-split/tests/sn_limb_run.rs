@@ -224,6 +224,12 @@ fn others_take_over_when_a_device_stops() {
     assert!(r.stats.contains(&format!("\"to\":\"{limb}\"")) && same(&r, 79), "{}", r.stats);
     // late messages and a loss together
     serve(&dir, &format!("sensors_from_other_devices: true\nmessage_delay_s: 0.04\ndrop_rate: 0.1\nevents:\n  - {{step: 20, stop_device: {global}}}\n"), &bytes);
+    // nobody takes over (`on_loss: go_on`): the outputs of the part stay the last ones, the others go on, and the part is back with its device
+    let r = serve(&dir, &format!("on_loss: go_on\nevents:\n  - {{step: 20, stop_device: {global}}}\n  - {{step: 60, start_device: {global}}}\n"), &bytes);
+    let own: Vec<usize> = (0..6).filter(|&e| PARTS[e] == of(&global)).collect();
+    assert!((21..=60).all(|k| own.iter().all(|&e| r.outputs[k][e] == r.outputs[20][e])) && !same(&r, 60) && same(&r, 79));
+    assert!(r.stats.contains("\"taken_over\":[]") && r.stats.contains("\"switches\":[]") && r.said.contains("not computed from step 21 to step 61, and not taken over"), "{}", r.said);
+    assert!(r.stats.contains("\"reason\":\"no_global\"") && !r.stats.contains("\"until_step\":null"));
     // without the assumption nobody can take over
     std::fs::write(dir.join("runtime.yaml"), format!("events:\n  - {{step: 20, stop_device: {limb}}}\n")).unwrap();
     let (ok, _, said) = dyne(&["run", s(&dir.join("live")), "--serve", "--runtime", s(&dir.join("runtime.yaml"))], &bytes);
@@ -253,5 +259,84 @@ fn a_controller_goes_on_when_the_named_device_of_the_global_model_stops() {
     // the same bits with another number of steps without it
     let back = serve(&dir, "events:\n  - {step: 20, stop_device: server}\n  - {step: 30, start_device: server}\n", &bytes);
     assert!(back.outputs[59] == ready.single(&x[59], false) && back.outputs[25] == r.outputs[25], "{}", back.stats);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With `heartbeats: messages` a device that stops is noticed after the steps the setting says, and not after three heartbeats (issue #643). Where
+/// messages get lost, a device that runs can be taken as lost; the run counts that, and the device is back with its next message.
+#[test]
+fn a_device_is_missed_by_its_messages_within_a_few_steps() {
+    let dir = prepared("missed");
+    let (_, bytes) = inputs(60);
+    let taken = "sensors_from_other_devices: true\n";
+    let stop = "sensors_from_other_devices: true\nevents:\n  - {step: 10, stop_device: port}\n";
+    let losses = |r: &Served| r.stats.split("\"losses\":").nth(1).unwrap().split(']').next().unwrap().to_string();
+    let after = |r: &Served| (r.number("after_s"), losses(r).matches("\"device\"").count());
+    // a step is 0.02 s: silent for longer than 0.3 s
+    let own = serve(&dir, stop, &bytes);
+    assert!(after(&own).0 > 0.28 && after(&own).0 <= 0.32 && after(&own).1 == 1, "{}", losses(&own));
+    for n in [1u32, 2, 3, 8] {
+        let r = serve(&dir, &format!("heartbeats: messages\nlost_after_steps: {n}\n{stop}"), &bytes);
+        assert_eq!(after(&r), (0.02 * f64::from(n), 1), "{}", losses(&r));
+        // nothing is sent more often for it
+        assert_eq!(r.outputs[..10], own.outputs[..10]);
+    }
+    let noisy = |n: u32, rate: &str| serve(&dir, &format!("heartbeats: messages\nlost_after_steps: {n}\ndrop_rate: {rate}\nseed: 5\n{taken}"), &bytes);
+    let alarms = |r: &Served| losses(r).matches("\"stopped_at_s\":null").count();
+    let (one, many) = (noisy(1, "0.5"), noisy(8, "0.5"));
+    assert!(alarms(&one) > 0 && one.said.contains(&format!("{} times a device was taken as lost that was running", alarms(&one))), "{} {}", losses(&one), one.said);
+    assert!(one.stats.contains("\"cause\":\"device_returned\""));
+    assert_eq!(alarms(&many), 0, "{}", losses(&many));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The record of a controller holds the inputs and which step every used value is of (issue #672). Without one of either, or with another step, the replay differs or
+/// stops.
+#[test]
+fn everything_in_a_controllers_record_is_needed() {
+    let dir = prepared("record");
+    let (_, bytes) = inputs(20);
+    serve(&dir, "message_delay_s: 0.011\ndrop_rate: 0.1\nseed: 3\n", &bytes);
+    let record = dir.join("record/record.txt");
+    let whole = std::fs::read_to_string(&record).unwrap();
+    let lines: Vec<String> = whole.lines().map(str::to_string).collect();
+    let step = lines.iter().position(|l| l.starts_with("step 8 ")).unwrap();
+    let end = (step..lines.len()).find(|&i| lines[i].starts_with("state ")).unwrap();
+    let same = |lines: &[String]| {
+        std::fs::write(&record, lines.join("\n") + "\n").unwrap();
+        let (ok, said, _) = dyne(&["replay", s(&dir.join("record"))], &[]);
+        ok && String::from_utf8(said).unwrap().contains("\"first_difference\":null")
+    };
+    assert!(same(&lines));
+    let inputs: Vec<usize> = (step..end).filter(|&i| lines[i].starts_with("input ")).collect();
+    assert_eq!(inputs.len(), 14);
+    for i in inputs {
+        let mut l = lines.clone();
+        l.remove(i);
+        assert!(!same(&l), "without {}", lines[i]);
+    }
+    let arrivals = (step..end).find(|&i| lines[i].starts_with("arrivals ")).unwrap();
+    let used: Vec<String> = lines[arrivals][9..].split(',').map(str::to_string).collect();
+    assert!(used.contains(&"8".to_string()) && used.contains(&"7".to_string()), "{used:?}");
+    let with = |used: &[String]| {
+        let mut l = lines.clone();
+        l[arrivals] = format!("arrivals {}", used.join(","));
+        l
+    };
+    let mut quiet = 0;
+    for k in 0..used.len() {
+        let mut less = used.clone();
+        less.remove(k);
+        assert!(!same(&with(&less)), "without value {k}");
+        let with_other = |other: &str| {
+            let mut changed = used.clone();
+            changed[k] = other.to_string();
+            used[k] != other && !same(&with(&changed))
+        };
+        // (a message of zeros that never came makes no difference: four are such in this step)
+        quiet += usize::from(used[k] != "-" && !with_other("-"));
+        assert!(with_other(if used[k] == "8" { "7" } else { "8" }), "value {k} is of step {}", used[k]);
+    }
+    assert!(quiet <= 4, "{quiet}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

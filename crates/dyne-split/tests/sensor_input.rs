@@ -183,7 +183,7 @@ fn a_converted_model_counts_it_and_its_directory_is_checked() {
     let (crossing, all) = by_hand(&c.plan, &seen());
     assert_eq!(c.plan.traffic.total.sensor_input, Some(int(10 * crossing)));
     assert_eq!(c.plan.traffic.total.centralized_baseline, int(10 * all));
-    assert!(sn::command::summary(std::path::Path::new("out"), &c).contains(&format!("sent to the devices that compute the places seen: {} bytes per second", 10 * crossing)));
+    assert!(sn::command::summary(std::path::Path::new("out"), &c).contains(&format!("{} that devices work out from their sensors and send to the device that owns the place", 10 * crossing)));
     let dir: PathBuf = std::env::temp_dir().join(format!("dyne-sensor-input-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     sn::command::write_files(&dir, &devices, &c, &[]).unwrap();
@@ -268,4 +268,126 @@ fn a_network_has_to_carry_it_in_realtime_mode() {
     assert!(p.networks[0].load_bps <= 200_000);
     let e = split(100).unwrap_err();
     assert_eq!(e.code.as_str(), "E_INFEASIBLE_BANDWIDTH", "{}", e.message);
+}
+
+/// Four places in a line, 10 updates per second, 8 bytes per value, and what two boards say about them: `a` 5 bytes about
+/// place 0 and 3 about place 2, `b` 4 bytes about place 1 and 6 about place 3.
+fn line(reads: bool) -> CouplingGraph {
+    let units = (0..4).map(|i| Unit::new(i, 0, 100, 8, int(10))).collect();
+    let couplings = (0..3).flat_map(|i| [(i, i + 1), (i + 1, i)]).map(|(a, b)| Coupling::new(a, b, Rational::new(1, 5).unwrap(), Timescale::Inf, Kind::Info, 8)).collect();
+    let said = if reads { vec![read(0, "a", 5), read(2, "a", 3), read(1, "b", 4), read(3, "b", 6)] } else { vec![] };
+    CouplingGraph::new(vec![Field::new(0, Reach::Finite { hops: 1 })], units, couplings).unwrap().with_deliveries(said).unwrap()
+}
+
+/// Two boards and, unless `a` is the fastest device itself, a computer that gets no part.
+fn two_boards(a_is_fastest: bool) -> String {
+    let (speed, more, server) = if a_is_fastest { ("1000000001", "", "") } else { ("1000000000", ", server", "  - {id: server, class: cpu, flops: 9000000000, parts: false}\n") };
+    format!("networks:\n  - {{id: air, kind: wireless, devices: [a, b{more}]}}\ndevices:\n  - {{id: a, class: cpu, flops: {speed}}}\n  - {{id: b, class: cpu, flops: 1000000000}}\n{server}")
+}
+
+/// The two amounts there are to compare, by hand. Divided, `a` has places 0 and 1 and `b` 2 and 3: between them 8 bytes each way
+/// (160 bytes per second), and of what the boards say the 3 bytes about place 2 and the 4 about place 1 cross (70). On one
+/// device everything that is said elsewhere arrives: 18 bytes per update (180), or only the 10 of `b` if `a` is that device (100).
+/// Here dividing sends more.
+#[test]
+fn the_two_amounts_by_hand() {
+    for (a_is_fastest, collected) in [(false, 180), (true, 100)] {
+        let p = plan(&line(true), &two_boards(a_is_fastest), &PlanOptions::default()).unwrap();
+        assert_eq!(p.parts.iter().map(|x| (x.device.as_str(), x.units.clone())).collect::<Vec<_>>(), [("a", vec![(0, 1)]), ("b", vec![(2, 3)])]);
+        let t = &p.traffic.total;
+        assert_eq!((t.raw_sensor, t.interface, t.summary, t.sensor_input), (int(0), int(160), int(0), Some(int(70))));
+        assert_eq!((t.divided(), t.centralized_baseline), (Some(int(230)), int(collected)));
+        assert_eq!(row(&p.traffic, "air").divided(), Some(int(230)));
+        assert_eq!(p.networks[0].load_bps, 8 * 230);
+    }
+    // nothing is known of sensors: the exchange alone
+    let p = plan(&line(false), &two_boards(false), &PlanOptions::default()).unwrap();
+    assert_eq!((p.traffic.total.divided(), p.traffic.total.centralized_baseline), (Some(int(160)), int(0)));
+}
+
+/// `dyne partition` says both amounts where something is known of sensors, and nothing of them elsewhere.
+#[test]
+fn the_command_says_the_two_amounts() {
+    let dir = std::env::temp_dir().join(format!("dyne-two-amounts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    std::fs::write(path("map.yaml"), two_boards(false)).unwrap();
+    for (name, reads) in [("said", true), ("unsaid", false)] {
+        std::fs::write(path(&format!("{name}.dcg")), dcg::to_text(&line(reads))).unwrap();
+        let args = ["partition", "--from-graph", &path(&format!("{name}.dcg")), "--devices", &path("map.yaml"), "-o", &path(name)].map(String::from);
+        let text = dyne_split::commands::main(&args).unwrap();
+        let divided = "traffic when divided: 230 bytes per second (0 of raw sensor data, which is never sent to another device; 160 between parts; 0 to and from the global model; 70 that devices work out from their sensors and send to the device that owns the place)\n";
+        let collected = "traffic when collected on one device (calculated): 180 bytes per second\n";
+        assert_eq!((text.contains(&format!("{divided}{collected}")), text.contains("traffic when")), (reads, reads), "{text}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// [`line`] with two more units on `a`, of which one reads `bytes` of `a`'s sensor at every update: the raw readings.
+fn line_with_readings(bytes: u64) -> CouplingGraph {
+    let l = line(true);
+    let (mut units, mut couplings) = (l.units().to_vec(), l.couplings().to_vec());
+    units.extend([4, 5].map(|i| {
+        let mut u = Unit::new(i, 0, 1, 8, int(10));
+        u.pin = Some("a".into());
+        u
+    }));
+    let mut read = Coupling::new(4, 5, Rational::new(1, 5).unwrap(), Timescale::Inf, Kind::Info, bytes);
+    read.raw = true;
+    couplings.push(read);
+    CouplingGraph::new(l.fields().to_vec(), units, couplings).unwrap().with_deliveries(l.deliveries().to_vec()).unwrap()
+}
+
+/// One device that gets a board's raw readings can work out the rest itself, so of `a` only the readings are collected, and
+/// of `b`, whose readings are not declared, the 10 bytes it worked out (100 per second). This also holds where the readings are fewer
+/// bytes than the 8 worked out from them. What is sent when divided does not depend on it.
+#[test]
+fn a_board_with_declared_readings_is_collected_once() {
+    for (bytes, a_is_fastest, collected) in [(100, false, 1000 + 100), (2, false, 20 + 100), (100, true, 100)] {
+        let p = plan(&line_with_readings(bytes), &two_boards(a_is_fastest), &PlanOptions::default()).unwrap();
+        let t = &p.traffic.total;
+        assert_eq!((t.raw_sensor, t.interface, t.summary, t.sensor_input), (int(0), int(160), int(0), Some(int(70))));
+        assert_eq!((t.centralized_baseline, row(&p.traffic, "air").centralized_baseline), (int(collected), int(collected)), "{bytes} bytes read, `a` is the fastest: {a_is_fastest}");
+    }
+    // only the values worked out are declared: these are collected from both
+    assert_eq!(plan(&line(true), &two_boards(false), &PlanOptions::default()).unwrap().traffic.total.centralized_baseline, int(180));
+}
+
+/// The same for what a board says about a unit of the global model.
+#[test]
+fn readings_count_once_beside_what_is_said_of_a_global_unit() {
+    for (readings, collected) in [(None, 80 + 100 + 1000), (Some(100), 1000 + 100)] {
+        let base = readings.map_or_else(|| line(true), line_with_readings);
+        let mut whole = Field::new(1, Reach::Global);
+        whole.role = FieldRole::Global;
+        let (mut units, mut couplings) = (base.units().to_vec(), base.couplings().to_vec());
+        let last = units.len() as u64;
+        units.push(Unit::new(last, 1, 100, 8, int(10)));
+        couplings.extend((0..4).flat_map(|i| [(i, last), (last, i)]).map(|(a, b)| Coupling::new(a, b, Rational::new(1, 50).unwrap(), Timescale::Inf, Kind::Info, 8)));
+        let said = base.deliveries().iter().cloned().chain([read(last, "a", 100)]).collect();
+        let g = CouplingGraph::new(vec![base.fields()[0].clone(), whole], units, couplings).unwrap().with_deliveries(said).unwrap();
+        let p = plan(&g, &format!("global_model: server\n{}", two_boards(false)), &PlanOptions::default()).unwrap();
+        assert_eq!(p.traffic.total.centralized_baseline, int(collected), "{readings:?}");
+    }
+}
+
+/// Readings between units of the global model are not among the collected ones, so they do not stand for what its device says.
+#[test]
+fn readings_of_global_units_do_not_hide_what_is_said() {
+    for raw in [false, true] {
+        let base = line(true);
+        let mut whole = Field::new(1, Reach::Global);
+        whole.role = FieldRole::Global;
+        let (mut units, mut couplings) = (base.units().to_vec(), base.couplings().to_vec());
+        units.extend([4, 5].map(|i| Unit::new(i, 1, 100, 8, int(10))));
+        couplings.extend((0..4).flat_map(|i| [(i, 4), (4, i)]).map(|(a, b)| Coupling::new(a, b, Rational::new(1, 50).unwrap(), Timescale::Inf, Kind::Info, 8)));
+        let mut read_there = Coupling::new(4, 5, Rational::new(1, 5).unwrap(), Timescale::Inf, Kind::Info, 100);
+        read_there.raw = raw;
+        couplings.push(read_there);
+        let said = base.deliveries().iter().cloned().chain([read(4, "b", 9)]).collect();
+        let g = CouplingGraph::new(vec![base.fields()[0].clone(), whole], units, couplings).unwrap().with_deliveries(said).unwrap();
+        let p = plan(&g, &format!("global_model: b\n{}", two_boards(false)), &PlanOptions::default()).unwrap();
+        assert_eq!(p.traffic.total.centralized_baseline, int(180 + 90), "raw between global units: {raw}");
+    }
 }
