@@ -259,13 +259,14 @@ def verify(directory, plan=None):
     return _call("verify", directory, *_options([("plan", plan)]))
 
 
-def replay(record, compare=None, stats=None):
+def replay(record, compare=None, stats=None, old_record=False):
     """`dyne replay <record>`: computes a recorded run again on this computer and compares its states with the
     record's own, or with those of the record `compare`. Returns the result as a dict: `steps`, and
     `first_difference`, `None` or a dict with the `step`, the `part` and both hashes. A difference is a result, not
-    a DyneError."""
-    args = ["replay", record] + _options([("compare", compare), ("stats", stats)])
-    return json.loads(_call(*args, results=(0, 1)).splitlines()[-1])
+    a DyneError. A record of version 1 does not hold all that the parts received and is a DyneError; with
+    `old_record` it is replayed, and `first_difference` is `"not_known"` where no difference shows."""
+    args = ["replay", record] + _options([("compare", compare), ("stats", stats), ("old_record", old_record)])
+    return json.loads(_call(*args, results=(0, 1, 3)).splitlines()[-1])
 
 
 def replace(directory, part, artifact=None, solver=None, allow_unverified=False):

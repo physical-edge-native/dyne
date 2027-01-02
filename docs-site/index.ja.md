@@ -2,8 +2,8 @@
 
 Dyneは以下を提供するRustライブラリです。
 
-- GPU が必要な Physical AI モデルの学習・推論タスク/物理シミュレーションと使用可能な機器のマップを受け取り、**より安価な GPU** で並列実行/キュー実行（実装予定）できるモデルやSubdomain Solver（領域分割法（Domain Decomposition Method: DDM）で分けた部分領域ごとのソルバー）へ分割する。
-- GPU が必要な Physical AI モデルの学習・推論タスク/物理シミュレーションと使用可能な機器のマップを受け取り、**CPU** で並列実行/キュー実行（実装予定）できるモデルやSubdomain Solverへ分割する。
+- GPU が必要な Physical AI モデルの学習・推論タスク/物理シミュレーションと使用可能な機器のマップを受け取り、**より安価な GPU** で並列実行/キュー実行できるモデルやSubdomain Solver（領域分割法（Domain Decomposition Method: DDM）で分けた部分領域ごとのソルバー）へ分割する。
+- GPU が必要な Physical AI モデルの学習・推論タスク/物理シミュレーションと使用可能な機器のマップを受け取り、**CPU** で並列実行/キュー実行できるモデルやSubdomain Solverへ分割する。
 - CPU が必要な Physical AI モデルの学習・推論タスク/物理シミュレーションと使用可能な機器のマップを受け取り、**マイコン**で並列実行/キュー実行（実装予定）できるモデルやSubdomain Solverへ分割する。
 - 上記で出力されたモデルやSubdomain Solverを実行する、GPU（実装中）/CPU/マイコン（実装中）向けのランタイムを提供する。
 

@@ -1600,7 +1600,7 @@ impl Converted {
         let baseline: Vec<Rational> = traffic.networks.iter().map(|(_, r)| r).chain([&traffic.total]).map(|r| r.centralized_baseline).collect();
         traffic.networks.iter_mut().map(|(_, r)| r).chain([&mut traffic.total]).for_each(|r| r.sensor_input = None);
         let deliveries = crate::matching::Demand::from_graph(&self.coupling).deliveries;
-        traffic.deliver(&deliveries, &|u| Some(part_devices[self.model.part_of_place[u]]).filter(|&d| supply.devices[d].alive), supply)?;
+        traffic.deliver(&deliveries, &|u| Some(part_devices[self.model.part_of_place[u]]).filter(|&d| supply.devices[d].alive), &|_| false, supply)?;
         traffic.networks.iter_mut().map(|(_, r)| r).chain([&mut traffic.total]).zip(baseline).for_each(|(r, b)| r.centralized_baseline = b);
         let load = |r: &crate::plan::TrafficRow| r.load_bps().unwrap_or(u64::MAX);
         self.plan.networks = supply.networks.iter().zip(&traffic.networks).map(|(net, (_, r))| PlanNetwork { id: net.id.clone(), load_bps: load(r), capacity_bps: net.capacity_bps }).collect();

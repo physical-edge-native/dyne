@@ -251,12 +251,13 @@ fn observations_rewrite_resource_yaml_and_an_unchanged_plan_is_not_switched() {
     let ran = ok(&["run", s(&out), "--runtime", s(&dir.join("runtime.yaml")), "--stats", s(&dir.join("stats.json")), "--verify-single"]);
     assert!(ran.contains("equal to one device bit for bit: yes"), "{ran}");
     let resource = read(&out.join("resource.yaml"));
-    // twenty misses in a row: the strength was halved twice; then the device was seen in another zone
-    assert!(resource.contains("observed_strength: 0.25"), "{resource}");
-    assert!(resource.starts_with("version: 1\nrevision: 4\n"), "{resource}");
+    // twenty misses in a row: the strength was halved twice; then the device was seen in another zone. The run loses no message itself, so after a
+    // hundred arrivals in a row the strength is the declared one again, and that is recorded like every other change
+    assert!(resource.contains("observed_strength: 1\n"), "{resource}");
+    assert!(resource.starts_with("version: 1\nrevision: 5\n"), "{resource}");
     assert!(resource.contains("zone: lab"), "{resource}");
     let stats = read(&dir.join("stats.json"));
-    assert_eq!(stats.matches("\"cause\":\"strength_changed\",\"subject\":\"cable\"").count(), 2, "{stats}");
+    assert_eq!(stats.matches("\"cause\":\"strength_changed\",\"subject\":\"cable\"").count(), 3, "{stats}");
     assert!(stats.contains("\"cause\":\"device_moved\",\"subject\":\"a\""), "{stats}");
     // the plans made again have the same parts and interfaces: recorded, not switched
     assert!(stats.contains("\"changed\":false") && !stats.contains("\"changed\":true"), "{stats}");
@@ -1396,5 +1397,71 @@ fn a_move_has_a_threshold_and_strangers_are_counted() {
     assert!(moved.contains("\"cause\":\"device_moved\"") && moved.contains("\"strangers\":{\"zz\":2}"), "{moved}");
     std::fs::write(&file, "move_threshold_m: 0\n").unwrap();
     assert!(fails(&["run", s(&out), "--runtime", s(&file)], "E_BAD_INPUT").contains("move_threshold_m"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Lost messages in the synchronous mode (issue #626): each is sent again until it arrives, so the result keeps its bits; what never arrives stops
+/// the run; and a network that loses most of them is observed to be weak, and as strong as declared again once they arrive.
+#[test]
+fn lost_messages_are_sent_again_until_they_arrive() {
+    let (dir, out) = prepared("again", &["--recovery", "none"]);
+    let stats = dir.join("stats.json");
+    let run = |runtime: &str| {
+        std::fs::write(dir.join("runtime.yaml"), runtime).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_dyne")).args(["run", s(&out), "--runtime", s(&dir.join("runtime.yaml")), "--stats", s(&stats), "--verify-single"]).output().unwrap();
+        (o.status.success(), text(&o.stdout), text(&o.stderr), std::fs::read_to_string(&stats).unwrap_or_default())
+    };
+    let resent = |t: &str| t.split("\"resent\":").skip(1).map(|x| x.split(',').next().unwrap().parse::<u64>().unwrap()).sum::<u64>();
+    let exchanges = |t: &str| t.split("\"exchanges\":").skip(1).map(|x| x.split(',').next().unwrap().parse::<u64>().unwrap()).sum::<u64>();
+    for (rate, low, high) in [("0.5", 0.7, 1.4), ("0.9", 6.0, 13.0)] {
+        let (ok, said, _, t) = run(&format!("drop_rate: {rate}\nseed: 3\n"));
+        assert!(ok && said.contains("equal to one device bit for bit: yes"), "{said}");
+        // rate / (1 - rate) times more sends than messages
+        let share = resent(&t) as f64 / exchanges(&t) as f64;
+        assert!(share > low && share < high, "{rate}: {share} {t}");
+        assert_eq!(t.contains("\"cause\":\"strength_changed\""), rate == "0.9", "{rate}: {t}");
+    }
+    let (ok, _, said, _) = run("drop_rate: 1\nseed: 3\n");
+    assert!(!ok && said.contains("E_MODE_UNSUPPORTED") && said.contains("did not arrive"), "{said}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// In the synchronous mode the sums for the global component and its corrections can get lost too (issue #663). They are sent again, so a solve takes the
+/// same iterations to the same bits; the corrections are what makes it that short.
+#[test]
+fn lost_sums_of_the_global_component_are_sent_again() {
+    let dir = scratch("sums");
+    let (problem, out, file, stats) = (dir.join("poisson.toml"), dir.join("out"), dir.join("runtime.yaml"), dir.join("stats.json"));
+    std::fs::write(&problem, "[problem]\nkind = \"poisson\"\ngrid = [9, 7]\nspacing = 0.1\ndt = 0.02\nsteps = 1\n\n[boundary]\nkind = \"fixed\"\n").unwrap();
+    ok(&["partition", s(&problem), "--devices", "3", "--set", "latency_factor=1", "-o", s(&out)]);
+    let run = |runtime: &str| {
+        std::fs::write(&file, runtime).unwrap();
+        let said = ok(&["run", s(&out), "--runtime", s(&file), "--stats", s(&stats), "--verify-single"]);
+        assert!(said.contains("equal to one device bit for bit: yes"), "{runtime}: {said}");
+        let t = read(&stats);
+        let of = |key: &str| t.split(&format!("\"{key}\":")).nth(1).unwrap().split(',').next().unwrap().to_string();
+        (of("iterations"), of("values_sha256"), of("sums_resent").parse::<u64>().unwrap())
+    };
+    let calm = run("step_s: 0.05\n");
+    assert_eq!(calm.2, 0);
+    let lossy = run("drop_rate: 0.3\nseed: 4\n");
+    assert_eq!((&lossy.0, &lossy.1), (&calm.0, &calm.1));
+    // two of the three parts are on other devices than the global component; each sends a sum and gets a correction in every iteration but the first
+    let messages = 4.0 * (calm.0.parse::<f64>().unwrap() - 1.0);
+    let share = lossy.2 as f64 / messages;
+    assert!(share > 0.25 && share < 0.65, "{} of {messages}", lossy.2);
+    // where most are lost, a message is lost again and again: 0.8 / 0.2 = 4 times more sends than messages, and not one more at most
+    let share = run("drop_rate: 0.8\nseed: 4\n").2 as f64 / messages;
+    assert!(share > 3.0 && share < 5.0, "{share}");
+    // every third send is lost, so at most one of a part's in a step: the step waits 1 ms there and 1 ms back for the lost sums of the two parts, which
+    // are under way at the same time, as long again for the corrections, and for the messages between parts
+    assert_eq!(run("drop_pattern: every_nth\nn: 3\n").1, calm.1);
+    let t = read(&stats);
+    let all = |key: &str| t.split(&format!("\"{key}\":")).skip(1).map(|x| x.split([',', '}']).next().unwrap().parse::<f64>().unwrap()).collect::<Vec<_>>();
+    let (between, sums, wait) = (all("resent")[0], all("sums_resent")[0], all("resend_wait_s")[0]);
+    assert!(all("resent").iter().all(|&n| n == between) && sums > 100.0, "{t}");
+    assert!((wait - 0.002 * (between + sums / 2.0)).abs() < 1e-9, "{wait} s for {between} and {sums}");
+    std::fs::write(&file, "drop_pattern: every_nth\nn: 1\n").unwrap();
+    assert!(fails(&["run", s(&out), "--runtime", s(&file)], "E_MODE_UNSUPPORTED").contains("did not arrive"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

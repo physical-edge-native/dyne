@@ -207,6 +207,18 @@ class DyneFromPython(unittest.TestCase):
         dyne.run(out, steps=4, record=record)
         again = dyne.replay(record)
         self.assertEqual((again["first_difference"], again["steps"]), (None, 4))
+        # a record of version 1 is refused; asked for, its replay does not say that it is equal
+        file = os.path.join(record, "record.txt")
+        with open(file, encoding="utf-8", newline="") as f:
+            whole = f.read()
+        with open(file, "w", encoding="utf-8", newline="") as f:
+            f.write(whole.replace("dyne-record 2", "dyne-record 1", 1))
+        with self.assertRaises(dyne.DyneError) as e:
+            dyne.replay(record)
+        self.assertEqual(e.exception.code, "E_MODE_UNSUPPORTED")
+        self.assertEqual(dyne.replay(record, old_record=True), {"first_difference": "not_known", "steps": 4})
+        with open(file, "w", encoding="utf-8", newline="") as f:
+            f.write(whole)
         # another problem's record: the difference is the result, not an error
         other, other_record = os.path.join(self.dir, "other.toml"), os.path.join(self.dir, "other-record")
         with open(self.heat, encoding="utf-8") as f:

@@ -1,4 +1,4 @@
-//! The traffic a run measured, in the classes a partition plan counts it in (issue #561, REQ-TRAF-1).
+//! The traffic a run measured, in the figures a partition plan counts it in (issue #561, REQ-TRAF-1).
 //!
 //! A plan's `traffic` says, per network and in total, how many bytes per second go as raw sensor data, over the
 //! interfaces, and to and from the global component, and what one device doing the same work alone would need.
@@ -12,7 +12,11 @@
 //! - `sensor_input` (only when the plan has it): the plan's figure, not a measured one. A run on a computer reads the
 //!   model's inputs from files or makes them; it does not send what a board's sensor would say to another board.
 //! - `centralized_baseline`: the plan's figure. It is the traffic of another arrangement (all raw data to the
-//!   fastest device), which this run did not make; it stands in the row for the comparison.
+//!   fastest device, and what the others work out from their sensors where no raw data is declared for them), which this
+//!   run did not make; it stands in the row for the comparison.
+//!
+//! Two amounts are there to compare: the traffic when divided, which is the sum of the first four
+//! ([`TrafficRow::divided`]), and the traffic when collected on one device, `centralized_baseline`.
 //!
 //! A network's share of an interface's bytes is the interface's networks in the plan; its share of the summary
 //! bytes is its share in the plan (the same parts send the same messages over the same paths).
@@ -22,6 +26,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 
+use alloc::vec::Vec;
 use crate::error::SplitError;
 use crate::exec::Measured;
 use crate::matching::{ratio, Ratio};
@@ -122,15 +127,79 @@ pub fn training_traffic(plan: &PartitionPlan, steps_per_second: Ratio) -> Result
     measured_traffic_at(plan, &RunCounts { steps: 1, measured: &measured, summaries: 0, corrections: 0 }, steps_per_second)
 }
 
+/// What of a demand leaves devices' sensors: all that the figures `raw_sensor`, `sensor_input` and `centralized_baseline`
+/// are counted from. Small beside the demand, so it can be kept when that is given back.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Sensors {
+    /// The raw couplings: the sending unit, the receiving one, and bytes per second.
+    raw: Vec<(usize, usize, Ratio)>,
+    deliveries: Vec<crate::matching::DemandDelivery>,
+}
+
+impl Sensors {
+    pub(crate) fn of(demand: &crate::matching::Demand) -> Sensors {
+        let per_second = |e: &crate::matching::DemandEdge| {
+            let rate = demand.units[e.src].rate_hz;
+            Ratio::new(e.bytes as u128 * rate.num(), rate.den())
+        };
+        Sensors { raw: demand.edges.iter().filter(|e| e.raw).filter_map(|e| Some((e.src, e.dst, per_second(&e)?))).collect(), deliveries: demand.deliveries.clone() }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.raw.is_empty() && self.deliveries.is_empty()
+    }
+
+    /// Whether the device `id` says something about a unit's place.
+    pub(crate) fn delivers(&self, id: &str) -> bool {
+        self.deliveries.iter().any(|d| d.device == id)
+    }
+
+    /// Without what belongs to units that are left out: `part` says of a unit whether a part has it, `global` whether the
+    /// global component has it. (A raw coupling counts between units of parts only.)
+    pub(crate) fn of_units(&self, part: &dyn Fn(usize) -> bool, global: &dyn Fn(usize) -> bool) -> Sensors {
+        Sensors {
+            raw: self.raw.iter().filter(|(a, b, _)| part(*a) && part(*b)).copied().collect(),
+            deliveries: self.deliveries.iter().filter(|d| part(d.unit) || global(d.unit)).cloned().collect(),
+        }
+    }
+}
+
 impl Traffic {
+    /// Adds what leaves the devices' sensors: every raw coupling's data, from the device of its sensor to the fastest
+    /// device, as `centralized_baseline` (and as `raw_sensor` if it were between devices in this plan), and what
+    /// [`Traffic::deliver`] says. The one place where a plan's collected amount is counted.
+    pub(crate) fn sensors(&mut self, sensors: &Sensors, device_of: &dyn Fn(usize) -> Option<usize>, supply: &crate::matching::Supply) -> Result<(), SplitError> {
+        let plus = |x: &mut Ratio, y: Ratio| *x = x.checked_add(y).unwrap_or(*x);
+        let fastest = supply.fastest();
+        for &(src, dst, per_second) in &sensors.raw {
+            let (Some(to), Some(from)) = (fastest, device_of(src)) else { continue };
+            // raw couplings are never cut: nothing of them is between devices in a plan
+            if device_of(dst) != Some(from) {
+                plus(&mut self.total.raw_sensor, per_second);
+            }
+            if from != to {
+                if let Some(path) = &supply.paths[from][to] {
+                    plus(&mut self.total.centralized_baseline, per_second);
+                    for &n in &path.networks {
+                        plus(&mut self.networks[n].1.centralized_baseline, per_second);
+                    }
+                }
+            }
+        }
+        let raw: alloc::collections::BTreeSet<usize> = sensors.raw.iter().filter_map(|r| device_of(r.0)).collect();
+        self.deliver(&sensors.deliveries, device_of, &|d| raw.contains(&d), supply)
+    }
+
     /// Adds what devices' sensors say about the units' places ([`crate::coupling::Delivery`]): from the device of the
     /// sensor to the one that computes the unit (`device_of`; `None`: nothing computes it now), on every network of the
     /// path and once in the total, as `sensor_input`; and from the device of the sensor to the fastest device as
-    /// `centralized_baseline`, since one device that does the same work alone gets the same data. A device that is not
-    /// there delivers nothing. Without deliveries nothing changes.
+    /// `centralized_baseline`, by the same rule: one device that does all the work owns every place. **Not** for a device
+    /// whose raw readings the input declares (`has_raw`): these are collected already, and one device that has them can work
+    /// out the rest itself. Counting both would make the collected amount too large, in favour of dividing. A device that is
+    /// not there delivers nothing. Without deliveries nothing changes.
     ///
     /// Errors: `E_BAD_INPUT` for a device that the device map does not have, or that has no way to the unit's device.
-    pub(crate) fn deliver(&mut self, deliveries: &[crate::matching::DemandDelivery], device_of: &dyn Fn(usize) -> Option<usize>, supply: &crate::matching::Supply) -> Result<(), SplitError> {
+    pub(crate) fn deliver(&mut self, deliveries: &[crate::matching::DemandDelivery], device_of: &dyn Fn(usize) -> Option<usize>, has_raw: &dyn Fn(usize) -> bool, supply: &crate::matching::Supply) -> Result<(), SplitError> {
         if deliveries.is_empty() {
             return Ok(());
         }
@@ -158,7 +227,7 @@ impl Traffic {
                     row.sensor_input = Some(row.sensor_input.unwrap_or(Ratio::ZERO).checked_add(per_second).ok_or_else(wide)?);
                 }
             }
-            if let Some(path) = fastest.filter(|&to| to != from).and_then(|to| supply.paths[from][to].as_ref()) {
+            if let Some(path) = fastest.filter(|&to| to != from && !has_raw(from)).and_then(|to| supply.paths[from][to].as_ref()) {
                 for row in path.networks.iter().map(|&n| Some(n)).chain([None]) {
                     let row = match row { Some(n) => &mut self.networks[n].1, None => &mut self.total };
                     row.centralized_baseline = row.centralized_baseline.checked_add(per_second).ok_or_else(wide)?;
@@ -168,9 +237,18 @@ impl Traffic {
         Ok(())
     }
 
-    /// The line of a summary that says how much of the sensors' derived data goes between devices, if the plan knows.
-    pub(crate) fn sensor_input_line(&self) -> String {
-        self.total.sensor_input.map_or(String::new(), |x| format!("data derived from sensors, sent to the devices that compute the places seen: {} bytes per second\n", crate::device_map::decimal(x)))
+    /// The two amounts there are to compare, in lines for a person: the traffic when divided, with what it is made of, and
+    /// when collected on one device. Empty if the plan knows of no sensor: the second amount would be nothing.
+    pub(crate) fn two_amounts(&self) -> String {
+        let t = &self.total;
+        let Some(divided) = t.divided().filter(|_| t.sensor_input.is_some() || !t.centralized_baseline.is_zero()) else { return String::new() };
+        let n = crate::device_map::decimal;
+        let said = t.sensor_input.map_or(String::new(), |x| format!("; {} that devices work out from their sensors and send to the device that owns the place", n(x)));
+        format!(
+            "traffic when divided: {} bytes per second ({} of raw sensor data, which is never sent to another device; {} between parts; {} to and from the global model{said})\n\
+             traffic when collected on one device (calculated): {} bytes per second\n",
+            n(divided), n(t.raw_sensor), n(t.interface), n(t.summary), n(t.centralized_baseline)
+        )
     }
 
     /// The sum with another run's traffic, network by network; `None` if a figure leaves exact 128-bit fractions.

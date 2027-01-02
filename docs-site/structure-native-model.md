@@ -27,10 +27,10 @@ The global model and the small models can be AI models or solvers of physics sim
 
 | Made of | Today | Planned |
 |---|---|---|
-| all AI models | conversion with the weights kept (networks that pass messages over fixed edges; Transformers whose tokens have places) or by training | realtime mode for all of them; small models on microcontrollers |
-| some small models are physics simulations | the heat solver in place of a small model of a conversion made by training; checked on small problems only | other solvers; conversions that keep their weights |
-| all physics simulations | the Poisson equation, whose global model is a coarse version of the problem | a global model for heat, waves and airflow |
+| all AI models | conversion with the weights kept (networks that pass messages over fixed edges; Transformers whose tokens have places) or by training. Both run in the realtime mode. Files of the small models for microcontrollers, after a conversion by training, checked on one PC and not on a real board yet | small models that keep their weights on microcontrollers |
+| some small models are physics simulations | a solver of a linear equation (heat, waves, vibration, flow in a direction, two more kinds of diffusion) or of airflow in place of a small model of a conversion made by training, and of one part of a message-passing model that keeps its weights; checked on small problems only | more kinds of models that keep their weights |
+| all physics simulations | heat, flow in a direction, airflow, waves and vibration, with a global model that balances what the parts exchange; the Poisson equation, whose global model is a coarse version of the problem | other equations |
 
-The commands are on the page [Modes](modes.md#user-2). Dyne checks the four properties when it makes a split and writes the result to the plan (`structure_native` in `plan.json`). Two limits today: a conversion that keeps its weights cannot change its neighbours while it runs, and a model on a real network of several machines has not been run yet.
+The commands are on the page [Modes](modes.md#user-2). Dyne checks the four properties when it makes a split and writes the result to the plan (`structure_native` in `plan.json`). Two limits today: a conversion that keeps its weights cannot change its neighbours while it runs, and none of these models has run on a real network of several machines yet.
 
 We do not claim that a Structure-Native Model is better than a model that runs in one place. How the two compare is being measured.

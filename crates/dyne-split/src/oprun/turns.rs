@@ -646,7 +646,8 @@ pub struct TurnsRun {
 
 /// One message: numbers of one value for one set of inputs, in the order of the sender's stretches.
 struct Message<'g> {
-    numbers: Held<'g>,
+    /// `None`: the message was lost.
+    numbers: Option<Held<'g>>,
 }
 
 impl<'g> Held<'g> {
@@ -794,6 +795,9 @@ pub struct Hooks<'h> {
     /// What a device goes on with in place of a message it takes from the network: as many numbers as the message has. `None`:
     /// the message itself. (The run still waits for the message; whoever lets messages be late decides here what was there.)
     pub received: Option<&'h (dyn Fn(Received) -> Vec<f64> + Sync)>,
+    /// Simulated losses: says of every message whether it arrives. Only where all devices are threads here: between computers
+    /// the messages go over TCP, and [`go`] refuses the two together.
+    pub deliver: Option<Deliver<'h>>,
 }
 
 /// A message that has come to a device.
@@ -838,6 +842,9 @@ struct Worker<'g, 'a> {
     spent: Vec<Spent>,
     engine: Option<&'a mut Box<dyn Engine>>,
     received: Option<&'a (dyn Fn(Received) -> Vec<f64> + Sync)>,
+    deliver: Option<Deliver<'a>>,
+    /// per device: the messages sent to it so far
+    sent: Vec<u64>,
 }
 
 const GONE: &str = "another device stopped";
@@ -849,8 +856,10 @@ impl<'g> Worker<'g, '_> {
         let Some(trace) = self.trace else { return Ok(()) };
         for (_, to, stretches) in trace.sent[v].iter().filter(|x| x.0 == self.d) {
             let numbers = self.st.val[v].taken(stretches);
+            let arrives = self.deliver.map_or(Ok(true), |f| f(self.d, *to, self.sent[*to]))?;
+            self.sent[*to] += 1;
             match &self.to[*to] {
-                To::Thread(t) => t.send(Message { numbers }).map_err(|_| bad("a run in turns", GONE))?,
+                To::Thread(t) => t.send(Message { numbers: arrives.then_some(numbers) }).map_err(|_| bad("a run in turns", GONE))?,
                 To::Computer(send) => send(self.d, *to, &numbers.all())?,
             }
         }
@@ -858,23 +867,24 @@ impl<'g> Worker<'g, '_> {
             let started = Instant::now();
             let message = match &mut self.from[*from] {
                 From::Thread(f) => f.recv().ok(),
-                From::Computer(f) => gather(f, size(stretches)).map(|x| Message { numbers: Held::Wide(Cow::Owned(x)) }),
+                From::Computer(f) => gather(f, size(stretches)).map(|x| Message { numbers: Some(Held::Wide(Cow::Owned(x))) }),
                 From::Nowhere => None,
             };
-            let mut message = message.ok_or_else(|| bad("a run in turns", GONE))?;
+            let message = message.ok_or_else(|| bad("a run in turns", GONE))?;
             spent.waiting += started.elapsed().as_secs_f64();
             if self.st.val[v].len() == 0 {
                 self.st.val[v] = Held::filled(self.st.f, &self.g.values[v], self.st.unsent);
             }
+            let mut numbers = message.numbers.ok_or_else(|| bad("a run in turns", format!("device {} did not get the numbers of value {v} that device {from} sent", self.d)))?;
             if let Some(received) = self.received {
-                let count = message.numbers.len();
-                let numbers = received(Received { value: v, from: *from, to: self.d, numbers: (0..count).map(|e| message.numbers.get(e)).collect() });
-                if numbers.len() != count {
-                    return Err(bad("a run in turns", format!("{} numbers in place of a message of {count}", numbers.len())));
+                let count = numbers.len();
+                let others = received(Received { value: v, from: *from, to: self.d, numbers: (0..count).map(|e| numbers.get(e)).collect() });
+                if others.len() != count {
+                    return Err(bad("a run in turns", format!("{} numbers in place of a message of {count}", others.len())));
                 }
-                message.numbers = Held::Wide(Cow::Owned(numbers));
+                numbers = Held::Wide(Cow::Owned(others));
             }
-            self.st.val[v].give(stretches, &message.numbers);
+            self.st.val[v].give(stretches, &numbers);
         }
         Ok(())
     }
@@ -1119,10 +1129,18 @@ pub fn begin<'g>(g: &'g OpGraph, trace: Option<&Trace>, sets: &[Vec<Tensor>]) ->
 /// `[turn][device]`.
 #[cold]
 pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usize, usize), sets: &[Vec<Tensor>], live: Live<'g>, hooks: &mut Hooks<'_>) -> SplitResult<(Live<'g>, Vec<Vec<Spent>>)> {
+    // (planted here, so that it is in every way to run a model; the amounts are counted from the caller's trace)
+    #[cfg(test)]
+    let fewer = trace.map(|t| Trace { sent: crate::planted::withheld(t.sent.clone()), ..t.clone() });
+    #[cfg(test)]
+    let trace = fewer.as_ref();
     let nd = trace.map_or(1, |t| t.devices);
     let follow = turns.turns.iter().try_fold(0, |at, t| (t.nodes.0 == at && t.nodes.1 >= at).then_some(t.nodes.1));
     if follow != Some(g.nodes.len()) || range.0 > range.1 || range.1 > turns.turns.len() || live.devices.len() != nd || (0..nd).any(|d| hooks.is_here(d) && live.devices[d].len() != sets.len()) {
         return Err(bad("turns", format!("{:?} are not the model's {} nodes in order, or the values are of another run", turns.turns.iter().map(|t| t.nodes).collect::<Vec<_>>(), g.nodes.len())));
+    }
+    if hooks.away.is_some() && hooks.deliver.is_some() {
+        return Err(bad("a run in turns", "simulated losses are for devices that are all on this computer"));
     }
     if !hooks.engines.is_empty() && hooks.engines.len() != nd {
         return Err(bad("engines", format!("{} for {nd} devices", hooks.engines.len())));
@@ -1131,6 +1149,7 @@ pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usiz
     let is_here = &is_here;
     let mark = hooks.mark_missing;
     let received = hooks.received;
+    let deliver = hooks.deliver;
     let engines = hooks.engines.iter_mut().map(Option::as_mut).chain(std::iter::repeat_with(|| None)).take(nd);
     // a channel for every ordered pair of devices, or a connection to a device elsewhere
     let (send, mut receive) = match &mut hooks.away {
@@ -1159,7 +1178,7 @@ pub fn go<'g>(g: &'g OpGraph, trace: Option<&Trace>, turns: &Turns, range: (usiz
         st.piece = turns.piece;
         st.unsent = if mark { f64::NAN } else { 0.0 };
         g.inputs.iter().for_each(|&v| st.val[v] = Held::NONE);
-        let mut w = Worker { g, d, trace, turns, range, st, sets: mine, to, from, done: done.clone(), spent: Vec::new(), engine, received };
+        let mut w = Worker { g, d, trace, turns, range, st, sets: mine, to, from, done: done.clone(), spent: Vec::new(), engine, received, deliver, sent: vec![0; nd] };
         w.run()?;
         Ok((w.sets, w.spent))
     };
@@ -1390,6 +1409,12 @@ pub fn run_with(g: &OpGraph, trace: Option<&Trace>, turns: &Turns, sets: &[Vec<T
 /// Gives the outputs and the bytes sent, `[from * devices + to]`.
 #[cold]
 pub fn run_apart<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor]) -> SplitResult<(Vec<Tensor>, usize, Vec<u64>)> {
+    run_apart_delivering(g, device_of_point, inputs, None)
+}
+
+/// [`run_apart`] with every message in the hands of `deliver`. The bytes are those of one sending of each.
+#[cold]
+pub fn run_apart_delivering<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, inputs: &[Tensor], deliver: Option<Deliver<'_>>) -> SplitResult<(Vec<Tensor>, usize, Vec<u64>)> {
     let trace = trace(g, device_of_point.into())?;
     // the devices are on one computer here: they have the stored numbers of one node at a time, as [`super::infer`] does
     let (mut turns, mut first, mut loaded) = (Vec::new(), 0, false);
@@ -1403,8 +1428,10 @@ pub fn run_apart<'a>(g: &OpGraph, device_of_point: impl Into<Devices<'a>>, input
     }
     turns.push(Turn { nodes: (first, g.nodes.len()), streamed: Vec::new() });
     let turns = Turns { turns, ahead: false, piece: PIECE_BYTES, kept: PIECE_BYTES };
-    let mut r = run(g, Some(&trace), &turns, std::slice::from_ref(&inputs.to_vec()))?;
-    Ok((r.outputs.remove(0), trace.devices, r.bytes))
+    let sets = [inputs.to_vec()];
+    let live = begin(g, Some(&trace), &sets)?;
+    let (live, _) = go(g, Some(&trace), &turns, (0, turns.turns.len()), &sets, live, &mut Hooks { deliver, ..Hooks::default() })?;
+    Ok((end(g, Some(&trace), &sets, live)?.remove(0), trace.devices, bytes_of(g, Some(&trace), 1)))
 }
 
 /// The bytes the devices send each other for `sets` inferences.

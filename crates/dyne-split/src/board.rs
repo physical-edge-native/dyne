@@ -442,6 +442,10 @@ pub(crate) fn configs(
             return Err(BoardError::LinkTooLong { device: d, values: n });
         }
         let mut cfg: Vec<(u32, String)> = model_cfg(d, &own);
+        if max_json != usize::MAX {
+            // the lists of a run before this one (issue #687); for a part's file the firmware says so itself
+            cfg.insert(0, (CFG_CLEAR, "0".into()));
+        }
         cfg.extend(runs(&own).into_iter().map(|r| (CFG_OWN_RUN, format!("{r}"))));
         for (face, (_, _, send, recv)) in links.iter().enumerate() {
             cfg.extend(runs(send).into_iter().map(|r| (CFG_SEND_RUN + face as u32, format!("{r}"))));

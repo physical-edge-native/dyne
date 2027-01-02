@@ -380,6 +380,8 @@
 #      Add, Relu, Tanh and Sigmoid must pass. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
 #      On Linux also scripts/onnx_operator_audit.py: models of one node of every supported operator, for all number types and
 #      many attributes, against ONNX Runtime on random inputs: equal or refused with an error code, never different.
+#      And the same node cases through `dyne partition` and `dyne run --verify-single` on two devices (issue #648):
+#      scripts/onnx_node_split.py compares every case's result with scripts/onnx_node_split.txt.
 #  93. the one command and its Python package (issue #561): python/tests/test_dyne.py drives `dyne` through
 #      python/dyne (partition, resource, analyze, run with the one-device check, verify) and compares the files with
 #      those of the command itself; the errors arrive as DyneError with the command's code. Needs Python only.
@@ -415,7 +417,8 @@
 #      run on one device. And the small models of a converted model (crates/sn-actor, issue #574) on such boards, with the
 #      global model and one small model on a computer that takes part over the same messages; and a Poisson problem with its
 #      global component there (issue #575). Then boards that get new input over UDP while they run (issue #608): their
-#      records of every use, computed again on one device, have the same bits. Linux and macOS
+#      records of every use, computed again on one device, have the same bits. And heat split into strips, rectangles and
+#      diagonal bands, sent as configurations (dyne-split-plan, issue #687), two runs in a row. Linux and macOS
 # 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
 #      boards over MQTT that run the firmware's C code of step 100: its nine cases pass, and a wrong checksum, a board
 #      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
@@ -2012,6 +2015,12 @@ if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
   else
     printf '%s\n' "$NC_GOT"; echo "onnx-node-cases  FAIL (issue #561)"; fail=1
   fi
+  cargo build -q --release -p dyne-split --bin dyne
+  if NC_GOT=$("$PY" scripts/onnx_node_split.py --out target/ci-648-node --dyne "target/release/dyne${EXE}" --ops-bin "target/release/dyne-onnx-ops${EXE}" 2>&1); then
+    echo "onnx-node-split  PASS ($(printf '%s\n' "$NC_GOT" | tail -1))"
+  else
+    printf '%s\n' "$NC_GOT"; echo "onnx-node-split  FAIL (issue #648)"; fail=1
+  fi
   if [ "$(uname -s)" != "Linux" ]; then
     echo "onnx-audit       SKIP (compared with ONNX Runtime on Linux only)"
   elif "$PY" -c "import onnxruntime" > /dev/null 2>&1; then
@@ -2091,7 +2100,7 @@ fi
 
 echo "== [98] a split lattice Boltzmann problem as modules on simulated boards (issue #561) =="
 if (cd crates/lbm-actor && cargo test --release --quiet > ../../target/ci-lbm-actor.log 2>&1); then
-  echo "lbm-actor        PASS (f64 and f32, walls and periodic, slabs, pillars and scattered parts, 20 % loss: the bits of the run on one device)"
+  echo "lbm-actor        PASS (two and three dimensions, f64 and f32, walls and periodic, slabs, pillars and scattered parts, 20 % loss: the bits of the run on one device)"
 else
   cat target/ci-lbm-actor.log; echo "lbm-actor        FAIL (issue #561)"; fail=1
 fi
@@ -2110,7 +2119,7 @@ echo "== [100] the parts of a plan through the firmware's own C code, one proces
 if [ -n "$EXE" ]; then
   echo "host-run         SKIP (Windows: the firmware's code uses POSIX sockets; checked on Linux and macOS)"
 elif (cd node-esp32/host_run && cargo test --quiet > ../../target/ci-host-run.log 2>&1); then
-  echo "host-run         PASS (heat, wave, vibration, transport, 3D airflow; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device; six boards by the clock, messages lost and late, one board off: every recorded step computed again)"
+  echo "host-run         PASS (heat, wave, vibration, transport, airflow, rooms with walls; 30 % loss; a second run; refusals; small models and a Poisson problem with the global part on a computer: the bits of the run on one device; six boards by the clock, messages lost and late, one board off: every recorded step computed again)"
 else
   cat target/ci-host-run.log; echo "host-run         FAIL (issue #573)"; fail=1
 fi
@@ -2238,6 +2247,34 @@ elif [ "${REQUIRE_ONNX:-0}" = "1" ]; then
 else
   echo "operator-bits    SKIP (numpy or onnx not installed)"
 fi
+
+echo "== [140] a device stops and nobody takes over: the others go on, and say which places are not computed (issue #621) =="
+GO_TMP=$(mktemp -d)
+cat > "$GO_TMP/heat.toml" <<'EOF'
+[problem]
+kind = "heat"
+grid = [12, 8]
+spacing = 0.05
+dt = 0.001
+steps = 60
+[coefficients]
+alpha = 0.5
+[boundary]
+kind = "insulated"
+EOF
+printf 'step_s: 0.05\nevents:\n  - {step: 20, stop_device: node1}\n  - {step: 40, start_device: node1}\n' > "$GO_TMP/runtime.yaml"
+if cargo build -q --release -p dyne-split --bin dyne \
+   && "target/release/dyne${EXE}" partition "$GO_TMP/heat.toml" --devices 4 --on-loss go_on -o "$GO_TMP/out" > "$GO_TMP/split.txt" \
+   && [ ! -e "$GO_TMP/out/fallback" ] \
+   && "target/release/dyne${EXE}" run "$GO_TMP/out" --runtime "$GO_TMP/runtime.yaml" --record "$GO_TMP/record" > "$GO_TMP/run.txt" 2> "$GO_TMP/err.txt" \
+   && grep -q '^not computed from step 21 to step 41, and not taken over: places ' "$GO_TMP/run.txt" \
+   && grep -q 'W_DEGRADED' "$GO_TMP/err.txt" && grep -q 'self-healing: 0 switches' "$GO_TMP/run.txt" \
+   && "target/release/dyne${EXE}" replay "$GO_TMP/record" | grep -q '"first_difference":null'; then
+  echo "going-on         PASS ($(grep '^not computed' "$GO_TMP/run.txt" | tr -d '\r'))"
+else
+  cat "$GO_TMP/split.txt" "$GO_TMP/run.txt" "$GO_TMP/err.txt" 2>/dev/null || true; echo "going-on         FAIL (issue #621)"; fail=1
+fi
+rm -rf "$GO_TMP"
 
 echo "== [150] the parts of a plan on several computers, here as processes (issue #625) =="
 # (broken connections, lost computers and refusals are in crates/dyne-split/tests/computers.rs, which cargo test ran)
