@@ -262,7 +262,6 @@ static double get_k(uint32_t k)
 }
 
 /* ==== 設定 ==== */
-#define V2_MAX_ACTOR_CFG 32
 /* 本経路の設定。静的領域に置くと既存の1次元の経路の空きメモリを減らすので、
  * 本経路が有効になったとき (dyne_v2_bind) にだけヒープに確保する */
 typedef struct {
@@ -273,8 +272,6 @@ typedef struct {
     int face_kind[V2_MAX_IFACES];
     uint64_t face_param[V2_MAX_IFACES];
     int n_cfg;
-    uint32_t cfg_key[V2_MAX_ACTOR_CFG];
-    double cfg_val[V2_MAX_ACTOR_CFG];
     int n_ifaces;
     struct { uint32_t id; struct sockaddr_in peer; } ifaces[V2_MAX_IFACES];
     int field_every, rt_every;
@@ -306,6 +303,21 @@ typedef struct {
 } v2cfg_t;
 static v2cfg_t *s_cp;
 #define s_c (*s_cp)
+/* 2027-01-02 (issue #687): the solver's configuration values, as many as the message has (they were 32 at most). The
+ * memory grows and is never given back: the broker repeats a configuration after a reconnection, also during a run */
+typedef struct { uint32_t key; double val; } v2_pair_t;
+static v2_pair_t *s_pairs;
+static int s_pairs_room;
+
+static bool pairs_room(int n)
+{
+    if (n <= s_pairs_room) return true;
+    v2_pair_t *more = realloc(s_pairs, (size_t)n * sizeof(*more));
+    if (!more) return false;
+    s_pairs = more;
+    s_pairs_room = n;
+    return true;
+}
 
 static bool alloc_cfg(void)
 {
@@ -432,12 +444,13 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
         }
         if (bad) { snprintf(err, errlen, "bad face entry"); break; }
         const cJSON *ac = cJSON_GetObjectItem(f2, "cfg");
+        if (!pairs_room(cJSON_GetArraySize(ac))) { snprintf(err, errlen, "no memory for the actor cfg"); break; }
         cJSON_ArrayForEach(e, ac) {
-            if (s_c.n_cfg >= V2_MAX_ACTOR_CFG || !cJSON_IsArray(e) || cJSON_GetArraySize(e) != 2) {
+            if (!cJSON_IsArray(e) || cJSON_GetArraySize(e) != 2) {
                 bad = true; break;
             }
-            s_c.cfg_key[s_c.n_cfg] = (uint32_t)cJSON_GetArrayItem(e, 0)->valuedouble;
-            s_c.cfg_val[s_c.n_cfg] = cJSON_GetArrayItem(e, 1)->valuedouble;
+            s_pairs[s_c.n_cfg].key = (uint32_t)cJSON_GetArrayItem(e, 0)->valuedouble;
+            s_pairs[s_c.n_cfg].val = cJSON_GetArrayItem(e, 1)->valuedouble;
             s_c.n_cfg++;
         }
         if (bad || (s_c.n_cfg > 0 && !f_cfg)) { snprintf(err, errlen, "bad actor cfg"); break; }
@@ -535,7 +548,7 @@ static bool parse_cfg_v2(const char *payload, int len, uint32_t *gen, int *idx,
             if (s_c.step_period_ms == 0) s_c.step_period_ms = per;
             else if (s_c.step_period_ms != per) { snprintf(err, errlen, "imu run: step_period_ms must equal dt"); break; }
             for (int j = 0; j < s_c.n_cfg; j++)
-                if (s_c.cfg_key[j] == IMU_CFG_T0_US) { s_c.imu_t0 = (int64_t)s_c.cfg_val[j]; s_c.imu_t0_given = true; }
+                if (s_pairs[j].key == IMU_CFG_T0_US) { s_c.imu_t0 = (int64_t)s_pairs[j].val; s_c.imu_t0_given = true; }
             const cJSON *im = cJSON_GetObjectItem(root, "imu");
             if (im) {
                 const cJSON *t = cJSON_GetObjectItem(im, "t0_us");
@@ -964,7 +977,7 @@ static double actor_cfg_val(uint32_t key, double def)
 {
     double v = def;
     for (int j = 0; j < s_c.n_cfg; j++)
-        if (s_c.cfg_key[j] == key) v = s_c.cfg_val[j]; /* 後の注入が勝つ (アクターと同じ) */
+        if (s_pairs[j].key == key) v = s_pairs[j].val; /* 後の注入が勝つ (アクターと同じ) */
     return v;
 }
 
@@ -1517,7 +1530,7 @@ void dyne_v2_run_bsp(void)
     /* アクター初期化 (dyne_cfg → 面の設定 → dyne_init2d。dyne-sim2d と同じ順序) */
     rl_setup_begin(); /* 2026-11-15: 再生の記録 (replay.log のときだけ) */
     /* 2026-11-15: 同じ呼び出しを cfg_call に寄せた (再生の記録に載せるため。呼び出しの中身は同じ) */
-    for (int j = 0; j < s_c.n_cfg; j++) cfg_call(s_c.cfg_key[j], s_c.cfg_val[j]);
+    for (int j = 0; j < s_c.n_cfg; j++) cfg_call(s_pairs[j].key, s_pairs[j].val);
     if (s_c.from_part) { /* 2027-01-01 (issue #573) */
         /* the file may lie in flash, and flash can be written between two runs */
         if (dyne_env_crc32(s_part_text, s_part_len) != s_part_crc) {
