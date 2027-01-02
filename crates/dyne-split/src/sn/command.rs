@@ -75,8 +75,8 @@ use crate::rational::Rational;
 use crate::sn::{convert, inherit, AirModel, Converted, Data, Distribution, Elements, GlobalSetting, LinearModel, Neighbors, Original, Places, Settings, Target};
 
 /// The options of the conversion that take a value, and its flag.
-pub const OPTIONS: [&str; 32] =
-    ["--convert-mode", "--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format", "--limbs-file", "--width", "--message-dim", "--learning-rate", "--resume", "--max-cpu-hours", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--max-influence", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
+pub const OPTIONS: [&str; 35] =
+    ["--convert-mode", "--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format", "--limbs-file", "--width", "--message-dim", "--learning-rate", "--resume", "--max-cpu-hours", "--run-lengths", "--late-steps", "--lost-shares", "--rate-hz", "--places-file", "--roles-file", "--elements-file", "--places", "--neighbors", "--halo", "--pool", "--rounds", "--data", "--data-gen", "--metric-threshold", "--max-steps", "--max-influence", "--summary-dim", "--seed", "--global", "--direct-conversion", "--share-weights", "--target"];
 pub const FLAGS: [&str; 2] = ["--recurrent", "--uneven-places"];
 
 /// The options as text for the usage line.
@@ -675,7 +675,7 @@ fn refuse_for(keeps: bool, options: &[(&str, &str)], flags: &[&str]) -> SplitRes
     }
     match given.find(|k| ["--representatives", "--representative-limit", "--exchange-every", "--global-exchange-every", "--exchange-format"].contains(k)) {
         Some(k) => Err(bad(k, "it is for a conversion that keeps the weights of a model of message passing (--convert-mode inherit)")),
-        None => match options.iter().map(|(k, _)| k).find(|k| ["--width", "--message-dim", "--learning-rate", "--resume", "--max-cpu-hours"].contains(k)) {
+        None => match options.iter().map(|(k, _)| k).find(|k| ["--width", "--message-dim", "--learning-rate", "--resume", "--max-cpu-hours", "--run-lengths", "--late-steps", "--lost-shares"].contains(k)) {
             Some(k) => Err(bad(k, "it is for a conversion by parts of the body (--limbs-file)")),
             None => Ok(()),
         },
@@ -876,10 +876,26 @@ pub(crate) fn from_recorded(model: &Original, devices: &DeviceMapInput, argument
 }
 
 /// What a conversion by parts of the body reads ([`crate::sn::limbs`]).
-const LIMBS: [&str; 24] = [
+const LIMBS: [&str; 27] = [
     "-o", "--output", "--devices", "--nodes", "--mode", "--ai-mode", "--task", "--set", "--convert-mode", "--limbs-file", "--data", "--width", "--summary-dim", "--message-dim", "--rounds", "--global", "--batch", "--learning-rate",
-    "--max-steps", "--max-cpu-hours", "--seed", "--resume", "--rate-hz", "--metric-threshold",
+    "--max-steps", "--max-cpu-hours", "--seed", "--resume", "--rate-hz", "--metric-threshold", "--run-lengths", "--late-steps", "--lost-shares",
 ];
+
+/// `--run-lengths FILE --late-steps 0,1,2 --lost-shares 0,0.1`: how messages come while a body's controller is trained.
+fn late(option: &dyn Fn(&str) -> Option<String>) -> SplitResult<Option<(crate::sn::limb_late::Late, std::path::PathBuf)>> {
+    let Some(runs) = option("--run-lengths") else {
+        return match ["--late-steps", "--lost-shares"].into_iter().find(|n| option(n).is_some()) {
+            Some(name) => Err(bad(name, "needs --run-lengths FILE: the numbers of rows of the recorded runs in the data, whose rows are then in their order")),
+            None => Ok(None),
+        };
+    };
+    let list = |name: &str| option(name).unwrap_or_else(|| "0".to_string());
+    let steps = list("--late-steps").split(',').map(|v| v.trim().parse().ok().filter(|n| *n <= 64)).collect::<Option<Vec<usize>>>();
+    let drops = list("--lost-shares").split(',').map(|v| v.trim().parse().ok().filter(|d| (0.0..=1.0).contains(d))).collect::<Option<Vec<f64>>>();
+    let steps = steps.ok_or_else(|| bad("--late-steps", "delays in steps from 0 to 64, with commas between them"))?;
+    let drops = drops.ok_or_else(|| bad("--lost-shares", "shares from 0 to 1, with commas between them"))?;
+    Ok(Some((crate::sn::limb_late::Late { steps, drops }, runs.into())))
+}
 
 /// `--limbs-file`: the conversion of a body's controller by training.
 fn by_limbs(path: &Path, limbs: &str, options: &[(&str, &str)], flags: &[&str], devices: &DeviceMapInput, settings: &crate::commands::PartitionSettings, out: &Path) -> SplitResult<String> {
@@ -910,6 +926,7 @@ fn by_limbs(path: &Path, limbs: &str, options: &[(&str, &str)], flags: &[&str], 
     s.training.rate = real("--learning-rate")?.unwrap_or(s.training.rate);
     s.training.cpu_seconds = real("--max-cpu-hours")?.map(|h| h * 3600.0);
     s.rate_hz = option("--rate-hz").map_or(Ok(s.rate_hz), |v| Rational::parse(&v).ok_or_else(|| bad("--rate-hz", format!("a number, not {v:?}"))))?;
+    s.late = late(&option)?;
     let bytes = std::fs::read(path).map_err(|e| SplitError::io(path, &e))?;
     let (inputs, outputs) = match declared(&bytes) {
         Ok((_, outputs, inputs)) => (inputs, outputs),

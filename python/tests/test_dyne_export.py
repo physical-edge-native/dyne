@@ -392,10 +392,12 @@ class Pairs(unittest.TestCase):
                     f.write(text)
             balancing_body.controller(at('c.onnx'))
 
-            def run(out, *more):
+            more = ['--width', '16', '--summary-dim', '4', '--message-dim', '4']
+
+            def run(out, *options, more=more):
                 given = ['--dyne', binary, '--model', at('c.onnx'), '--limbs-file', at('limbs.txt'), '--devices', '5', '--body', 'balancing_body:Body', '--out', at(out), '--steps', '60', '--rolls', '2', '--first-rolls', '2']
                 with contextlib.redirect_stdout(io.StringIO()) as said, contextlib.redirect_stderr(io.StringIO()):
-                    imitate.main([*given, *more, '--', '--width', '16', '--summary-dim', '4', '--message-dim', '4'])
+                    imitate.main([*given, *options, '--', *more])
                 return json.loads(said.getvalue().splitlines()[-1])
 
             # (a few steps only: the body falls, and the states on the way there are in the data of the next round)
@@ -419,6 +421,12 @@ class Pairs(unittest.TestCase):
             self.assertGreater(spent, 0)
             run('whole', '--max-rounds', '5', '--max-cpu-hours', str(spent / 7200))
             self.assertFalse(os.path.exists(at('whole/rolls-0004.npy')))
+            # on late and lost messages: the states stay in their order, with the lengths of the rolls
+            given = more + ['--late-steps', '0,1', '--lost-shares', '0,0.1']
+            run('late', '--max-rounds', '1', more=given)
+            np.testing.assert_array_equal(np.load(at('late/pairs.npy')), rounds[0])
+            with open(at('late/pairs.npy.lengths')) as f:
+                self.assertEqual(f.read().split(), ['400', '400'])
 
     def test_images_give_crops_and_the_set_aside_rows_come_from_the_other_directory(self):
         try:
