@@ -380,6 +380,8 @@
 #      Add, Relu, Tanh and Sigmoid must pass. Needs numpy and onnx; required when REQUIRE_ONNX=1 (CI).
 #      On Linux also scripts/onnx_operator_audit.py: models of one node of every supported operator, for all number types and
 #      many attributes, against ONNX Runtime on random inputs: equal or refused with an error code, never different.
+#      And the same node cases through `dyne partition` and `dyne run --verify-single` on two devices (issue #648):
+#      scripts/onnx_node_split.py compares every case's result with scripts/onnx_node_split.txt.
 #  93. the one command and its Python package (issue #561): python/tests/test_dyne.py drives `dyne` through
 #      python/dyne (partition, resource, analyze, run with the one-device check, verify) and compares the files with
 #      those of the command itself; the errors arrive as DyneError with the command's code. Needs Python only.
@@ -415,7 +417,8 @@
 #      run on one device. And the small models of a converted model (crates/sn-actor, issue #574) on such boards, with the
 #      global model and one small model on a computer that takes part over the same messages; and a Poisson problem with its
 #      global component there (issue #575). Then boards that get new input over UDP while they run (issue #608): their
-#      records of every use, computed again on one device, have the same bits. Linux and macOS
+#      records of every use, computed again on one device, have the same bits. And heat split into strips, rectangles and
+#      diagonal bands, sent as configurations (dyne-split-plan, issue #687), two runs in a row. Linux and macOS
 # 101. the command of the hardware day for these parts (scripts/hwday_parts.py, issue #581), rehearsed on three fake
 #      boards over MQTT that run the firmware's C code of step 100: its nine cases pass, and a wrong checksum, a board
 #      that refuses and one that is off are told apart. On Windows, where the day takes place, the fake boards run the
@@ -2009,6 +2012,12 @@ if [ -n "$PY" ] && "$PY" -c "import numpy, onnx" > /dev/null 2>&1; then
     echo "onnx-node-cases  PASS ($(printf '%s\n' "$NC_GOT" | tail -1))"
   else
     printf '%s\n' "$NC_GOT"; echo "onnx-node-cases  FAIL (issue #561)"; fail=1
+  fi
+  cargo build -q --release -p dyne-split --bin dyne
+  if NC_GOT=$("$PY" scripts/onnx_node_split.py --out target/ci-648-node --dyne "target/release/dyne${EXE}" --ops-bin "target/release/dyne-onnx-ops${EXE}" 2>&1); then
+    echo "onnx-node-split  PASS ($(printf '%s\n' "$NC_GOT" | tail -1))"
+  else
+    printf '%s\n' "$NC_GOT"; echo "onnx-node-split  FAIL (issue #648)"; fail=1
   fi
   if [ "$(uname -s)" != "Linux" ]; then
     echo "onnx-audit       SKIP (compared with ONNX Runtime on Linux only)"

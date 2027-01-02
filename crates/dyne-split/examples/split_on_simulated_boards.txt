@@ -1,9 +1,9 @@
 grid 41x41 heat, 4 boards (speeds 1, 1, 1, 2), 60 steps
 on the PC: chosen split rectangles 2x2, bit-exact with one device: yes
-  board 0: 441 points, 2 neighbouring boards, configuration 1556 bytes, expected checksum 0xcd85bb7c
-  board 1: 420 points, 2 neighbouring boards, configuration 1556 bytes, expected checksum 0x3ee6b0b5
-  board 2: 420 points, 2 neighbouring boards, configuration 1510 bytes, expected checksum 0x0a31d506
-  board 3: 400 points, 2 neighbouring boards, configuration 1510 bytes, expected checksum 0x68b53889
+  board 0: 441 points, 2 neighbouring boards, configuration 1564 bytes, expected checksum 0xcd85bb7c
+  board 1: 420 points, 2 neighbouring boards, configuration 1564 bytes, expected checksum 0x3ee6b0b5
+  board 2: 420 points, 2 neighbouring boards, configuration 1518 bytes, expected checksum 0x0a31d506
+  board 3: 400 points, 2 neighbouring boards, configuration 1518 bytes, expected checksum 0x68b53889
 simulated boards (split-actor.wasm), network loss 0.2, latency 2 ms, jitter up to 6 ms:
   board 0: reports 0xcd85bb7c, expected 0xcd85bb7c: match
   board 1: reports 0x3ee6b0b5, expected 0x3ee6b0b5: match
