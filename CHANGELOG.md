@@ -35,7 +35,7 @@ by one; they are in the history of the issues named.
 - `dyne run` of a model whose operators are all Dyne's own computes every part with its own values and those it was sent. In training, `--verify-single` takes every step again in this way. Tests plant faults and require that the commands report them (#636).
 - Tests whose expected values are worked out in the test itself, for the physics solvers, the gradients, the stability limits and the choice of a split; the ONNX project's tests of single operators divided over two devices (354 of 554 pass, the others stop with an error); and every error code (#612, #613, #614, #615, #616, #648, #659, #677, #681).
 - `global_model` in `device.yaml` names the device of the global model, and `parts: false` a device that gets no part (#584).
-- Data from sensors: a split can be told which devices see which places, places go to those devices, and the plan counts what they send as `sensor_input` (#597).
+- Data from sensors: a split can be told which devices see which places, places go to those devices, and the plan counts what they send as `sensor_input`. `dyne partition` then prints two amounts of traffic to compare: when divided, and when collected on one device (#597).
 - A Python package with the same commands, and export scripts for public models: ResNet-18, DistilBERT, Depth Anything 3, GraphCast, SmolVLA and π0 (`python/dyne_export`) (#561).
 
 **More parts than devices, and several computers**
@@ -52,7 +52,7 @@ by one; they are in the history of the issues named.
 - `--mode realtime`: no device waits for a late value, and a run reports how far it is from one device. For heat conduction and transport by a constant flow, late or lost values cannot make the result grow without bound; for other problems the plan says that the stability is not verified (#561, #590, #642, #669).
 - Plans for the loss of every device, made with the split for up to 100 devices. `dyne run --runtime` goes on after the loss and return of devices: from the start, from saved states (`--recovery rollback`), with values estimated from the neighbours (`--recovery reconstruct`), or without the lost part (`--on-loss go_on`). In such a run a stopped device takes its values with it, and a lost message is sent again (#561, #621, #626, #629, #663).
 - `heartbeats: messages` in `runtime.yaml` counts every message as a sign of life, so that a loss is noticed sooner (#643).
-- `--record` and `dyne replay` repeat such a run (#561).
+- `--record` and `dyne replay` repeat such a run; in the synchronous mode a message missing in the record shows (#561, #672).
 
 **Microcontrollers**
 - `dyne partition` writes a WebAssembly module for each microcontroller, for the physics simulations (heat, waves and vibration also around solid cells, and heat with a coefficient per place) and for models converted by training, and counts the memory it needs. The firmware `node-esp32` runs these files; checked on a PC with simulated boards and the firmware's own C code, not yet on boards (#561, #573, #574, #575, #628, #640, #675, #680).
